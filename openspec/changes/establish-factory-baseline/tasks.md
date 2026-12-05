@@ -2,8 +2,8 @@
 
 ## 1. Workspace and repo baseline
 
-- [ ] 1.1 Convert to a Cargo workspace with crates `core`, `config`, `opencode-client`, `orchestrator`, `server`, and binary `unicron` (CLI crate); verify `cargo build` passes and `unicron --help` lists the subcommands
-- [ ] 1.2 Add MIT LICENSE and README with the quickstart (compose up → `unicron init` → `unicron serve`); verify the README commands match the actual compose file and CLI
+- [x] 1.1 Convert to a Cargo workspace with crates `core`, `config`, `opencode-client`, `orchestrator`, `server`, and binary `unicron` (CLI crate); verify `cargo build` passes and `unicron --help` lists the subcommands
+- [x] 1.2 Add MIT LICENSE and README with the quickstart (compose up → `unicron init` → `unicron serve`); verify the README commands match the actual compose file and CLI
 - [ ] 1.3 Write `docker-compose.yml` (app + postgres + nats, named volumes, healthchecks); verify `docker compose up -d` brings up all three services healthy
 
 ## 2. Configuration (`config` crate)
