@@ -20,8 +20,8 @@
 
 ## 4. Persistence (PostgreSQL via sqlx)
 
-- [ ] 4.1 Write embedded migrations for tickets, ticket_events (audit), sessions, escalations, and persisted transcripts; verify migrations run against the Compose Postgres in an integration test
-- [ ] 4.2 Implement the core repository traits with compile-time-checked queries; verify integration tests against real Postgres cover ticket lifecycle, escalation records, and session links
+- [x] 4.1 Write embedded migrations for tickets, ticket_events (audit), sessions, escalations, and persisted transcripts; verify migrations run against the Compose Postgres in an integration test
+- [x] 4.2 Implement the core repository traits with compile-time-checked queries; verify integration tests against real Postgres cover ticket lifecycle, escalation records, and session links
 
 ## 5. OpenCode client (`opencode-client` crate)
 

@@ -13,17 +13,23 @@
 //! - [`machine`] — the pipeline state machine (`machine::advance`).
 //! - [`escalation`] — the eight human-in-the-loop cases: escalate, resume,
 //!   failure counters, and the pure rule detectors.
-//! - [`ports`] — ticket repository, work queue, and session gateway ports
-//!   (implemented later by sqlx and the NATS orchestrator).
+//! - [`ports`] — ticket repository, work queue, session gateway, session and
+//!   transcript stores, and escalation store ports (the sqlx and NATS lanes
+//!   implement these).
 //! - [`memory`] — in-memory implementations of the ports.
+//! - [`pg`] — PostgreSQL implementations with embedded migrations (design
+//!   D8), behind the `postgres` feature.
 //!
-//! The crate is framework-free: no axum/nats/sqlx deps here.
+//! The crate is framework-free by default: sqlx sits behind the `postgres`
+//! feature and no other external framework is pulled in.
 
 pub mod escalation;
 pub mod event;
 pub mod gate;
 pub mod machine;
 pub mod memory;
+#[cfg(feature = "postgres")]
+pub mod pg;
 pub mod ports;
 pub mod status;
 pub mod ticket;
@@ -44,8 +50,9 @@ pub use gate::{
 };
 pub use machine::{TransitionError, advance};
 pub use ports::{
-    GatewayError, QueueError, SessionGateway, SessionHandle, SessionRequest, StorageError,
-    TicketRepository, TranscriptEntry, WorkQueue, WorkTrigger,
+    EscalationRecord, EscalationStore, GatewayError, QueueError, SessionGateway, SessionHandle,
+    SessionRequest, SessionStore, StorageError, TicketRepository, TranscriptEntry, TranscriptStore,
+    WorkQueue, WorkTrigger,
 };
 pub use status::Status;
 pub use ticket::{

@@ -12,6 +12,7 @@ use std::future::Future;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::escalation::{Escalation, EscalationCase};
 use crate::event::ActorRole;
 use crate::status::Status;
 use crate::ticket::{Ticket, TicketId};
@@ -139,4 +140,75 @@ pub trait SessionGateway: Send + Sync {
     ) -> impl Future<Output = Result<Vec<TranscriptEntry>, GatewayError>> + Send;
 
     fn close(&self, session_id: &str) -> impl Future<Output = Result<(), GatewayError>> + Send;
+}
+
+/// A persisted escalation occurrence (design D8 `escalations`): the case,
+/// the reason, the evidence links, and when it was raised. The ticket's
+/// *current* escalation lives on the ticket (`blocked`); this is the
+/// append-only history, including resumed occurrences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscalationRecord {
+    pub ticket_id: TicketId,
+    pub case: EscalationCase,
+    pub reason: String,
+    pub evidence: Vec<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// Session persistence port (design D8 `sessions`): which agent session was
+/// opened for which ticket and role, with its model and state. The
+/// [`SessionGateway`] opens and drives sessions; this port records them so
+/// the drill-down can list a ticket's sessions and failure evidence can link
+/// back to transcripts.
+pub trait SessionStore: Send + Sync {
+    fn record_opened(
+        &self,
+        handle: &SessionHandle,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
+
+    /// Mark a session closed. Errors when the session was never recorded.
+    fn record_closed(
+        &self,
+        session_id: &str,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
+
+    /// The sessions recorded for a ticket, oldest first (open and closed).
+    fn list_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> impl Future<Output = Result<Vec<SessionHandle>, StorageError>> + Send;
+}
+
+/// Transcript persistence port (design D8 `transcripts`): the ordered
+/// transcript of an agent session, mirrored from the OpenCode event stream
+/// so it survives the session (the live transcript pane reads this; the
+/// [`SessionGateway::transcript`] read is for the live session).
+pub trait TranscriptStore: Send + Sync {
+    /// Append one entry; the store assigns the next per-session ordinal.
+    fn append(
+        &self,
+        session_id: &str,
+        entry: &TranscriptEntry,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
+
+    /// The full transcript in ordinal order.
+    fn read(
+        &self,
+        session_id: &str,
+    ) -> impl Future<Output = Result<Vec<TranscriptEntry>, StorageError>> + Send;
+}
+
+/// Escalation persistence port (design D8 `escalations`): the append-only
+/// history of escalations raised per ticket.
+pub trait EscalationStore: Send + Sync {
+    fn record(
+        &self,
+        ticket_id: TicketId,
+        escalation: &Escalation,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
+
+    fn list_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> impl Future<Output = Result<Vec<EscalationRecord>, StorageError>> + Send;
 }

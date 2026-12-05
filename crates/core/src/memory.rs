@@ -11,9 +11,10 @@ use std::sync::Mutex;
 use chrono::Utc;
 use uuid::Uuid;
 
+use crate::escalation::Escalation;
 use crate::ports::{
-    GatewayError, QueueError, SessionHandle, SessionRequest, StorageError, TranscriptEntry,
-    WorkTrigger,
+    EscalationRecord, GatewayError, QueueError, SessionHandle, SessionRequest, StorageError,
+    TranscriptEntry, WorkTrigger,
 };
 use crate::ticket::{Ticket, TicketId};
 
@@ -187,6 +188,144 @@ impl crate::ports::SessionGateway for InMemorySessionGateway {
     }
 }
 
+// --- SessionStore -----------------------------------------------------------
+
+/// Keeps the recorded handles keyed by session id. `record_closed` only
+/// checks that the session exists: [`crate::ports::SessionHandle`] carries no
+/// state, so "closed" is unobservable here (the Postgres impl records it).
+#[derive(Default)]
+pub struct InMemorySessionStore {
+    sessions: Mutex<HashMap<String, SessionHandle>>,
+}
+
+impl InMemorySessionStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl crate::ports::SessionStore for InMemorySessionStore {
+    async fn record_opened(&self, handle: &SessionHandle) -> Result<(), StorageError> {
+        self.sessions
+            .lock()
+            .expect("session store poisoned")
+            .insert(handle.session_id.clone(), handle.clone());
+        Ok(())
+    }
+
+    async fn record_closed(&self, session_id: &str) -> Result<(), StorageError> {
+        self.sessions
+            .lock()
+            .expect("session store poisoned")
+            .get(session_id)
+            .ok_or_else(|| StorageError::Backend(format!("session {session_id} not found")))?;
+        Ok(())
+    }
+
+    async fn list_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> Result<Vec<SessionHandle>, StorageError> {
+        let mut handles: Vec<SessionHandle> = self
+            .sessions
+            .lock()
+            .expect("session store poisoned")
+            .values()
+            .filter(|handle| handle.ticket_id == ticket_id)
+            .cloned()
+            .collect();
+        handles.sort_by_key(|handle| handle.opened_at);
+        Ok(handles)
+    }
+}
+
+// --- TranscriptStore --------------------------------------------------------
+
+/// Appends to a per-session log. Unlike the Postgres impl it does not
+/// require a recorded session: there is no composition with the session
+/// store in memory (the session-id foreign key enforces that in Postgres).
+#[derive(Default)]
+pub struct InMemoryTranscriptStore {
+    transcripts: Mutex<HashMap<String, Vec<TranscriptEntry>>>,
+}
+
+impl InMemoryTranscriptStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl crate::ports::TranscriptStore for InMemoryTranscriptStore {
+    async fn append(&self, session_id: &str, entry: &TranscriptEntry) -> Result<(), StorageError> {
+        self.transcripts
+            .lock()
+            .expect("transcript store poisoned")
+            .entry(session_id.to_string())
+            .or_default()
+            .push(entry.clone());
+        Ok(())
+    }
+
+    async fn read(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, StorageError> {
+        Ok(self
+            .transcripts
+            .lock()
+            .expect("transcript store poisoned")
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+// --- EscalationStore --------------------------------------------------------
+
+#[derive(Default)]
+pub struct InMemoryEscalationStore {
+    escalations: Mutex<Vec<EscalationRecord>>,
+}
+
+impl InMemoryEscalationStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl crate::ports::EscalationStore for InMemoryEscalationStore {
+    async fn record(
+        &self,
+        ticket_id: TicketId,
+        escalation: &Escalation,
+    ) -> Result<(), StorageError> {
+        self.escalations
+            .lock()
+            .expect("escalation store poisoned")
+            .push(EscalationRecord {
+                ticket_id,
+                case: escalation.case,
+                reason: escalation.reason.clone(),
+                evidence: escalation.evidence.clone(),
+                at: Utc::now(),
+            });
+        Ok(())
+    }
+
+    async fn list_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> Result<Vec<EscalationRecord>, StorageError> {
+        let mut records: Vec<EscalationRecord> = self
+            .escalations
+            .lock()
+            .expect("escalation store poisoned")
+            .iter()
+            .filter(|record| record.ticket_id == ticket_id)
+            .cloned()
+            .collect();
+        records.sort_by_key(|record| record.at);
+        Ok(records)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,7 +333,9 @@ mod tests {
     use crate::event::{ActionOutcome, Actor, ActorRole, EventKind};
     use crate::gate::RuleBasedGateDecider;
     use crate::machine::advance;
-    use crate::ports::{SessionGateway, TicketRepository, WorkQueue};
+    use crate::ports::{
+        EscalationStore, SessionGateway, SessionStore, TicketRepository, TranscriptStore, WorkQueue,
+    };
     use crate::status::Status;
     use crate::test_support::{PROPOSAL_TEXT, failing_suite, passing_results, passing_suite};
     use crate::ticket::TestResults;
@@ -592,7 +733,7 @@ mod tests {
 
         let loaded = repo.get(ticket.id).await.unwrap().unwrap();
         assert_eq!(loaded, ticket);
-        assert_eq!(
+        assert!(
             loaded
                 .test_results
                 .as_ref()
@@ -600,8 +741,7 @@ mod tests {
                 .unit
                 .as_ref()
                 .unwrap()
-                .passed,
-            true
+                .passed
         );
 
         let listed = repo.list().await.unwrap();
@@ -609,5 +749,114 @@ mod tests {
         assert_eq!(listed[0].id, ticket.id);
 
         assert!(repo.get(Ticket::new("absent").id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn session_store_lists_a_tickets_sessions_oldest_first() {
+        let store = InMemorySessionStore::new();
+        let ticket = Ticket::new("sessionful");
+        let open = |role: ActorRole, id: &str| SessionHandle {
+            session_id: id.to_string(),
+            ticket_id: ticket.id,
+            role,
+            model: Some("test-model".to_string()),
+            opened_at: Utc::now(),
+        };
+        store
+            .record_opened(&open(ActorRole::Planner, "s-2"))
+            .await
+            .unwrap();
+        store
+            .record_opened(&open(ActorRole::Verifier, "s-1"))
+            .await
+            .unwrap();
+
+        let handles = store.list_for_ticket(ticket.id).await.unwrap();
+        assert_eq!(handles.len(), 2);
+        assert_eq!(handles[0].session_id, "s-2"); // opened first, regardless of id
+        assert_eq!(handles[1].role, ActorRole::Verifier);
+        assert!(
+            store
+                .list_for_ticket(Ticket::new("other").id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Closing is only permitted for recorded sessions.
+        assert!(store.record_closed("s-1").await.is_ok());
+        assert!(matches!(
+            store.record_closed("missing").await,
+            Err(StorageError::Backend(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn transcript_store_appends_in_order() {
+        let store = InMemoryTranscriptStore::new();
+        let entry = |speaker: &str, content: &str| TranscriptEntry {
+            speaker: speaker.to_string(),
+            content: content.to_string(),
+            at: Utc::now(),
+        };
+        store.append("s-1", &entry("user", "first")).await.unwrap();
+        store
+            .append("s-1", &entry("assistant", "second"))
+            .await
+            .unwrap();
+        store
+            .append("s-2", &entry("user", "other session"))
+            .await
+            .unwrap();
+
+        let transcript = store.read("s-1").await.unwrap();
+        assert_eq!(transcript.len(), 2);
+        assert_eq!(transcript[0].content, "first");
+        assert_eq!(transcript[1].speaker, "assistant");
+        assert!(store.read("absent").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn escalation_store_records_and_lists_per_ticket() {
+        let store = InMemoryEscalationStore::new();
+        let first = Ticket::new("first");
+        let second = Ticket::new("second");
+        store
+            .record(
+                first.id,
+                &Escalation::new(EscalationCase::FailingTests, "suites fail"),
+            )
+            .await
+            .unwrap();
+        store
+            .record(
+                second.id,
+                &Escalation::new(EscalationCase::HighRiskPullRequest, "risky PR")
+                    .with_evidence(vec!["pr:42".to_string()]),
+            )
+            .await
+            .unwrap();
+        store
+            .record(
+                first.id,
+                &Escalation::new(EscalationCase::FailingTests, "again"),
+            )
+            .await
+            .unwrap();
+
+        let records = store.list_for_ticket(first.id).await.unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].case, EscalationCase::FailingTests);
+        assert_eq!(records[1].reason, "again");
+        assert!(matches!(records[0].case, EscalationCase::FailingTests));
+        assert_eq!(store.list_for_ticket(second.id).await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_for_ticket(Ticket::new("other").id)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
     }
 }

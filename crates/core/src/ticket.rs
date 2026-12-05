@@ -253,6 +253,52 @@ impl Ticket {
         event
     }
 
+    /// Rebuild a ticket from persisted parts (crate-internal: the sqlx
+    /// repository reassembles the aggregate after loading it). `events`
+    /// must be in per-ticket sequence order; `next_sequence` resumes after
+    /// the last one so future emits keep the audit trail gap-free.
+    #[cfg(feature = "postgres")]
+    #[allow(clippy::too_many_arguments)] // mirrors the aggregate's fields
+    pub(crate) fn reassemble(
+        id: TicketId,
+        title: String,
+        status: Status,
+        created_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+        openspec: Option<OpenSpecLink>,
+        approval: Option<HumanApproval>,
+        atomicity: Option<AtomicityVerdict>,
+        current_state_doc: Option<String>,
+        dashboard_facing: bool,
+        test_results: Option<TestResults>,
+        blocked: Option<BlockInfo>,
+        consecutive_failures: u32,
+        failure_history: Vec<FailureRecord>,
+        gate_results: Vec<GateResult>,
+        events: Vec<DomainEvent>,
+    ) -> Self {
+        let next_sequence = events.last().map(|event| event.sequence).unwrap_or(0);
+        Self {
+            id,
+            title,
+            status,
+            created_at,
+            updated_at,
+            openspec,
+            approval,
+            atomicity,
+            current_state_doc,
+            dashboard_facing,
+            test_results,
+            blocked,
+            consecutive_failures,
+            failure_history,
+            gate_results,
+            events,
+            next_sequence,
+        }
+    }
+
     pub fn is_blocked(&self) -> bool {
         self.status == Status::Blocked
     }
