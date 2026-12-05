@@ -4,19 +4,19 @@
 
 - [x] 1.1 Convert to a Cargo workspace with crates `core`, `config`, `opencode-client`, `orchestrator`, `server`, and binary `unicron` (CLI crate); verify `cargo build` passes and `unicron --help` lists the subcommands
 - [x] 1.2 Add MIT LICENSE and README with the quickstart (compose up → `unicron init` → `unicron serve`); verify the README commands match the actual compose file and CLI
-- [ ] 1.3 Write `docker-compose.yml` (app + postgres + nats, named volumes, healthchecks); verify `docker compose up -d` brings up all three services healthy
+- [x] 1.3 Write `docker-compose.yml` (app + postgres + nats, named volumes, healthchecks); verify `docker compose up -d` brings up all three services healthy
 
 ## 2. Configuration (`config` crate)
 
-- [ ] 2.1 Define the `unicron.toml` schema and parsing/validation (project path, per-role models with instance-default fallback, Postgres/NATS/OpenCode endpoints, sidecar reference, bind address); verify unit tests cover defaults, fallbacks, and invalid configs
-- [ ] 2.2 Implement `unicron init`: writes `unicron.toml`, installs role agent definitions into the factory project's `.opencode/`, verifies sidecar and OpenCode reachability; verify init on a sample project produces the config and agent files, and that an unreachable sidecar fails init with a clear message
-- [ ] 2.3 Implement `unicron config check` and `unicron status`; verify both run against a sample project and report effective per-role models
+- [x] 2.1 Define the `unicron.toml` schema and parsing/validation (project path, per-role models with instance-default fallback, Postgres/NATS/OpenCode endpoints, sidecar reference, bind address); verify unit tests cover defaults, fallbacks, and invalid configs
+- [x] 2.2 Implement `unicron init`: writes `unicron.toml`, installs role agent definitions into the factory project's `.opencode/`, verifies sidecar and OpenCode reachability; verify init on a sample project produces the config and agent files, and that an unreachable sidecar fails init with a clear message
+- [x] 2.3 Implement `unicron config check` and `unicron status`; verify both run against a sample project and report effective per-role models
 
 ## 3. Domain core (`core` crate)
 
-- [ ] 3.1 Implement Ticket, Status, and Event types plus the pipeline state machine with DoR/DoD gates; verify unit tests: illegal transitions refused with unmet criteria listed, Ready requires approved proposal + atomic breakdown + current-state docs, Done requires passing tests
-- [ ] 3.2 Define ports (ticket repository, work queue, session gateway) and in-memory implementations; verify unit tests exercise the in-memory stack end to end
-- [ ] 3.3 Implement escalation rules as pure functions over the eight human-in-the-loop cases; verify unit tests: each case moves a ticket to blocked with case + reason, and human resume resets failure counters
+- [x] 3.1 Implement Ticket, Status, and Event types plus the pipeline state machine with DoR/DoD gates; verify unit tests: illegal transitions refused with unmet criteria listed, Ready requires approved proposal + atomic breakdown + current-state docs, Done requires passing tests
+- [x] 3.2 Define ports (ticket repository, work queue, session gateway) and in-memory implementations; verify unit tests exercise the in-memory stack end to end
+- [x] 3.3 Implement escalation rules as pure functions over the eight human-in-the-loop cases; verify unit tests: each case moves a ticket to blocked with case + reason, and human resume resets failure counters
 
 ## 4. Persistence (PostgreSQL via sqlx)
 
@@ -25,7 +25,7 @@
 
 ## 5. OpenCode client (`opencode-client` crate)
 
-- [ ] 5.1 Implement the typed client (create session, send prompt, switch agent, list/get messages, list active sessions, subscribe to `/api/event`); verify integration tests against a stub OpenCode server cover each call and error paths
+- [x] 5.1 Implement the typed client (create session, send prompt, switch agent, list/get messages, list active sessions, subscribe to `/api/event`); verify integration tests against a stub OpenCode server cover each call and error paths
 - [ ] 5.2 Implement session binding and transcript persistence (mirror event stream into the transcripts table); verify an integration test replays a stub event stream and the persisted transcript is queryable
 
 ## 6. Orchestrator (`orchestrator` crate)

@@ -75,6 +75,8 @@ enum ConfigCommand {
     Check,
 }
 
+use tokio::io::AsyncWriteExt;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -380,9 +382,13 @@ async fn serve() -> anyhow::Result<()> {
             "binding to non-loopback address {bind}: the dashboard has no authentication in v0"
         );
     }
-    let _listener = tokio::net::TcpListener::bind(&bind).await?;
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!("unicron server (baseline stub) listening on http://{bind}");
+    // Minimal handshake so probes get a response; the real server replaces this loop.
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        let (mut socket, _) = listener.accept().await?;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nunicron v0\n")
+            .await;
     }
 }
