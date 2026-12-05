@@ -29,9 +29,16 @@ No test suite exists yet — add `cargo test` coverage alongside new code.
 
 Development follows OpenSpec (spec-driven): propose → apply → sync → archive.
 
+**Every change MUST go through the full change lifecycle — no exceptions:**
+
+1. Its own branch or worktree — never commit change work directly to `main`
+2. An OpenSpec proposal (`/opsx-propose`) — planning artifacts complete before implementation
+3. Apply (`/opsx-apply`) — implementation with tests
+4. Archive (`/opsx-archive`) — specs synced into `openspec/specs/` and the change archived
+5. A pull request — change work reaches `main` only through a reviewed PR
+
 - Use the OpenCode commands `/opsx-propose`, `/opsx-apply`, `/opsx-sync`, `/opsx-archive`, `/opsx-update`, `/opsx-explore` for that workflow.
 - Non-trivial work starts as a proposal in `openspec/changes/<change-id>/` before implementation.
-- When a change is complete, its specs get synced into `openspec/specs/` and the change is archived.
 
 ## Conventions
 

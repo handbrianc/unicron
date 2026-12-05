@@ -2,52 +2,49 @@
 
 ## 1. Workspace and repo baseline
 
-- [ ] 1.1 Convert to a Cargo workspace with crates `unicron-core`, `unicron-factory`, `unicron-web`, bin `unicron` (edition 2024); verify `cargo build` succeeds for the workspace
-- [ ] 1.2 Add MIT `LICENSE` and a `README.md` (what unicron is, quickstart, architecture pointer to openspec/); verify README quickstart commands run as written
-- [ ] 1.3 Implement config in `unicron-core` (project binding, Postgres/NATS/OpenCode/OpenChamber URLs, per-role models with instance default, sidecar reference, bind address defaulting to loopback) and the clap CLI skeleton (`init`, `serve`, `ticket`, `status`); verify unit tests cover config parsing, defaults, and the unbound-start refusal
+- [ ] 1.1 Convert to a Cargo workspace with crates `core`, `config`, `opencode-client`, `orchestrator`, `server`, and binary `unicron` (CLI crate); verify `cargo build` passes and `unicron --help` lists the subcommands
+- [ ] 1.2 Add MIT LICENSE and README with the quickstart (compose up → `unicron init` → `unicron serve`); verify the README commands match the actual compose file and CLI
+- [ ] 1.3 Write `docker-compose.yml` (app + postgres + nats, named volumes, healthchecks); verify `docker compose up -d` brings up all three services healthy
 
-## 2. Persistence and domain model (unicron-core)
+## 2. Configuration (`config` crate)
 
-- [ ] 2.1 Add sqlx migrations for `tickets`, `ticket_events`, `sessions`, `escalations`; verify migrations run cleanly against a fresh Postgres (compose) and `cargo sqlx prepare`/offline checks pass
-- [ ] 2.2 Implement the ticket repository and the status state machine (idea → proposed → ready → implementing → verifying → done, plus blocked) with DoR/DoD gate rules as pure functions; verify unit tests cover every allowed transition, every refused transition, and listed unmet DoR criteria
-- [ ] 2.3 Implement escalation recording (8-case enum, reason, links → blocked status); verify unit test: escalating sets blocked with case and reason, and resume returns the ticket to its prior status
+- [ ] 2.1 Define the `unicron.toml` schema and parsing/validation (project path, per-role models with instance-default fallback, Postgres/NATS/OpenCode endpoints, sidecar reference, bind address); verify unit tests cover defaults, fallbacks, and invalid configs
+- [ ] 2.2 Implement `unicron init`: writes `unicron.toml`, installs role agent definitions into the factory project's `.opencode/`, verifies sidecar and OpenCode reachability; verify init on a sample project produces the config and agent files, and that an unreachable sidecar fails init with a clear message
+- [ ] 2.3 Implement `unicron config check` and `unicron status`; verify both run against a sample project and report effective per-role models
 
-## 3. Message broker integration (unicron-factory)
+## 3. Domain core (`core` crate)
 
-- [ ] 3.1 Set up the NATS JetStream stream and durable pull consumers with subject scheme `factory.ticket.<ticket_id>.<event>`; verify an integration test against the compose NATS: a published trigger survives a client reconnect and is consumed exactly once
-- [ ] 3.2 Implement the event fan-out service (NATS subscription → tokio broadcast → SSE); verify integration test: two SSE subscribers receive a board event published via NATS
-- [ ] 3.3 Implement startup idempotent re-publish of pending status triggers; verify integration test: trigger for a ticket stuck in `ready` is re-delivered after restart
+- [ ] 3.1 Implement Ticket, Status, and Event types plus the pipeline state machine with DoR/DoD gates; verify unit tests: illegal transitions refused with unmet criteria listed, Ready requires approved proposal + atomic breakdown + current-state docs, Done requires passing tests
+- [ ] 3.2 Define ports (ticket repository, work queue, session gateway) and in-memory implementations; verify unit tests exercise the in-memory stack end to end
+- [ ] 3.3 Implement escalation rules as pure functions over the eight human-in-the-loop cases; verify unit tests: each case moves a ticket to blocked with case + reason, and human resume resets failure counters
 
-## 4. OpenCode integration (unicron-factory)
+## 4. Persistence (PostgreSQL via sqlx)
 
-- [ ] 4.1 Implement the OpenCode client behind a trait (create session, send prompt, set agent, list/get messages, subscribe event stream) using the confirmed endpoints; verify integration test against a running OpenCode server: session created, prompt sent, transcript listed
-- [ ] 4.2 Implement session binding and audit: persist each created session per ticket with role, model, and state, and append to `ticket_events`; verify integration test: session appears on the ticket with role and effective model
-- [ ] 4.3 Implement the live-transcript bridge (OpenCode event stream → per-ticket message updates); verify integration test with event replay: a message update propagates to a subscribed transcript listener while the session is generating
+- [ ] 4.1 Write embedded migrations for tickets, ticket_events (audit), sessions, escalations, and persisted transcripts; verify migrations run against the Compose Postgres in an integration test
+- [ ] 4.2 Implement the core repository traits with compile-time-checked queries; verify integration tests against real Postgres cover ticket lifecycle, escalation records, and session links
 
-## 5. Agent roles, guardrails, and loop protection
+## 5. OpenCode client (`opencode-client` crate)
 
-- [ ] 5.1 Ship role definitions (planner, implementer, verifier, gatekeeper) as OpenCode agent configs and implement per-role model resolution with instance-default fallback; verify unit test: each role resolves its configured or default model and the effective model is recorded
-- [ ] 5.2 Implement the bestpractices sidecar loader (read guardrails from the configured path/repo, inject into role instruction context, refuse to start agents when unreachable); verify: with a stub sidecar present, prompts include its guardrails; with it unreachable, startup reports the configuration incomplete and no agents start
-- [ ] 5.3 Implement repeated-failure detection (configurable consecutive-failure threshold per ticket) that escalates to blocked with failure summary and session links; verify unit test: threshold exceeded → blocked case "repeatedly failing loop"; human resume resets the counter
+- [ ] 5.1 Implement the typed client (create session, send prompt, switch agent, list/get messages, list active sessions, subscribe to `/api/event`); verify integration tests against a stub OpenCode server cover each call and error paths
+- [ ] 5.2 Implement session binding and transcript persistence (mirror event stream into the transcripts table); verify an integration test replays a stub event stream and the persisted transcript is queryable
 
-## 6. Board web UI (unicron-web)
+## 6. Orchestrator (`orchestrator` crate)
 
-- [ ] 6.1 Scaffold the Axum server with the Leptos SSR shell and `leptos_axum` routes, loopback bind by default with warning on non-loopback; verify `cargo run -- serve` serves the board shell on localhost and the startup log warns when bound non-loopback
-- [ ] 6.2 Build the board columns and cards (pipeline order, empty-state hint) in SSR; verify E2E: columns render in pipeline order and a created ticket appears in its status column
-- [ ] 6.3 Add SSE live updates (card moves without reload, active-work indicator for generating sessions); verify E2E: a status change is reflected in an open board without reload
-- [ ] 6.4 Build the story drill-down (INVEST proposal, supplemental docs, linked sessions with roles, missing-proposal state with rule link); verify E2E: drill-down renders docs for a prepared ticket and the missing-proposal state for an idea ticket
-- [ ] 6.5 Build the blocked UX (distinct styling, escalation case + reason, resume/stop actions); verify E2E: escalating a ticket shows it blocked with its case, and resume returns it to the prior column
-- [ ] 6.6 Build the transcript pane (inline transcript, live updates, OpenChamber deep link when configured, hidden links + notice when not); verify E2E with replayed session data: transcript updates live, deep link appears only when OpenChamber is configured
-- [ ] 6.7 Build the per-ticket activity history (role, timestamp, outcome per agent invocation); verify E2E: actions from earlier groups appear in order on the ticket
+- [ ] 6.1 Set up NATS JetStream: `unicron.ticket.*` subjects, one durable pull consumer per role; verify integration tests with real NATS: trigger delivery with ack, and durable resume after a forced reconnect
+- [ ] 6.2 Implement the role runner (consume trigger → open OpenCode session with the role's agent definition and configured model → publish result events); verify with the stub OpenCode client and unit tests over role/model resolution
+- [ ] 6.3 Implement the escalation engine (consecutive-failure threshold, failing-test-suite case, contradictory-requirements case) publishing blocked transitions through the core state machine; verify unit + integration tests for each escalation path
+- [ ] 6.4 Wire board event fan-out (orchestrator state changes → NATS → server broadcaster); verify an integration test observes a status change end to end
 
-## 7. Factory flows (CLI + orchestration)
+## 7. Web server and board UI (`server` crate)
 
-- [ ] 7.1 Implement `unicron ticket` commands (create from OpenSpec change / raw idea, list); verify integration test: change-linked ticket appears on the board; idea ticket sits in the idea column and cannot advance without a proposal
-- [ ] 7.2 Implement `unicron status` (counts per column, blocked tickets with reasons); verify CLI test: output matches board state
-- [ ] 7.3 Wire the orchestrator end to end: status entry → broker trigger → role invocation with proposal/docs context → delegation (implementing → verifying); verify integration test with a real OpenCode server: a ready ticket starts an implementer session and completion triggers the verifier
+- [ ] 7.1 Implement the Axum API (create/list tickets, validated transitions with refusal reasons, drill-down data, SSE stream); verify integration tests cover the endpoints and refusal payloads
+- [ ] 7.2 Build the Leptos board (SSR + islands): left-to-right columns, cards, empty-state hint; verify Playwright smoke test renders all columns from the Compose stack
+- [ ] 7.3 Wire live updates over SSE (card moves without reload, active-work indicator on generating sessions); verify Playwright test moves a ticket via the API and observes the card move
+- [ ] 7.4 Build the drill-down view (proposal and supplemental docs rendering, session list with roles, live transcript pane, OpenChamber deep links that hide gracefully when unconfigured); verify Playwright tests for drill-down and live transcript against a stub event feed
+- [ ] 7.5 Build the blocked UX (distinct blocked cards, escalation reason + case, resume/stop actions); verify Playwright test escalates and unblocks a ticket
+- [ ] 7.6 Enforce loopback default bind with a startup warning for any non-loopback bind; verify integration test asserts the default bind and the warning log
 
-## 8. Integration, E2E, and baseline validation
+## 8. End-to-end integration
 
-- [ ] 8.1 Finalize Docker Compose (unicron + Postgres + NATS) with bootstrap docs in README; verify: `docker compose up` from clean state, board reachable on localhost, migrations applied
-- [ ] 8.2 Write the Playwright E2E for the full pipeline: idea → proposal → blocked (approval) → ready → implementing (session + live transcript visible) → verifying → done; verify the E2E passes in CI-style run
-- [ ] 8.3 Validate the baseline: `openspec validate` passes, every spec scenario maps to at least one test, README/AGENTS.md/config context reflect shipped reality; verify `openspec validate --strict` and the test suite are green
+- [ ] 8.1 Run the full factory flow on the Compose stack (ticket from OpenSpec change → ready → blocked escalation → human unblock → implementing) with real Postgres + NATS and the stub OpenCode; verify the Playwright E2E suite passes green
+- [ ] 8.2 Verify `cargo fmt --check`, `cargo clippy -- -D warnings`, and the full `cargo test` suite pass; verify the README quickstart works end to end on a clean checkout

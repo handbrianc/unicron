@@ -63,6 +63,8 @@ context: |
 
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.
+  - MANDATORY change lifecycle — every change MUST have: its own branch or worktree
+    (never direct commits to main) -> an OpenSpec proposal -> apply -> archive -> a PR.
   - Keep this context block updated as tech stack and domain decisions are made.
 
 # Per-artifact rules (optional)
