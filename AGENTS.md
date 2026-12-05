@@ -1,4 +1,4 @@
-# AGENTS.md — darkfactory
+# AGENTS.md — unicron
 
 ## Project
 
