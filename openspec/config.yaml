@@ -3,11 +3,67 @@ schema: spec-driven
 # Project context (optional)
 # This is shown to AI when creating artifacts.
 # Add your tech stack, conventions, style guides, domain knowledge, etc.
-# Example:
-#   context: |
-#     Tech stack: TypeScript, React, Node.js
-#     We use conventional commits
-#     Domain: e-commerce platform
+context: |
+  # Unicron — "Dark Factory" AI harness
+
+  Unicron automates a complete software factory pipeline from idea to production
+  using OpenCode (and OpenChamber when able). The entire value chain is implemented
+  by agents that observe state and delegate work to each other (observer pattern).
+  Work flows left to right across a Kanban board; any need for human interaction
+  moves the ticket to a blocked column.
+
+  ## Product shape
+  - CLI + web dashboard. Dashboard is the Kanban board; server components in Rust.
+  - One factory project per unicron instance.
+  - Production targets range from a laptop to enterprise infrastructure.
+
+  ## Tech stack (decided)
+  - Rust (edition 2024), Axum web server, Leptos full-stack UI (WASM + SSR).
+  - PostgreSQL for board state, tickets, specs, session links.
+  - External message broker (Redis/NATS — pick and justify in design).
+  - Deployment: Docker Compose (app + Postgres + broker) on a laptop.
+  - Testing bar: unit + integration + browser E2E (Playwright).
+  - License: MIT. Dashboard has no auth in v0; bind to localhost.
+
+  ## Factory rules
+  - Tickets are atomic: no god modules, no large 0/1-shot attempts.
+  - Every ticket carries an OpenSpec proposal in INVEST format plus supplemental docs.
+  - Definition of Ready: current-state documentation and planned implementation agreed
+    and broken down atomically BEFORE any code is written.
+  - Definition of Done: adequate unit and integration tests prove the ticket works;
+    browser E2E for dashboard-facing behavior.
+  - Quality and deployment gates are decided by the LLM in use for now; a later change
+    swaps in system-1 decision models.
+
+  ## Human-in-the-loop (only these cases; ticket goes to blocked)
+  1. Every OpenSpec proposal approval (to meet Definition of Ready).
+  2. Initial project solution architectures.
+  3. High-risk infrastructure / software architecture changes.
+  4. Stopping agentic loops that repeatedly fail.
+  5. Failing test suite tests.
+  6. Contradictory requirements between current and past changes.
+  7. High-risk pull requests (human review).
+  8. High-risk deployments (human review).
+
+  ## Integrations
+  - OpenCode: sessions drive implementation; the board shows live inline transcripts
+    (via the OpenCode HTTP API) plus deep links; OpenChamber panels linked where able.
+  - LLMs: per-role model configuration managed by unicron (planner, coder, reviewer,
+    gatekeeper, ...). Will move decision gates to system-1 models later.
+  - Git platform: GitHub (PRs, high-risk PR human review).
+  - Guardrails: the bestpractices project (https://github.com/handbrianc/bestpractices)
+    is a sidecar that owns all process guidance, best practices, and guardrails for
+    agents, skills, and tools. Amendments happen THERE, not in unicron.
+
+  ## v0 scope
+  - The Kanban board (web) with columns that invoke the appropriate agent per status.
+  - Story drill-down: OpenSpec proposal (INVEST) + supplemental documentation.
+  - Underlying linkage to OpenChamber/OpenCode sessions (live transcripts + links).
+  - The agents, skills, and tools that drive the harness.
+
+  ## Conventions
+  - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.
+  - Keep this context block updated as tech stack and domain decisions are made.
 
 # Per-artifact rules (optional)
 # Add custom rules for specific artifacts.

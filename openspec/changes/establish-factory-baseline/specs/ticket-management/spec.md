@@ -1,0 +1,63 @@
+# Spec Delta
+
+## Purpose
+
+Tickets are the atomic unit of factory work: each ticket carries an OpenSpec proposal in INVEST format plus supplemental documentation, tracks Definition of Ready and Definition of Done as first-class state, and refuses to let code be written before Ready.
+
+## ADDED Requirements
+
+### Requirement: Tickets are atomic
+
+Each ticket SHALL represent exactly one independently deliverable outcome, and a ticket whose proposal covers more than one outcome SHALL NOT pass the Definition of Ready gate.
+
+#### Scenario: Multi-concern proposal rejected
+- **WHEN** a reviewer determines a ticket's proposal bundles multiple independently deliverable outcomes
+- **THEN** the ticket fails Definition of Ready and stays out of implementation until it is split into atomic tickets
+
+### Requirement: Every ticket links an INVEST-format OpenSpec proposal
+
+Each ticket SHALL link to an OpenSpec change containing its proposal and supplemental documentation, and the ticket SHALL expose that content in its drill-down.
+
+#### Scenario: Ticket created from an OpenSpec change
+- **WHEN** a ticket is created for an existing OpenSpec change
+- **THEN** the ticket links to that change's proposal and supplemental docs automatically
+
+#### Scenario: Ticket created from a raw idea
+- **WHEN** a ticket is created from an idea with no OpenSpec change yet
+- **THEN** it enters the idea column and cannot advance until a proposal exists
+
+### Requirement: Definition of Ready gates implementation
+
+A ticket SHALL NOT move from ready to implementing until its Definition of Ready is met: current-state documentation written, implementation broken down atomically, and the proposal approved by a human.
+
+#### Scenario: Advance refused while not ready
+- **WHEN** a ticket attempts to enter implementing with unmet Definition of Ready criteria
+- **THEN** the transition is refused and the unmet criteria are listed on the ticket
+
+#### Scenario: Ready ticket advances
+- **WHEN** the proposal is human-approved and all Definition of Ready criteria are met
+- **THEN** the ticket advances to implementing and its agent role is invoked
+
+### Requirement: Definition of Done gates completion
+
+A ticket SHALL NOT reach done until its required tests pass in the codebase: unit and integration tests for every ticket, plus browser E2E for dashboard-facing behavior.
+
+#### Scenario: Failing tests block completion
+- **WHEN** tests fail during verification
+- **THEN** the ticket does not reach done and follows the failing-test escalation path
+
+#### Scenario: Done completes the OpenSpec change
+- **WHEN** all required tests pass
+- **THEN** the ticket reaches done and its OpenSpec change is synced and archived per the factory workflow
+
+### Requirement: Human escalation moves tickets to blocked
+
+The system SHALL move a ticket to blocked when any of the defined human-in-the-loop cases occurs, recording the triggering case and the reason on the ticket.
+
+#### Scenario: Proposal awaits human approval
+- **WHEN** a ticket's proposal is complete and ready for review
+- **THEN** the ticket moves to blocked with case "proposal approval" and the board prompts a human to review it
+
+#### Scenario: Contradictory requirements detected
+- **WHEN** a reviewer detects requirements in the current change that contradict accepted past changes
+- **THEN** the ticket moves to blocked with case "contradictory requirements" and cites both sides of the contradiction

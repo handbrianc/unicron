@@ -1,0 +1,51 @@
+# Spec Delta
+
+## Purpose
+
+Factory tickets are executed by OpenCode agent sessions; this capability binds those sessions to tickets so any human can watch the work as it happens, inline on the board, and jump into the full OpenChamber/OpenCode panels when needed.
+
+## ADDED Requirements
+
+### Requirement: Tickets link to their OpenCode sessions
+
+The system SHALL record every OpenCode session created for a ticket and present the sessions, in order with their roles, on the ticket's drill-down.
+
+#### Scenario: Session bound on creation
+- **WHEN** an agent session is started for a ticket
+- **THEN** the session is bound to that ticket and appears in its drill-down
+
+#### Scenario: Multiple sessions per ticket
+- **WHEN** several sessions work one ticket across roles (for example planning then implementing)
+- **THEN** all sessions are listed in order, each labeled with its role
+
+### Requirement: Live inline transcripts
+
+The ticket drill-down SHALL render the transcript of a linked session and SHALL update it while that session is still generating.
+
+#### Scenario: Watching a generating session
+- **WHEN** a user opens the transcript of a session that is currently running
+- **THEN** new messages appear as they are generated without a manual reload
+
+#### Scenario: Finished session
+- **WHEN** a session has completed
+- **THEN** its full transcript remains viewable from the ticket
+
+### Requirement: Deep links to OpenChamber and OpenCode
+
+Each linked session SHALL offer a deep link that opens that session in OpenChamber when OpenChamber is configured, and in OpenCode otherwise.
+
+#### Scenario: OpenChamber configured
+- **WHEN** OpenChamber is configured and reachable
+- **THEN** every linked session shows a working deep link to that session in OpenChamber
+
+#### Scenario: OpenChamber not configured
+- **WHEN** OpenChamber is not configured
+- **THEN** deep links to OpenChamber are hidden and the board states it is not connected, while inline transcripts still work
+
+### Requirement: Transcript viewing is passive
+
+Viewing transcripts SHALL NOT send messages into, restart, or otherwise disturb the linked session.
+
+#### Scenario: Viewer does not disturb the session
+- **WHEN** a user opens and reads a generating session's transcript
+- **THEN** the session continues uninterrupted and no viewer action is written to the session
