@@ -47,4 +47,4 @@
 ## 8. End-to-end integration
 
 - [x] 8.1 Run the full factory flow on the Compose stack (ticket from OpenSpec change → ready → blocked escalation → human unblock → implementing) with real Postgres + NATS and the stub OpenCode; verify the Playwright E2E suite passes green
-- [ ] 8.2 Verify `cargo fmt --check`, `cargo clippy -- -D warnings`, and the full `cargo test` suite pass; verify the README quickstart works end to end on a clean checkout
+- [x] 8.2 Verify `cargo fmt --check`, `cargo clippy -- -D warnings`, and the full `cargo test` suite pass; verify the README quickstart works end to end on a clean checkout
