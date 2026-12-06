@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{nats_url, until};
+use common::{nats_available, nats_url, until};
 use unicron_config::Role;
 use unicron_core::{ActorRole, Status, WorkQueue, WorkTrigger};
 use unicron_orchestrator::{NatsWorkQueue, STREAM_NAME, trigger_subject};
@@ -18,6 +18,9 @@ fn planner_trigger(ticket_id: unicron_core::TicketId) -> WorkTrigger {
 
 #[tokio::test]
 async fn delivers_and_acks_triggers() {
+    if !nats_available().await {
+        return;
+    }
     let ticket_id = uuid::Uuid::new_v4();
     let durable = format!("test-delivery-{}", common::unique_suffix());
     let queue = NatsWorkQueue::connect_scoped(
@@ -59,6 +62,9 @@ async fn delivers_and_acks_triggers() {
 
 #[tokio::test]
 async fn malformed_payloads_are_terminated_not_redelivered() {
+    if !nats_available().await {
+        return;
+    }
     let ticket_id = uuid::Uuid::new_v4();
     let subject = format!("factory.ticket.{ticket_id}.trigger.planner");
     let durable = format!("test-poison-{}", common::unique_suffix());
@@ -91,6 +97,9 @@ async fn malformed_payloads_are_terminated_not_redelivered() {
 
 #[tokio::test]
 async fn durable_consumer_resumes_after_reconnect() {
+    if !nats_available().await {
+        return;
+    }
     let ticket_id = uuid::Uuid::new_v4();
     let durable = format!("test-resume-{}", common::unique_suffix());
     let filter = format!("factory.ticket.{ticket_id}.trigger.implementer");
@@ -130,6 +139,9 @@ async fn durable_consumer_resumes_after_reconnect() {
 
 #[tokio::test]
 async fn roles_only_receive_their_own_triggers() {
+    if !nats_available().await {
+        return;
+    }
     // Production wiring: one durable pull consumer per role, filter
     // `factory.ticket.*.trigger.<role>`. The shared durables are reset first
     // so the run starts from a fresh cursor.
@@ -205,6 +217,9 @@ async fn roles_only_receive_their_own_triggers() {
 
 #[tokio::test]
 async fn trigger_subjects_reach_their_role_filter() {
+    if !nats_available().await {
+        return;
+    }
     // End-to-end through the real subject scheme: a trigger published on
     // `factory.ticket.<id>.trigger.<role>` lands in the role's consumer.
     common::reset_shared_consumer("verifier").await;

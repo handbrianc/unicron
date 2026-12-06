@@ -10,6 +10,23 @@ pub fn nats_url() -> String {
     std::env::var("UNICRON_TEST_NATS").unwrap_or_else(|_| "nats://localhost:4222".into())
 }
 
+/// True when the broker answers within a short timeout. Live-NATS tests
+/// skip (with a notice) when it is not, so plain `cargo test --workspace`
+/// passes on machines without the Compose stack.
+#[allow(dead_code)] // used by the live test binaries, not all of them
+pub async fn nats_available() -> bool {
+    match tokio::time::timeout(Duration::from_secs(2), async_nats::connect(&nats_url())).await {
+        Ok(Ok(_)) => true,
+        _ => {
+            eprintln!(
+                "skipping: NATS unreachable at {} (start it with: docker compose up -d nats)",
+                nats_url()
+            );
+            false
+        }
+    }
+}
+
 /// A value unique to this test PROCESS (pid + process-start nanos): durable
 /// consumer names built from it never collide across runs, so leftover
 /// state from earlier (possibly failed) runs is never touched again.

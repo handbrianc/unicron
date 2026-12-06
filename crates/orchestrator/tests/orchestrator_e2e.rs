@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{nats_url, until};
+use common::{nats_available, nats_url, until};
 use futures_util::StreamExt;
 use unicron_config::{DefaultsConfig, ProjectConfig, RolesConfig};
 use unicron_core::{
@@ -73,6 +73,9 @@ fn assistant_verdict(verdict: &str) -> unicron_core::TranscriptEntry {
 
 #[tokio::test]
 async fn escalation_over_the_queue_reaches_blocked() {
+    if !nats_available().await {
+        return;
+    }
     let repo = unicron_core::memory::InMemoryTicketRepository::new();
     let ticket = implementing_ticket();
     let ticket_id = ticket.id;
@@ -154,6 +157,9 @@ async fn escalation_over_the_queue_reaches_blocked() {
 
 #[tokio::test]
 async fn status_changes_fan_out_to_a_plain_nats_subscriber() {
+    if !nats_available().await {
+        return;
+    }
     let repo = unicron_core::memory::InMemoryTicketRepository::new();
     let ticket = implementing_ticket();
     let ticket_id = ticket.id;
@@ -253,6 +259,9 @@ async fn status_changes_fan_out_to_a_plain_nats_subscriber() {
 
 #[tokio::test]
 async fn a_completed_step_delegates_and_fans_out_over_the_queue() {
+    if !nats_available().await {
+        return;
+    }
     let repo = unicron_core::memory::InMemoryTicketRepository::new();
     let ticket = implementing_ticket();
     let ticket_id = ticket.id;
