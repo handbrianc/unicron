@@ -1,0 +1,586 @@
+//! Transcript mirroring (task 5.2): session binding and persisted
+//! transcripts over the OpenCode event stream (design D5, session-linkage
+//! spec).
+//!
+//! The [`TranscriptMirror`] runs beside the session gateway as a background
+//! task and does two things:
+//!
+//! 1. **Binding** — when a `session.created` event names a session started
+//!    for a ticket (the gateway titles every session it opens, see
+//!    [`crate::gateway::session_title`]), the mirror records the ticket link
+//!    through [`SessionStore::record_opened`]. Sessions can also be bound
+//!    explicitly with [`TranscriptMirror::watch`] (deterministic path for
+//!    callers holding a [`SessionHandle`], and for sessions whose creation
+//!    predates the mirror).
+//! 2. **Mirroring** — events belonging to tracked sessions are projected
+//!    into [`TranscriptEntry`] records and appended to the
+//!    [`TranscriptStore`], so the persisted transcript survives the session
+//!    and the drill-down's transcript pane reads it later (the finished
+//!    session stays viewable; the live pane polls the store while the
+//!    session generates).
+//!
+//! # Event filtering
+//!
+//! Only tracked sessions are mirrored (the registry is keyed by the
+//! OpenCode session id). Within a tracked session, completed text and
+//! reasoning streams map to one entry each — `session.*.ended` carries the
+//! full text, so deltas need no buffering and never flood the append-only
+//! transcripts table — and execution outcomes map to run markers, matching
+//! the gateway's message-level rendering. Steps, tools, permissions, and
+//! heartbeats are not part of the rendered transcript. Unknown event kinds
+//! are ignored gracefully: forward compatibility is a stated policy.
+//!
+//! # Shutdown and reconnection
+//!
+//! [`TranscriptMirror::run`] (or [`TranscriptMirror::spawn`]) loops until
+//! the shutdown watch flips. A lost stream (transport error, server
+//! restart) is re-subscribed with capped exponential backoff rather than
+//! killing the mirror: per design D5/D8 the harness must degrade gracefully
+//! when OpenCode is down, and a dead mirror silently loses transcripts.
+//! Events during a gap are lost (SSE has no replay); that degrades
+//! transcript granularity, never board correctness. Items that fail to
+//! decode are logged and skipped — the client keeps the stream open on
+//! decode errors, so no reconnect is needed for them.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
+use tokio::sync::watch;
+use tracing::{debug, info, warn};
+use unicron_core::{SessionHandle, SessionStore, StorageError, TranscriptEntry, TranscriptStore};
+use unicron_opencode_client::{
+    Event, EventStream, KnownEvent, ModelRef, OpenCodeClient, types::event::SessionCreatedEvent,
+};
+
+/// First wait before re-subscribing after a lost or failed stream.
+const RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Backoff cap: an OpenCode outage retries every 30 s, not every spin.
+const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Mirrors the OpenCode event stream into the persisted transcript store and
+/// binds ticket sessions (task 5.2).
+///
+/// Generic over the stores so the in-memory implementations run in tests and
+/// the `Pg*` stores in production (the ports are not dyn-compatible, so the
+/// composition is static). All methods take `&self`: the mirror is shared as
+/// [`Arc`] between its run task and the callers that bind or close sessions.
+pub struct TranscriptMirror<S, T> {
+    client: OpenCodeClient,
+    sessions: S,
+    transcripts: T,
+    /// Tracked sessions keyed by the OpenCode session id.
+    watched: Mutex<HashMap<String, SessionHandle>>,
+}
+
+impl<S, T> std::fmt::Debug for TranscriptMirror<S, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranscriptMirror")
+            .field("client", &self.client)
+            .field("watched", &self.watched())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S, T> TranscriptMirror<S, T> {
+    /// The session store (tests and the wiring lane share one store set).
+    pub fn sessions(&self) -> &S {
+        &self.sessions
+    }
+
+    /// The transcript store.
+    pub fn transcripts(&self) -> &T {
+        &self.transcripts
+    }
+
+    /// The watched sessions, oldest first.
+    pub fn watched(&self) -> Vec<SessionHandle> {
+        let mut handles: Vec<SessionHandle> = self
+            .watched
+            .lock()
+            .expect("transcript mirror poisoned")
+            .values()
+            .cloned()
+            .collect();
+        handles.sort_by_key(|handle| handle.opened_at);
+        handles
+    }
+}
+
+impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
+    /// A mirror for `client` persisting bindings into `sessions` and
+    /// transcript entries into `transcripts`.
+    pub fn new(client: OpenCodeClient, sessions: S, transcripts: T) -> Self {
+        Self {
+            client,
+            sessions,
+            transcripts,
+            watched: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Starts mirroring an already-known session and records the ticket
+    /// binding (the deterministic path: the caller holds the
+    /// [`SessionHandle`]). Idempotent — an already watched session is left
+    /// alone.
+    pub async fn watch(&self, handle: &SessionHandle) -> Result<(), StorageError> {
+        if self.is_watched(&handle.session_id) {
+            return Ok(());
+        }
+        self.sessions.record_opened(handle).await?;
+        info!(
+            session = %handle.session_id,
+            ticket = %handle.ticket_id,
+            role = %handle.role,
+            "watching session for ticket"
+        );
+        self.watched
+            .lock()
+            .expect("transcript mirror poisoned")
+            .insert(handle.session_id.clone(), handle.clone());
+        Ok(())
+    }
+
+    /// Stops mirroring a session and records it closed (deleting the
+    /// session's `session.deleted` event does the same). Errors for sessions
+    /// that were never watched.
+    pub async fn close_session(&self, session_id: &str) -> Result<(), StorageError> {
+        let watched = self
+            .watched
+            .lock()
+            .expect("transcript mirror poisoned")
+            .remove(session_id);
+        if watched.is_none() {
+            return Err(StorageError::Backend(format!(
+                "session {session_id} is not watched"
+            )));
+        }
+        self.sessions.record_closed(session_id).await
+    }
+
+    /// Runs until `shutdown` flips to `true`, (re)subscribing to the event
+    /// stream and mirroring events for tracked sessions. See the module
+    /// docs for the reconnection policy.
+    pub async fn run(&self, shutdown: watch::Receiver<bool>) {
+        let mut shutdown = shutdown;
+        let mut backoff = RECONNECT_INITIAL_BACKOFF;
+        info!("transcript mirror started");
+        loop {
+            if *shutdown.borrow_and_update() {
+                info!("transcript mirror stopped");
+                return;
+            }
+            match self.client.subscribe().await {
+                Ok(stream) => {
+                    debug!("subscribed to the OpenCode event stream");
+                    backoff = RECONNECT_INITIAL_BACKOFF;
+                    self.pump(stream, &mut shutdown).await;
+                }
+                Err(error) => warn!("OpenCode event stream unavailable, retrying: {error}"),
+            }
+            if *shutdown.borrow_and_update() {
+                info!("transcript mirror stopped");
+                return;
+            }
+            // Capped exponential backoff between (re)connections,
+            // interrupted by shutdown so stopping never waits out the sleep.
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = shutdown.changed() => {
+                    info!("transcript mirror stopped");
+                    return;
+                }
+            }
+            backoff = (backoff * 2).min(RECONNECT_MAX_BACKOFF);
+        }
+    }
+
+    /// Consumes one event stream until it ends (the run loop reconnects) or
+    /// shutdown fires. Per-item errors are logged and skipped: malformed
+    /// frames never kill the mirror, and the client keeps the stream open on
+    /// decode errors.
+    async fn pump(&self, mut stream: EventStream, shutdown: &mut watch::Receiver<bool>) {
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                item = stream.next() => match item {
+                    Some(Ok(event)) => self.handle_event(&event).await,
+                    Some(Err(error)) => warn!("event stream item failed, continuing: {error}"),
+                    None => {
+                        debug!("event stream closed by the server; resubscribing");
+                        return;
+                    }
+                },
+            }
+        }
+    }
+
+    async fn handle_event(&self, event: &Event) {
+        match event {
+            Event::Known(KnownEvent::SessionCreated(created)) => {
+                self.bind_created(created).await;
+            }
+            Event::Known(KnownEvent::SessionDeleted(deleted)) => {
+                let session_id = deleted.data.session_id.as_str();
+                let was_watched = {
+                    let mut watched = self.watched.lock().expect("transcript mirror poisoned");
+                    watched.remove(session_id).is_some()
+                };
+                if was_watched {
+                    if let Err(error) = self.sessions.record_closed(session_id).await {
+                        warn!(
+                            session = session_id,
+                            "could not record the session close: {error}"
+                        );
+                    } else {
+                        debug!(
+                            session = session_id,
+                            "session deleted; closed and unwatched"
+                        );
+                    }
+                }
+            }
+            Event::Known(kind) => {
+                let Some(session_id) = kind.session_id() else {
+                    return;
+                };
+                if !self.is_watched(session_id) {
+                    return;
+                }
+                if let Some(entry) = transcript_entry(kind)
+                    && let Err(error) = self.transcripts.append(session_id, &entry).await
+                {
+                    warn!(
+                        session = session_id,
+                        "could not append the transcript entry: {error}"
+                    );
+                }
+            }
+            Event::Unknown(value) => {
+                // Forward compatibility (session-linkage spec policy): event
+                // kinds the client does not know are ignored, never fatal.
+                debug!(
+                    kind = value
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown"),
+                    "ignoring unknown event kind"
+                );
+            }
+        }
+    }
+
+    /// Binds a `session.created` event when the session was started for a
+    /// ticket; other sessions are neither bound nor mirrored.
+    async fn bind_created(&self, created: &SessionCreatedEvent) {
+        if self.is_watched(&created.data.session_id) {
+            return; // already bound (an explicit watch won the race)
+        }
+        let Some(handle) = bind_handle(created) else {
+            debug!(session = %created.data.session_id, "session.created for a non-ticket session; not tracked");
+            return;
+        };
+        if let Err(error) = self.sessions.record_opened(&handle).await {
+            warn!(session = %handle.session_id, "could not record the session binding: {error}");
+            return;
+        }
+        debug!(
+            session = %handle.session_id,
+            ticket = %handle.ticket_id,
+            role = %handle.role,
+            "session bound to ticket"
+        );
+        self.watched
+            .lock()
+            .expect("transcript mirror poisoned")
+            .insert(handle.session_id.clone(), handle);
+    }
+
+    fn is_watched(&self, session_id: &str) -> bool {
+        self.watched
+            .lock()
+            .expect("transcript mirror poisoned")
+            .contains_key(session_id)
+    }
+}
+
+impl<S: SessionStore + 'static, T: TranscriptStore + 'static> TranscriptMirror<S, T> {
+    /// Spawns the mirror as a background task; flip the shutdown watch (or
+    /// drop its sender) to stop it — dropping the event stream closes the
+    /// SSE connection. The wiring seam for the server lane (task 7.x).
+    pub fn spawn(self: Arc<Self>, shutdown: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move { self.run(shutdown).await })
+    }
+}
+
+/// Builds the session handle a `session.created` event binds with: role and
+/// ticket from the gateway's title convention, model from the event (the
+/// model applied at creation), opened time from the event envelope.
+fn bind_handle(created: &SessionCreatedEvent) -> Option<SessionHandle> {
+    let (role, ticket_id) = crate::gateway::parse_session_title(created.data.title.as_deref()?)?;
+    let model = created.data.model.as_ref().map(model_id);
+    Some(SessionHandle {
+        session_id: created.data.session_id.clone(),
+        ticket_id,
+        role,
+        model,
+        opened_at: event_time(created.envelope.created),
+    })
+}
+
+/// `<provider>/<model>` — the config-shaped spelling the gateway sends.
+fn model_id(model: &ModelRef) -> String {
+    format!("{}/{}", model.provider_id, model.id)
+}
+
+/// Maps one session-scoped event onto a persisted transcript entry,
+/// mirroring the gateway's message-level rendering (see the module docs).
+fn transcript_entry(event: &KnownEvent) -> Option<TranscriptEntry> {
+    let (speaker, content, created) = match event {
+        KnownEvent::SessionTextEnded(e) => ("assistant", e.data.text.clone(), e.envelope.created),
+        KnownEvent::SessionReasoningEnded(e) => {
+            ("reasoning", e.data.text.clone(), e.envelope.created)
+        }
+        KnownEvent::SessionExecutionSucceeded(e) => {
+            ("idle", "run succeeded".to_string(), e.envelope.created)
+        }
+        KnownEvent::SessionExecutionFailed(e) => (
+            "idle",
+            format!("run failed: {}", e.data.error.message),
+            e.envelope.created,
+        ),
+        KnownEvent::SessionExecutionInterrupted(e) => {
+            ("idle", "run interrupted".to_string(), e.envelope.created)
+        }
+        _ => return None,
+    };
+    Some(TranscriptEntry {
+        speaker: speaker.to_string(),
+        content,
+        at: event_time(created),
+    })
+}
+
+/// OpenCode event timestamps are epoch milliseconds (`created`, optional).
+fn event_time(created: Option<f64>) -> DateTime<Utc> {
+    created
+        .and_then(|millis| DateTime::from_timestamp_millis(millis as i64))
+        .unwrap_or_else(Utc::now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use unicron_core::ActorRole;
+    use unicron_core::memory::{InMemorySessionStore, InMemoryTranscriptStore};
+
+    fn event(value: serde_json::Value) -> Event {
+        Event::Unknown(value)
+    }
+
+    fn typed_deleted() -> Event {
+        serde_json::from_value(json!({
+            "id":"d","type":"session.deleted","data":{"sessionID":"ses_x"}
+        }))
+        .expect("typed session.deleted")
+    }
+
+    #[test]
+    fn ended_streams_mirror_as_single_entries_and_deltas_do_not() {
+        let ended: Event = serde_json::from_str(
+            r#"{"id":"e1","created":1700000000000.0,"type":"session.text.ended",
+                "data":{"sessionID":"s","assistantMessageID":"m","ordinal":1,"text":"hello"}}"#,
+        )
+        .unwrap();
+        let Event::Known(kind) = &ended else {
+            panic!("expected a typed text.ended, got {ended:?}")
+        };
+        assert!(matches!(kind, KnownEvent::SessionTextEnded(_)));
+        let entry = transcript_entry(kind).expect("entry");
+        assert_eq!(entry.speaker, "assistant");
+        assert_eq!(entry.content, "hello");
+        assert_eq!(
+            entry.at,
+            DateTime::from_timestamp_millis(1_700_000_000_000).unwrap()
+        );
+
+        let delta: Event = serde_json::from_str(
+            r#"{"id":"e2","created":1700000000100.0,"type":"session.text.delta",
+                "data":{"sessionID":"s","assistantMessageID":"m","ordinal":1,"delta":"he"}}"#,
+        )
+        .unwrap();
+        let Event::Known(kind) = &delta else {
+            panic!("expected a typed delta, got {delta:?}")
+        };
+        assert!(
+            transcript_entry(kind).is_none(),
+            "deltas are folded into the ended entry"
+        );
+
+        let reasoning: Event = serde_json::from_str(
+            r#"{"id":"e3","created":1700000000200.0,"type":"session.reasoning.ended",
+                "data":{"sessionID":"s","assistantMessageID":"m","ordinal":0,"text":"thinking"}}"#,
+        )
+        .unwrap();
+        let Event::Known(kind) = &reasoning else {
+            panic!("expected a typed reasoning.ended, got {reasoning:?}")
+        };
+        assert!(matches!(kind, KnownEvent::SessionReasoningEnded(_)));
+        let entry = transcript_entry(kind).expect("entry");
+        assert_eq!(entry.speaker, "reasoning");
+        assert_eq!(entry.content, "thinking");
+    }
+
+    #[test]
+    fn execution_outcomes_mirror_as_run_markers() {
+        for (kind_name, expected) in [
+            ("session.execution.succeeded", "run succeeded"),
+            (
+                "session.execution.failed",
+                "run failed: the provider is down",
+            ),
+            ("session.execution.interrupted", "run interrupted"),
+        ] {
+            let raw = match kind_name {
+                "session.execution.succeeded" => json!({
+                    "id":"e1","created":1700000000000.0,"type":kind_name,
+                    "data":{"sessionID":"s"}
+                }),
+                "session.execution.failed" => json!({
+                    "id":"e1","created":1700000000000.0,"type":kind_name,
+                    "data":{"sessionID":"s","error":{"type":"provider","message":"the provider is down"}}
+                }),
+                _ => json!({
+                    "id":"e1","created":1700000000000.0,"type":kind_name,
+                    "data":{"sessionID":"s","reason":"user"}
+                }),
+            };
+            let event: Event = serde_json::from_value(raw).unwrap();
+            let Event::Known(kind) = &event else {
+                panic!("expected a typed {kind_name}, got {event:?}")
+            };
+            let entry = transcript_entry(kind).expect("entry");
+            assert_eq!(entry.speaker, "idle");
+            assert_eq!(entry.content, expected);
+        }
+    }
+
+    #[test]
+    fn non_transcript_events_map_to_nothing() {
+        for raw in [
+            json!({"id":"e1","type":"session.idle","data":{"sessionID":"s"}}),
+            json!({"id":"e2","type":"session.step.started","data":{"sessionID":"s","assistantMessageID":"m","agent":"planner","model":{"id":"m","providerID":"p"},"started":0.0}}),
+            json!({"id":"e3","type":"session.tool.called","data":{"sessionID":"s","assistantMessageID":"m","id":"t","input":{},"executed":true}}),
+            json!({"id":"e4","type":"permission.asked","data":{"id":"p","sessionID":"s","action":"edit","resources":[]}}),
+            json!({"id":"e5","type":"server.connected","data":{"stream":"x"}}),
+        ] {
+            let event: Event = serde_json::from_value(raw).unwrap();
+            let Event::Known(kind) = &event else {
+                panic!("expected a typed event, got {event:?}")
+            };
+            assert!(transcript_entry(kind).is_none(), "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_event_kinds_are_ignored_not_fatal() {
+        let mirror = TranscriptMirror::new(
+            OpenCodeClient::new("http://127.0.0.1:9").unwrap(),
+            InMemorySessionStore::new(),
+            InMemoryTranscriptStore::new(),
+        );
+        let handle = SessionHandle {
+            session_id: "ses_x".to_string(),
+            ticket_id: unicron_core::Ticket::new("t").id,
+            role: ActorRole::Planner,
+            model: None,
+            opened_at: Utc::now(),
+        };
+        mirror.watch(&handle).await.unwrap();
+
+        // A future event kind, and a kindless frame: neither appends nor panics.
+        mirror
+            .handle_event(&event(json!({
+                "id":"e1","created":1.0,"type":"brand-new-future-kind",
+                "data":{"sessionID":"ses_x","payload":42}
+            })))
+            .await;
+        mirror
+            .handle_event(&event(json!({"id":"e2","created":1.0})))
+            .await;
+        assert!(mirror.transcripts().read("ses_x").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleted_sessions_stop_being_mirrored_and_close_is_recorded() {
+        let mirror = TranscriptMirror::new(
+            OpenCodeClient::new("http://127.0.0.1:9").unwrap(),
+            InMemorySessionStore::new(),
+            InMemoryTranscriptStore::new(),
+        );
+        let handle = SessionHandle {
+            session_id: "ses_x".to_string(),
+            ticket_id: unicron_core::Ticket::new("t").id,
+            role: ActorRole::Verifier,
+            model: None,
+            opened_at: Utc::now(),
+        };
+        mirror.watch(&handle).await.unwrap();
+
+        let text_ended = |text: &str| {
+            // Typed decode, as the event stream would deliver it.
+            serde_json::from_value(json!({
+                "id":"e","created":1.0,"type":"session.text.ended",
+                "data":{"sessionID":"ses_x","assistantMessageID":"m","ordinal":0,"text":text}
+            }))
+            .expect("typed text.ended")
+        };
+        mirror.handle_event(&text_ended("before deletion")).await;
+        mirror.handle_event(&typed_deleted()).await;
+        mirror.handle_event(&text_ended("after deletion")).await;
+
+        assert!(mirror.watched().is_empty(), "the session was unwatched");
+        let transcript = mirror.transcripts().read("ses_x").await.unwrap();
+        assert_eq!(transcript.len(), 1, "entries after deletion are ignored");
+        assert_eq!(transcript[0].content, "before deletion");
+        // Closing again is refused: the session is no longer watched.
+        assert!(mirror.close_session("ses_x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn watch_is_idempotent_and_close_session_records_the_close() {
+        let mirror = TranscriptMirror::new(
+            OpenCodeClient::new("http://127.0.0.1:9").unwrap(),
+            InMemorySessionStore::new(),
+            InMemoryTranscriptStore::new(),
+        );
+        let ticket = unicron_core::Ticket::new("t").id;
+        let handle = SessionHandle {
+            session_id: "ses_y".to_string(),
+            ticket_id: ticket,
+            role: ActorRole::Implementer,
+            model: Some("p/m".to_string()),
+            opened_at: Utc::now(),
+        };
+        mirror.watch(&handle).await.unwrap();
+        mirror.watch(&handle).await.unwrap();
+        assert_eq!(mirror.watched().len(), 1);
+        assert_eq!(
+            mirror
+                .sessions()
+                .list_for_ticket(ticket)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        mirror.close_session("ses_y").await.unwrap();
+        assert!(mirror.watched().is_empty());
+        assert!(mirror.close_session("ses_y").await.is_err());
+    }
+}

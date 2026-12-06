@@ -15,7 +15,10 @@
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
-use unicron_core::{GatewayError, SessionGateway, SessionHandle, SessionRequest, TranscriptEntry};
+use unicron_core::{
+    ActorRole, GatewayError, SessionGateway, SessionHandle, SessionRequest, TicketId,
+    TranscriptEntry,
+};
 use unicron_opencode_client::{
     AssistantContent, ClientError, CreateSessionRequest, KnownContent, KnownMessage,
     MessageListQuery, MessageOutcome, MessagesResponse, ModelRef, OpenCodeClient, PromptRequest,
@@ -46,9 +49,35 @@ impl OpenCodeSessionGateway {
     }
 }
 
+/// The title every session the gateway opens carries: `unicron <role> for
+/// ticket <id>`. The transcript mirror parses this back out of
+/// `session.created` events to bind sessions to tickets (task 5.2), so the
+/// two must agree — this function (with [`parse_session_title`]) is the
+/// single source of the convention.
+pub fn session_title(role: ActorRole, ticket_id: TicketId) -> String {
+    format!("unicron {role} for ticket {ticket_id}")
+}
+
+/// Parses a title produced by [`session_title`]: `None` for sessions that
+/// were not started for a ticket (they are not bound and not mirrored).
+pub fn parse_session_title(title: &str) -> Option<(ActorRole, TicketId)> {
+    let rest = title.strip_prefix("unicron ")?;
+    let (role, ticket) = rest.split_once(" for ticket ")?;
+    let role = match role {
+        "planner" => ActorRole::Planner,
+        "implementer" => ActorRole::Implementer,
+        "verifier" => ActorRole::Verifier,
+        "gatekeeper" => ActorRole::Gatekeeper,
+        "human" => ActorRole::Human,
+        "system" => ActorRole::System,
+        _ => return None,
+    };
+    Some((role, ticket.parse().ok()?))
+}
+
 impl SessionGateway for OpenCodeSessionGateway {
     async fn open(&self, request: SessionRequest) -> Result<SessionHandle, GatewayError> {
-        let title = format!("unicron {} for ticket {}", request.role, request.ticket_id);
+        let title = session_title(request.role, request.ticket_id);
         let mut create = CreateSessionRequest::new(title).with_agent(request.role.to_string());
         if let Some(model) = &request.model {
             create = create.with_model(model_ref(model)?);
@@ -262,5 +291,23 @@ mod tests {
         let unknown: SessionMessage =
             serde_json::from_str(r#"{"type":"brand-new-kind","id":"msg_4"}"#).expect("unknown");
         assert!(transcript_entry(&unknown).is_none());
+    }
+
+    #[test]
+    fn session_titles_round_trip_through_the_binding_convention() {
+        let ticket = unicron_core::Ticket::new("titled").id;
+        let title = session_title(ActorRole::Gatekeeper, ticket);
+        assert_eq!(title, format!("unicron gatekeeper for ticket {ticket}"));
+        let (role, parsed) = parse_session_title(&title).expect("parses back");
+        assert_eq!(role, ActorRole::Gatekeeper);
+        assert_eq!(parsed, ticket);
+
+        // Sessions not started for a ticket are not bound.
+        assert!(parse_session_title("chatting about cookies").is_none());
+        assert!(
+            parse_session_title("unicron manager for ticket 00000000-0000-0000-0000-000000000000")
+                .is_none()
+        );
+        assert!(parse_session_title("unicron planner for ticket not-a-uuid").is_none());
     }
 }

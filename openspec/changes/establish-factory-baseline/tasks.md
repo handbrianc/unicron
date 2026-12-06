@@ -26,7 +26,7 @@
 ## 5. OpenCode client (`opencode-client` crate)
 
 - [x] 5.1 Implement the typed client (create session, send prompt, switch agent, list/get messages, list active sessions, subscribe to `/api/event`); verify integration tests against a stub OpenCode server cover each call and error paths
-- [ ] 5.2 Implement session binding and transcript persistence (mirror event stream into the transcripts table); verify an integration test replays a stub event stream and the persisted transcript is queryable
+- [x] 5.2 Implement session binding and transcript persistence (mirror event stream into the transcripts table); verify an integration test replays a stub event stream and the persisted transcript is queryable
 
 ## 6. Orchestrator (`orchestrator` crate)
 

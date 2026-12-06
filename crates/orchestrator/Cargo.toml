@@ -16,5 +16,12 @@ unicron-config = { path = "../config" }
 unicron-core = { path = "../core" }
 unicron-opencode-client = { path = "../opencode-client" }
 
+[features]
+# PostgreSQL persistence for the mirror's integration test (task 5.2): the
+# Pg stores live behind unicron-core's `postgres` feature.
+postgres = ["unicron-core/postgres"]
+
 [dev-dependencies]
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json"] }
 uuid = { workspace = true }
+wiremock = "0.6.5"
