@@ -5,9 +5,17 @@
 //! sessions fail later, far from the cause. Autostart makes one command "just
 //! work" on a fresh machine: probe first (anything answering HTTP — the
 //! Compose case, with OpenCode on the host — means nothing to spawn), then
-//! spawn `opencode serve` for loopback endpoints only and poll until it
+//! spawn `opencode serve` for local endpoints only and poll until it
 //! answers. Failure degrades gracefully, matching the crate's stance on an
 //! unreachable OpenCode: report loudly, never refuse startup.
+//!
+//! Two endpoint rules keep the spawn, the polling, and the client on the
+//! same address: [`normalize_opencode_url`] inserts OpenCode's default port
+//! when a configured URL omits one (an implicit `http://localhost` would
+//! otherwise spawn on 4096 while every HTTP client tried port 80), and the
+//! spawn only runs for this machine's addresses — the loopback names plus
+//! the unspecified address, which is how a container binds all of its
+//! interfaces so a published port can reach the server.
 //!
 //! Everything here is blocking (std Command + ureq), like the reachability
 //! checks; async callers wrap it in `tokio::task::spawn_blocking`.
@@ -20,7 +28,7 @@
 //! outcome hands it back for the client's `with_basic_auth`. Passwords are
 //! never printed.
 
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 /// Environment knob switching OpenCode autostart off for `unicron serve`:
@@ -53,6 +61,15 @@ const DEFAULT_OPENCODE_PORT: u16 = 4096;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The outcome of making sure an OpenCode server answers at the configured
+/// URL, plus the spawned child when there is one: `serve` keeps the child so
+/// a later startup failure can stop it — an orphaned server would hold the
+/// port with a generated password nobody can retrieve.
+pub struct ProvisionedOpenCode {
+    pub outcome: OpenCodeProvisioned,
+    pub child: Option<Child>,
+}
+
+/// The outcome of making sure an OpenCode server answers at the configured
 /// URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenCodeProvisioned {
@@ -63,11 +80,15 @@ pub enum OpenCodeProvisioned {
     /// A fresh `opencode serve` child was spawned and now answers. The
     /// password is the one the child was started with (the environment's, or
     /// a generated one unicron set for the child alone) — the client needs
-    /// it for basic auth; it is never printed.
+    /// it for basic auth; `generated` distinguishes the two so `serve` can
+    /// hand a generated password to the operator once (they need it to
+    /// authenticate a browser to the web UI) without echoing one the
+    /// environment already chose.
     Spawned {
         pid: u32,
         base_url: String,
-        password: Option<String>,
+        password: String,
+        generated: bool,
     },
     /// Autostart is disabled by `UNICRON_OPENCODE_AUTOSTART`; `serve`
     /// proceeds silently — the operator opted out.
@@ -77,12 +98,42 @@ pub enum OpenCodeProvisioned {
     Unavailable { reason: String },
 }
 
+/// The endpoint URL with an explicit port: a configured URL that omits the
+/// port gets OpenCode's default, so the spawn, the polling, and every HTTP
+/// client address the same server (an implicit `http://localhost` would
+/// otherwise mean port 80 to the clients and 4096 to the spawn). Anything
+/// without an http(s) scheme comes back unchanged — the spawn path rejects
+/// it as unusable anyway.
+pub fn normalize_opencode_url(base_url: &str) -> String {
+    let (scheme, rest) = match base_url.split_once("://") {
+        Some((scheme, rest)) if scheme == "http" || scheme == "https" => (scheme, rest),
+        _ => return base_url.to_string(),
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    // The authority carries no port when nothing follows the host — except
+    // for a bracketed IPv6 literal, whose port comes after `]`.
+    let has_port = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.contains("]:"),
+        None => authority.contains(':'),
+    };
+    if has_port || authority.is_empty() {
+        return base_url.to_string();
+    }
+    match path {
+        Some(path) => format!("{scheme}://{authority}:{DEFAULT_OPENCODE_PORT}/{path}"),
+        None => format!("{scheme}://{authority}:{DEFAULT_OPENCODE_PORT}"),
+    }
+}
+
 /// Ensures an OpenCode server answers at `base_url`, reading the autostart
 /// knobs (`UNICRON_OPENCODE_AUTOSTART`, `UNICRON_OPENCODE_BIN`) and the
 /// OpenCode password variables from the environment once. See
 /// [`ensure_opencode_with`] for the mechanics; `serve` calls this through
 /// `tokio::task::spawn_blocking`.
-pub fn ensure_opencode(base_url: &str) -> OpenCodeProvisioned {
+pub fn ensure_opencode(base_url: &str) -> ProvisionedOpenCode {
     let autostart = parse_autostart(std::env::var(ENV_OPENCODE_AUTOSTART).ok().as_deref());
     let bin = std::env::var(ENV_OPENCODE_BIN).unwrap_or_else(|_| DEFAULT_OPENCODE_BIN.to_string());
     let env_password = std::env::var(ENV_OPENCODE_PASSWORD)
@@ -110,42 +161,59 @@ pub fn ensure_opencode_with(
     bin: &str,
     wait: Duration,
     env_password: Option<&str>,
-) -> OpenCodeProvisioned {
+) -> ProvisionedOpenCode {
+    let no_child = || ProvisionedOpenCode {
+        outcome: OpenCodeProvisioned::Disabled,
+        child: None,
+    };
     // The operator opted out: touch nothing, probe nothing.
     if !autostart {
-        return OpenCodeProvisioned::Disabled;
+        return no_child();
     }
+    // The URL every step works with — spawn, poll, and the base_url handed
+    // back to the client all name the same port.
+    let base_url = normalize_opencode_url(base_url);
     // Anything answering HTTP is an OpenCode server already — no spawn, no
     // wait. This is what makes Compose work unchanged.
-    if crate::reachability::check_opencode(base_url).is_ok() {
-        return OpenCodeProvisioned::AlreadyRunning;
+    if crate::reachability::check_opencode(&base_url).is_ok() {
+        return ProvisionedOpenCode {
+            outcome: OpenCodeProvisioned::AlreadyRunning,
+            child: None,
+        };
     }
-    // The child would bind `host` here, so only loopback endpoints qualify:
-    // a remote host needs its server started on that machine, not spawned
-    // from this one.
-    let Some((host, port)) = parse_host_port(base_url) else {
-        return OpenCodeProvisioned::Unavailable {
-            reason: format!(
-                "`{base_url}` is not a usable http(s) URL — autostart only supports local endpoints"
-            ),
+    // The child would bind `host` here, so only this machine's addresses
+    // qualify: a remote host needs its server started on that machine, not
+    // spawned from this one.
+    let Some((host, port)) = parse_host_port(&base_url) else {
+        return ProvisionedOpenCode {
+            outcome: OpenCodeProvisioned::Unavailable {
+                reason: format!(
+                    "`{base_url}` is not a usable http(s) URL — autostart only supports local endpoints"
+                ),
+            },
+            child: None,
         };
     };
-    if !is_loopback_host(&host) {
-        return OpenCodeProvisioned::Unavailable {
-            reason: format!(
-                "autostart only supports local endpoints; `{base_url}` does not point at this machine"
-            ),
+    if !is_local_host(&host) {
+        return ProvisionedOpenCode {
+            outcome: OpenCodeProvisioned::Unavailable {
+                reason: format!(
+                    "autostart only supports local endpoints; `{base_url}` does not point at this machine"
+                ),
+            },
+            child: None,
         };
     }
     let port = port.to_string();
 
     // stdio stays inherited on purpose (OpenCode's banner and errors land in
     // unicron's terminal) and the child joins unicron's process group, so
-    // Ctrl-C reaches both. No `kill_on_drop`: the server outlives the handle.
-    // The password is always set explicitly on the child (the environment's
-    // when one exists — same value it would inherit — or a generated one),
-    // so the server unicron talks to is never one whose password nobody
-    // knows.
+    // Ctrl-C reaches both. No `kill_on_drop`: the server outlives the handle
+    // on the success path, and on the failure path `serve` stops it
+    // explicitly. The password is always set explicitly on the child (the
+    // environment's when one exists — same value it would inherit — or a
+    // generated one), so the server unicron talks to is never one whose
+    // password nobody knows.
     let password = spawn_password(env_password);
     let mut child = match Command::new(bin)
         .args([
@@ -160,8 +228,11 @@ pub fn ensure_opencode_with(
     {
         Ok(child) => child,
         Err(error) => {
-            return OpenCodeProvisioned::Unavailable {
-                reason: format!("failed to spawn `{bin} serve`: {error}"),
+            return ProvisionedOpenCode {
+                outcome: OpenCodeProvisioned::Unavailable {
+                    reason: format!("failed to spawn `{bin} serve`: {error}"),
+                },
+                child: None,
             };
         }
     };
@@ -174,16 +245,22 @@ pub fn ensure_opencode_with(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                return OpenCodeProvisioned::Unavailable {
-                    reason: format!(
-                        "spawned `{bin} serve` exited with {status} before answering — likely a port conflict on {host}:{port}"
-                    ),
+                return ProvisionedOpenCode {
+                    outcome: OpenCodeProvisioned::Unavailable {
+                        reason: format!(
+                            "spawned `{bin} serve` exited with {status} before answering — likely a port conflict on {host}:{port}"
+                        ),
+                    },
+                    child: Some(child),
                 };
             }
             Ok(None) => {}
             Err(error) => {
-                return OpenCodeProvisioned::Unavailable {
-                    reason: format!("spawned `{bin} serve` could not be polled: {error}"),
+                return ProvisionedOpenCode {
+                    outcome: OpenCodeProvisioned::Unavailable {
+                        reason: format!("spawned `{bin} serve` could not be polled: {error}"),
+                    },
+                    child: Some(child),
                 };
             }
         }
@@ -191,18 +268,25 @@ pub fn ensure_opencode_with(
             let pid = child.id();
             let _ = child.kill();
             let _ = child.wait();
-            return OpenCodeProvisioned::Unavailable {
-                reason: format!(
-                    "spawned `{bin} serve` (pid {pid}) did not answer within {}s",
-                    wait.as_secs()
-                ),
+            return ProvisionedOpenCode {
+                outcome: OpenCodeProvisioned::Unavailable {
+                    reason: format!(
+                        "spawned `{bin} serve` (pid {pid}) did not answer within {}s",
+                        wait.as_secs()
+                    ),
+                },
+                child: None,
             };
         }
-        if crate::reachability::check_opencode(base_url).is_ok() {
-            return OpenCodeProvisioned::Spawned {
-                pid: child.id(),
-                base_url: base_url.to_string(),
-                password: Some(password),
+        if crate::reachability::check_opencode(&base_url).is_ok() {
+            return ProvisionedOpenCode {
+                outcome: OpenCodeProvisioned::Spawned {
+                    pid: child.id(),
+                    base_url,
+                    password,
+                    generated: env_password.is_none(),
+                },
+                child: Some(child),
             };
         }
         std::thread::sleep(POLL_INTERVAL);
@@ -241,13 +325,14 @@ fn parse_host_port(base_url: &str) -> Option<(String, u16)> {
     }
 }
 
-/// The hosts autostart is willing to spawn a server for, kept to the literal
-/// loopback names: anything else should be started by the operator on that
-/// machine, not from here.
-fn is_loopback_host(host: &str) -> bool {
+/// The hosts autostart is willing to spawn a server for: the loopback names,
+/// plus the unspecified address — a container binds every interface with it,
+/// which is how a published port can reach the spawned server. Anything else
+/// should be started by the operator on that machine, not from here.
+fn is_local_host(host: &str) -> bool {
     matches!(
         host.to_ascii_lowercase().as_str(),
-        "127.0.0.1" | "::1" | "localhost"
+        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "::"
     )
 }
 
@@ -317,13 +402,55 @@ mod tests {
         }
     }
 
+    /// Whether the serving stub below can run at all.
+    fn python3_available() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    /// A stand-in `opencode` binary: a Python script that accepts the same
+    /// flags (`serve --hostname … --port …`) and serves HTTP on that port,
+    /// so a spawn reaches the `Spawned` outcome in tests. Written to the
+    /// temp dir with the exec bit set; the caller removes it.
+    fn write_serving_stub() -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = std::env::temp_dir().join(format!(
+            "unicron-opencode-stub-{}-{}.py",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(
+            &script,
+            "#!/usr/bin/env python3\n\
+             import argparse, http.server\n\
+             parser = argparse.ArgumentParser()\n\
+             parser.add_argument('--hostname', default='127.0.0.1')\n\
+             parser.add_argument('--port', type=int, default=4096)\n\
+             args, _ = parser.parse_known_args()\n\
+             class Handler(http.server.BaseHTTPRequestHandler):\n\
+             \x20   def do_GET(self):\n\
+             \x20       self.send_response(200)\n\
+             \x20       self.end_headers()\n\
+             \x20   def log_message(self, *args):\n\
+             \x20       pass\n\
+             http.server.HTTPServer((args.hostname, args.port), Handler).serve_forever()\n",
+        )
+        .expect("write stub script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub script");
+        script
+    }
+
     #[test]
     fn already_running_server_is_not_spawned_again() {
         let url = spawn_stub_opencode("127.0.0.1");
         // `/bin/true` exits instantly: a spawn would be reported as
         // Unavailable, so AlreadyRunning proves the probe short-circuited.
         assert_eq!(
-            ensure_opencode_with(&url, true, "/bin/true", Duration::from_secs(5), None),
+            ensure_opencode_with(&url, true, "/bin/true", Duration::from_secs(5), None).outcome,
             OpenCodeProvisioned::AlreadyRunning
         );
     }
@@ -338,22 +465,23 @@ mod tests {
                 "/bin/true",
                 Duration::from_secs(1),
                 None
-            ),
+            )
+            .outcome,
             OpenCodeProvisioned::Disabled
         );
     }
 
     #[test]
     fn child_that_exits_early_is_reported_not_waited_out() {
-        let outcome = ensure_opencode_with(
+        let provisioned = ensure_opencode_with(
             "http://127.0.0.1:1",
             true,
             "/bin/true",
             Duration::from_secs(1),
             None,
         );
-        let OpenCodeProvisioned::Unavailable { reason } = outcome else {
-            panic!("expected Unavailable, got {outcome:?}");
+        let OpenCodeProvisioned::Unavailable { reason } = provisioned.outcome else {
+            panic!("expected Unavailable, got {:?}", provisioned.outcome);
         };
         // `/bin/true` exits immediately; the reason must say so (most likely
         // a port conflict) instead of burning the whole wait.
@@ -361,20 +489,105 @@ mod tests {
     }
 
     #[test]
-    fn non_loopback_endpoint_is_reported_not_spawned() {
-        let outcome = ensure_opencode_with(
+    fn non_local_endpoint_is_reported_not_spawned() {
+        let provisioned = ensure_opencode_with(
             "http://example.com:4096",
             true,
             "/bin/true",
             Duration::from_secs(1),
             None,
         );
-        let OpenCodeProvisioned::Unavailable { reason } = outcome else {
-            panic!("expected Unavailable, got {outcome:?}");
+        let OpenCodeProvisioned::Unavailable { reason } = provisioned.outcome else {
+            panic!("expected Unavailable, got {:?}", provisioned.outcome);
         };
         // No spawn is attempted for remote hosts; the reason says autostart
         // is local-only.
         assert!(reason.contains("local endpoints"), "{reason}");
+    }
+
+    #[test]
+    fn portless_urls_get_the_default_port_everywhere() {
+        // An implicit port would mean 80 to the HTTP clients and 4096 to the
+        // spawn; normalization pins the endpoint to one address.
+        assert_eq!(
+            normalize_opencode_url("http://localhost"),
+            "http://localhost:4096"
+        );
+        assert_eq!(
+            normalize_opencode_url("http://localhost/"),
+            "http://localhost:4096/"
+        );
+        assert_eq!(
+            normalize_opencode_url("http://localhost/api"),
+            "http://localhost:4096/api"
+        );
+        // Explicit ports and non-http schemes pass through untouched.
+        assert_eq!(
+            normalize_opencode_url("http://localhost:8080"),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            normalize_opencode_url("postgres://db:5432"),
+            "postgres://db:5432"
+        );
+        // Bracketed IPv6 literals: the port comes after `]`.
+        assert_eq!(normalize_opencode_url("http://[::1]"), "http://[::1]:4096");
+        assert_eq!(
+            normalize_opencode_url("http://[::1]:5000"),
+            "http://[::1]:5000"
+        );
+    }
+
+    #[test]
+    fn local_addresses_are_spawn_eligible_including_the_wildcard() {
+        // The loopback names, plus the unspecified address: a container
+        // binds every interface with it, which is how a published port
+        // reaches the spawned server.
+        for host in ["localhost", "127.0.0.1", "::1", "0.0.0.0", "::"] {
+            assert!(is_local_host(host), "`{host}` is local");
+        }
+        for host in ["example.com", "10.0.0.1", "192.168.1.4", "opencode"] {
+            assert!(!is_local_host(host), "`{host}` is not local");
+        }
+    }
+
+    #[test]
+    fn spawned_servers_report_the_normalized_url_and_password_provenance() {
+        if !python3_available() {
+            eprintln!("skipping: python3 is unavailable");
+            return;
+        }
+        let script = write_serving_stub();
+        // No port in the URL: the spawn AND the reported base_url must both
+        // land on the explicit default port. No environment password: the
+        // outcome must say the password was generated.
+        let provisioned = ensure_opencode_with(
+            "http://localhost",
+            true,
+            script.to_str().expect("utf-8 temp path"),
+            Duration::from_secs(10),
+            None,
+        );
+        let OpenCodeProvisioned::Spawned {
+            base_url,
+            password,
+            generated,
+            ..
+        } = provisioned.outcome
+        else {
+            panic!("expected Spawned, got {:?}", provisioned.outcome);
+        };
+        assert_eq!(base_url, "http://localhost:4096");
+        assert!(generated, "no environment password: unicron generated one");
+        assert!(
+            !password.is_empty(),
+            "the generated password is never empty"
+        );
+        if let Some(mut child) = provisioned.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_file(&script);
     }
 
     #[test]

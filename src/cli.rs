@@ -68,12 +68,21 @@ pub fn list_tickets(base: &str) -> anyhow::Result<()> {
 pub fn print_board_section(base: &str) -> anyhow::Result<()> {
     match ureq::get(&format!("{base}/api/board")).call() {
         Ok(response) => {
-            let body = response
+            // The config summary printed before this section is local data
+            // and must survive a down server; a body the CLI cannot read or
+            // render is the same kind of degradation (design D3) — a hint,
+            // not a failure of `status`.
+            let rendered = response
                 .into_string()
-                .context("failed to read the board response")?;
-            let board = serde_json::from_str(&body)
-                .context("the server returned a board the CLI cannot render")?;
-            println!("{}", format_board_section(&board));
+                .ok()
+                .and_then(|body| serde_json::from_str(&body).ok())
+                .map(|board| format_board_section(&board));
+            match rendered {
+                Some(section) => println!("{section}"),
+                None => println!(
+                    "board: (the server's board data could not be read — run `unicron serve` for board data)"
+                ),
+            }
         }
         Err(ureq::Error::Status(code, _)) => println!(
             "board: (server not reachable [HTTP {code}] — run `unicron serve` for board data)"

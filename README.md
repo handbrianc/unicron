@@ -28,7 +28,9 @@ CLI), and reuses an already-running one otherwise.
    Run Compose from the root of the project you want the factory to work on.
    The project is mounted at the same absolute path inside the app container;
    the container runs its own OpenCode server (spawned by `unicron serve`),
-   whose sessions address the project through that path.
+   whose sessions address the project through that path. Set
+   `OPENCODE_PASSWORD` in a `.env` file to choose its browser password;
+   when unset, unicron generates one and prints it once at startup.
 
 2. Open the board at <http://localhost:8080>.
 
@@ -47,6 +49,14 @@ different port) and starts an OpenCode server on the configured endpoint
 (default `http://localhost:4096`) when none is reachable there — set
 `UNICRON_OPENCODE_AUTOSTART=0` to opt out and `UNICRON_OPENCODE_BIN` to
 choose another binary. An already-running OpenCode is reused as-is.
+
+OpenCode v2 always answers behind HTTP basic auth. A spawned server runs
+with the environment's `OPENCODE_PASSWORD` when one is set, and otherwise
+with a generated one that unicron prints once at startup — that is the
+password the board's OpenCode deep links ask for in the browser. Reusing an
+already-running server whose password you did not choose yourself? Set
+`OPENCODE_PASSWORD` (and `OPENCODE_USERNAME` if it is not `opencode`) to
+what that server expects.
 
 `unicron init` writes `unicron.toml` (project binding, per-role models,
 endpoints) and the role agent definitions into the project's

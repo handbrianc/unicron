@@ -58,9 +58,9 @@ pub const ENV_STACK: &str = "UNICRON_STACK";
 /// The reconcile-loop interval override, in milliseconds.
 const ENV_RECONCILE_MS: &str = "UNICRON_RECONCILE_MS";
 
-/// Basic-auth username for the OpenCode endpoint lives with the shared auth
-/// helper (`crate::state`); the spawned-instance password arrives as a
-/// parameter, the environment's as its fallback.
+// Basic-auth username for the OpenCode endpoint lives with the shared auth
+// helper (`crate::state`); the spawned-instance password arrives as a
+// parameter, the environment's as its fallback.
 
 /// Default cadence for the reconcile loop.
 const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);

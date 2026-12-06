@@ -45,7 +45,8 @@ baseline:
   bin (CLI commands over HTTP), root `Cargo.toml` (HTTP client + JSON deps
   for the CLI), `Dockerfile` (the runtime image ships the OpenCode v2 CLI so
   `serve` can spawn it in-container), `docker-compose.yml` (`app`
-  self-hosts OpenCode on its loopback instead of pointing at the host).
+  self-hosts OpenCode inside the container, bound to every interface so the
+  published loopback port reaches it, instead of pointing at the host).
 - Non-goals: authentication between CLI and server (loopback, v0 has none);
   autostart for non-local endpoints (unicron cannot usefully spawn OpenCode
   on a remote host); supervising or restarting a crashed OpenCode child (v0
