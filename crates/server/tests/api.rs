@@ -46,6 +46,7 @@ fn test_app(project: &Path) -> TestApp {
         registry: unicron_server::state::SessionRegistry::new(),
         project_path: project.to_path_buf(),
         openchamber: None,
+        triggers: None,
     };
     let router = build_router(services.clone());
     TestApp {

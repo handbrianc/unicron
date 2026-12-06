@@ -90,6 +90,7 @@ pub fn build_router(services: AppServices) -> Router {
         .route("/api/tickets", post(crate::api::create_ticket))
         .route("/api/tickets/{id}", get(crate::api::ticket_detail))
         .route("/api/tickets/{id}/advance", post(crate::api::advance))
+        .route("/api/tickets/{id}/approve", post(crate::api::approve))
         .route("/api/tickets/{id}/escalate", post(crate::api::escalate))
         .route("/api/tickets/{id}/resume", post(crate::api::resume))
         .route("/api/tickets/{id}/stop", post(crate::api::stop_sessions))
@@ -138,11 +139,18 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         println!("{warning}");
     }
 
-    // The wiring seam: the in-memory stack today, the Postgres stack in the
-    // persistence change — one constructor to swap.
-    let services = AppServices::in_memory(&config)
-        .map_err(|e| anyhow::anyhow!("invalid OpenCode endpoint: {e}"))?;
-    crate::relay::spawn(services.clone());
+    // The wiring seam: `UNICRON_STACK=real` runs the factory against
+    // Postgres + NATS with the orchestrator lane (task 8.1); the default
+    // stays the in-memory stack (tests and the dev loop).
+    let services = match std::env::var(crate::real::ENV_STACK).as_deref() {
+        Ok("real") => crate::real::start(&config).await?,
+        _ => {
+            let services = AppServices::in_memory(&config)
+                .map_err(|e| anyhow::anyhow!("invalid OpenCode endpoint: {e}"))?;
+            crate::relay::spawn(services.clone());
+            services
+        }
+    };
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let local = listener.local_addr()?;

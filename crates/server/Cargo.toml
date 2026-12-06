@@ -28,6 +28,10 @@ unicron-core = { path = "../core", optional = true }
 unicron-config = { path = "../config", optional = true }
 unicron-opencode-client = { path = "../opencode-client", optional = true }
 
+# --- real stack (ssr only): the NATS orchestrator lane (task 8.1) ---
+async-nats = { version = "0.53", optional = true }
+unicron-orchestrator = { path = "../orchestrator", optional = true }
+
 # --- hydrate (WASM islands) ---
 web-sys = { version = "0.3", optional = true, features = ["EventSource", "MessageEvent"] }
 wasm-bindgen = { version = "0.2", optional = true }
@@ -50,6 +54,10 @@ ssr = [
     "dep:unicron-core",
     "dep:unicron-config",
     "dep:unicron-opencode-client",
+    # The real stack (UNICRON_STACK=real): Postgres ports + NATS orchestrator.
+    "unicron-core/postgres",
+    "dep:unicron-orchestrator",
+    "dep:async-nats",
 ]
 hydrate = ["leptos/hydrate", "dep:web-sys", "dep:wasm-bindgen"]
 

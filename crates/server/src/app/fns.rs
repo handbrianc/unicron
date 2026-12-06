@@ -88,6 +88,14 @@ pub async fn resume_ticket(id: String) -> Result<TicketSummary, MutationError> {
     services()?.resume(id).await
 }
 
+/// Record the human approval of a ticket's proposal (the Definition of
+/// Ready's approval criterion).
+#[server(prefix = "/fn", endpoint = "approve_ticket")]
+pub async fn approve_ticket(id: String) -> Result<TicketSummary, MutationError> {
+    let id = parse_ticket_id(&id)?;
+    services()?.approve(id, "dashboard").await
+}
+
 /// Stop every open agent session linked to a ticket.
 #[server(prefix = "/fn", endpoint = "stop_sessions")]
 pub async fn stop_sessions(id: String) -> Result<u32, MutationError> {

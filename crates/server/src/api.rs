@@ -138,6 +138,33 @@ pub async fn advance(
     ))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ApproveRequest {
+    /// Who approved (audit trail); defaults to `dashboard`.
+    #[serde(default)]
+    pub approved_by: Option<String>,
+}
+
+/// Records the human approval of a ticket's proposal (the Definition of
+/// Ready's approval criterion — resolved ambiguity R1).
+pub async fn approve(
+    State(services): State<AppServices>,
+    Path(id): Path<String>,
+    body: Option<Json<ApproveRequest>>,
+) -> ApiResult<TicketSummary> {
+    let id = parse_ticket_id(&id)?;
+    let approved_by = body
+        .and_then(|Json(body)| body.approved_by)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "dashboard".to_string());
+    Ok(Json(
+        services
+            .approve(id, &approved_by)
+            .await
+            .map_err(ApiError::from_action)?,
+    ))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct EscalateRequest {
     /// Escalation case slug (snake_case, e.g. `failing_tests`).

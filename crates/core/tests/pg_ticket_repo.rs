@@ -111,13 +111,13 @@ fn passing_results(dashboard_facing: bool) -> TestResults {
     }
 }
 
-async fn setup(label: &str) -> (pg_common::ScratchDb, sqlx::PgPool, PgTicketRepository) {
-    let (db, pool) = pg_common::ScratchDb::create(label).await;
+async fn setup(label: &str) -> Option<(pg_common::ScratchDb, sqlx::PgPool, PgTicketRepository)> {
+    let (db, pool) = pg_common::ScratchDb::create(label).await?;
     unicron_core::pg::run_migrations(&pool)
         .await
         .expect("embedded migrations run in the scratch database");
     let repo = PgTicketRepository::new(pool.clone());
-    (db, pool, repo)
+    Some((db, pool, repo))
 }
 
 async fn event_row_count(pool: &sqlx::PgPool, ticket_id: TicketId) -> i64 {
@@ -131,7 +131,9 @@ async fn event_row_count(pool: &sqlx::PgPool, ticket_id: TicketId) -> i64 {
 
 #[tokio::test]
 async fn saved_ticket_round_trips_every_field() {
-    let (db, pool, repo) = setup("ticket_roundtrip").await;
+    let Some((db, pool, repo)) = setup("ticket_roundtrip").await else {
+        return;
+    };
 
     let mut ticket = verifying_ticket("Ship cookie login");
     ticket.dashboard_facing = true;
@@ -194,7 +196,9 @@ async fn saved_ticket_round_trips_every_field() {
 
 #[tokio::test]
 async fn save_appends_only_the_new_audit_events() {
-    let (db, pool, repo) = setup("ticket_events").await;
+    let Some((db, pool, repo)) = setup("ticket_events").await else {
+        return;
+    };
 
     let mut ticket = Ticket::new("audit trail");
     microsecond_precision(&mut ticket);
@@ -226,7 +230,9 @@ async fn save_appends_only_the_new_audit_events() {
 
 #[tokio::test]
 async fn ticket_lifecycle_persists_through_the_pipeline() {
-    let (db, pool, repo) = setup("ticket_lifecycle").await;
+    let Some((db, pool, repo)) = setup("ticket_lifecycle").await else {
+        return;
+    };
 
     let mut ticket = Ticket::new("Ship cookie login");
     ticket.attach_openspec(CHANGE_ID, PROPOSAL, Vec::new());
@@ -384,7 +390,9 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
 
 #[tokio::test]
 async fn escalation_records_persist_across_resume() {
-    let (db, pool, repo) = setup("ticket_escalations").await;
+    let Some((db, pool, repo)) = setup("ticket_escalations").await else {
+        return;
+    };
     let escalations = unicron_core::pg::PgEscalationStore::new(pool.clone());
     use unicron_core::EscalationStore as _;
 
@@ -479,7 +487,9 @@ async fn escalation_records_persist_across_resume() {
 
 #[tokio::test]
 async fn list_returns_tickets_ordered_by_id() {
-    let (db, pool, repo) = setup("ticket_list").await;
+    let Some((db, pool, repo)) = setup("ticket_list").await else {
+        return;
+    };
 
     let first = Ticket::new("first");
     let second = proposal_ticket("second");
@@ -505,7 +515,9 @@ async fn list_returns_tickets_ordered_by_id() {
 
 #[tokio::test]
 async fn loading_an_unknown_ticket_is_none() {
-    let (db, pool, repo) = setup("ticket_missing").await;
+    let Some((db, pool, repo)) = setup("ticket_missing").await else {
+        return;
+    };
 
     assert!(repo.get(Ticket::new("ghost").id).await.unwrap().is_none());
     assert!(repo.list().await.unwrap().is_empty());

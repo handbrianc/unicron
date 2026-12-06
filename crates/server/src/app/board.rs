@@ -173,6 +173,24 @@ fn resume_action(
     });
 }
 
+fn approve_action(
+    id: String,
+    board: RwSignal<BoardData>,
+    detail: RwSignal<Option<TicketDetail>>,
+    message: RwSignal<Option<String>>,
+) {
+    spawn_local(async move {
+        match crate::app::fns::approve_ticket(id.clone()).await {
+            Ok(_) => {
+                message.set(None);
+                refetch_board(board);
+                refresh_detail(detail, id).await;
+            }
+            Err(error) => message.set(Some(error.to_string())),
+        }
+    });
+}
+
 fn stop_action(
     id: String,
     board: RwSignal<BoardData>,
@@ -470,6 +488,7 @@ fn detail_view(
 ) -> impl IntoView {
     let resume_id = data.id.clone();
     let stop_id = data.id.clone();
+    let approve_id = data.id.clone();
     let session_id = data.id.clone();
     let deep_link_label = if data.openchamber.is_some() {
         "OpenChamber"
@@ -544,6 +563,24 @@ fn detail_view(
 
             <section class="detail-section">
                 <h3>"Proposal"</h3>
+                {(data.proposal.is_some() && !data.approved).then(|| {
+                    view! {
+                        <div class="card-actions">
+                            <button
+                                class="button"
+                                title="Record the human approval (Definition of Ready input)"
+                                on:click=move |_| {
+                                    approve_action(approve_id.clone(), board, detail, message)
+                                }
+                            >
+                                "Approve proposal"
+                            </button>
+                        </div>
+                    }
+                })}
+                {data
+                    .approved
+                    .then(|| view! { <p class="badge">"proposal approved"</p> })}
                 {match data.proposal.clone() {
                     Some(proposal) => {
                         view! { <pre class="doc">{proposal.content.clone()}</pre> }.into_any()

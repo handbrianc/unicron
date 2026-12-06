@@ -77,12 +77,13 @@ pub mod pg {
         url.parse().expect("DATABASE_URL is a valid Postgres URL")
     }
 
-    async fn admin_pool() -> PgPool {
+    async fn admin_pool() -> Option<PgPool> {
         PgPoolOptions::new()
             .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(2))
             .connect_with(server_options().database("postgres"))
             .await
-            .expect("connect to the Compose Postgres admin database")
+            .ok()
     }
 
     /// A uniquely-named scratch database plus its pool. Call
@@ -95,9 +96,20 @@ pub mod pg {
 
     impl ScratchDb {
         /// Create `unicron_test_<label>_<uuid>` and a connected pool.
-        pub async fn create(label: &str) -> (Self, PgPool) {
+        /// `None` when Postgres is unreachable: the caller skips (these
+        /// binaries must also pass on machines without the stack).
+        pub async fn create(label: &str) -> Option<(Self, PgPool)> {
             let name = format!("unicron_test_{}_{}", label, uuid::Uuid::now_v7().simple());
-            let admin = admin_pool().await;
+            let Some(admin) = admin_pool().await else {
+                eprintln!(
+                    "skipping `{label}`: PostgreSQL unreachable at {} (start \
+                     the stack with: docker compose up -d postgres)",
+                    std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+                        "postgres://unicron:unicron@localhost:5432/unicron".to_string()
+                    })
+                );
+                return None;
+            };
             // The identifier is `[a-z0-9_]` only (fixed prefix + label +
             // uuid simple), so the dynamic DDL cannot carry injected SQL.
             sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
@@ -111,13 +123,15 @@ pub mod pg {
                 .connect_with(server_options().database(&name))
                 .await
                 .expect("connect to the scratch database");
-            (Self { name }, pool)
+            Some((Self { name }, pool))
         }
 
         /// Close the pool and drop the scratch database.
         pub async fn dispose(self, pool: PgPool) {
             pool.close().await;
-            let admin = admin_pool().await;
+            let admin = admin_pool()
+                .await
+                .expect("connect to drop the scratch database");
             // Identifier is `[a-z0-9_]` only; see `create`.
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DROP DATABASE \"{}\" WITH (FORCE)",

@@ -4099,6 +4099,7 @@ name = "unicron-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-nats",
  "axum",
  "chrono",
  "futures-util",
@@ -4118,6 +4119,7 @@ dependencies = [
  "unicron-config",
  "unicron-core",
  "unicron-opencode-client",
+ "unicron-orchestrator",
  "uuid",
  "wasm-bindgen",
  "web-sys",

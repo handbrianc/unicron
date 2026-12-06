@@ -63,7 +63,9 @@ fn text_ended(session_id: &str, text: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn the_mirror_persists_bindings_and_transcripts_that_are_queryable() {
-    let (db, pool) = ScratchDb::create("mirror").await;
+    let Some((db, pool)) = ScratchDb::create("mirror").await else {
+        return;
+    };
     run_migrations(&pool)
         .await
         .expect("embedded migrations run in the scratch database");

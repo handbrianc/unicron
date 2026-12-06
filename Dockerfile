@@ -1,19 +1,51 @@
-# Build stage: compile the workspace.
+# Build stage: compile the workspace (the dashboard binary and the stub
+# OpenCode example) and the WASM islands bundle the SSR server serves from
+# dist/pkg/.
 FROM rust:1.97 AS builder
 WORKDIR /build
 # Manifests and sources; layer-cached on manifest change only for now.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY src ./src
-# Compile-time-checked queries resolve from the committed .sqlx/ cache.
+# Compile-time-checked queries resolve from the committed .sqlx/ cache
+# (crates/core/.sqlx, inside the copied crates/ tree). Registry and target
+# directories are BuildKit cache mounts: source-only edits (the stub example,
+# the server) rebuild incrementally instead of from scratch. Cache-mounted
+# content is not part of the stage's filesystem, so the binaries are copied
+# out to /out within the same RUN for the runtime stage's COPY.
 ENV SQLX_OFFLINE=true
-RUN cargo build --release -p unicron
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release -p unicron \
+    && cargo build --release -p unicron-server --example stub_opencode \
+    && mkdir -p /out \
+    && cp target/release/unicron target/release/examples/stub_opencode /out/
 
-# Runtime stage: minimal image with the binary.
-FROM debian:bookworm-slim
+# WASM islands (trunk): the board's hydrate bundle into dist/pkg/.
+RUN rustup target add wasm32-unknown-unknown
+ADD https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-unknown-linux-gnu.tar.gz /tmp/trunk.tar.gz
+RUN tar -xzf /tmp/trunk.tar.gz -C /usr/local/bin && chmod +x /usr/local/bin/trunk
+COPY Trunk.toml index.html ./
+RUN --mount=type=cache,target=/build/target \
+    trunk build --release
+
+# Runtime stage: minimal image with the binaries, the board assets, a baked
+# configuration, and the demo OpenSpec change the full-flow E2E runs on.
+# trixie matches the builder's glibc (rust:1.97 is trixie-based; bookworm's
+# 2.36 predates the 2.39+ symbols the release binaries need).
+FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /build/target/release/unicron /usr/local/bin/unicron
+COPY --from=builder /out/unicron /usr/local/bin/unicron
+COPY --from=builder /out/stub_opencode /usr/local/bin/stub_opencode
+WORKDIR /app
+COPY --from=builder /build/dist /app/dist
+COPY e2e/fixtures/compose/demo-change /app/factory/openspec/changes/demo-change
+# The baked configuration: the stub model, and the orchestration threshold
+# tuned to the stub's step policy — the engine escalates when consecutive
+# failures EXCEED the threshold, so a threshold of 2 escalates exactly on the
+# 3rd failed implementer step.
+RUN printf '[project]\npath = "factory"\n\n[defaults]\nmodel = "opencode/grok-code"\n\n[sidecar]\nsource = "https://github.com/handbrianc/bestpractices"\n\n[orchestration]\nfailure_threshold = 2\n' > /app/unicron.toml
 EXPOSE 8080
 CMD ["unicron", "serve"]

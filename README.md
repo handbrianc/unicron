@@ -16,27 +16,29 @@ blocked tickets on the board.
 Prerequisites: Docker with Compose, a Rust toolchain (1.97+), and a running
 [OpenCode](https://opencode.ai/docs) server.
 
-1. Start the stack (Postgres + NATS + the unicron app):
+1. Start the stack (Postgres + NATS + the unicron app, wired to the real
+   orchestration stack):
 
    ```bash
    docker compose up -d
    ```
 
-2. Initialize unicron for your factory project and serve the board:
+2. Open the board at <http://localhost:8080>.
 
-   ```bash
-   cargo run -- init
-   cargo run -- serve
-   ```
-
-3. Open the board at <http://localhost:8080>.
-
-For development, run only the infrastructure and the app locally:
+For development against a factory project on your machine, run only the
+infrastructure in Docker and the app locally:
 
 ```bash
 docker compose up -d postgres nats
+docker compose stop app 2>/dev/null || true   # free port 8080 if it is running
+cargo run -- init --project /path/to/your/project
 cargo run -- serve
 ```
+
+`unicron init` writes `unicron.toml` (project binding, per-role models,
+endpoints) and the role agent definitions into the project's
+`.opencode/agents/`; `unicron serve` binds `127.0.0.1:8080` by default —
+set `UNICRON_BIND` for a different port.
 
 ## Architecture
 

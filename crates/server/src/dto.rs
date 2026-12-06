@@ -93,6 +93,9 @@ pub struct TicketDetail {
     /// True when an OpenSpec change is linked but no proposal exists anywhere;
     /// the UI shows the missing-proposal state with the factory-rule link.
     pub proposal_missing: bool,
+    /// Whether a human approval of the proposal is recorded (the Definition
+    /// of Ready's approval criterion).
+    pub approved: bool,
     /// The factory project directory (the `file://` link target for the
     /// factory rule lives under `<project>/openspec/`).
     pub project: String,

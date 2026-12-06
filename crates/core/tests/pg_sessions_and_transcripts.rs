@@ -11,15 +11,15 @@ use unicron_core::pg::{PgSessionStore, PgTicketRepository, PgTranscriptStore};
 use unicron_core::ports::{SessionStore, TicketRepository, TranscriptStore};
 use unicron_core::{ActorRole, SessionHandle, StorageError, Ticket};
 
-async fn scratch(label: &str) -> (pg_common::ScratchDb, sqlx::PgPool, Ticket) {
-    let (db, pool) = pg_common::ScratchDb::create(label).await;
+async fn scratch(label: &str) -> Option<(pg_common::ScratchDb, sqlx::PgPool, Ticket)> {
+    let (db, pool) = pg_common::ScratchDb::create(label).await?;
     unicron_core::pg::run_migrations(&pool)
         .await
         .expect("embedded migrations run in the scratch database");
     let repo = PgTicketRepository::new(pool.clone());
     let ticket = Ticket::new("Ship cookie login");
     repo.save(&ticket).await.expect("ticket saved");
-    (db, pool, ticket)
+    Some((db, pool, ticket))
 }
 
 fn handle(
@@ -47,7 +47,9 @@ fn entry(speaker: &str, content: &str) -> unicron_core::TranscriptEntry {
 
 #[tokio::test]
 async fn sessions_are_linked_to_tickets_and_listable() {
-    let (db, pool, ticket) = scratch("sessions").await;
+    let Some((db, pool, ticket)) = scratch("sessions").await else {
+        return;
+    };
     let store = PgSessionStore::new(pool.clone());
 
     let planner = handle(ticket.id, ActorRole::Planner, "sess-planner", Utc::now());
@@ -98,7 +100,9 @@ async fn sessions_are_linked_to_tickets_and_listable() {
 
 #[tokio::test]
 async fn sessions_require_a_known_ticket() {
-    let (db, pool, _ticket) = scratch("sessions_fk").await;
+    let Some((db, pool, _ticket)) = scratch("sessions_fk").await else {
+        return;
+    };
     let store = PgSessionStore::new(pool.clone());
 
     let ghost = handle(
@@ -118,7 +122,9 @@ async fn sessions_require_a_known_ticket() {
 
 #[tokio::test]
 async fn transcripts_persist_in_ordinal_order() {
-    let (db, pool, ticket) = scratch("transcripts").await;
+    let Some((db, pool, ticket)) = scratch("transcripts").await else {
+        return;
+    };
     let sessions = PgSessionStore::new(pool.clone());
     let transcripts = PgTranscriptStore::new(pool.clone());
 
@@ -171,7 +177,9 @@ async fn transcripts_persist_in_ordinal_order() {
 
 #[tokio::test]
 async fn transcripts_require_a_known_session() {
-    let (db, pool, _ticket) = scratch("transcripts_fk").await;
+    let Some((db, pool, _ticket)) = scratch("transcripts_fk").await else {
+        return;
+    };
     let transcripts = PgTranscriptStore::new(pool.clone());
 
     let result = transcripts

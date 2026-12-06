@@ -17,8 +17,8 @@ use unicron_core::memory::{
 };
 use unicron_core::{
     Actor, ActorRole, BlockInfo, Escalation, EscalationCase, GateKind, RuleBasedGateDecider,
-    SessionHandle, SessionRequest, Status, Ticket, TicketId, TranscriptEntry, advance, escalate,
-    resume,
+    SessionHandle, SessionRequest, Status, Ticket, TicketId, TranscriptEntry, WorkTrigger, advance,
+    escalate, resume,
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_opencode_client::types::message::{
@@ -208,6 +208,15 @@ impl<E: unicron_core::EscalationStore> EscalationRecords for E {
     }
 }
 
+/// Work-trigger publisher: the seam between status changes and the
+/// orchestrator's queue. The in-memory stack has no lane (`None`); the real
+/// stack publishes into NATS JetStream. Fire-and-forget by design: triggers
+/// are re-derivable from ticket status (design D8), so a lost trigger costs
+/// latency, never correctness.
+pub trait TriggerSink: Send + Sync {
+    fn publish_trigger(&self, trigger: WorkTrigger);
+}
+
 /// Everything the board needs, behind ports. Cloned freely.
 #[derive(Clone)]
 pub struct AppServices {
@@ -223,6 +232,8 @@ pub struct AppServices {
     pub project_path: PathBuf,
     /// OpenChamber base URL when configured.
     pub openchamber: Option<String>,
+    /// The orchestrator's trigger sink (`None` on the in-memory stack).
+    pub triggers: Option<Arc<dyn TriggerSink>>,
 }
 
 impl AppServices {
@@ -241,6 +252,7 @@ impl AppServices {
             registry: SessionRegistry::new(),
             project_path: config.project_path(),
             openchamber: config.openchamber_url().map(str::to_string),
+            triggers: None,
         })
     }
 
@@ -272,9 +284,34 @@ impl AppServices {
                 MutationError::new("ticket_not_found", format!("ticket {id} not found"))
             })?;
 
-        let sessions = self
-            .registry
-            .list_for_ticket(&id)
+        // Live sessions (the registry) plus the persisted history (the
+        // session store — sessions the orchestrator's runners opened are
+        // bound there by the transcript mirror), deduplicated by id.
+        let mut entries = self.registry.list_for_ticket(&id);
+        let known: std::collections::HashSet<String> = entries
+            .iter()
+            .map(|entry| entry.session_id.clone())
+            .collect();
+        for handle in self
+            .session_store
+            .list_for_ticket(id)
+            .await
+            .map_err(|e| MutationError::new("storage", e.to_string()))?
+        {
+            if !known.contains(&handle.session_id) {
+                entries.push(SessionEntry {
+                    session_id: handle.session_id,
+                    ticket_id: handle.ticket_id,
+                    role: handle.role,
+                    model: handle.model,
+                    opened_at: handle.opened_at,
+                    active: false,
+                    closed: false,
+                });
+            }
+        }
+        entries.sort_by_key(|entry| entry.opened_at);
+        let sessions = entries
             .into_iter()
             .map(|entry| SessionInfo {
                 session_id: entry.session_id.clone(),
@@ -331,6 +368,7 @@ impl AppServices {
             change_id,
             dashboard_facing: ticket.dashboard_facing,
             blocked: ticket.blocked.as_ref().map(blocked_info),
+            approved: ticket.approval.is_some(),
             proposal,
             supplemental_docs,
             proposal_missing,
@@ -443,7 +481,7 @@ impl AppServices {
         let change_id = change_id.map(str::trim).filter(|id| !id.is_empty());
         let change_id = change_id.map(valid_change_id).transpose()?;
 
-        let ticket = match &change_id {
+        let mut ticket = match &change_id {
             Some(change_id) => {
                 let dir = self.change_dir(change_id);
                 match std::fs::read_to_string(dir.join("proposal.md")) {
@@ -470,6 +508,18 @@ impl AppServices {
             None => Ticket::new(title),
         };
 
+        // Derive the Definition-of-Ready inputs from the linked change at
+        // creation (resolved ambiguity R1): the board reads the change's
+        // checklist and design docs once, here — the gate consults the
+        // recorded verdicts, the human only approves.
+        if ticket
+            .openspec
+            .as_ref()
+            .is_some_and(|o| o.proposal.is_some())
+        {
+            self.derive_ready_inputs(&mut ticket);
+        }
+
         self.tickets
             .save(&ticket)
             .await
@@ -478,6 +528,9 @@ impl AppServices {
             ticket_id: ticket.id.to_string(),
             status: ticket.status.to_string(),
         });
+        // Delegate to the status's role (a proposed ticket's gatekeeper
+        // review starts without a human nudge).
+        self.publish_status_trigger(&ticket);
         Ok(self.summary(&ticket))
     }
 
@@ -557,6 +610,21 @@ impl AppServices {
             }
             Err(other) => return Err(MutationError::new("invalid_state", other.to_string())),
         }
+        self.save_and_publish(&ticket).await?;
+        Ok(self.summary(&ticket))
+    }
+
+    /// Record the human approval of a ticket's proposal — the DoR gate's
+    /// approval criterion. No pipeline status change: the board prompts a
+    /// human to review the proposal, the gate consults the recorded approval
+    /// the next time the ticket tries to advance.
+    pub async fn approve(
+        &self,
+        id: TicketId,
+        approved_by: &str,
+    ) -> Result<TicketSummary, MutationError> {
+        let mut ticket = self.ticket(id).await?;
+        ticket.approve_proposal(approved_by);
         self.save_and_publish(&ticket).await?;
         Ok(self.summary(&ticket))
     }
@@ -659,6 +727,16 @@ impl AppServices {
     }
 
     async fn save_and_publish(&self, ticket: &Ticket) -> Result<(), MutationError> {
+        // The prior status decides whether the change delegates to an agent:
+        // triggers publish only on status changes (a repeated trigger would
+        // run the same step twice).
+        let prior_status = self
+            .tickets
+            .get(ticket.id)
+            .await
+            .ok()
+            .flatten()
+            .map(|stored| stored.status);
         self.tickets
             .save(ticket)
             .await
@@ -667,7 +745,24 @@ impl AppServices {
             ticket_id: ticket.id.to_string(),
             status: ticket.status.to_string(),
         });
+        if prior_status != Some(ticket.status) {
+            self.publish_status_trigger(ticket);
+        }
         Ok(())
+    }
+
+    /// Delegates a status to the orchestrator lane: publishes the work
+    /// trigger for the status's configured role. No-op without a trigger
+    /// sink (the in-memory stack has no lane) and for statuses that invoke
+    /// no agent role (idea delegates to the planner, done/blocked to nobody).
+    pub fn publish_status_trigger(&self, ticket: &Ticket) {
+        let Some(sink) = &self.triggers else {
+            return;
+        };
+        if ticket.status.default_role().is_none() {
+            return;
+        }
+        sink.publish_trigger(WorkTrigger::for_status(ticket.id, ticket.status));
     }
 
     fn summary(&self, ticket: &Ticket) -> TicketSummary {
@@ -695,6 +790,30 @@ impl AppServices {
             .join("openspec")
             .join("changes")
             .join(change_id)
+    }
+
+    /// Derives the Definition-of-Ready gate inputs from the OpenSpec change
+    /// on disk (resolved ambiguity R1): the atomicity review reads the
+    /// change's `checklist.md` — its presence is the breakdown evidence —
+    /// and the current-state doc is seeded from `design.md`. A change
+    /// without those docs skips the input; the gate then reports it as an
+    /// unmet criterion instead of guessing.
+    fn derive_ready_inputs(&self, ticket: &mut Ticket) {
+        let Some(change_id) = ticket.openspec.as_ref().map(|link| link.change_id.clone()) else {
+            return;
+        };
+        let dir = self.change_dir(&change_id);
+        if let Some(checklist) = self.read_change_doc(&dir, "checklist.md") {
+            let lines = checklist.content.lines().count();
+            ticket.record_atomicity(
+                true,
+                format!("the change's checklist.md is present ({lines} lines of task breakdown)"),
+                Actor::system(),
+            );
+        }
+        if let Some(design) = self.read_change_doc(&dir, "design.md") {
+            ticket.write_current_state_doc(design.content);
+        }
     }
 
     fn read_change_doc(&self, dir: &Path, name: &str) -> Option<Doc> {

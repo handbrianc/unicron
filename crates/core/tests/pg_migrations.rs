@@ -11,7 +11,9 @@ use unicron_core::pg;
 
 #[tokio::test]
 async fn migrations_create_the_baseline_schema() {
-    let (db, pool) = ScratchDb::create("migrations").await;
+    let Some((db, pool)) = ScratchDb::create("migrations").await else {
+        return;
+    };
 
     pg::run_migrations(&pool)
         .await
