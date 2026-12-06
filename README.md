@@ -23,6 +23,10 @@ Prerequisites: Docker with Compose, a Rust toolchain (1.97+), and a running
    docker compose up -d
    ```
 
+   Run Compose from the root of the project you want the factory to work on.
+   The project is mounted at the same absolute path inside the app container,
+   so the host OpenCode server and the app address the same files.
+
 2. Open the board at <http://localhost:8080>.
 
 For development against a factory project on your machine, run only the

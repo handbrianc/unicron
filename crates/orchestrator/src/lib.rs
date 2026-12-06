@@ -29,7 +29,7 @@ pub use engine::{EscalationEngine, OutcomeKind, RoleOutcome};
 pub use error::OrchestrationError;
 pub use fanout::{CollectorFanout, EventFanout, NatsEventFanout};
 pub use gateway::{OpenCodeSessionGateway, parse_session_title, session_title};
-pub use mirror::TranscriptMirror;
+pub use mirror::{SessionObserver, TranscriptMirror};
 pub use models::{RoleModels, config_role};
 pub use queue::{
     NatsWorkQueue, STREAM_NAME, STREAM_SUBJECTS, TRIGGER_SEGMENT, role_filter_subject,

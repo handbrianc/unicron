@@ -34,8 +34,9 @@ RUN --mount=type=cache,target=/build/target \
 # trixie matches the builder's glibc (rust:1.97 is trixie-based; bookworm's
 # 2.36 predates the 2.39+ symbols the release binaries need).
 FROM debian:trixie-slim
+# Git and SSH are used to read configured remote bestpractices sidecars.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates git openssh-client \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/unicron /usr/local/bin/unicron
 COPY --from=builder /out/stub_opencode /usr/local/bin/stub_opencode

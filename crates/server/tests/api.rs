@@ -14,14 +14,15 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use unicron_core::TranscriptStore;
 use unicron_core::memory::{
     InMemoryEscalationStore, InMemorySessionGateway, InMemorySessionStore,
     InMemoryTicketRepository, InMemoryTranscriptStore,
 };
+use unicron_core::{ActorRole, SessionHandle, TranscriptStore};
 use unicron_opencode_client::OpenCodeClient;
 
-use unicron_server::state::AppServices;
+use unicron_orchestrator::TranscriptMirror;
+use unicron_server::state::{AppServices, SessionRegistry};
 use unicron_server::{events::InMemoryFanout, serve::build_router};
 
 /// A router + the typed stores the tests need to seed/inspect.
@@ -466,7 +467,7 @@ async fn sse_stream_filters_by_ticket() {
         .unwrap();
 
     let mut body = response.into_body();
-    // Not wanted (t-1), wanted (t-2), always-wanted refresh.
+    // Not wanted (t-1), then wanted (t-2).
     app.services
         .fanout
         .publish(unicron_server::dto::BoardEvent::TicketUpdated {
@@ -499,4 +500,71 @@ async fn sse_stream_filters_by_ticket() {
         frame.contains("t-2"),
         "expected only t-2 events, got {frame}"
     );
+}
+
+#[tokio::test]
+async fn sse_refresh_reaches_session_filtered_subscribers() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/events?session=s-2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut body = response.into_body();
+    app.services
+        .fanout
+        .publish(unicron_server::dto::BoardEvent::TranscriptUpdated {
+            ticket_id: "t-1".to_string(),
+            session_id: "s-1".to_string(),
+        });
+    app.services
+        .fanout
+        .publish(unicron_server::dto::BoardEvent::Refresh);
+
+    let chunk = body
+        .frame()
+        .await
+        .expect("refresh frame")
+        .unwrap()
+        .into_data()
+        .expect("data frame");
+    let frame = String::from_utf8_lossy(&chunk);
+    assert!(frame.contains("\"type\":\"refresh\""), "{frame}");
+}
+
+#[tokio::test]
+async fn mirror_session_lifecycle_updates_the_shared_registry() {
+    let registry = SessionRegistry::new();
+    let handle = SessionHandle {
+        session_id: "runner-session".to_string(),
+        ticket_id: uuid::Uuid::now_v7(),
+        role: ActorRole::Implementer,
+        model: None,
+        opened_at: chrono::Utc::now(),
+    };
+    registry.insert(handle.clone());
+    let mirror = TranscriptMirror::new(
+        OpenCodeClient::new("http://127.0.0.1:1").unwrap(),
+        InMemorySessionStore::new(),
+        InMemoryTranscriptStore::new(),
+    )
+    .with_observer(Arc::new(registry.clone()));
+
+    mirror.watch(&handle).await.unwrap();
+    assert_eq!(registry.list_for_ticket(&handle.ticket_id).len(), 1);
+    assert_eq!(
+        registry.ticket_of(&handle.session_id),
+        Some(handle.ticket_id)
+    );
+
+    mirror.close_session(&handle.session_id).await.unwrap();
+    assert!(registry.open_for_ticket(&handle.ticket_id).is_empty());
 }

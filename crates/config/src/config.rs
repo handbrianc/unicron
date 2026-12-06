@@ -2,8 +2,8 @@
 //!
 //! The file lives in the instance working directory; `project.path` points at
 //! the factory project (the OpenSpec root unicron drives). Environment
-//! variables override file values: `DATABASE_URL`, `NATS_URL`,
-//! `OPENCODE_BASE_URL`, `UNICRON_OPENCHAMBER_URL`, `UNICRON_BIND`.
+//! variables override file values: `UNICRON_PROJECT_PATH`, `DATABASE_URL`,
+//! `NATS_URL`, `OPENCODE_BASE_URL`, `UNICRON_OPENCHAMBER_URL`, `UNICRON_BIND`.
 
 use std::path::{Path, PathBuf};
 
@@ -30,6 +30,7 @@ pub const DEFAULT_NATS_URL: &str = "nats://localhost:4222";
 
 /// Environment variables that override file values (environment wins).
 pub const ENV_DATABASE_URL: &str = "DATABASE_URL";
+pub const ENV_PROJECT_PATH: &str = "UNICRON_PROJECT_PATH";
 pub const ENV_NATS_URL: &str = "NATS_URL";
 pub const ENV_OPENCODE_BASE_URL: &str = "OPENCODE_BASE_URL";
 pub const ENV_OPENCHAMBER_URL: &str = "UNICRON_OPENCHAMBER_URL";
@@ -294,6 +295,9 @@ impl Config {
         };
         self.sources = file_sources;
 
+        if let Some(value) = env.get(ENV_PROJECT_PATH) {
+            self.project.path = Some(PathBuf::from(value));
+        }
         if let Some(value) = env.get(ENV_DATABASE_URL) {
             self.endpoints.postgres = Some(value);
             self.sources.postgres = ValueSource::Env;
@@ -665,6 +669,7 @@ source = \"/tmp/bestpractices\"
         let dir = temp_dir("env");
         write_config(&dir, WITH_ENDPOINTS);
         let env = StaticEnv(&[
+            (ENV_PROJECT_PATH, "/shared/factory"),
             (ENV_DATABASE_URL, "postgres://env/db"),
             (ENV_NATS_URL, "nats://env:4222"),
             (ENV_OPENCODE_BASE_URL, "http://env:4096"),
@@ -673,6 +678,7 @@ source = \"/tmp/bestpractices\"
         ]);
         let config = Config::load_from_with(&dir, &env).expect("load");
 
+        assert_eq!(config.project_path(), PathBuf::from("/shared/factory"));
         assert_eq!(config.postgres_url(), Some("postgres://env/db"));
         assert_eq!(config.nats_url(), Some("nats://env:4222"));
         assert_eq!(config.opencode_base_url(), "http://env:4096");

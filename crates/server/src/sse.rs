@@ -46,6 +46,9 @@ fn session_of(event: &BoardEvent) -> Option<&str> {
 }
 
 fn wanted(filters: &EventFilters, event: &BoardEvent) -> bool {
+    if matches!(event, BoardEvent::Refresh) {
+        return true;
+    }
     if let Some(want) = &filters.ticket
         && ticket_of(event).is_some_and(|id| id != want)
     {

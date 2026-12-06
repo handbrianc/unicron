@@ -8,7 +8,6 @@
 mod common;
 
 use common::{nats_available, nats_url, until};
-use unicron_config::Role;
 use unicron_core::{ActorRole, Status, WorkQueue, WorkTrigger};
 use unicron_orchestrator::{NatsWorkQueue, STREAM_NAME, trigger_subject};
 
@@ -142,20 +141,26 @@ async fn roles_only_receive_their_own_triggers() {
     if !nats_available().await {
         return;
     }
-    // Production wiring: one durable pull consumer per role, filter
-    // `factory.ticket.*.trigger.<role>`. The shared durables are reset first
-    // so the run starts from a fresh cursor.
-    common::reset_shared_consumer("planner").await;
-    common::reset_shared_consumer("implementer").await;
-    let planner = NatsWorkQueue::connect(&nats_url(), Role::Planner)
-        .await
-        .expect("planner queue");
-    let implementer = NatsWorkQueue::connect(&nats_url(), Role::Implementer)
-        .await
-        .expect("implementer queue");
-
+    // Keep test consumers isolated from production durable cursors.
     let planner_ticket = uuid::Uuid::new_v4();
+    let planner = NatsWorkQueue::connect_scoped(
+        &nats_url(),
+        STREAM_NAME,
+        &format!("test-planner-{}", common::unique_suffix()),
+        &format!("factory.ticket.{planner_ticket}.trigger.planner"),
+    )
+    .await
+    .expect("planner queue");
     let implementer_ticket = uuid::Uuid::new_v4();
+    let implementer = NatsWorkQueue::connect_scoped(
+        &nats_url(),
+        STREAM_NAME,
+        &format!("test-implementer-{}", common::unique_suffix()),
+        &format!("factory.ticket.{implementer_ticket}.trigger.implementer"),
+    )
+    .await
+    .expect("implementer queue");
+
     planner
         .publish(planner_trigger(planner_ticket))
         .await
@@ -222,11 +227,15 @@ async fn trigger_subjects_reach_their_role_filter() {
     }
     // End-to-end through the real subject scheme: a trigger published on
     // `factory.ticket.<id>.trigger.<role>` lands in the role's consumer.
-    common::reset_shared_consumer("verifier").await;
     let ticket_id = uuid::Uuid::new_v4();
-    let verifier = NatsWorkQueue::connect(&nats_url(), Role::Verifier)
-        .await
-        .expect("verifier queue");
+    let verifier = NatsWorkQueue::connect_scoped(
+        &nats_url(),
+        STREAM_NAME,
+        &format!("test-verifier-{}", common::unique_suffix()),
+        &format!("factory.ticket.{ticket_id}.trigger.verifier"),
+    )
+    .await
+    .expect("verifier queue");
     let subject = trigger_subject(&WorkTrigger::for_status(ticket_id, Status::Verifying));
     assert_eq!(
         subject,

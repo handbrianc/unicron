@@ -35,9 +35,14 @@ services:
       UNICRON_BIND: 0.0.0.0:8080
       # Real stack: Postgres persistence, NATS orchestration, runner + mirror.
       UNICRON_STACK: real
+      # Use the caller's project path unchanged so the host OpenCode process
+      # and the container address the same files.
+      UNICRON_PROJECT_PATH: ${PWD}
       DATABASE_URL: postgres://unicron:unicron@postgres:5432/unicron
       NATS_URL: nats://nats:4222
       OPENCODE_BASE_URL: http://host.docker.internal:4096
+    volumes:
+      - "${PWD}:${PWD}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -73,6 +78,7 @@ services:
     environment:
       UNICRON_BIND: 0.0.0.0:8080
       UNICRON_STACK: real
+      UNICRON_PROJECT_PATH: /app/factory
       # One reconcile attempt per second: the stub's steps take milliseconds,
       # so failed implementer steps retry on this cadence (design D8).
       UNICRON_RECONCILE_MS: "1000"

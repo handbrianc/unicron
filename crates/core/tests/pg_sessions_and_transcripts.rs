@@ -61,6 +61,7 @@ async fn sessions_are_linked_to_tickets_and_listable() {
         opened_later,
     );
     store.record_opened(&planner).await.unwrap();
+    store.record_opened(&planner).await.unwrap();
     store.record_opened(&verifier).await.unwrap();
 
     let listed = store.list_for_ticket(ticket.id).await.unwrap();
@@ -70,15 +71,35 @@ async fn sessions_are_linked_to_tickets_and_listable() {
     assert_eq!(listed[1].role, ActorRole::Verifier);
     assert_eq!(listed[1].model.as_deref(), Some("anthropic/claude-opus-4"));
 
+    let other_ticket = Ticket::new("other ticket");
+    let conflicting = handle(
+        other_ticket.id,
+        ActorRole::Planner,
+        "sess-planner",
+        Utc::now(),
+    );
+    assert!(matches!(
+        store.record_opened(&conflicting).await,
+        Err(StorageError::Backend(_))
+    ));
+
     // Sessions of other tickets do not leak in.
-    let other = Ticket::new("other ticket");
-    assert!(store.list_for_ticket(other.id).await.unwrap().is_empty());
+    assert!(
+        store
+            .list_for_ticket(other_ticket.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Closing is recorded and idempotent; unknown sessions are refused.
     store.record_closed("sess-verifier").await.unwrap();
     store.record_closed("sess-verifier").await.unwrap();
     let result = store.record_closed("sess-unknown").await;
     assert!(matches!(result, Err(StorageError::Backend(_))));
+    let open = store.list_open_for_ticket(ticket.id).await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].session_id, "sess-planner");
 
     // The state column is queryable for the active-work indicator.
     let states = sqlx::query("SELECT id, state FROM sessions ORDER BY id")
@@ -189,6 +210,44 @@ async fn transcripts_require_a_known_session() {
         matches!(result, Err(StorageError::Backend(_))),
         "the session foreign key ties transcripts to recorded sessions"
     );
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn concurrent_transcript_appends_receive_distinct_ordinals() {
+    let Some((db, pool, ticket)) = scratch("concurrent_transcripts").await else {
+        return;
+    };
+    let sessions = PgSessionStore::new(pool.clone());
+    let transcripts = PgTranscriptStore::new(pool.clone());
+    sessions
+        .record_opened(&handle(
+            ticket.id,
+            ActorRole::Implementer,
+            "sess-concurrent",
+            Utc::now(),
+        ))
+        .await
+        .unwrap();
+
+    let mut tasks = Vec::new();
+    for index in 0..24 {
+        let transcripts = transcripts.clone();
+        tasks.push(tokio::spawn(async move {
+            transcripts
+                .append(
+                    "sess-concurrent",
+                    &entry("assistant", &format!("entry {index}")),
+                )
+                .await
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    let saved = transcripts.read("sess-concurrent").await.unwrap();
+    assert_eq!(saved.len(), 24);
 
     db.dispose(pool).await;
 }

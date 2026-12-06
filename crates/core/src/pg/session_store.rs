@@ -6,6 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
+use sqlx::Row;
 use uuid::Uuid;
 
 use crate::pg::{role_from_str, role_name, storage_error};
@@ -21,22 +22,67 @@ impl PgSessionStore {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+
+    /// Open session bindings, used to restore the live registry after a
+    /// server restart.
+    pub async fn list_open_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> Result<Vec<SessionHandle>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT id, ticket_id, role, model, opened_at
+             FROM sessions WHERE ticket_id = $1 AND state = 'open'
+             ORDER BY opened_at, id",
+        )
+        .bind(ticket_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_error)?;
+
+        rows.into_iter()
+            .map(|row| {
+                let role: String = row.try_get("role").map_err(storage_error)?;
+                Ok(SessionHandle {
+                    session_id: row.try_get("id").map_err(storage_error)?,
+                    ticket_id: row.try_get("ticket_id").map_err(storage_error)?,
+                    role: role_from_str(&role)?,
+                    model: row.try_get("model").map_err(storage_error)?,
+                    opened_at: row.try_get("opened_at").map_err(storage_error)?,
+                })
+            })
+            .collect()
+    }
 }
 
 impl SessionStore for PgSessionStore {
     async fn record_opened(&self, handle: &SessionHandle) -> Result<(), StorageError> {
-        sqlx::query!(
+        let result = sqlx::query(
             "INSERT INTO sessions (id, ticket_id, role, model, state, opened_at)
-             VALUES ($1, $2, $3, $4, 'open', $5)",
-            handle.session_id,
-            handle.ticket_id,
-            role_name(handle.role),
-            handle.model,
-            handle.opened_at,
+             VALUES ($1, $2, $3, $4, 'open', $5)
+             ON CONFLICT (id) DO NOTHING",
         )
+        .bind(&handle.session_id)
+        .bind(handle.ticket_id)
+        .bind(role_name(handle.role))
+        .bind(&handle.model)
+        .bind(handle.opened_at)
         .execute(&self.pool)
         .await
         .map_err(storage_error)?;
+        if result.rows_affected() == 0 {
+            let ticket_id =
+                sqlx::query_scalar::<_, Uuid>("SELECT ticket_id FROM sessions WHERE id = $1")
+                    .bind(&handle.session_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(storage_error)?;
+            if ticket_id != Some(handle.ticket_id) {
+                return Err(StorageError::Backend(format!(
+                    "session {} is already bound to another ticket",
+                    handle.session_id
+                )));
+            }
+        }
         Ok(())
     }
 

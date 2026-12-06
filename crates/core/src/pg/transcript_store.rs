@@ -28,9 +28,19 @@ impl TranscriptStore for PgTranscriptStore {
         let payload = serde_json::to_value(entry)
             .map_err(|error| StorageError::Serde(format!("transcript entry: {error}")))?;
 
-        // Ordinal assignment and insert in one transaction so concurrent
-        // appends cannot hand out the same ordinal twice.
+        // Lock the parent so every appender for this session allocates its
+        // ordinal after the previous transaction has committed.
         let mut tx = self.pool.begin().await.map_err(storage_error)?;
+        let session_exists = sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        if session_exists.is_none() {
+            return Err(StorageError::Backend(format!(
+                "session {session_id} not found"
+            )));
+        }
         let next_ordinal = sqlx::query!(
             "SELECT COALESCE(MAX(ordinal), 0) + 1 AS next_ordinal
              FROM transcripts WHERE session_id = $1",

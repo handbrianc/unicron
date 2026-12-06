@@ -25,8 +25,8 @@ use tracing::{debug, info, warn};
 use unicron_config::Role;
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, RuleBasedGateDecider,
-    SessionGateway, SessionRequest, Status, Ticket, TicketRepository, TranscriptEntry, WorkQueue,
-    WorkTrigger, machine,
+    SessionGateway, SessionRequest, Status, Ticket, TicketRepository, TranscriptEntry,
+    TransitionError, WorkQueue, WorkTrigger, machine,
 };
 
 use crate::engine::{EscalationEngine, OutcomeKind, RoleOutcome};
@@ -352,6 +352,27 @@ where
             return Ok(());
         }
 
+        if role == ActorRole::Implementer && ticket.status == Status::Ready {
+            let gate_events = ticket.events.len();
+            match machine::advance(
+                &mut ticket,
+                Status::Implementing,
+                Actor::system(),
+                &RuleBasedGateDecider,
+            ) {
+                Ok(_) => {
+                    self.repo.save(&ticket).await?;
+                    self.publish_events(&ticket.events[gate_events..]).await;
+                }
+                Err(TransitionError::GateRefused { .. }) => {
+                    self.repo.save(&ticket).await?;
+                    self.publish_events(&ticket.events[gate_events..]).await;
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+
         // Every event appended from here on belongs to this step.
         let before = ticket.events.len();
 
@@ -416,16 +437,16 @@ where
 
         // Board fan-out: every event this step appended, verbatim.
         let events: Vec<DomainEvent> = ticket.events[before..].to_vec();
-        if let Err(error) = self.fanout.publish_all(&events).await {
+        self.publish_events(&events).await;
+        Ok(())
+    }
+
+    async fn publish_events(&self, events: &[DomainEvent]) {
+        if let Err(error) = self.fanout.publish_all(events).await {
             // Best-effort by design (D8): observers miss one update; the
             // persisted state is unaffected.
-            warn!(
-                ticket = %ticket.id,
-                events = events.len(),
-                "event fan-out failed: {error}"
-            );
+            warn!(events = events.len(), "event fan-out failed: {error}");
         }
-        Ok(())
     }
 
     /// Runs one role step: open the session (role agent definition + the
@@ -634,6 +655,71 @@ mod tests {
             .map(|event| event.kind.name())
             .collect();
         assert!(fanout_names.contains(&"agent_action"), "{fanout_names:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unmet_definition_of_ready_prevents_implementer_dispatch() {
+        let runner = test_runner();
+        let mut ticket = Ticket::new("not ready");
+        ticket.status = Status::Ready;
+        let ticket_id = ticket.id;
+        runner.repo().save(&ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Ready))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Ready);
+        assert!(
+            !saved
+                .latest_gate_result(GateKind::DefinitionOfReady)
+                .expect("DoR evaluated")
+                .approved
+        );
+        assert!(runner.gateway().requests().is_empty());
+        assert!(saved.events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::GateFailed {
+                gate: GateKind::DefinitionOfReady,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_ready_ticket_passes_dor_before_opening_the_implementer_session() {
+        let runner = test_runner();
+        let ticket = ticket_in(Status::Ready);
+        let ticket_id = ticket.id;
+        runner.repo().save(&ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Ready))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Verifying);
+        assert!(
+            saved
+                .latest_gate_result(GateKind::DefinitionOfReady)
+                .expect("DoR evaluated")
+                .approved
+        );
+        assert_eq!(runner.gateway().requests().len(), 1);
+        assert!(saved.events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::StatusChanged {
+                from: Status::Ready,
+                to: Status::Implementing,
+            }
+        )));
     }
 
     #[tokio::test]

@@ -25,7 +25,6 @@
 //!   correctness). Tickets whose next gate was refused are skipped — they
 //!   wait for human input.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,7 +32,10 @@ use anyhow::Context;
 use async_nats::jetstream;
 use futures_util::StreamExt;
 use tracing::{debug, info, warn};
-use unicron_config::{Config, DEFAULT_MODEL, ROLES};
+use unicron_config::{Config, DEFAULT_MODEL, ROLES, load_sidecar_instructions};
+use unicron_core::gate::{
+    GateKind, check_definition_of_done, check_definition_of_ready, check_proposal_present,
+};
 use unicron_core::pg::{
     PgEscalationStore, PgSessionStore, PgTicketRepository, PgTranscriptStore, connect,
     run_migrations,
@@ -42,7 +44,7 @@ use unicron_core::{DEFAULT_FAILURE_THRESHOLD, Status, TicketId, WorkTrigger, mac
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
     NatsEventFanout, NatsWorkQueue, OpenCodeSessionGateway, RoleModels, RoleRunner, RunnerOptions,
-    TranscriptMirror, trigger_subject,
+    SessionObserver, TranscriptMirror, trigger_subject,
 };
 
 use crate::dto::BoardEvent;
@@ -66,10 +68,22 @@ const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 /// Reconnect pause for the NATS bridge subscription.
 const BRIDGE_BACKOFF: Duration = Duration::from_secs(1);
 
+impl SessionObserver for SessionRegistry {
+    fn session_bound(&self, handle: &unicron_core::SessionHandle) {
+        self.insert(handle.clone());
+    }
+
+    fn session_closed(&self, session_id: &str) {
+        self.mark_closed(session_id);
+    }
+}
+
 /// Builds the real stack and spawns every backing task. Errors are fatal to
 /// `serve`: a factory configured for the real stack must not silently fall
 /// back to in-memory.
 pub async fn start(config: &Config) -> anyhow::Result<AppServices> {
+    let instructions = load_sidecar_instructions(config.sidecar_source())
+        .map_err(|error| anyhow::anyhow!("loading configured bestpractices sidecar: {error}"))?;
     let database_url = config.postgres_url().ok_or_else(|| {
         anyhow::anyhow!(
             "UNICRON_STACK=real requires a Postgres endpoint (DATABASE_URL / endpoints.postgres)"
@@ -101,13 +115,14 @@ pub async fn start(config: &Config) -> anyhow::Result<AppServices> {
     }
     let client = Arc::new(client);
 
+    let session_store = PgSessionStore::new(pool.clone());
     let services = AppServices {
         tickets: Arc::new(PgTicketRepository::new(pool.clone())),
         sessions: Arc::new(OpenCodeSessionGateway::new(
             (*client).clone(),
             config.project_path(),
         )),
-        session_store: Arc::new(PgSessionStore::new(pool.clone())),
+        session_store: Arc::new(session_store.clone()),
         transcripts: Arc::new(PgTranscriptStore::new(pool.clone())),
         escalations: Arc::new(PgEscalationStore::new(pool.clone())),
         fanout: InMemoryFanout::shared(256),
@@ -128,17 +143,37 @@ pub async fn start(config: &Config) -> anyhow::Result<AppServices> {
 
     // Transcript mirror: binds runner sessions (by title) into the session
     // store and persists their transcripts.
-    let mirror = Arc::new(TranscriptMirror::new(
-        (*services.client).clone(),
-        PgSessionStore::new(pool.clone()),
-        PgTranscriptStore::new(pool.clone()),
-    ));
+    let mirror = Arc::new(
+        TranscriptMirror::new(
+            (*services.client).clone(),
+            session_store.clone(),
+            PgTranscriptStore::new(pool.clone()),
+        )
+        .with_observer(Arc::new(services.registry.clone())),
+    );
+    for ticket in services
+        .tickets
+        .list()
+        .await
+        .context("listing tickets to restore live sessions")?
+    {
+        for handle in session_store
+            .list_open_for_ticket(ticket.id)
+            .await
+            .with_context(|| format!("restoring live sessions for ticket {}", ticket.id))?
+        {
+            mirror
+                .watch(&handle)
+                .await
+                .with_context(|| format!("restoring session {}", handle.session_id))?;
+        }
+    }
     mirror.spawn(shutdown_rx.clone());
 
     // One runner per factory role over its own durable queue consumer.
     let models = role_models(config)?;
     let options = RunnerOptions {
-        instructions: HashMap::new(),
+        instructions,
         poll_interval: Duration::from_millis(250),
         failure_threshold: config
             .failure_threshold()
@@ -310,6 +345,7 @@ async fn reconcile_once(
             && let Some(gate) = machine::gate_for(ticket.status, next)
             && let Some(result) = ticket.latest_gate_result(gate)
             && !result.approved
+            && !gate_criteria_met(gate, &ticket)
         {
             debug!(ticket = %ticket.id, %gate, "gate refused; the ticket waits for human input");
             continue;
@@ -341,4 +377,12 @@ async fn reconcile_once(
         services.publish_status_trigger(&ticket);
     }
     Ok(())
+}
+
+fn gate_criteria_met(gate: GateKind, ticket: &unicron_core::Ticket) -> bool {
+    match gate {
+        GateKind::Proposal => check_proposal_present(ticket).approved,
+        GateKind::DefinitionOfReady => check_definition_of_ready(ticket).approved,
+        GateKind::DefinitionOfDone => check_definition_of_done(ticket).approved,
+    }
 }

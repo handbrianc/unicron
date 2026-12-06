@@ -65,21 +65,3 @@ where
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
-
-/// Deletes a shared (production-named) durable consumer if it exists, so a
-/// test that uses one starts from a fresh cursor (`DeliverPolicy::New`
-/// applies at creation). Old stream messages stay; only new publishes are
-/// delivered to the recreated consumer.
-#[allow(dead_code)] // used by the nats_queue test binary, not this one
-pub async fn reset_shared_consumer(name: &str) {
-    let client = async_nats::connect(&nats_url()).await.expect("connect");
-    let js = async_nats::jetstream::new(client);
-    let stream = js
-        .get_stream(unicron_orchestrator::STREAM_NAME)
-        .await
-        .expect("stream exists");
-    if let Err(error) = stream.delete_consumer(name).await {
-        // 404: the consumer did not exist — nothing to reset.
-        println!("reset_shared_consumer({name}): {error}");
-    }
-}

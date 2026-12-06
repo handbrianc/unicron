@@ -55,6 +55,12 @@ use unicron_opencode_client::{
     Event, EventStream, KnownEvent, ModelRef, OpenCodeClient, types::event::SessionCreatedEvent,
 };
 
+/// Receives the lifecycle of sessions bound by the mirror.
+pub trait SessionObserver: Send + Sync {
+    fn session_bound(&self, handle: &SessionHandle);
+    fn session_closed(&self, session_id: &str);
+}
+
 /// First wait before re-subscribing after a lost or failed stream.
 const RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 
@@ -72,6 +78,7 @@ pub struct TranscriptMirror<S, T> {
     client: OpenCodeClient,
     sessions: S,
     transcripts: T,
+    observer: Option<Arc<dyn SessionObserver>>,
     /// Tracked sessions keyed by the OpenCode session id.
     watched: Mutex<HashMap<String, SessionHandle>>,
 }
@@ -118,8 +125,16 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
             client,
             sessions,
             transcripts,
+            observer: None,
             watched: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Also publishes mirror-discovered session bindings and closes to a
+    /// shared live-session registry.
+    pub fn with_observer(mut self, observer: Arc<dyn SessionObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Starts mirroring an already-known session and records the ticket
@@ -131,6 +146,9 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
             return Ok(());
         }
         self.sessions.record_opened(handle).await?;
+        if let Some(observer) = &self.observer {
+            observer.session_bound(handle);
+        }
         info!(
             session = %handle.session_id,
             ticket = %handle.ticket_id,
@@ -158,7 +176,11 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
                 "session {session_id} is not watched"
             )));
         }
-        self.sessions.record_closed(session_id).await
+        self.sessions.record_closed(session_id).await?;
+        if let Some(observer) = &self.observer {
+            observer.session_closed(session_id);
+        }
+        Ok(())
     }
 
     /// Runs until `shutdown` flips to `true`, (re)subscribing to the event
@@ -241,6 +263,9 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
                             "session deleted; closed and unwatched"
                         );
                     }
+                    if let Some(observer) = &self.observer {
+                        observer.session_closed(session_id);
+                    }
                 }
             }
             Event::Known(kind) => {
@@ -286,6 +311,9 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
         if let Err(error) = self.sessions.record_opened(&handle).await {
             warn!(session = %handle.session_id, "could not record the session binding: {error}");
             return;
+        }
+        if let Some(observer) = &self.observer {
+            observer.session_bound(&handle);
         }
         debug!(
             session = %handle.session_id,

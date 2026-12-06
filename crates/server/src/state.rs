@@ -852,18 +852,22 @@ impl SessionRegistry {
     }
 
     pub fn insert(&self, handle: SessionHandle) {
-        self.entries
-            .lock()
-            .expect("session registry poisoned")
-            .push(SessionEntry {
-                session_id: handle.session_id,
-                ticket_id: handle.ticket_id,
-                role: handle.role,
-                model: handle.model,
-                opened_at: handle.opened_at,
-                active: false,
-                closed: false,
-            });
+        let mut entries = self.entries.lock().expect("session registry poisoned");
+        if entries
+            .iter()
+            .any(|entry| entry.session_id == handle.session_id)
+        {
+            return;
+        }
+        entries.push(SessionEntry {
+            session_id: handle.session_id,
+            ticket_id: handle.ticket_id,
+            role: handle.role,
+            model: handle.model,
+            opened_at: handle.opened_at,
+            active: false,
+            closed: false,
+        });
     }
 
     /// Update the generating flag; returns whether the state changed (so the
