@@ -33,8 +33,6 @@ services:
     build: .
     environment:
       UNICRON_BIND: 0.0.0.0:8080
-      # Real stack: Postgres persistence, NATS orchestration, runner + mirror.
-      UNICRON_STACK: real
       # Use the caller's project path unchanged so the OpenCode sessions and
       # the host address the same files.
       UNICRON_PROJECT_PATH: ${PWD}
@@ -72,7 +70,7 @@ services:
   # --- e2e profile (task 8.1): the full factory flow on the real stack ----
   # Both services share one image build. The e2e app runs against the scratch
   # database `unicron_e2e` (never the `unicron` database) with the stub
-  # OpenCode, and turns the orchestrator lane on with UNICRON_STACK=real.
+  # OpenCode.
   stub-opencode:
     build: .
     image: unicron-e2e:local
@@ -92,7 +90,6 @@ services:
     image: unicron-e2e:local
     environment:
       UNICRON_BIND: 0.0.0.0:8080
-      UNICRON_STACK: real
       UNICRON_PROJECT_PATH: /app/factory
       # One reconcile attempt per second: the stub's steps take milliseconds,
       # so failed implementer steps retry on this cadence (design D8).
