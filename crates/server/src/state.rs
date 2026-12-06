@@ -239,8 +239,15 @@ pub struct AppServices {
 impl AppServices {
     /// The wiring seam: every port is the in-memory implementation for the
     /// factory baseline; the persistence change replaces this constructor
-    /// body (and nothing else).
-    pub fn in_memory(config: &Config) -> Result<Self, unicron_opencode_client::ClientError> {
+    /// body (and nothing else). `opencode_password` is the password of the
+    /// OpenCode server unicron talks to — the spawned instance's, when serve
+    /// started one; `None` falls back to the environment's
+    /// `OPENCODE_PASSWORD`/`OPENCODE_SERVER_PASSWORD`.
+    pub fn in_memory(
+        config: &Config,
+        opencode_password: Option<&str>,
+    ) -> Result<Self, unicron_opencode_client::ClientError> {
+        let client = OpenCodeClient::new(config.opencode_base_url())?;
         Ok(Self {
             tickets: Arc::new(InMemoryTicketRepository::new()),
             sessions: Arc::new(InMemorySessionGateway::new()),
@@ -248,7 +255,7 @@ impl AppServices {
             transcripts: Arc::new(InMemoryTranscriptStore::new()),
             escalations: Arc::new(InMemoryEscalationStore::new()),
             fanout: InMemoryFanout::shared(256),
-            client: Arc::new(OpenCodeClient::new(config.opencode_base_url())?),
+            client: Arc::new(apply_opencode_auth(client, opencode_password)),
             registry: SessionRegistry::new(),
             project_path: config.project_path(),
             openchamber: config.openchamber_url().map(str::to_string),
@@ -930,6 +937,38 @@ impl SessionRegistry {
             .into_iter()
             .filter(|e| !e.closed)
             .collect()
+    }
+}
+
+// --- OpenCode auth ----------------------------------------------------------
+
+/// Basic-auth username and password environment variables for an
+/// already-running OpenCode server. OpenCode v2 always answers behind basic
+/// auth: the username is `opencode` unless `OPENCODE_USERNAME` says
+/// otherwise, and the password comes from `OPENCODE_PASSWORD` (or its legacy
+/// alias) unless the caller hands one over — a spawned instance's generated
+/// password, which no environment ever carries.
+pub const ENV_OPENCODE_USERNAME: &str = "OPENCODE_USERNAME";
+pub const ENV_OPENCODE_PASSWORD: &str = "OPENCODE_PASSWORD";
+pub const ENV_OPENCODE_SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
+
+/// Attaches basic auth to the client: the caller's password when it has one
+/// (a spawned instance's), the environment's otherwise. Without either, the
+/// client stays unauthenticated — right for passwordless servers (the stub),
+/// and 401s from a passworded one surface loudly where sessions are opened.
+pub fn apply_opencode_auth(client: OpenCodeClient, password: Option<&str>) -> OpenCodeClient {
+    let resolved = password
+        .map(str::to_string)
+        .or_else(|| std::env::var(ENV_OPENCODE_PASSWORD).ok())
+        .or_else(|| std::env::var(ENV_OPENCODE_SERVER_PASSWORD).ok())
+        .filter(|value| !value.is_empty());
+    match resolved {
+        Some(password) => {
+            let username =
+                std::env::var(ENV_OPENCODE_USERNAME).unwrap_or_else(|_| "opencode".into());
+            client.with_basic_auth(username, password)
+        }
+        None => client,
     }
 }
 

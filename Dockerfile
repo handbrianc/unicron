@@ -40,6 +40,14 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/unicron /usr/local/bin/unicron
 COPY --from=builder /out/stub_opencode /usr/local/bin/stub_opencode
+# The OpenCode v2 CLI (most recent release at build time — the /latest URL):
+# `unicron serve` spawns `opencode serve` itself when nothing answers at the
+# configured endpoint, so the image carries the binary it would invoke.
+# x86_64 — the same platform assumption the trunk download above bakes in.
+ADD https://opencode.ai/update/api/latest/cli/opencode/opencode-linux-x64.tar.gz /tmp/opencode.tar.gz
+RUN tar -xzf /tmp/opencode.tar.gz -C /usr/local/bin \
+    && chmod +x /usr/local/bin/opencode \
+    && rm /tmp/opencode.tar.gz
 WORKDIR /app
 COPY --from=builder /build/dist /app/dist
 COPY e2e/fixtures/compose/demo-change /app/factory/openspec/changes/demo-change

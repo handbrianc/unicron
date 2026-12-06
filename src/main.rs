@@ -10,6 +10,9 @@ use unicron_config::{
     check_opencode, check_sidecar, install_agent_definitions,
 };
 
+// The commands that talk to the running instance (design D3) live in cli.rs.
+mod cli;
+
 /// Dark Factory AI harness: agent-driven software factory control plane.
 #[derive(Parser)]
 #[command(name = "unicron", version, about)]
@@ -64,9 +67,19 @@ struct InitArgs {
 #[derive(Subcommand)]
 enum TicketCommand {
     /// Create a ticket from an OpenSpec change or a raw idea
-    Create,
+    Create(CreateTicketArgs),
     /// List tickets
     List,
+}
+
+#[derive(clap::Args)]
+struct CreateTicketArgs {
+    /// Ticket title (what the factory should do)
+    title: String,
+
+    /// OpenSpec change id to link the ticket to
+    #[arg(long, value_name = "CHANGE_ID")]
+    change: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -89,11 +102,13 @@ async fn main() -> anyhow::Result<()> {
         Command::Init(args) => init(&args),
         Command::Serve => serve().await,
         Command::Ticket { command } => match command {
-            TicketCommand::Create => {
-                anyhow::bail!("unicron ticket create: not yet implemented (task 7.1)")
+            TicketCommand::Create(args) => {
+                let base = cli::base_url()?;
+                cli::create_ticket(&base, &args.title, args.change.as_deref())
             }
             TicketCommand::List => {
-                anyhow::bail!("unicron ticket list: not yet implemented (task 7.1)")
+                let base = cli::base_url()?;
+                cli::list_tickets(&base)
             }
         },
         Command::Status => status(),
@@ -255,11 +270,12 @@ fn status() -> anyhow::Result<()> {
         println!();
         println!("configuration is incomplete — run `unicron config check` for details");
     }
-    // TODO(establish-factory-baseline 7.2): append board counts per column and
-    // the blocked tickets with their escalation reasons once the server owns
-    // board data. This summary is the extension point for that; no board or
-    // database queries happen here yet.
-    Ok(())
+    // The board is the server's data: a down server must not fail the local
+    // summary, so the section degrades to a hint instead of an error (design
+    // D3). The instance lives at the bind address the config just resolved —
+    // the same unicron.toml + UNICRON_BIND the server honored.
+    let base = format!("http://{}", config.bind_addr());
+    cli::print_board_section(&base)
 }
 
 /// Prints the configuration summary shared by `config check` and `status`,

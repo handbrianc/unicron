@@ -2,13 +2,15 @@
 //! binding, per-role model configuration with instance-default fallback,
 //! Postgres/NATS/OpenCode endpoints, the bestpractices sidecar reference, and
 //! the dashboard bind address. Also installs the role agent definitions
-//! (`unicron init`) and checks sidecar/OpenCode reachability.
+//! (`unicron init`), checks sidecar/OpenCode reachability, and starts a
+//! local OpenCode server for `unicron serve` when none is running.
 //!
 //! See `openspec/changes/establish-factory-baseline/specs/factory-configuration/`.
 
 pub mod agents;
 pub mod config;
 pub mod error;
+pub mod opencode;
 pub mod reachability;
 pub mod role;
 pub mod sidecar;
@@ -22,6 +24,11 @@ pub use config::{
     RolesConfig, ServerConfig, SidecarConfig, StaticEnv, ValueSource,
 };
 pub use error::ConfigError;
+pub use opencode::{
+    DEFAULT_OPENCODE_BIN, DEFAULT_OPENCODE_WAIT, ENV_OPENCODE_AUTOSTART, ENV_OPENCODE_BIN,
+    ENV_OPENCODE_PASSWORD, ENV_OPENCODE_SERVER_PASSWORD, OpenCodeProvisioned, ensure_opencode,
+    ensure_opencode_with,
+};
 pub use reachability::{
     DEFAULT_SIDECAR_SOURCE, SidecarRef, check_opencode, check_sidecar, classify_sidecar,
 };

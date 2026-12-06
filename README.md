@@ -13,8 +13,10 @@ blocked tickets on the board.
 
 ## Quickstart
 
-Prerequisites: Docker with Compose, a Rust toolchain (1.97+), and a running
-[OpenCode](https://opencode.ai/docs) server.
+Prerequisites: Docker with Compose and a Rust toolchain (1.97+). An OpenCode
+server is not one: `unicron serve` brings up OpenCode itself when nothing is
+reachable at the configured endpoint (the Compose image ships the OpenCode v2
+CLI), and reuses an already-running one otherwise.
 
 1. Start the stack (Postgres + NATS + the unicron app, wired to the real
    orchestration stack):
@@ -24,8 +26,9 @@ Prerequisites: Docker with Compose, a Rust toolchain (1.97+), and a running
    ```
 
    Run Compose from the root of the project you want the factory to work on.
-   The project is mounted at the same absolute path inside the app container,
-   so the host OpenCode server and the app address the same files.
+   The project is mounted at the same absolute path inside the app container;
+   the container runs its own OpenCode server (spawned by `unicron serve`),
+   whose sessions address the project through that path.
 
 2. Open the board at <http://localhost:8080>.
 
@@ -39,10 +42,23 @@ cargo run -- init --project /path/to/your/project
 cargo run -- serve
 ```
 
+`unicron serve` binds `127.0.0.1:8080` by default (set `UNICRON_BIND` for a
+different port) and starts an OpenCode server on the configured endpoint
+(default `http://localhost:4096`) when none is reachable there — set
+`UNICRON_OPENCODE_AUTOSTART=0` to opt out and `UNICRON_OPENCODE_BIN` to
+choose another binary. An already-running OpenCode is reused as-is.
+
 `unicron init` writes `unicron.toml` (project binding, per-role models,
 endpoints) and the role agent definitions into the project's
-`.opencode/agents/`; `unicron serve` binds `127.0.0.1:8080` by default —
-set `UNICRON_BIND` for a different port.
+`.opencode/agents/`. With a server running, the CLI drives the same factory
+the board shows:
+
+```bash
+cargo run -- ticket create "Add a sleep timer" --change add-sleep-timer
+cargo run -- ticket list
+cargo run -- status        # config summary + ticket counts and blocked reasons
+```
+
 
 ## Architecture
 
