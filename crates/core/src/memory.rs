@@ -206,10 +206,23 @@ impl InMemorySessionStore {
 
 impl crate::ports::SessionStore for InMemorySessionStore {
     async fn record_opened(&self, handle: &SessionHandle) -> Result<(), StorageError> {
-        self.sessions
-            .lock()
-            .expect("session store poisoned")
-            .insert(handle.session_id.clone(), handle.clone());
+        let mut sessions = self.sessions.lock().expect("session store poisoned");
+        match sessions.get(&handle.session_id) {
+            // Idempotent for an identical binding (the API and the
+            // transcript mirror both record runner sessions), refused for
+            // another ticket — matching the Postgres store.
+            Some(existing)
+                if existing.ticket_id == handle.ticket_id && existing.role == handle.role => {}
+            Some(existing) => {
+                return Err(StorageError::Backend(format!(
+                    "session {} is already bound to ticket {}, not ticket {}",
+                    handle.session_id, existing.ticket_id, handle.ticket_id
+                )));
+            }
+            None => {
+                sessions.insert(handle.session_id.clone(), handle.clone());
+            }
+        }
         Ok(())
     }
 
@@ -749,6 +762,33 @@ mod tests {
         assert_eq!(listed[0].id, ticket.id);
 
         assert!(repo.get(Ticket::new("absent").id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn recording_twice_is_idempotent_but_rebinding_is_refused() {
+        let store = InMemorySessionStore::new();
+        let ticket = Ticket::new("sessionful");
+        let handle = SessionHandle {
+            session_id: "s-twice".to_string(),
+            ticket_id: ticket.id,
+            role: ActorRole::Planner,
+            model: None,
+            opened_at: Utc::now(),
+        };
+        store.record_opened(&handle).await.unwrap();
+        // The API and the transcript mirror both record runner sessions —
+        // the second identical record is a no-op, matching the Postgres
+        // store's idempotency.
+        store.record_opened(&handle).await.unwrap();
+
+        // Binding the same session to another ticket is refused.
+        let hijack = SessionHandle {
+            ticket_id: Ticket::new("other").id,
+            ..handle
+        };
+        let error = store.record_opened(&hijack).await.expect_err("refused");
+        assert!(matches!(error, StorageError::Backend(_)), "{error:?}");
+        assert_eq!(store.list_for_ticket(ticket.id).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

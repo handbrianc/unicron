@@ -26,7 +26,7 @@ use unicron_config::Role;
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, RuleBasedGateDecider,
     SessionGateway, SessionRequest, Status, Ticket, TicketRepository, TranscriptEntry,
-    TransitionError, WorkQueue, WorkTrigger, machine,
+    TransitionError, WorkQueue, WorkTrigger, escalate, machine, proposal_awaiting_approval,
 };
 
 use crate::engine::{EscalationEngine, OutcomeKind, RoleOutcome};
@@ -365,6 +365,28 @@ where
                     self.publish_events(&ticket.events[gate_events..]).await;
                 }
                 Err(TransitionError::GateRefused { .. }) => {
+                    // Spec (ticket-management): a proposal awaiting human
+                    // review moves the ticket to blocked — the board prompts
+                    // a human instead of the ticket waiting silently in
+                    // ready. Other unmet criteria keep the recorded refusal
+                    // (the reconcile loop skips them until human input).
+                    if let Some(escalation) = proposal_awaiting_approval(&ticket) {
+                        info!(
+                            ticket = %ticket.id,
+                            "proposal awaits human approval; escalating for review"
+                        );
+                        if let Err(error) = escalate(&mut ticket, escalation, Actor::system()) {
+                            warn!(
+                                ticket = %ticket.id,
+                                "could not escalate the unapproved proposal: {error}"
+                            );
+                        }
+                    } else {
+                        debug!(
+                            ticket = %ticket.id,
+                            "definition of ready unmet; the ticket waits for human input"
+                        );
+                    }
                     self.repo.save(&ticket).await?;
                     self.publish_events(&ticket.events[gate_events..]).await;
                     return Ok(());
@@ -685,6 +707,60 @@ mod tests {
             event.kind,
             EventKind::GateFailed {
                 gate: GateKind::DefinitionOfReady,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn an_unapproved_ready_ticket_escalates_for_approval_instead_of_running() {
+        let runner = test_runner();
+        // Ready through the pipeline, but no human has approved the
+        // proposal: the Definition of Ready is unmet before any agent acts.
+        let mut ticket = Ticket::for_openspec_change(
+            "Ship login",
+            "add-login",
+            "INVEST: add cookie-based login as one deliverable",
+        );
+        ticket.record_atomicity(
+            true,
+            "one independently deliverable outcome",
+            Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
+        );
+        ticket.write_current_state_doc("current state: auth is ad hoc");
+        advance(
+            &mut ticket,
+            Status::Ready,
+            Actor::system(),
+            &RuleBasedGateDecider,
+        )
+        .expect("ungated");
+        let ticket_id = ticket.id;
+        runner.repo().save(&ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Ready))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+
+        // No agent ran; the spec's "proposal awaits human approval" case
+        // moved the ticket to blocked for review.
+        assert!(
+            runner.gateway().requests().is_empty(),
+            "no implementer session was opened"
+        );
+        let stored = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert!(stored.is_blocked());
+        assert_eq!(
+            stored.blocked.as_ref().expect("blocked with a case").case,
+            EscalationCase::ProposalApproval
+        );
+        assert!(stored.events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::Escalated {
+                case: EscalationCase::ProposalApproval,
                 ..
             }
         )));
