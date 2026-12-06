@@ -1,0 +1,61 @@
+//! Unicron core: the domain heart of the factory.
+//!
+//! Layout (design D6/D7/D8 in `openspec/changes/establish-factory-baseline/design.md`):
+//!
+//! - [`status`] — statuses and the linear pipeline.
+//! - [`ticket`] — the ticket aggregate: gate inputs (proposal, approval,
+//!   atomicity, docs, test results), blocked state, failure counters, and the
+//!   per-ticket audit trail of domain events.
+//! - [`event`] — domain events and audit actors; each event maps to the NATS
+//!   subject `factory.ticket.<ticket_id>.<event>` (design D2).
+//! - [`gate`] — DoR/DoD gates as pure functions plus the [`gate::GateDecider`]
+//!   seam for the later system-1 decision models.
+//! - [`machine`] — the pipeline state machine (`machine::advance`).
+//! - [`escalation`] — the eight human-in-the-loop cases: escalate, resume,
+//!   failure counters, and the pure rule detectors.
+//! - [`ports`] — ticket repository, work queue, session gateway, session and
+//!   transcript stores, and escalation store ports (the sqlx and NATS lanes
+//!   implement these).
+//! - [`memory`] — in-memory implementations of the ports.
+//! - [`pg`] — PostgreSQL implementations with embedded migrations (design
+//!   D8), behind the `postgres` feature.
+//!
+//! The crate is framework-free by default: sqlx sits behind the `postgres`
+//! feature and no other external framework is pulled in.
+
+pub mod escalation;
+pub mod event;
+pub mod gate;
+pub mod machine;
+pub mod memory;
+#[cfg(feature = "postgres")]
+pub mod pg;
+pub mod ports;
+pub mod status;
+pub mod ticket;
+pub mod time;
+
+#[cfg(test)]
+pub(crate) mod test_support;
+
+// Core domain surface, re-exported for downstream crates.
+pub use escalation::{
+    DEFAULT_FAILURE_THRESHOLD, Escalation, EscalationCase, escalate, failing_tests, failure_loop,
+    proposal_awaiting_approval, record_failure, resume,
+};
+pub use event::{ActionOutcome, Actor, ActorRole, DomainEvent, EventKind};
+pub use gate::{
+    GateDecider, GateKind, GateResult, GateVerdict, RuleBasedGateDecider, check_definition_of_done,
+    check_definition_of_ready, check_proposal_present,
+};
+pub use machine::{TransitionError, advance};
+pub use ports::{
+    EscalationRecord, EscalationStore, GatewayError, QueueError, SessionGateway, SessionHandle,
+    SessionRequest, SessionStore, StorageError, TicketRepository, TranscriptEntry, TranscriptStore,
+    WorkQueue, WorkTrigger,
+};
+pub use status::Status;
+pub use ticket::{
+    AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, OpenSpecLink, SuiteResult,
+    TestResults, Ticket, TicketId,
+};

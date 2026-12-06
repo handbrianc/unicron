@@ -1,0 +1,13 @@
+# Build-context hygiene: nothing here is needed to build the image.
+target/
+dist/
+.git/
+.codegraph/
+.github/
+node_modules/
+e2e/node_modules/
+e2e/test-results/
+e2e/.browser-libs/
+e2e/.state.json
+e2e/.compose-state.json
+openspec/

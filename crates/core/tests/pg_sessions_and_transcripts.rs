@@ -1,0 +1,253 @@
+//! Task 4.2: session links and persisted transcripts against real Postgres
+//! (design D8 `sessions`/`transcripts`). Scratch databases only.
+
+#![cfg(feature = "postgres")]
+
+mod pg_common;
+
+use chrono::{Duration, Utc};
+use sqlx::Row;
+use unicron_core::pg::{PgSessionStore, PgTicketRepository, PgTranscriptStore};
+use unicron_core::ports::{SessionStore, TicketRepository, TranscriptStore};
+use unicron_core::{ActorRole, SessionHandle, StorageError, Ticket};
+
+async fn scratch(label: &str) -> Option<(pg_common::ScratchDb, sqlx::PgPool, Ticket)> {
+    let (db, pool) = pg_common::ScratchDb::create(label).await?;
+    unicron_core::pg::run_migrations(&pool)
+        .await
+        .expect("embedded migrations run in the scratch database");
+    let repo = PgTicketRepository::new(pool.clone());
+    let ticket = Ticket::new("Ship cookie login");
+    repo.save(&ticket).await.expect("ticket saved");
+    Some((db, pool, ticket))
+}
+
+fn handle(
+    ticket_id: uuid::Uuid,
+    role: ActorRole,
+    session_id: &str,
+    opened_at: chrono::DateTime<Utc>,
+) -> SessionHandle {
+    SessionHandle {
+        session_id: session_id.to_string(),
+        ticket_id,
+        role,
+        model: Some("anthropic/claude-opus-4".to_string()),
+        opened_at,
+    }
+}
+
+fn entry(speaker: &str, content: &str) -> unicron_core::TranscriptEntry {
+    unicron_core::TranscriptEntry {
+        speaker: speaker.to_string(),
+        content: content.to_string(),
+        at: Utc::now(),
+    }
+}
+
+#[tokio::test]
+async fn sessions_are_linked_to_tickets_and_listable() {
+    let Some((db, pool, ticket)) = scratch("sessions").await else {
+        return;
+    };
+    let store = PgSessionStore::new(pool.clone());
+
+    let planner = handle(ticket.id, ActorRole::Planner, "sess-planner", Utc::now());
+    let opened_later = planner.opened_at + Duration::seconds(5);
+    let verifier = handle(
+        ticket.id,
+        ActorRole::Verifier,
+        "sess-verifier",
+        opened_later,
+    );
+    store.record_opened(&planner).await.unwrap();
+    store.record_opened(&planner).await.unwrap();
+    store.record_opened(&verifier).await.unwrap();
+
+    let listed = store.list_for_ticket(ticket.id).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].session_id, "sess-planner", "oldest first");
+    assert_eq!(listed[1].session_id, "sess-verifier");
+    assert_eq!(listed[1].role, ActorRole::Verifier);
+    assert_eq!(listed[1].model.as_deref(), Some("anthropic/claude-opus-4"));
+
+    let other_ticket = Ticket::new("other ticket");
+    let conflicting = handle(
+        other_ticket.id,
+        ActorRole::Planner,
+        "sess-planner",
+        Utc::now(),
+    );
+    assert!(matches!(
+        store.record_opened(&conflicting).await,
+        Err(StorageError::Backend(_))
+    ));
+
+    // Sessions of other tickets do not leak in.
+    assert!(
+        store
+            .list_for_ticket(other_ticket.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Closing is recorded and idempotent; unknown sessions are refused.
+    store.record_closed("sess-verifier").await.unwrap();
+    store.record_closed("sess-verifier").await.unwrap();
+    let result = store.record_closed("sess-unknown").await;
+    assert!(matches!(result, Err(StorageError::Backend(_))));
+    let open = store.list_open_for_ticket(ticket.id).await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].session_id, "sess-planner");
+
+    // The state column is queryable for the active-work indicator.
+    let states = sqlx::query("SELECT id, state FROM sessions ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(states.len(), 2);
+    for row in states {
+        let state = row.get::<String, _>("state");
+        if row.get::<String, _>("id") == "sess-verifier" {
+            assert_eq!(state, "closed");
+        } else {
+            assert_eq!(state, "open");
+        }
+    }
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn sessions_require_a_known_ticket() {
+    let Some((db, pool, _ticket)) = scratch("sessions_fk").await else {
+        return;
+    };
+    let store = PgSessionStore::new(pool.clone());
+
+    let ghost = handle(
+        Ticket::new("ghost").id,
+        ActorRole::Planner,
+        "sess-ghost",
+        Utc::now(),
+    );
+    let result = store.record_opened(&ghost).await;
+    assert!(
+        matches!(result, Err(StorageError::Backend(_))),
+        "the ticket foreign key enforces session links"
+    );
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn transcripts_persist_in_ordinal_order() {
+    let Some((db, pool, ticket)) = scratch("transcripts").await else {
+        return;
+    };
+    let sessions = PgSessionStore::new(pool.clone());
+    let transcripts = PgTranscriptStore::new(pool.clone());
+
+    let opened = handle(ticket.id, ActorRole::Implementer, "sess-impl", Utc::now());
+    sessions.record_opened(&opened).await.unwrap();
+
+    transcripts
+        .append("sess-impl", &entry("user", "implement the change"))
+        .await
+        .unwrap();
+    transcripts
+        .append(
+            "sess-impl",
+            &entry("assistant", "on it: editing src/auth.rs"),
+        )
+        .await
+        .unwrap();
+
+    // Appends to another session do not interleave the ordinals.
+    let verifier = handle(ticket.id, ActorRole::Verifier, "sess-verifier", Utc::now());
+    sessions.record_opened(&verifier).await.unwrap();
+    transcripts
+        .append("sess-verifier", &entry("user", "run the suites"))
+        .await
+        .unwrap();
+
+    let transcript = transcripts.read("sess-impl").await.unwrap();
+    assert_eq!(transcript.len(), 2);
+    assert_eq!(transcript[0].speaker, "user");
+    assert_eq!(transcript[0].content, "implement the change");
+    assert_eq!(transcript[1].speaker, "assistant");
+    assert_eq!(transcript[1].content, "on it: editing src/auth.rs");
+
+    // Later appends continue the per-session ordering.
+    transcripts
+        .append(
+            "sess-impl",
+            &entry("assistant", "done, requesting verification"),
+        )
+        .await
+        .unwrap();
+    let transcript = transcripts.read("sess-impl").await.unwrap();
+    assert_eq!(transcript.len(), 3);
+    assert_eq!(transcript[2].content, "done, requesting verification");
+    assert_eq!(transcripts.read("sess-verifier").await.unwrap().len(), 1);
+    assert!(transcripts.read("sess-absent").await.unwrap().is_empty());
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn transcripts_require_a_known_session() {
+    let Some((db, pool, _ticket)) = scratch("transcripts_fk").await else {
+        return;
+    };
+    let transcripts = PgTranscriptStore::new(pool.clone());
+
+    let result = transcripts
+        .append("sess-ghost", &entry("user", "hello"))
+        .await;
+    assert!(
+        matches!(result, Err(StorageError::Backend(_))),
+        "the session foreign key ties transcripts to recorded sessions"
+    );
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn concurrent_transcript_appends_receive_distinct_ordinals() {
+    let Some((db, pool, ticket)) = scratch("concurrent_transcripts").await else {
+        return;
+    };
+    let sessions = PgSessionStore::new(pool.clone());
+    let transcripts = PgTranscriptStore::new(pool.clone());
+    sessions
+        .record_opened(&handle(
+            ticket.id,
+            ActorRole::Implementer,
+            "sess-concurrent",
+            Utc::now(),
+        ))
+        .await
+        .unwrap();
+
+    let mut tasks = Vec::new();
+    for index in 0..24 {
+        let transcripts = transcripts.clone();
+        tasks.push(tokio::spawn(async move {
+            transcripts
+                .append(
+                    "sess-concurrent",
+                    &entry("assistant", &format!("entry {index}")),
+                )
+                .await
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    let saved = transcripts.read("sess-concurrent").await.unwrap();
+    assert_eq!(saved.len(), 24);
+
+    db.dispose(pool).await;
+}

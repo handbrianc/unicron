@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>unicron — factory board</title>
+    <!--
+      The islands runtime: trunk builds `unicron-server`'s `board_hydrate` bin
+      for wasm32-unknown-unknown (features: hydrate, no ssr) into dist/pkg/.
+      The SSR dashboard serves its own HTML; this file only drives the build.
+    -->
+    <link data-trunk rel="rust" href="crates/server/Cargo.toml" data-bin="board_hydrate" />
+  </head>
+  <body></body>
+</html>

@@ -1,0 +1,318 @@
+//! The ticket aggregate (design D8): pipeline state, gate inputs, blocked
+//! state, failure counters, and the per-ticket audit trail of domain events.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::escalation::EscalationCase;
+use crate::event::{ActionOutcome, Actor, DomainEvent, EventKind};
+use crate::gate::{GateKind, GateResult};
+use crate::status::Status;
+
+/// Ticket identifiers are UUIDv7 (sortable, serde- and sqlx-friendly).
+pub type TicketId = Uuid;
+
+/// Link to the ticket's OpenSpec change: the proposal in INVEST format plus
+/// supplemental documentation (ticket-management spec).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenSpecLink {
+    pub change_id: String,
+    /// The INVEST-format proposal text.
+    pub proposal: Option<String>,
+    pub supplemental_docs: Vec<String>,
+}
+
+/// A human approval of the ticket's proposal (DoR criterion 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanApproval {
+    pub approved_by: String,
+    pub approved_at: DateTime<Utc>,
+}
+
+/// A recorded review verdict that the proposal is broken down atomically:
+/// exactly one independently deliverable outcome per ticket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtomicityVerdict {
+    pub atomic: bool,
+    pub rationale: String,
+    pub decided_by: Actor,
+    pub decided_at: DateTime<Utc>,
+}
+
+/// The outcome of one test suite, recorded as a DoD gate input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuiteResult {
+    pub passed: bool,
+    pub summary: String,
+    /// Link to the run output (e.g. the failing output attached to the
+    /// ticket by the failing-tests escalation path).
+    pub output_ref: Option<String>,
+}
+
+/// Recorded test results for the ticket (DoD gate inputs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestResults {
+    pub unit: Option<SuiteResult>,
+    pub integration: Option<SuiteResult>,
+    /// Required only when the ticket is dashboard-facing.
+    pub e2e: Option<SuiteResult>,
+}
+
+/// Why and how a ticket is blocked: the escalation case, the reason, the
+/// evidence (links, session ids), and the status to resume into.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockInfo {
+    pub case: EscalationCase,
+    pub reason: String,
+    pub evidence: Vec<String>,
+    pub prior_status: Status,
+    pub blocked_at: DateTime<Utc>,
+}
+
+/// One recorded step failure: what failed and links to the failing sessions
+/// (attached to the ticket by the repeatedly-failing-loop escalation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureRecord {
+    pub summary: String,
+    pub evidence: Vec<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// The ticket aggregate. Every mutation that matters emits a
+/// [`DomainEvent`] into `events`, so the persisted events are the audit trail
+/// (design D8 `ticket_events`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ticket {
+    pub id: TicketId,
+    pub title: String,
+    pub status: Status,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub openspec: Option<OpenSpecLink>,
+    pub approval: Option<HumanApproval>,
+    pub atomicity: Option<AtomicityVerdict>,
+    pub current_state_doc: Option<String>,
+    /// Whether the ticket changes dashboard-facing behavior (requires browser
+    /// E2E for the Definition of Done).
+    pub dashboard_facing: bool,
+    pub test_results: Option<TestResults>,
+    pub blocked: Option<BlockInfo>,
+    /// Consecutive step failures; reset by a human resume.
+    pub consecutive_failures: u32,
+    pub failure_history: Vec<FailureRecord>,
+    pub gate_results: Vec<GateResult>,
+    pub events: Vec<DomainEvent>,
+    next_sequence: u64,
+}
+
+impl Ticket {
+    /// Create a ticket from a raw idea: it enters the idea column and cannot
+    /// advance until a proposal exists.
+    pub fn new(title: impl Into<String>) -> Self {
+        let now = Utc::now();
+        let mut ticket = Self {
+            id: Uuid::now_v7(),
+            title: title.into(),
+            status: Status::Idea,
+            created_at: now,
+            updated_at: now,
+            openspec: None,
+            approval: None,
+            atomicity: None,
+            current_state_doc: None,
+            dashboard_facing: false,
+            test_results: None,
+            blocked: None,
+            consecutive_failures: 0,
+            failure_history: Vec::new(),
+            gate_results: Vec::new(),
+            events: Vec::new(),
+            next_sequence: 0,
+        };
+        ticket.emit(
+            Actor::system(),
+            EventKind::TicketCreated {
+                title: ticket.title.clone(),
+            },
+        );
+        ticket
+    }
+
+    /// Create a ticket for an existing OpenSpec change: the proposal links
+    /// automatically and the ticket starts in `proposed`.
+    pub fn for_openspec_change(
+        title: impl Into<String>,
+        change_id: impl Into<String>,
+        proposal: impl Into<String>,
+    ) -> Self {
+        let mut ticket = Self::new(title);
+        ticket.openspec = Some(OpenSpecLink {
+            change_id: change_id.into(),
+            proposal: Some(proposal.into()),
+            supplemental_docs: Vec::new(),
+        });
+        let from = ticket.status;
+        ticket.status = Status::Proposed;
+        ticket.emit(
+            Actor::system(),
+            EventKind::StatusChanged {
+                from,
+                to: ticket.status,
+            },
+        );
+        ticket
+    }
+
+    /// Link an OpenSpec change to an idea ticket (creating the proposal).
+    pub fn attach_openspec(
+        &mut self,
+        change_id: impl Into<String>,
+        proposal: impl Into<String>,
+        supplemental_docs: Vec<String>,
+    ) {
+        self.openspec = Some(OpenSpecLink {
+            change_id: change_id.into(),
+            proposal: Some(proposal.into()),
+            supplemental_docs,
+        });
+        self.updated_at = Utc::now();
+    }
+
+    /// Record a human approval of the proposal (DoR criterion 1).
+    pub fn approve_proposal(&mut self, approved_by: impl Into<String>) {
+        let approved_by = approved_by.into();
+        self.approval = Some(HumanApproval {
+            approved_by: approved_by.clone(),
+            approved_at: Utc::now(),
+        });
+        self.emit(
+            Actor::human(approved_by.clone()),
+            EventKind::ProposalApproved { approved_by },
+        );
+    }
+
+    /// Record the atomicity review verdict (DoR criterion 2).
+    pub fn record_atomicity(
+        &mut self,
+        atomic: bool,
+        rationale: impl Into<String>,
+        decided_by: Actor,
+    ) {
+        self.atomicity = Some(AtomicityVerdict {
+            atomic,
+            rationale: rationale.into(),
+            decided_by: decided_by.clone(),
+            decided_at: Utc::now(),
+        });
+        self.updated_at = Utc::now();
+    }
+
+    /// Write the current-state documentation (DoR criterion 3).
+    pub fn write_current_state_doc(&mut self, content: impl Into<String>) {
+        self.current_state_doc = Some(content.into());
+        self.updated_at = Utc::now();
+    }
+
+    /// Attach test results (DoD gate inputs).
+    pub fn attach_test_results(&mut self, results: TestResults) {
+        self.test_results = Some(results);
+        self.updated_at = Utc::now();
+    }
+
+    /// Record an automated (or human) action for the audit trail: which role
+    /// acted, when, and with what outcome.
+    pub fn record_agent_action(
+        &mut self,
+        actor: Actor,
+        action: impl Into<String>,
+        outcome: ActionOutcome,
+    ) -> DomainEvent {
+        self.emit(
+            actor,
+            EventKind::AgentAction {
+                action: action.into(),
+                outcome,
+            },
+        )
+    }
+
+    /// Emit and record a domain event, assigning the next per-ticket
+    /// sequence number.
+    pub fn emit(&mut self, actor: Actor, kind: EventKind) -> DomainEvent {
+        self.next_sequence += 1;
+        let event = DomainEvent {
+            sequence: self.next_sequence,
+            ticket_id: self.id,
+            at: Utc::now(),
+            actor,
+            kind,
+        };
+        self.events.push(event.clone());
+        self.updated_at = event.at;
+        event
+    }
+
+    /// Rebuild a ticket from persisted parts (crate-internal: the sqlx
+    /// repository reassembles the aggregate after loading it). `events`
+    /// must be in per-ticket sequence order; `next_sequence` resumes after
+    /// the last one so future emits keep the audit trail gap-free.
+    #[cfg(feature = "postgres")]
+    #[allow(clippy::too_many_arguments)] // mirrors the aggregate's fields
+    pub(crate) fn reassemble(
+        id: TicketId,
+        title: String,
+        status: Status,
+        created_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+        openspec: Option<OpenSpecLink>,
+        approval: Option<HumanApproval>,
+        atomicity: Option<AtomicityVerdict>,
+        current_state_doc: Option<String>,
+        dashboard_facing: bool,
+        test_results: Option<TestResults>,
+        blocked: Option<BlockInfo>,
+        consecutive_failures: u32,
+        failure_history: Vec<FailureRecord>,
+        gate_results: Vec<GateResult>,
+        events: Vec<DomainEvent>,
+    ) -> Self {
+        let next_sequence = events.last().map(|event| event.sequence).unwrap_or(0);
+        Self {
+            id,
+            title,
+            status,
+            created_at,
+            updated_at,
+            openspec,
+            approval,
+            atomicity,
+            current_state_doc,
+            dashboard_facing,
+            test_results,
+            blocked,
+            consecutive_failures,
+            failure_history,
+            gate_results,
+            events,
+            next_sequence,
+        }
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.status == Status::Blocked
+    }
+
+    /// The agent invocations in order: role, timestamp, and outcome
+    /// (agent-orchestration spec: "Agent work is auditable per ticket").
+    pub fn agent_activity(&self) -> impl Iterator<Item = &DomainEvent> {
+        self.events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::AgentAction { .. }))
+    }
+
+    /// The most recent recorded result for a gate, if any.
+    pub fn latest_gate_result(&self, gate: GateKind) -> Option<&GateResult> {
+        self.gate_results.iter().rev().find(|r| r.gate == gate)
+    }
+}

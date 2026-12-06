@@ -1,0 +1,8 @@
+# Trunk drives the WASM islands build (the SSR server itself is plain cargo).
+# Output goes to dist/pkg/ so the Leptos static handler can serve /pkg/* from
+# dist/pkg/* (see crates/server/src/serve.rs `leptos_options`).
+[build]
+dist = "dist/pkg"
+no_default_features = true
+features = ["hydrate"]
+filehash = false

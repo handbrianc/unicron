@@ -1,0 +1,230 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT id, title, status, created_at, updated_at,\n                   openspec, openspec_change, approval, atomicity,\n                   current_state_doc, dashboard_facing, test_results,\n                   blocked, blocked_case, blocked_reason, consecutive_failures,\n                   failure_history, gate_results\n            FROM tickets ORDER BY id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "openspec",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "openspec"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "openspec_change",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "openspec_change"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "approval",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "approval"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "atomicity",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "atomicity"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "current_state_doc",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "current_state_doc"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "dashboard_facing",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "dashboard_facing"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "test_results",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "test_results"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "blocked",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "blocked"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "blocked_case",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "blocked_case"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "blocked_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "blocked_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "consecutive_failures",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "consecutive_failures"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "failure_history",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "failure_history"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "gate_results",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "gate_results"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "029442d864a16f4734032caaf02d2b7063298e4069981598dc063f531a7717c5"
+}

@@ -1,0 +1,400 @@
+//! A stub OpenCode server for the Playwright suite and local demos.
+//!
+//! Implements just enough of the OpenCode API for the unicron server:
+//! - `GET    /api/event` — the SSE event feed (frames emitted via `/stub/emit`
+//!   and by the session lifecycle below),
+//! - `POST   /api/session` — session creation (echoes a `SessionInfo`, emits
+//!   `session.created` so the transcript mirror binds the session by title),
+//! - `POST   /api/session/{id}/prompt` — stores a user message, answers
+//!   synchronously with a verdict assistant message (see the policy below),
+//!   and emits `session.text.ended` + `session.idle`,
+//! - `DELETE /api/session/{id}` — closes a session (emits `session.deleted`),
+//! - `GET    /api/session/{id}/message` — the transcript (stored messages),
+//! - `POST   /stub/emit` — test hook: `{session_id, text?, status?}` stores an
+//!   assistant message and/or emits a session status event.
+//!
+//! The step policy (the full-flow E2E, task 8.1): the **implementer** fails
+//! its first `STUB_IMPLEMENTER_FAILURES` prompts (default 3) per
+//! (ticket, role) — driving the repeatedly-failing-loop escalation — then
+//! succeeds; every other role always succeeds. A session's ticket and role
+//! come from the gateway's title convention (`unicron <role> for ticket <id>`).
+//!
+//! Run it and point the unicron server at it:
+//!
+//! ```sh
+//! cargo run -p unicron-server --example stub_opencode
+//! OPENCODE_BASE_URL=http://127.0.0.1:<port> unicron serve
+//! ```
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use futures_util::Stream;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+use tokio_stream::StreamExt;
+
+#[derive(Debug, Clone)]
+struct StubState {
+    /// session id -> stored messages (OpenCode message shapes)
+    messages: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
+    /// session id -> the ticket/role parsed from the session title
+    sessions: Arc<Mutex<BTreeMap<String, (String, String)>>>,
+    /// (ticket, role) -> prompts answered (the fail-then-succeed policy)
+    attempts: Arc<Mutex<BTreeMap<(String, String), u32>>>,
+    /// fan-out of emitted events (SSE subscribers each get a receiver)
+    tx: broadcast::Sender<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EmitRequest {
+    session_id: String,
+    /// Assistant text to append to the transcript (emits `session.text.delta`).
+    #[serde(default)]
+    text: Option<String>,
+    /// Session status to emit (`busy` or `idle`), as `session.status`.
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSessionBody {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    model: Option<Value>,
+    #[serde(default)]
+    location: Option<LocationBody>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocationBody {
+    #[serde(default)]
+    directory: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptBody {
+    #[serde(default)]
+    text: Option<String>,
+}
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    runtime.block_on(async_main());
+}
+
+async fn async_main() {
+    let (tx, _) = broadcast::channel(64);
+    let state = StubState {
+        messages: Arc::new(Mutex::new(BTreeMap::new())),
+        sessions: Arc::new(Mutex::new(BTreeMap::new())),
+        attempts: Arc::new(Mutex::new(BTreeMap::new())),
+        tx,
+    };
+
+    let app = axum::Router::new()
+        .route("/api/event", axum::routing::get(events))
+        .route("/api/session", axum::routing::post(create_session))
+        .route(
+            "/api/session/{session_id}/prompt",
+            axum::routing::post(prompt),
+        )
+        .route(
+            "/api/session/{session_id}",
+            axum::routing::delete(close_session),
+        )
+        .route(
+            "/api/session/{session_id}/message",
+            axum::routing::get(messages),
+        )
+        .route("/stub/emit", axum::routing::post(emit))
+        .with_state(state);
+
+    let bind = std::env::var("STUB_BIND").unwrap_or_else(|_| "127.0.0.1:0".to_string());
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await
+        .unwrap_or_else(|error| panic!("bind stub opencode on {bind}: {error}"));
+    let addr = listener.local_addr().expect("local addr");
+    println!("stub opencode listening on {addr}");
+    axum::serve(listener, app)
+        .await
+        .expect("serve stub opencode");
+}
+
+async fn events(
+    State(state): State<StubState>,
+) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let rx = state.tx.subscribe();
+    let stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(|item| match item {
+        Ok(value) => Some(Ok(
+            Event::default().data(serde_json::to_string(&value).expect("serialize event"))
+        )),
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn create_session(
+    State(state): State<StubState>,
+    Json(body): Json<CreateSessionBody>,
+) -> Json<Value> {
+    let id = format!("ses_{}", nanos());
+    let directory = body
+        .location
+        .and_then(|location| location.directory)
+        .unwrap_or_else(|| "/stub".to_string());
+    // The gateway's title convention binds the session to its ticket/role.
+    let binding = body
+        .title
+        .as_deref()
+        .and_then(parse_session_title)
+        .unwrap_or_default();
+    state
+        .sessions
+        .lock()
+        .expect("stub sessions poisoned")
+        .insert(id.clone(), binding);
+
+    let info = json!({
+        "id": id,
+        "projectID": "stub",
+        "cost": 0.0,
+        "tokens": { "input": 0.0, "output": 0.0, "reasoning": 0.0, "cache": { "read": 0.0, "write": 0.0 } },
+        "time": { "created": now_ms(), "updated": now_ms() },
+        "location": { "directory": directory },
+        "title": body.title,
+        "agent": body.agent,
+        "model": body.model,
+    });
+    // `session.created`: the transcript mirror binds ticket sessions here.
+    let _ = state.tx.send(json!({
+        "id": format!("evt_{}", nanos()),
+        "type": "session.created",
+        "data": {
+            "sessionID": id,
+            "projectID": "stub",
+            "location": { "directory": directory },
+            "slug": "stub",
+            "version": "0",
+            "title": body.title,
+            "agent": body.agent,
+            "model": body.model,
+        },
+    }));
+    // The client unwraps the `{ "data": … }` envelope (DataEnvelope).
+    Json(json!({ "data": info }))
+}
+
+async fn prompt(
+    State(state): State<StubState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<PromptBody>,
+) -> Json<Value> {
+    let binding = state
+        .sessions
+        .lock()
+        .expect("stub sessions poisoned")
+        .get(&session_id)
+        .cloned()
+        .unwrap_or_default();
+    let text = body.text.unwrap_or_default();
+    let verdict = verdict_for(&state, &binding).await;
+
+    let user_id = format!("msg_u_{}", nanos());
+    let assistant_id = format!("msg_a_{}", nanos());
+    let mut messages = state.messages.lock().expect("stub messages poisoned");
+    let transcript = messages.entry(session_id.clone()).or_default();
+    transcript.push(json!({
+        "id": user_id,
+        "type": "user",
+        "time": { "created": now_ms() },
+        "text": text,
+    }));
+    transcript.push(json!({
+        "id": assistant_id,
+        "type": "assistant",
+        "time": { "created": now_ms() },
+        "agent": "stub",
+        "model": { "id": "stub-model", "providerID": "stub" },
+        "content": [{ "type": "text", "text": verdict }],
+    }));
+    drop(messages);
+
+    // The answer is in before the prompt response returns: the runner reads
+    // the transcript exactly once, right after the prompt.
+    let _ = state.tx.send(json!({
+        "id": format!("evt_{}", nanos()),
+        "type": "session.text.ended",
+        "data": {
+            "sessionID": session_id,
+            "assistantMessageID": assistant_id,
+            "ordinal": 1,
+            "text": verdict,
+        },
+    }));
+    let _ = state.tx.send(json!({
+        "id": format!("evt_{}", nanos()),
+        "type": "session.idle",
+        "data": { "sessionID": session_id },
+    }));
+
+    // The client unwraps the `{ "data": … }` envelope (DataEnvelope).
+    Json(json!({
+        "data": {
+            "id": user_id,
+            "sessionID": session_id,
+            "time": { "created": now_ms() },
+            "type": "user",
+            "payload": { "text": text },
+            "delivery": "steer",
+        }
+    }))
+}
+
+async fn close_session(
+    State(state): State<StubState>,
+    Path(session_id): Path<String>,
+) -> Json<Value> {
+    state
+        .sessions
+        .lock()
+        .expect("stub sessions poisoned")
+        .remove(&session_id);
+    state
+        .messages
+        .lock()
+        .expect("stub messages poisoned")
+        .remove(&session_id);
+    let _ = state.tx.send(json!({
+        "id": format!("evt_{}", nanos()),
+        "type": "session.deleted",
+        "data": { "sessionID": session_id },
+    }));
+    Json(json!({ "ok": true }))
+}
+
+async fn messages(State(state): State<StubState>, Path(session_id): Path<String>) -> Json<Value> {
+    let messages = state
+        .messages
+        .lock()
+        .expect("stub messages poisoned")
+        .get(&session_id)
+        .cloned()
+        .unwrap_or_default();
+    Json(json!({ "data": messages }))
+}
+
+async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) -> Json<Value> {
+    if let Some(text) = &request.text {
+        let message = json!({
+            "id": format!("msg_{}", nanos()),
+            "type": "assistant",
+            "time": { "created": now_ms() },
+            "agent": "stub",
+            "model": { "id": "stub-model", "providerID": "stub" },
+            "content": [{ "type": "text", "text": text }],
+        });
+        state
+            .messages
+            .lock()
+            .expect("stub messages poisoned")
+            .entry(request.session_id.clone())
+            .or_default()
+            .push(message);
+        let _ = state.tx.send(json!({
+            "id": format!("evt_{}", nanos()),
+            "type": "session.text.delta",
+            "data": {
+                "sessionID": request.session_id,
+                "assistantMessageID": "msg_delta",
+                "ordinal": 1,
+                "delta": text,
+            },
+        }));
+    }
+    if let Some(status) = &request.status {
+        let _ = state.tx.send(json!({
+            "id": format!("evt_{}", nanos()),
+            "type": "session.status",
+            "data": {
+                "sessionID": request.session_id,
+                "status": { "type": status },
+            },
+        }));
+    }
+    Json(json!({ "ok": true }))
+}
+
+/// `unicron <role> for ticket <id>` → `(ticket, role)`; empty for sessions
+/// that were not started for a ticket.
+fn parse_session_title(title: &str) -> Option<(String, String)> {
+    let rest = title.strip_prefix("unicron ")?;
+    let (role, ticket) = rest.split_once(" for ticket ")?;
+    Some((ticket.to_string(), role.to_string()))
+}
+
+/// Optional pause before a successful verdict (`STUB_OK_DELAY_MS`): the
+/// stub otherwise answers in milliseconds, so E2E assertions cannot observe
+/// the transient pre-advance column (e.g. `ready` right after a resume).
+/// The delay widens that window deterministically; failures stay fast so
+/// escalation paths are not slowed.
+async fn ok_delay() {
+    let ms = std::env::var("STUB_OK_DELAY_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or(0);
+    if ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+}
+
+/// The step policy: the implementer fails its first `n` prompts per
+/// (ticket, role), then succeeds; every other role always succeeds.
+async fn verdict_for(state: &StubState, (ticket, role): &(String, String)) -> String {
+    if role != "implementer" {
+        ok_delay().await;
+        return "unicron-verdict: ok".to_string();
+    }
+    let failures = std::env::var("STUB_IMPLEMENTER_FAILURES")
+        .ok()
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .unwrap_or(3);
+    // The lock guard must drop before the `ok_delay` await so the handler
+    // future stays Send.
+    let (attempt, succeeded) = {
+        let mut attempts = state.attempts.lock().expect("stub attempts poisoned");
+        let counter = attempts.entry((ticket.clone(), role.clone())).or_insert(0);
+        *counter += 1;
+        (*counter, *counter > failures)
+    };
+    if succeeded {
+        ok_delay().await;
+        "unicron-verdict: ok".to_string()
+    } else {
+        format!("unicron-verdict: failed: implementer step {attempt} failed (stub)")
+    }
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or_default()
+}
+
+fn nanos() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or_default()
+}

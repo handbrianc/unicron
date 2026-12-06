@@ -1,0 +1,282 @@
+//! Domain events and the audit trail (design D2 subject mapping, D8 audit).
+//!
+//! Every status change, gate decision, escalation, and agent action emits a
+//! serializable [`DomainEvent`]. Events are self-contained payloads so a later
+//! change can publish them verbatim on NATS subjects
+//! `factory.ticket.<ticket_id>.<event>` (see [`DomainEvent::subject`]).
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::escalation::EscalationCase;
+use crate::gate::GateKind;
+use crate::status::Status;
+use crate::ticket::TicketId;
+
+/// The role an actor plays in the factory (design D6 roles, plus humans).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorRole {
+    Planner,
+    Implementer,
+    Verifier,
+    Gatekeeper,
+    Human,
+    System,
+}
+
+impl std::fmt::Display for ActorRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            ActorRole::Planner => "planner",
+            ActorRole::Implementer => "implementer",
+            ActorRole::Verifier => "verifier",
+            ActorRole::Gatekeeper => "gatekeeper",
+            ActorRole::Human => "human",
+            ActorRole::System => "system",
+        };
+        f.write_str(name)
+    }
+}
+
+/// Who performed an action: which agent role (or human/system) and a
+/// display name such as a session id or a human username.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Actor {
+    pub role: ActorRole,
+    pub name: String,
+}
+
+impl Actor {
+    pub fn system() -> Self {
+        Self {
+            role: ActorRole::System,
+            name: "unicron".to_string(),
+        }
+    }
+
+    pub fn human(name: impl Into<String>) -> Self {
+        Self {
+            role: ActorRole::Human,
+            name: name.into(),
+        }
+    }
+
+    /// An agent acting through an OpenCode session (the name is the session
+    /// id, so every invocation is traceable back to its transcript).
+    pub fn agent(role: ActorRole, session: impl Into<String>) -> Self {
+        Self {
+            role,
+            name: session.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Actor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.role, self.name)
+    }
+}
+
+/// The result of an audited agent action ("which agent role acted, when, and
+/// with what result" — agent-orchestration spec).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionOutcome {
+    Succeeded,
+    Failed,
+    Refused,
+    Escalated,
+}
+
+/// The payload of a domain event. Tagged with `event` so the serialized form
+/// is self-contained: `{"event": "status_changed", "from": ..., "to": ...}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum EventKind {
+    TicketCreated {
+        title: String,
+    },
+    StatusChanged {
+        from: Status,
+        to: Status,
+    },
+    ProposalApproved {
+        approved_by: String,
+    },
+    GateApproved {
+        gate: GateKind,
+    },
+    GateFailed {
+        gate: GateKind,
+        unmet_criteria: Vec<String>,
+    },
+    Escalated {
+        case: EscalationCase,
+        reason: String,
+        evidence: Vec<String>,
+        from: Status,
+    },
+    EscalationResolved {
+        case: EscalationCase,
+        resumed_to: Status,
+    },
+    FailureRecorded {
+        summary: String,
+        consecutive_failures: u32,
+    },
+    AgentAction {
+        action: String,
+        outcome: ActionOutcome,
+    },
+}
+
+impl EventKind {
+    /// The event name used in the NATS subject
+    /// `factory.ticket.<ticket_id>.<event>` (design D2).
+    pub fn name(&self) -> &'static str {
+        match self {
+            EventKind::TicketCreated { .. } => "ticket_created",
+            EventKind::StatusChanged { .. } => "status_changed",
+            EventKind::ProposalApproved { .. } => "proposal_approved",
+            EventKind::GateApproved { .. } => "gate_approved",
+            EventKind::GateFailed { .. } => "gate_failed",
+            EventKind::Escalated { .. } => "escalated",
+            EventKind::EscalationResolved { .. } => "escalation_resolved",
+            EventKind::FailureRecorded { .. } => "failure_recorded",
+            EventKind::AgentAction { .. } => "agent_action",
+        }
+    }
+}
+
+/// A single audited occurrence on a ticket. `sequence` is a per-ticket,
+/// gap-free, 1-based ordering so persistence and consumers can detect gaps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainEvent {
+    pub sequence: u64,
+    pub ticket_id: TicketId,
+    pub at: DateTime<Utc>,
+    pub actor: Actor,
+    pub kind: EventKind,
+}
+
+impl DomainEvent {
+    /// The NATS subject this event maps to (design D2):
+    /// `factory.ticket.<ticket_id>.<event>`.
+    pub fn subject(&self) -> String {
+        format!("factory.ticket.{}.{}", self.ticket_id, self.kind.name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::escalation::{Escalation, EscalationCase, escalate, record_failure, resume};
+    use crate::machine::advance;
+    use crate::status::Status;
+    use crate::test_support::{passing_results, verifying_ticket};
+    use crate::ticket::Ticket;
+
+    #[test]
+    fn tickets_and_events_round_trip_through_json() {
+        let mut ticket = verifying_ticket();
+        record_failure(
+            &mut ticket,
+            "verifier crashed",
+            vec!["session:v1".to_string()],
+            Actor::agent(ActorRole::Verifier, "v1"),
+        )
+        .unwrap();
+        let escalation = Escalation::new(EscalationCase::FailingTests, "required suites fail");
+        escalate(&mut ticket, escalation, Actor::system()).unwrap();
+        resume(&mut ticket, Actor::human("carol")).unwrap();
+        ticket.record_agent_action(
+            Actor::agent(ActorRole::Verifier, "v1"),
+            "re-run test suites",
+            ActionOutcome::Succeeded,
+        );
+        ticket.dashboard_facing = true;
+        ticket.attach_test_results(passing_results(true));
+        advance(
+            &mut ticket,
+            Status::Done,
+            Actor::agent(ActorRole::Verifier, "v1"),
+            &crate::gate::RuleBasedGateDecider,
+        )
+        .unwrap();
+
+        let json = serde_json::to_string(&ticket).unwrap();
+        let back: Ticket = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ticket);
+
+        // Every event is self-contained: it serializes and deserializes on
+        // its own, which is what the NATS payload mapping needs.
+        for event in &ticket.events {
+            let encoded = serde_json::to_string(event).unwrap();
+            let decoded: DomainEvent = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(&decoded, event);
+        }
+    }
+
+    #[test]
+    fn event_names_map_onto_the_nats_subject_scheme() {
+        let mut ticket = Ticket::new("subject check");
+        let event = ticket.emit(
+            Actor::system(),
+            EventKind::StatusChanged {
+                from: Status::Idea,
+                to: Status::Proposed,
+            },
+        );
+        assert_eq!(event.kind.name(), "status_changed");
+        assert_eq!(
+            event.subject(),
+            format!("factory.ticket.{}.status_changed", ticket.id)
+        );
+
+        let names = [
+            EventKind::TicketCreated { title: "x".into() },
+            EventKind::ProposalApproved {
+                approved_by: "a".into(),
+            },
+            EventKind::GateApproved {
+                gate: crate::gate::GateKind::DefinitionOfReady,
+            },
+            EventKind::GateFailed {
+                gate: crate::gate::GateKind::DefinitionOfDone,
+                unmet_criteria: vec![],
+            },
+            EventKind::Escalated {
+                case: EscalationCase::FailingTests,
+                reason: "r".into(),
+                evidence: vec![],
+                from: Status::Verifying,
+            },
+            EventKind::EscalationResolved {
+                case: EscalationCase::FailingTests,
+                resumed_to: Status::Verifying,
+            },
+            EventKind::FailureRecorded {
+                summary: "s".into(),
+                consecutive_failures: 1,
+            },
+            EventKind::AgentAction {
+                action: "a".into(),
+                outcome: ActionOutcome::Succeeded,
+            },
+        ];
+        let expected = [
+            "ticket_created",
+            "proposal_approved",
+            "gate_approved",
+            "gate_failed",
+            "escalated",
+            "escalation_resolved",
+            "failure_recorded",
+            "agent_action",
+        ];
+        for (kind, name) in names.iter().zip(expected) {
+            assert_eq!(kind.name(), name);
+        }
+    }
+}

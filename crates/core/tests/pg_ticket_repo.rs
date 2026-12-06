@@ -1,0 +1,526 @@
+//! Task 4.2: the ticket aggregate repository against real Postgres — ticket
+//! lifecycle through the gates, escalation records, and the audit trail.
+//! Scratch databases only.
+
+#![cfg(feature = "postgres")]
+
+mod pg_common;
+
+use chrono::SubsecRound;
+use sqlx::Row;
+use unicron_core::gate::RuleBasedGateDecider;
+use unicron_core::pg::PgTicketRepository;
+use unicron_core::ports::TicketRepository;
+use unicron_core::ticket::{SuiteResult, TestResults};
+use unicron_core::{
+    ActionOutcome, Actor, ActorRole, DomainEvent, Escalation, EscalationCase, GateKind, Status,
+    Ticket, TicketId, advance, escalate, record_failure, resume,
+};
+
+const CHANGE_ID: &str = "add-login";
+const PROPOSAL: &str = "INVEST: add cookie-based login as one deliverable";
+
+/// Postgres TIMESTAMPTZ keeps microseconds; normalize the fixture so a
+/// loaded aggregate can be compared for equality with the in-memory one.
+fn microsecond_precision(ticket: &mut Ticket) {
+    ticket.created_at = ticket.created_at.trunc_subsecs(6);
+    ticket.updated_at = ticket.updated_at.trunc_subsecs(6);
+    if let Some(approval) = ticket.approval.as_mut() {
+        approval.approved_at = approval.approved_at.trunc_subsecs(6);
+    }
+    if let Some(verdict) = ticket.atomicity.as_mut() {
+        verdict.decided_at = verdict.decided_at.trunc_subsecs(6);
+    }
+    if let Some(blocked) = ticket.blocked.as_mut() {
+        blocked.blocked_at = blocked.blocked_at.trunc_subsecs(6);
+    }
+    for record in &mut ticket.failure_history {
+        record.at = record.at.trunc_subsecs(6);
+    }
+    for result in &mut ticket.gate_results {
+        result.at = result.at.trunc_subsecs(6);
+    }
+    for event in &mut ticket.events {
+        event.at = event.at.trunc_subsecs(6);
+    }
+}
+
+fn proposal_ticket(title: &str) -> Ticket {
+    let mut ticket = Ticket::for_openspec_change(title, CHANGE_ID, PROPOSAL);
+    if let Some(link) = ticket.openspec.as_mut() {
+        link.supplemental_docs = vec!["notes.md".to_string()];
+    }
+    ticket
+}
+
+fn dor_ready_ticket(title: &str) -> Ticket {
+    let mut ticket = proposal_ticket(title);
+    ticket.approve_proposal("alice");
+    ticket.record_atomicity(
+        true,
+        "one independently deliverable outcome",
+        Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
+    );
+    ticket.write_current_state_doc("current state: auth is hand-rolled per page");
+    ticket
+}
+
+fn verifying_ticket(title: &str) -> Ticket {
+    let mut ticket = dor_ready_ticket(title);
+    advance(
+        &mut ticket,
+        Status::Ready,
+        Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
+        &RuleBasedGateDecider,
+    )
+    .expect("proposed to ready is ungated");
+    advance(
+        &mut ticket,
+        Status::Implementing,
+        Actor::agent(ActorRole::Implementer, "implementer-session"),
+        &RuleBasedGateDecider,
+    )
+    .expect("definition of ready is met");
+    advance(
+        &mut ticket,
+        Status::Verifying,
+        Actor::agent(ActorRole::Implementer, "implementer-session"),
+        &RuleBasedGateDecider,
+    )
+    .expect("implementing to verifying is ungated");
+    ticket
+}
+
+fn passing_results(dashboard_facing: bool) -> TestResults {
+    TestResults {
+        unit: Some(SuiteResult {
+            passed: true,
+            summary: "12 passed".to_string(),
+            output_ref: None,
+        }),
+        integration: Some(SuiteResult {
+            passed: true,
+            summary: "5 passed".to_string(),
+            output_ref: None,
+        }),
+        e2e: dashboard_facing.then(|| SuiteResult {
+            passed: true,
+            summary: "3 scenarios passed".to_string(),
+            output_ref: None,
+        }),
+    }
+}
+
+async fn setup(label: &str) -> Option<(pg_common::ScratchDb, sqlx::PgPool, PgTicketRepository)> {
+    let (db, pool) = pg_common::ScratchDb::create(label).await?;
+    unicron_core::pg::run_migrations(&pool)
+        .await
+        .expect("embedded migrations run in the scratch database");
+    let repo = PgTicketRepository::new(pool.clone());
+    Some((db, pool, repo))
+}
+
+async fn event_row_count(pool: &sqlx::PgPool, ticket_id: TicketId) -> i64 {
+    sqlx::query("SELECT COUNT(*) AS count FROM ticket_events WHERE ticket_id = $1")
+        .bind(ticket_id)
+        .fetch_one(pool)
+        .await
+        .expect("count ticket_events")
+        .get("count")
+}
+
+#[tokio::test]
+async fn saved_ticket_round_trips_every_field() {
+    let Some((db, pool, repo)) = setup("ticket_roundtrip").await else {
+        return;
+    };
+
+    let mut ticket = verifying_ticket("Ship cookie login");
+    ticket.dashboard_facing = true;
+    ticket.attach_test_results(TestResults {
+        integration: Some(SuiteResult {
+            passed: false,
+            summary: "2 failed".to_string(),
+            output_ref: Some("run://42".to_string()),
+        }),
+        ..passing_results(true)
+    });
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Verifier, "verifier-session"),
+        "run test suites",
+        ActionOutcome::Failed,
+    );
+    record_failure(
+        &mut ticket,
+        "definition of done refused: integration tests fail",
+        vec!["session:verifier-session".to_string()],
+        Actor::agent(ActorRole::Verifier, "verifier-session"),
+    )
+    .unwrap();
+    escalate(
+        &mut ticket,
+        Escalation::new(EscalationCase::FailingTests, "required suites fail")
+            .with_evidence(vec!["run://42".to_string()]),
+        Actor::agent(ActorRole::Verifier, "verifier-session"),
+    )
+    .unwrap();
+
+    microsecond_precision(&mut ticket);
+    repo.save(&ticket).await.unwrap();
+    let loaded = repo.get(ticket.id).await.unwrap().expect("ticket found");
+    assert_eq!(
+        loaded, ticket,
+        "every aggregate field survives the round trip"
+    );
+
+    // Resume, complete, and round-trip the un-blocked, done state too.
+    let mut ticket = loaded;
+    resume(&mut ticket, Actor::human("carol")).unwrap();
+    ticket.attach_test_results(passing_results(true));
+    advance(
+        &mut ticket,
+        Status::Done,
+        Actor::agent(ActorRole::Verifier, "verifier-session"),
+        &RuleBasedGateDecider,
+    )
+    .expect("definition of done is met");
+    microsecond_precision(&mut ticket);
+    repo.save(&ticket).await.unwrap();
+    let loaded = repo.get(ticket.id).await.unwrap().expect("ticket found");
+    assert_eq!(loaded, ticket);
+    assert_eq!(loaded.status, Status::Done);
+    assert!(loaded.blocked.is_none());
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn save_appends_only_the_new_audit_events() {
+    let Some((db, pool, repo)) = setup("ticket_events").await else {
+        return;
+    };
+
+    let mut ticket = Ticket::new("audit trail");
+    microsecond_precision(&mut ticket);
+    repo.save(&ticket).await.unwrap();
+    assert_eq!(event_row_count(&pool, ticket.id).await, 1);
+
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Implementer, "impl-session"),
+        "start implementation",
+        ActionOutcome::Succeeded,
+    );
+    microsecond_precision(&mut ticket);
+    repo.save(&ticket).await.unwrap();
+    assert_eq!(event_row_count(&pool, ticket.id).await, 2);
+
+    // Saving again without new events must not duplicate anything.
+    microsecond_precision(&mut ticket);
+    repo.save(&ticket).await.unwrap();
+    assert_eq!(event_row_count(&pool, ticket.id).await, 2);
+
+    let loaded = repo.get(ticket.id).await.unwrap().unwrap();
+    let sequences: Vec<u64> = loaded.events.iter().map(|event| event.sequence).collect();
+    assert_eq!(sequences, vec![1, 2], "sequences stay gap-free");
+    assert_eq!(loaded.events[1].actor.role, ActorRole::Implementer);
+    assert_eq!(loaded.events[1].actor.name, "impl-session");
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn ticket_lifecycle_persists_through_the_pipeline() {
+    let Some((db, pool, repo)) = setup("ticket_lifecycle").await else {
+        return;
+    };
+
+    let mut ticket = Ticket::new("Ship cookie login");
+    ticket.attach_openspec(CHANGE_ID, PROPOSAL, Vec::new());
+    microsecond_precision(&mut ticket);
+    repo.save(&ticket).await.unwrap();
+
+    // idea -> proposed: proposal gate; then a human approval and the
+    // gatekeeper's DoR inputs; then implementing -> verifying -> done.
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Planner, "planner-session"),
+        "draft proposal",
+        ActionOutcome::Succeeded,
+    );
+    advance(
+        &mut ticket,
+        Status::Proposed,
+        Actor::agent(ActorRole::Planner, "planner-session"),
+        &RuleBasedGateDecider,
+    )
+    .expect("proposal is linked");
+    microsecond_precision(&mut ticket);
+    repo.save(&ticket).await.unwrap();
+    assert_eq!(
+        repo.get(ticket.id).await.unwrap().unwrap().status,
+        Status::Proposed
+    );
+
+    ticket.approve_proposal("alice");
+    ticket.record_atomicity(
+        true,
+        "one independently deliverable outcome",
+        Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
+    );
+    ticket.write_current_state_doc("current state: auth is hand-rolled per page");
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
+        "prepare definition of ready",
+        ActionOutcome::Succeeded,
+    );
+    advance(
+        &mut ticket,
+        Status::Ready,
+        Actor::human("alice"),
+        &RuleBasedGateDecider,
+    )
+    .unwrap();
+    advance(
+        &mut ticket,
+        Status::Implementing,
+        Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
+        &RuleBasedGateDecider,
+    )
+    .expect("definition of ready is met");
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Implementer, "implementer-session"),
+        "start implementation",
+        ActionOutcome::Succeeded,
+    );
+    microsecond_precision(&mut ticket);
+    repo.save(&ticket).await.unwrap();
+
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Implementer, "implementer-session"),
+        "implement the change",
+        ActionOutcome::Succeeded,
+    );
+    advance(
+        &mut ticket,
+        Status::Verifying,
+        Actor::agent(ActorRole::Implementer, "implementer-session"),
+        &RuleBasedGateDecider,
+    )
+    .unwrap();
+    microsecond_precision(&mut ticket);
+    repo.save(&ticket).await.unwrap();
+
+    ticket.attach_test_results(passing_results(false));
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Verifier, "verifier-session"),
+        "run test suites",
+        ActionOutcome::Succeeded,
+    );
+    advance(
+        &mut ticket,
+        Status::Done,
+        Actor::agent(ActorRole::Verifier, "verifier-session"),
+        &RuleBasedGateDecider,
+    )
+    .expect("definition of done is met");
+    microsecond_precision(&mut ticket);
+    repo.save(&ticket).await.unwrap();
+
+    let loaded = repo.get(ticket.id).await.unwrap().unwrap();
+    assert_eq!(loaded, ticket);
+    assert_eq!(loaded.status, Status::Done);
+
+    // All three gates are recorded with their verdicts.
+    let gates: Vec<(GateKind, bool)> = loaded
+        .gate_results
+        .iter()
+        .map(|result| (result.gate, result.approved))
+        .collect();
+    assert_eq!(
+        gates,
+        vec![
+            (GateKind::Proposal, true),
+            (GateKind::DefinitionOfReady, true),
+            (GateKind::DefinitionOfDone, true),
+        ]
+    );
+
+    // Agent activity is auditable per ticket: roles in order, outcomes kept.
+    let activity: Vec<&DomainEvent> = loaded.agent_activity().collect();
+    let roles: Vec<ActorRole> = activity.iter().map(|event| event.actor.role).collect();
+    assert_eq!(
+        roles,
+        vec![
+            ActorRole::Planner,
+            ActorRole::Gatekeeper,
+            ActorRole::Implementer,
+            ActorRole::Implementer,
+            ActorRole::Verifier,
+        ]
+    );
+
+    // The audit table holds every event, and the extracted agent-action
+    // columns answer the "who acted, when, with what result" query.
+    assert_eq!(
+        event_row_count(&pool, ticket.id).await,
+        loaded.events.len() as i64
+    );
+    let agent_actions = sqlx::query(
+        "SELECT role, action, outcome, sequence FROM ticket_events
+         WHERE ticket_id = $1 AND event = 'agent_action' ORDER BY sequence",
+    )
+    .bind(ticket.id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(agent_actions.len(), 5);
+    assert_eq!(agent_actions[0].get::<String, _>("role"), "planner");
+    assert_eq!(
+        agent_actions[0].get::<String, _>("action"),
+        "draft proposal"
+    );
+    assert_eq!(agent_actions[0].get::<String, _>("outcome"), "succeeded");
+
+    // Every event maps onto its NATS subject after the round trip.
+    assert!(loaded.events.iter().all(|event| {
+        event.subject() == format!("factory.ticket.{}.{}", ticket.id, event.kind.name())
+    }));
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn escalation_records_persist_across_resume() {
+    let Some((db, pool, repo)) = setup("ticket_escalations").await else {
+        return;
+    };
+    let escalations = unicron_core::pg::PgEscalationStore::new(pool.clone());
+    use unicron_core::EscalationStore as _;
+
+    let mut ticket = verifying_ticket("Ship cookie login");
+    record_failure(
+        &mut ticket,
+        "implementer crashed",
+        vec!["session:impl-1".to_string()],
+        Actor::agent(ActorRole::Implementer, "impl-1"),
+    )
+    .unwrap();
+    microsecond_precision(&mut ticket);
+    repo.save(&ticket).await.unwrap();
+
+    // Escalate to blocked with case, reason, and evidence, then reload.
+    escalate(
+        &mut ticket,
+        Escalation::new(EscalationCase::FailingTests, "integration suite fails")
+            .with_evidence(vec!["run://42".to_string()]),
+        Actor::agent(ActorRole::Verifier, "verifier-session"),
+    )
+    .unwrap();
+    microsecond_precision(&mut ticket);
+    repo.save(&ticket).await.unwrap();
+
+    let blocked = repo.get(ticket.id).await.unwrap().unwrap();
+    assert_eq!(blocked.status, Status::Blocked);
+    let info = blocked.blocked.as_ref().expect("block info persisted");
+    assert_eq!(info.case, EscalationCase::FailingTests);
+    assert_eq!(info.reason, "integration suite fails");
+    assert_eq!(info.evidence, vec!["run://42".to_string()]);
+    assert_eq!(info.prior_status, Status::Verifying);
+    assert_eq!(blocked.consecutive_failures, 1);
+    assert_eq!(blocked.failure_history.len(), 1);
+
+    // The blocked case/reason are queryable from the extracted columns.
+    let row = sqlx::query("SELECT blocked_case, blocked_reason FROM tickets WHERE id = $1")
+        .bind(ticket.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>("blocked_case"), "failing_tests");
+    assert_eq!(
+        row.get::<String, _>("blocked_reason"),
+        "integration suite fails"
+    );
+
+    // The escalation history is recorded separately and survives the resume.
+    escalations
+        .record(
+            ticket.id,
+            &Escalation::new(EscalationCase::FailingTests, "integration suite fails")
+                .with_evidence(vec!["run://42".to_string()]),
+        )
+        .await
+        .unwrap();
+    let history = escalations.list_for_ticket(ticket.id).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].case, EscalationCase::FailingTests);
+    assert_eq!(history[0].evidence, vec!["run://42".to_string()]);
+
+    // A human resumes: prior status, counter reset, history kept.
+    let mut ticket = blocked;
+    resume(&mut ticket, Actor::human("carol")).unwrap();
+    microsecond_precision(&mut ticket);
+    repo.save(&ticket).await.unwrap();
+    let resumed = repo.get(ticket.id).await.unwrap().unwrap();
+    assert_eq!(resumed.status, Status::Verifying);
+    assert!(resumed.blocked.is_none());
+    assert_eq!(resumed.consecutive_failures, 0);
+    assert_eq!(resumed.failure_history.len(), 1);
+    assert_eq!(
+        escalations.list_for_ticket(ticket.id).await.unwrap().len(),
+        1,
+        "the escalation history outlives the resume"
+    );
+
+    // Recording an escalation for an unknown ticket is refused (foreign key).
+    let result = escalations
+        .record(
+            Ticket::new("ghost").id,
+            &Escalation::new(EscalationCase::FailingTests, "nobody home"),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(unicron_core::StorageError::Backend(_))
+    ));
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn list_returns_tickets_ordered_by_id() {
+    let Some((db, pool, repo)) = setup("ticket_list").await else {
+        return;
+    };
+
+    let first = Ticket::new("first");
+    let second = proposal_ticket("second");
+    let third = verifying_ticket("third");
+    for ticket in [&first, &second, &third] {
+        repo.save(ticket).await.unwrap();
+    }
+
+    let listed = repo.list().await.unwrap();
+    let mut ids: Vec<TicketId> = listed.iter().map(|ticket| ticket.id).collect();
+    assert_eq!(ids.len(), 3);
+    ids.sort();
+    assert_eq!(
+        listed.iter().map(|ticket| ticket.id).collect::<Vec<_>>(),
+        ids,
+        "board order is by id (uuid v7: creation order)"
+    );
+    assert_eq!(listed[0].title, "first");
+    assert_eq!(listed[2].status, Status::Verifying);
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn loading_an_unknown_ticket_is_none() {
+    let Some((db, pool, repo)) = setup("ticket_missing").await else {
+        return;
+    };
+
+    assert!(repo.get(Ticket::new("ghost").id).await.unwrap().is_none());
+    assert!(repo.list().await.unwrap().is_empty());
+
+    db.dispose(pool).await;
+}

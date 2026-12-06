@@ -20,7 +20,9 @@ context: |
   ## Tech stack (decided)
   - Rust (edition 2024), Axum web server, Leptos full-stack UI (WASM + SSR).
   - PostgreSQL for board state, tickets, specs, session links.
-  - External message broker (Redis/NATS — pick and justify in design).
+  - NATS + JetStream as the broker: stream `unicron`, domain events on
+    `factory.ticket.<id>.<event>`, work triggers on
+    `factory.ticket.<id>.trigger.<role>`, one durable pull consumer per role.
   - Deployment: Docker Compose (app + Postgres + broker) on a laptop.
   - Testing bar: unit + integration + browser E2E (Playwright).
   - License: MIT. Dashboard has no auth in v0; bind to localhost.
@@ -60,6 +62,30 @@ context: |
   - Story drill-down: OpenSpec proposal (INVEST) + supplemental documentation.
   - Underlying linkage to OpenChamber/OpenCode sessions (live transcripts + links).
   - The agents, skills, and tools that drive the harness.
+
+  ## Implemented baseline (establish-factory-baseline)
+  - Workspace: crates `core` (framework-free domain; persistence behind the
+    `postgres` feature), `config`, `opencode-client`, `orchestrator`, `server`,
+    plus the `unicron` CLI bin.
+  - Roles: planner, implementer, verifier, gatekeeper. Per-role models in
+    `unicron.toml` (`[roles.<role>] model`) with `[defaults] model` fallback;
+    env overrides beat file values.
+  - `serve` wiring: default is the in-memory stack (tests, quick dev);
+    `UNICRON_STACK=real` runs Postgres + NATS + four role runners + the
+    transcript mirror + a reconcile loop (`UNICRON_RECONCILE_MS`).
+  - Orchestration retry model: triggers publish only on status change; a
+    failed step is terminal for its trigger — the reconcile loop re-derives
+    triggers for quiet non-terminal tickets.
+  - Transcript mirror: binds sessions by title `unicron <role> for ticket
+    <id>`, mirrors `*.ended` events and execution run markers, forward-only.
+  - OpenCode client: optional basic auth, SSE `/api/event` stream, unknown
+    event/message kinds pass through as `Unknown(Value)`.
+  - Escalation tuning: `[orchestration] failure_threshold` (default 3).
+  - Compose: `app` serves the real stack on :8080; the `e2e` profile adds
+    `stub-opencode` (STUB_OK_DELAY_MS widens transient board columns) and
+    `e2e-app` on :8081 against database `unicron_e2e`.
+  - Integration tests skip (with a notice) when Postgres/NATS are not
+    reachable, so `cargo test --workspace` passes on fresh clones.
 
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.

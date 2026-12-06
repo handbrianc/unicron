@@ -1,0 +1,102 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: unicron
+      POSTGRES_PASSWORD: unicron
+      POSTGRES_DB: unicron
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U unicron -d unicron"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  nats:
+    image: nats:2-alpine
+    command: ["-js", "-m", "8222", "-sd", "/data"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    volumes:
+      - natsdata:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    environment:
+      UNICRON_BIND: 0.0.0.0:8080
+      # Real stack: Postgres persistence, NATS orchestration, runner + mirror.
+      UNICRON_STACK: real
+      # Use the caller's project path unchanged so the host OpenCode process
+      # and the container address the same files.
+      UNICRON_PROJECT_PATH: ${PWD}
+      DATABASE_URL: postgres://unicron:unicron@postgres:5432/unicron
+      NATS_URL: nats://nats:4222
+      OPENCODE_BASE_URL: http://host.docker.internal:4096
+    volumes:
+      - "${PWD}:${PWD}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # --- e2e profile (task 8.1): the full factory flow on the real stack ----
+  # Both services share one image build. The e2e app runs against the scratch
+  # database `unicron_e2e` (never the `unicron` database) with the stub
+  # OpenCode, and turns the orchestrator lane on with UNICRON_STACK=real.
+  stub-opencode:
+    build: .
+    image: unicron-e2e:local
+    command: ["stub_opencode"]
+    environment:
+      STUB_BIND: 0.0.0.0:4096
+      # Pause before each successful verdict: the transient pre-advance
+      # column (e.g. `ready` after a resume) stays visible long enough for
+      # the E2E assertions to observe it. Failures stay fast.
+      STUB_OK_DELAY_MS: "1500"
+    ports:
+      - "127.0.0.1:4097:4096"
+    profiles: ["e2e"]
+
+  e2e-app:
+    build: .
+    image: unicron-e2e:local
+    environment:
+      UNICRON_BIND: 0.0.0.0:8080
+      UNICRON_STACK: real
+      UNICRON_PROJECT_PATH: /app/factory
+      # One reconcile attempt per second: the stub's steps take milliseconds,
+      # so failed implementer steps retry on this cadence (design D8).
+      UNICRON_RECONCILE_MS: "1000"
+      DATABASE_URL: postgres://unicron:unicron@postgres:5432/unicron_e2e
+      NATS_URL: nats://nats:4222
+      OPENCODE_BASE_URL: http://stub-opencode:4096
+      RUST_LOG: info
+    ports:
+      - "127.0.0.1:8081:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      stub-opencode:
+        condition: service_started
+    profiles: ["e2e"]
+
+volumes:
+  pgdata:
+  natsdata:

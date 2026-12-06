@@ -1,0 +1,36 @@
+//! Bind policy (task 7.6): loopback default, and the startup warning for any
+//! explicitly configured non-loopback bind — which must say the dashboard is
+//! unauthenticated.
+
+#![cfg(feature = "ssr")]
+
+use std::net::SocketAddr;
+
+use unicron_config::Config;
+use unicron_server::serve::non_loopback_warning;
+
+#[test]
+fn default_bind_is_loopback_8080() {
+    assert_eq!(Config::default().bind_addr(), "127.0.0.1:8080");
+}
+
+#[test]
+fn loopback_binds_need_no_warning() {
+    for bind in ["127.0.0.1:8080", "127.0.0.1:0", "[::1]:9000"] {
+        let addr: SocketAddr = bind.parse().unwrap();
+        assert!(non_loopback_warning(&addr).is_none(), "{bind} warned");
+    }
+}
+
+#[test]
+fn non_loopback_binds_warn_they_are_unauthenticated() {
+    for bind in ["0.0.0.0:8080", "192.168.1.10:8080", "[::]:9000"] {
+        let addr: SocketAddr = bind.parse().unwrap();
+        let warning = non_loopback_warning(&addr).unwrap_or_else(|| panic!("{bind} no warning"));
+        assert!(warning.contains("unauthenticated"), "{warning}");
+        assert!(
+            warning.contains(bind.split(':').next().unwrap()),
+            "{warning}"
+        );
+    }
+}

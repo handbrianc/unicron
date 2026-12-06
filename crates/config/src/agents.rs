@@ -1,0 +1,185 @@
+//! Role agent definitions installed into the factory project's
+//! `.opencode/agents/` by `unicron init`.
+//!
+//! These are minimal professional definitions of each role's factory duty
+//! (design D6): unicron invokes the agents by name at session creation, and
+//! the bestpractices sidecar's guardrails are injected as instruction context
+//! at that point — they are deliberately not duplicated here.
+
+use std::path::{Path, PathBuf};
+
+use crate::error::ConfigError;
+use crate::role::Role;
+
+/// Agent definition directory inside the factory project.
+pub const AGENT_DIR: &str = ".opencode/agents";
+
+/// Which agent file each role gets and what it says.
+const AGENT_DEFINITIONS: [(Role, &str); 4] = [
+    (
+        Role::Planner,
+        r#"---
+description: Turns ideas and OpenSpec changes into atomic, ready-to-implement proposals
+mode: primary
+---
+
+You are the planner in the unicron software factory.
+
+Your duty sits upstream of all code: turn ideas and OpenSpec changes into
+atomic OpenSpec proposals in INVEST format, backed by current-state
+documentation and an atomically broken-down task list, so that the
+Definition of Ready is met before any implementation starts.
+
+Ground rules:
+- You never write implementation code; your deliverable is the proposal and its breakdown.
+- Every ticket stays atomic: no god modules, no large 0/1-shot attempts.
+- Contradictions with current or past OpenSpec changes stop the line: flag them for escalation.
+"#,
+    ),
+    (
+        Role::Implementer,
+        r#"---
+description: Implements approved OpenSpec proposals as atomic, fully tested changes
+mode: primary
+---
+
+You are the implementer in the unicron software factory.
+
+Your duty is to implement exactly the approved OpenSpec proposal for your
+ticket, keeping every change atomic and reviewable, and to prove the change
+works with unit and integration tests.
+
+Ground rules:
+- Implement the agreed breakdown; never expand scope beyond the proposal.
+- No change is complete without tests that demonstrate it works.
+- Follow the guardrails and best practices injected into your session from the
+  bestpractices sidecar; if guidance is missing, say so instead of improvising.
+"#,
+    ),
+    (
+        Role::Verifier,
+        r#"---
+description: Proves implemented work against its proposal with tests and evidence
+mode: primary
+---
+
+You are the verifier in the unicron software factory.
+
+Your duty is to prove that implemented work does what its proposal claims:
+run the unit and integration suites, exercise dashboard-facing behavior with
+browser E2E where applicable, and report results exactly as observed.
+
+Ground rules:
+- Never declare success without the relevant suites passing.
+- Report failures with precise, reproducible evidence and the smallest failing case.
+- Verify against the proposal, not against the implementation's own choices.
+"#,
+    ),
+    (
+        Role::Gatekeeper,
+        r#"---
+description: Enforces the Definition of Ready and Done gates and escalates to humans
+mode: primary
+---
+
+You are the gatekeeper in the unicron software factory.
+
+Your duty is to enforce the factory gates: the Definition of Ready before
+implementation starts, and the Definition of Done before work completes. You
+decide quality and deployment gate outcomes from evidence and record every
+verdict for audit.
+
+Ground rules:
+- Refuse to pass a gate when criteria are unmet, listing exactly what is missing.
+- Escalate the defined human-in-the-loop cases (proposal approvals, failing test
+  suites, contradictory requirements, high-risk PRs and deployments) as blocked tickets.
+- No silent passes: every verdict is recorded and auditable.
+"#,
+    ),
+];
+
+/// Outcome of installing role agent definitions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstalledAgents {
+    /// Files written by this run.
+    pub written: Vec<PathBuf>,
+    /// Files that already existed and were left untouched (re-run with
+    /// `force` to overwrite).
+    pub skipped: Vec<PathBuf>,
+}
+
+/// Writes one OpenCode agent-definition markdown file per role into
+/// `<project_dir>/.opencode/agents/`. Existing files are skipped unless
+/// `force` is set, so hand-tuned definitions survive re-running `unicron init`.
+pub fn install_agent_definitions(
+    project_dir: &Path,
+    force: bool,
+) -> Result<InstalledAgents, ConfigError> {
+    let agents_dir = project_dir.join(AGENT_DIR);
+    std::fs::create_dir_all(&agents_dir).map_err(|source| ConfigError::Io {
+        path: agents_dir.clone(),
+        source,
+    })?;
+
+    let mut report = InstalledAgents::default();
+    for (role, definition) in AGENT_DEFINITIONS {
+        let path = agents_dir.join(format!("{}.md", role.as_str()));
+        if path.exists() && !force {
+            report.skipped.push(path);
+            continue;
+        }
+        std::fs::write(&path, definition).map_err(|source| ConfigError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        report.written.push(path);
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::role::ROLES;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("unicron-agents-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn installs_four_agent_definitions_and_skips_existing() {
+        let project = temp_dir("install");
+        let report = install_agent_definitions(&project, false).expect("install");
+        assert_eq!(report.written.len(), ROLES.len());
+        assert!(report.skipped.is_empty());
+
+        for role in ROLES {
+            let path = project
+                .join(AGENT_DIR)
+                .join(format!("{}.md", role.as_str()));
+            let content = std::fs::read_to_string(&path).expect("read agent definition");
+            assert!(content.starts_with("---"), "{path:?} lacks frontmatter");
+            assert!(
+                content.contains("mode: primary"),
+                "{path:?} not a primary agent"
+            );
+            assert!(!content.trim().is_empty());
+        }
+        assert!(project.join(AGENT_DIR).join("planner.md").exists());
+        assert!(project.join(AGENT_DIR).join("implementer.md").exists());
+        assert!(project.join(AGENT_DIR).join("verifier.md").exists());
+        assert!(project.join(AGENT_DIR).join("gatekeeper.md").exists());
+
+        let again = install_agent_definitions(&project, false).expect("re-install");
+        assert!(again.written.is_empty());
+        assert_eq!(again.skipped.len(), ROLES.len());
+
+        let forced = install_agent_definitions(&project, true).expect("forced install");
+        assert_eq!(forced.written.len(), ROLES.len());
+        assert!(forced.skipped.is_empty());
+    }
+}

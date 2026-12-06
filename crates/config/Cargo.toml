@@ -1,0 +1,11 @@
+[package]
+name = "unicron-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+toml = "0.9"
+ureq = "2"

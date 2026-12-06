@@ -1,3 +1,425 @@
-fn main() {
-    println!("Hello, world!");
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{Context, anyhow, bail};
+use clap::{Parser, Subcommand};
+use unicron_config::{
+    CONFIG_FILE_NAME, Config, DEFAULT_BIND, DEFAULT_MODEL, DEFAULT_NATS_URL,
+    DEFAULT_OPENCODE_BASE_URL, DEFAULT_POSTGRES_URL, DEFAULT_SIDECAR_SOURCE, DefaultsConfig,
+    EndpointsConfig, ProjectConfig, ROLES, RolesConfig, ServerConfig, SidecarConfig, ValueSource,
+    check_opencode, check_sidecar, install_agent_definitions,
+};
+
+/// Dark Factory AI harness: agent-driven software factory control plane.
+#[derive(Parser)]
+#[command(name = "unicron", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Initialize unicron configuration for the factory project
+    Init(InitArgs),
+    /// Run the unicron server (dashboard + API + orchestrator)
+    Serve,
+    /// Manage tickets
+    Ticket {
+        #[command(subcommand)]
+        command: TicketCommand,
+    },
+    /// Print a factory status summary
+    Status,
+    /// Validate configuration
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+}
+
+#[derive(clap::Args)]
+struct InitArgs {
+    /// Factory project directory (the OpenSpec root unicron drives)
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    project: PathBuf,
+
+    /// Instance-default model for every agent role (<provider>/<model>)
+    #[arg(long, value_name = "PROVIDER/MODEL", default_value = DEFAULT_MODEL)]
+    model: String,
+
+    /// bestpractices sidecar: local path or git/https URL
+    #[arg(
+        long,
+        value_name = "SOURCE",
+        default_value = DEFAULT_SIDECAR_SOURCE
+    )]
+    sidecar: String,
+
+    /// Overwrite an existing unicron.toml and existing agent definitions
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Subcommand)]
+enum TicketCommand {
+    /// Create a ticket from an OpenSpec change or a raw idea
+    Create,
+    /// List tickets
+    List,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Validate the current configuration
+    Check,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Init(args) => init(&args),
+        Command::Serve => serve().await,
+        Command::Ticket { command } => match command {
+            TicketCommand::Create => {
+                anyhow::bail!("unicron ticket create: not yet implemented (task 7.1)")
+            }
+            TicketCommand::List => {
+                anyhow::bail!("unicron ticket list: not yet implemented (task 7.1)")
+            }
+        },
+        Command::Status => status(),
+        Command::Config { command } => match command {
+            ConfigCommand::Check => config_check(),
+        },
+    }
+}
+
+const INIT_FILE_HEADER: &str = "\
+# unicron.toml — written by `unicron init`.
+# This file configures the unicron instance (the directory it lives in); the
+# factory project it drives is [project] path. Environment variables override
+# these values: DATABASE_URL, NATS_URL, OPENCODE_BASE_URL,
+# UNICRON_OPENCHAMBER_URL, UNICRON_BIND. Re-run `unicron init --force` to
+# regenerate it.
+";
+
+fn init(args: &InitArgs) -> anyhow::Result<()> {
+    let project = fs::canonicalize(&args.project).with_context(|| {
+        format!(
+            "factory project directory `{}` is not accessible",
+            args.project.display()
+        )
+    })?;
+
+    println!("unicron init");
+    println!("  project:  {}", project.display());
+
+    // The sidecar is the single source of agent guidance and guardrails, so a
+    // configuration pointing at an unreachable sidecar must not be written:
+    // agents refuse to start without it.
+    let sidecar = check_sidecar(&args.sidecar).map_err(|message| {
+        anyhow!(
+            "{message}\n  hint: agents must not start without the bestpractices guardrails; \
+             pass a reachable sidecar with `--sidecar <local path | git/https URL>` \
+             (default: {DEFAULT_SIDECAR_SOURCE})"
+        )
+    })?;
+    println!(
+        "  sidecar:  {} — reachable ({})",
+        args.sidecar,
+        sidecar.describe()
+    );
+
+    // OpenCode being down is not fatal (the factory degrades gracefully
+    // without it), but init says so loudly instead of failing.
+    let opencode_url = std::env::var("OPENCODE_BASE_URL")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_OPENCODE_BASE_URL.to_string());
+    match check_opencode(&opencode_url) {
+        Ok(()) => println!("  opencode: {opencode_url} — reachable"),
+        Err(message) => println!(
+            "  opencode: {opencode_url} — NOT reachable ({message}); init continues, but \
+             agent sessions will fail until it is up"
+        ),
+    }
+
+    let openspec_dir = project.join("openspec");
+    if openspec_dir.exists() {
+        println!("  openspec: {} — present", openspec_dir.display());
+    } else {
+        fs::create_dir_all(&openspec_dir)
+            .with_context(|| format!("failed to create {}", openspec_dir.display()))?;
+        println!(
+            "  openspec: {} — created (empty OpenSpec root)",
+            openspec_dir.display()
+        );
+    }
+
+    let agents = install_agent_definitions(&project, args.force)?;
+    for path in &agents.written {
+        println!("  agent:    {} — written", path.display());
+    }
+    for path in &agents.skipped {
+        println!(
+            "  agent:    {} — already present (use --force to overwrite)",
+            path.display()
+        );
+    }
+
+    let config_path = PathBuf::from(CONFIG_FILE_NAME);
+    if config_path.exists() && !args.force {
+        bail!(
+            "`{}` already exists in the current directory; re-run with --force to overwrite",
+            config_path.display()
+        );
+    }
+
+    let config = Config {
+        project: ProjectConfig {
+            path: Some(project.clone()),
+        },
+        defaults: DefaultsConfig {
+            model: Some(args.model.clone()),
+        },
+        roles: RolesConfig::default(),
+        endpoints: EndpointsConfig {
+            postgres: Some(DEFAULT_POSTGRES_URL.to_string()),
+            nats: Some(DEFAULT_NATS_URL.to_string()),
+            opencode: Some(opencode_url),
+            openchamber: std::env::var("UNICRON_OPENCHAMBER_URL")
+                .ok()
+                .filter(|value| !value.is_empty()),
+        },
+        sidecar: SidecarConfig {
+            source: Some(args.sidecar.clone()),
+        },
+        server: ServerConfig {
+            bind: Some(
+                std::env::var("UNICRON_BIND")
+                    .ok()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| DEFAULT_BIND.to_string()),
+            ),
+        },
+        ..Config::default()
+    };
+    let body = config
+        .to_toml()
+        .context("failed to serialize unicron.toml")?;
+    fs::write(&config_path, format!("{INIT_FILE_HEADER}\n{body}"))
+        .with_context(|| format!("failed to write {}", config_path.display()))?;
+    println!("  config:   {} — written", config_path.display());
+
+    println!();
+    println!(
+        "Next: review `{CONFIG_FILE_NAME}`, then run `unicron config check` and `unicron serve`."
+    );
+    Ok(())
+}
+
+fn config_check() -> anyhow::Result<()> {
+    let config = Config::load()?;
+    println!("unicron config check");
+    let failures = print_config_summary(&config);
+    if failures.is_empty() {
+        println!();
+        println!("configuration check passed");
+        Ok(())
+    } else {
+        bail!(
+            "configuration check failed:\n  - {}",
+            failures.join("\n  - ")
+        )
+    }
+}
+
+fn status() -> anyhow::Result<()> {
+    let config = Config::load()?;
+    println!("unicron status");
+    let failures = print_config_summary(&config);
+    if !failures.is_empty() {
+        println!();
+        for failure in &failures {
+            println!("  ! {failure}");
+        }
+        println!();
+        println!("configuration is incomplete — run `unicron config check` for details");
+    }
+    // TODO(establish-factory-baseline 7.2): append board counts per column and
+    // the blocked tickets with their escalation reasons once the server owns
+    // board data. This summary is the extension point for that; no board or
+    // database queries happen here yet.
+    Ok(())
+}
+
+/// Prints the configuration summary shared by `config check` and `status`,
+/// returning the problems that make the configuration incomplete.
+fn print_config_summary(config: &Config) -> Vec<String> {
+    let mut failures = Vec::new();
+
+    match config.config_dir() {
+        Some(dir) => println!("config file:  {}", dir.join(CONFIG_FILE_NAME).display()),
+        None => println!("config file:  (not loaded from disk)"),
+    }
+
+    let project = config.project_path();
+    if project.exists() {
+        let openspec_dir = project.join("openspec");
+        if openspec_dir.exists() {
+            println!(
+                "project:      {} — bound, openspec/ present",
+                project.display()
+            );
+        } else {
+            println!(
+                "project:      {} — bound, but openspec/ is missing (not an OpenSpec root)",
+                project.display()
+            );
+            failures.push(format!(
+                "project directory {} has no openspec/ directory",
+                project.display()
+            ));
+        }
+    } else {
+        println!("project:      {} — MISSING", project.display());
+        failures.push(format!(
+            "project directory {} does not exist",
+            project.display()
+        ));
+    }
+
+    match check_sidecar(config.sidecar_source()) {
+        Ok(sidecar) => println!(
+            "sidecar:      {} — reachable ({})",
+            config.sidecar_source(),
+            sidecar.describe()
+        ),
+        Err(message) => {
+            println!("sidecar:      {} — NOT reachable", config.sidecar_source());
+            failures.push(format!(
+                "{message}; agents must not start without the bestpractices guardrails"
+            ));
+        }
+    }
+
+    match check_opencode(config.opencode_base_url()) {
+        Ok(()) => println!("opencode:     {} — reachable", config.opencode_base_url()),
+        Err(message) => println!("opencode:     {message}"),
+    }
+
+    print_endpoint(
+        "postgres",
+        config.postgres_url(),
+        config.sources.postgres,
+        true,
+    );
+    print_endpoint("nats", config.nats_url(), config.sources.nats, true);
+    print_endpoint(
+        "opencode",
+        Some(config.opencode_base_url()),
+        config.sources.opencode,
+        false,
+    );
+    print_endpoint(
+        "openchamber",
+        config.openchamber_url(),
+        config.sources.openchamber,
+        false,
+    );
+    println!(
+        "bind:         {} ({})",
+        config.bind_addr(),
+        config.sources.bind.describe()
+    );
+
+    println!("models:");
+    for role in ROLES {
+        match config.effective_model_with_source(role) {
+            Ok((model, source)) => {
+                println!("  {role:<12} {model} ({})", source.describe());
+            }
+            Err(error) => {
+                println!("  {role:<12} NOT CONFIGURED");
+                failures.push(error.to_string());
+            }
+        }
+    }
+
+    failures
+}
+
+fn print_endpoint(name: &str, value: Option<&str>, source: ValueSource, required_for_serve: bool) {
+    match value {
+        Some(value) => println!("{name:<13} {value} ({})", source.describe()),
+        None if required_for_serve => println!(
+            "{name:<13} not set (required before `unicron serve`; set it in unicron.toml \
+             or via the environment)"
+        ),
+        None => println!("{name:<13} not configured"),
+    }
+}
+
+/// Runs the dashboard + API server (task 7.1). Configuration comes from
+/// `unicron.toml` when present; without one (fresh checkout, quick demo) the
+/// server starts with the in-memory defaults, honoring `UNICRON_BIND` and
+/// `UNICRON_OPENCHAMBER_URL` from the environment.
+async fn serve() -> anyhow::Result<()> {
+    let config = match Config::load() {
+        Ok(config) => config,
+        Err(unicron_config::ConfigError::NotFound { path }) => {
+            tracing::warn!(
+                "`{}` not found — serving with in-memory defaults (bind {}, project {})",
+                path.display(),
+                std::env::var(unicron_config::ENV_BIND)
+                    .unwrap_or_else(|_| unicron_config::DEFAULT_BIND.to_string()),
+                std::env::current_dir()
+                    .map(|dir| dir.display().to_string())
+                    .unwrap_or_else(|_| ".".to_string()),
+            );
+            fallback_config()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    unicron_server::serve(config).await
+}
+
+/// In-memory defaults for running without `unicron.toml`: the current
+/// directory is the factory project, and the environment still wins for
+/// OpenCode/OpenChamber/bind.
+fn fallback_config() -> Config {
+    let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    Config {
+        project: ProjectConfig {
+            path: Some(project),
+        },
+        endpoints: EndpointsConfig {
+            postgres: None,
+            nats: None,
+            opencode: std::env::var(unicron_config::ENV_OPENCODE_BASE_URL)
+                .ok()
+                .filter(|value| !value.is_empty()),
+            openchamber: std::env::var(unicron_config::ENV_OPENCHAMBER_URL)
+                .ok()
+                .filter(|value| !value.is_empty()),
+        },
+        server: ServerConfig {
+            bind: Some(
+                std::env::var(unicron_config::ENV_BIND)
+                    .ok()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| unicron_config::DEFAULT_BIND.to_string()),
+            ),
+        },
+        ..Config::default()
+    }
 }

@@ -1,0 +1,1002 @@
+//! The `unicron.toml` schema, loading, validation, and effective-value accessors.
+//!
+//! The file lives in the instance working directory; `project.path` points at
+//! the factory project (the OpenSpec root unicron drives). Environment
+//! variables override file values: `UNICRON_PROJECT_PATH`, `DATABASE_URL`,
+//! `NATS_URL`, `OPENCODE_BASE_URL`, `UNICRON_OPENCHAMBER_URL`, `UNICRON_BIND`.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::ConfigError;
+use crate::role::{ROLES, Role};
+
+/// Name of the configuration file, expected in the instance working directory.
+pub const CONFIG_FILE_NAME: &str = "unicron.toml";
+
+/// Built-in default OpenCode endpoint (overridable via `OPENCODE_BASE_URL`).
+pub const DEFAULT_OPENCODE_BASE_URL: &str = "http://localhost:4096";
+/// Built-in default dashboard bind address (overridable via `UNICRON_BIND`).
+pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
+/// Instance default model written by `unicron init` (`--model` overrides it).
+pub const DEFAULT_MODEL: &str = "opencode/grok-code";
+/// Postgres URL written by `unicron init`; matches the Compose stack's
+/// published ports as seen from the host.
+pub const DEFAULT_POSTGRES_URL: &str = "postgres://unicron:unicron@localhost:5432/unicron";
+/// NATS URL written by `unicron init`; matches the Compose stack's published
+/// ports as seen from the host.
+pub const DEFAULT_NATS_URL: &str = "nats://localhost:4222";
+
+/// Environment variables that override file values (environment wins).
+pub const ENV_DATABASE_URL: &str = "DATABASE_URL";
+pub const ENV_PROJECT_PATH: &str = "UNICRON_PROJECT_PATH";
+pub const ENV_NATS_URL: &str = "NATS_URL";
+pub const ENV_OPENCODE_BASE_URL: &str = "OPENCODE_BASE_URL";
+pub const ENV_OPENCHAMBER_URL: &str = "UNICRON_OPENCHAMBER_URL";
+pub const ENV_BIND: &str = "UNICRON_BIND";
+
+/// Where an effective value came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ValueSource {
+    /// Neither file nor environment set it; the built-in default applies.
+    #[default]
+    Builtin,
+    /// Read from `unicron.toml`.
+    File,
+    /// Environment override took precedence over the file.
+    Env,
+}
+
+impl ValueSource {
+    /// Human-readable origin, for `config check` / `status` output.
+    pub fn describe(self) -> &'static str {
+        match self {
+            ValueSource::Builtin => "built-in default",
+            ValueSource::File => "from unicron.toml",
+            ValueSource::Env => "from environment",
+        }
+    }
+}
+
+/// Provenance of the effective endpoint/bind values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfigSources {
+    pub postgres: ValueSource,
+    pub nats: ValueSource,
+    pub opencode: ValueSource,
+    pub openchamber: ValueSource,
+    pub bind: ValueSource,
+}
+
+/// Whether a role's effective model came from a role override or the instance
+/// default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelSource {
+    RoleOverride,
+    InstanceDefault,
+}
+
+impl ModelSource {
+    /// Human-readable origin, for `config check` / `status` output.
+    pub fn describe(self) -> &'static str {
+        match self {
+            ModelSource::RoleOverride => "role override",
+            ModelSource::InstanceDefault => "instance default",
+        }
+    }
+}
+
+/// Source of environment overrides; abstracted so unit tests can inject values
+/// without mutating process state.
+pub trait EnvSource {
+    /// Returns the value for `key`, treating empty values as unset.
+    fn get(&self, key: &str) -> Option<String>;
+}
+
+/// Reads the real process environment.
+pub struct ProcessEnv;
+
+impl EnvSource for ProcessEnv {
+    fn get(&self, key: &str) -> Option<String> {
+        std::env::var(key).ok().filter(|value| !value.is_empty())
+    }
+}
+
+/// A fixed set of environment values, for tests.
+pub struct StaticEnv(pub &'static [(&'static str, &'static str)]);
+
+impl EnvSource for StaticEnv {
+    fn get(&self, key: &str) -> Option<String> {
+        self.0
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.to_string())
+            .filter(|value| !value.is_empty())
+    }
+}
+
+/// The parsed `unicron.toml` with environment overrides applied.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    pub project: ProjectConfig,
+    pub defaults: DefaultsConfig,
+    #[serde(default, skip_serializing_if = "roles_are_default")]
+    pub roles: RolesConfig,
+    pub endpoints: EndpointsConfig,
+    pub sidecar: SidecarConfig,
+    pub server: ServerConfig,
+    /// Orchestration tuning: escalation thresholds.
+    #[serde(default, skip_serializing_if = "OrchestrationConfig::is_default")]
+    pub orchestration: OrchestrationConfig,
+    /// Directory that contained `unicron.toml`; relative project paths resolve
+    /// against it.
+    #[serde(skip)]
+    pub config_dir: Option<PathBuf>,
+    /// Where each endpoint/bind value came from (file, environment, default).
+    #[serde(skip)]
+    pub sources: ConfigSources,
+}
+
+/// The factory project binding: exactly one OpenSpec root per instance.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    /// Factory project directory. Relative paths resolve against the directory
+    /// holding `unicron.toml`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+}
+
+/// Instance-wide defaults for values roles do not override.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultsConfig {
+    /// Model every role runs with unless `[roles.<role>]` overrides it, as
+    /// `<provider>/<model>` (an OpenCode model id).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Per-role model overrides.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolesConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planner: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub implementer: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gatekeeper: Option<RoleConfig>,
+}
+
+/// Settings for a single role.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleConfig {
+    /// Model this role runs with, as `<provider>/<model>`. When absent the
+    /// role falls back to `[defaults]` `model`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Postgres, NATS, OpenCode, and OpenChamber endpoints.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointsConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub postgres: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nats: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opencode: Option<String>,
+    /// Optional; its presence enables OpenChamber deep links.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openchamber: Option<String>,
+}
+
+/// The bestpractices sidecar: the single source of agent guidance and
+/// guardrails. Never copied into unicron.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SidecarConfig {
+    /// Local path (must be an existing directory) or git/https URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Dashboard bind address.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    /// `<host>:<port>`; loopback by default (the dashboard has no auth in v0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+}
+
+/// Orchestration tuning: escalation thresholds.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestrationConfig {
+    /// Consecutive step failures after which the repeatedly-failing-loop
+    /// escalation fires. When unset, the core default applies
+    /// (`core::DEFAULT_FAILURE_THRESHOLD`, currently 3). Must be at least 1:
+    /// a threshold of 0 would escalate on the very first failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_threshold: Option<u32>,
+}
+
+impl OrchestrationConfig {
+    fn is_default(&self) -> bool {
+        self.failure_threshold.is_none()
+    }
+}
+
+impl Config {
+    /// Loads and validates `unicron.toml` from the instance working directory.
+    pub fn load() -> Result<Self, ConfigError> {
+        let cwd = std::env::current_dir().map_err(|source| ConfigError::Io {
+            path: PathBuf::from("."),
+            source,
+        })?;
+        Self::load_from(&cwd)
+    }
+
+    /// Loads and validates `<dir>/unicron.toml`, then applies environment
+    /// overrides (environment wins over file; built-in defaults last).
+    pub fn load_from(dir: &Path) -> Result<Self, ConfigError> {
+        Self::load_from_with(dir, &ProcessEnv)
+    }
+
+    /// [`Config::load_from`] with an injectable environment source (unit tests).
+    pub fn load_from_with(dir: &Path, env: &dyn EnvSource) -> Result<Self, ConfigError> {
+        let path = dir.join(CONFIG_FILE_NAME);
+        let raw = std::fs::read_to_string(&path).map_err(|source| match source.kind() {
+            std::io::ErrorKind::NotFound => ConfigError::NotFound { path },
+            _ => ConfigError::Io { path, source },
+        })?;
+        let mut config: Config = toml::from_str(&raw)?;
+        config.config_dir = Some(dir.to_path_buf());
+        config.apply_env_overrides(env);
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn apply_env_overrides(&mut self, env: &dyn EnvSource) {
+        let file_sources = ConfigSources {
+            postgres: if self.endpoints.postgres.is_some() {
+                ValueSource::File
+            } else {
+                ValueSource::Builtin
+            },
+            nats: if self.endpoints.nats.is_some() {
+                ValueSource::File
+            } else {
+                ValueSource::Builtin
+            },
+            opencode: if self.endpoints.opencode.is_some() {
+                ValueSource::File
+            } else {
+                ValueSource::Builtin
+            },
+            openchamber: if self.endpoints.openchamber.is_some() {
+                ValueSource::File
+            } else {
+                ValueSource::Builtin
+            },
+            bind: if self.server.bind.is_some() {
+                ValueSource::File
+            } else {
+                ValueSource::Builtin
+            },
+        };
+        self.sources = file_sources;
+
+        if let Some(value) = env.get(ENV_PROJECT_PATH) {
+            self.project.path = Some(PathBuf::from(value));
+        }
+        if let Some(value) = env.get(ENV_DATABASE_URL) {
+            self.endpoints.postgres = Some(value);
+            self.sources.postgres = ValueSource::Env;
+        }
+        if let Some(value) = env.get(ENV_NATS_URL) {
+            self.endpoints.nats = Some(value);
+            self.sources.nats = ValueSource::Env;
+        }
+        if let Some(value) = env.get(ENV_OPENCODE_BASE_URL) {
+            self.endpoints.opencode = Some(value);
+            self.sources.opencode = ValueSource::Env;
+        }
+        if let Some(value) = env.get(ENV_OPENCHAMBER_URL) {
+            self.endpoints.openchamber = Some(value);
+            self.sources.openchamber = ValueSource::Env;
+        }
+        if let Some(value) = env.get(ENV_BIND) {
+            self.server.bind = Some(value);
+            self.sources.bind = ValueSource::Env;
+        }
+    }
+
+    /// Structural validation beyond parsing: required bindings, model id
+    /// shapes, endpoint emptiness, bind address shape.
+    fn validate(&self) -> Result<(), ConfigError> {
+        match self.project.path.as_deref() {
+            None => {
+                return Err(ConfigError::Invalid(
+                    "missing [project] `path`: a unicron instance is bound to exactly one factory project"
+                        .to_string(),
+                ))
+            }
+            Some(path) if path.as_os_str().is_empty() => {
+                return Err(ConfigError::Invalid(
+                    "[project] `path` must not be empty".to_string(),
+                ))
+            }
+            Some(_) => {}
+        }
+
+        if self.sidecar_source().trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "missing [sidecar] `source`: agent guidance and guardrails load from the bestpractices sidecar, so it must be referenced"
+                    .to_string(),
+            ));
+        }
+
+        if let Some(model) = &self.defaults.model {
+            validate_model(model, "defaults.model")?;
+        }
+        for role in ROLES {
+            if let Some(model) = self.role_config(role).and_then(|c| c.model.as_deref()) {
+                validate_model(model, &format!("roles.{role}"))?;
+            }
+        }
+
+        for (key, value) in [
+            ("endpoints.postgres", self.endpoints.postgres.as_deref()),
+            ("endpoints.nats", self.endpoints.nats.as_deref()),
+            ("endpoints.opencode", self.endpoints.opencode.as_deref()),
+            (
+                "endpoints.openchamber",
+                self.endpoints.openchamber.as_deref(),
+            ),
+        ] {
+            if value.is_some_and(|value| value.trim().is_empty()) {
+                return Err(ConfigError::Invalid(format!("`{key}` must not be empty")));
+            }
+        }
+
+        if let Some(bind) = &self.server.bind {
+            validate_bind(bind)?;
+        }
+
+        if self.orchestration.failure_threshold == Some(0) {
+            return Err(ConfigError::Invalid(
+                "`orchestration.failure_threshold` must be at least 1: a threshold of 0 would \
+                 escalate on the very first failure"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Serializes this configuration as a `unicron.toml` document (used by
+    /// `unicron init`).
+    pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
+        toml::to_string(self)
+    }
+
+    fn role_config(&self, role: Role) -> Option<&RoleConfig> {
+        match role {
+            Role::Planner => self.roles.planner.as_ref(),
+            Role::Implementer => self.roles.implementer.as_ref(),
+            Role::Verifier => self.roles.verifier.as_ref(),
+            Role::Gatekeeper => self.roles.gatekeeper.as_ref(),
+        }
+    }
+
+    /// The resolved factory project directory (the OpenSpec root unicron
+    /// drives). Relative `project.path` values resolve against the directory
+    /// holding `unicron.toml`.
+    pub fn project_path(&self) -> PathBuf {
+        let base = self
+            .config_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
+        match &self.project.path {
+            Some(path) if path.is_absolute() => path.clone(),
+            Some(path) => base.join(path),
+            None => base,
+        }
+    }
+
+    /// Directory that contained `unicron.toml`, when loaded from disk.
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.config_dir.as_deref()
+    }
+
+    /// The bestpractices sidecar reference (validated non-empty at load).
+    pub fn sidecar_source(&self) -> &str {
+        self.sidecar.source.as_deref().unwrap_or_default()
+    }
+
+    /// Postgres endpoint, if configured (no built-in default).
+    pub fn postgres_url(&self) -> Option<&str> {
+        self.endpoints.postgres.as_deref()
+    }
+
+    /// NATS endpoint, if configured (no built-in default).
+    pub fn nats_url(&self) -> Option<&str> {
+        self.endpoints.nats.as_deref()
+    }
+
+    /// OpenCode endpoint; built-in default applies when neither file nor
+    /// environment set it.
+    pub fn opencode_base_url(&self) -> &str {
+        self.endpoints
+            .opencode
+            .as_deref()
+            .unwrap_or(DEFAULT_OPENCODE_BASE_URL)
+    }
+
+    /// OpenChamber base URL; `None` means deep links stay disabled.
+    pub fn openchamber_url(&self) -> Option<&str> {
+        self.endpoints.openchamber.as_deref()
+    }
+
+    /// Dashboard bind address; built-in loopback default applies when neither
+    /// file nor environment set it.
+    pub fn bind_addr(&self) -> &str {
+        self.server.bind.as_deref().unwrap_or(DEFAULT_BIND)
+    }
+
+    /// The consecutive-failure threshold override for the
+    /// repeatedly-failing-loop escalation; `None` means the core default
+    /// applies (`core::DEFAULT_FAILURE_THRESHOLD`).
+    pub fn failure_threshold(&self) -> Option<u32> {
+        self.orchestration.failure_threshold
+    }
+
+    /// The model a role runs with: its `[roles.<role>]` override, else the
+    /// `[defaults]` instance default. Errors when neither is set.
+    pub fn effective_model(&self, role: Role) -> Result<&str, ConfigError> {
+        self.effective_model_with_source(role)
+            .map(|(model, _)| model)
+    }
+
+    /// [`Config::effective_model`] plus where the model came from.
+    pub fn effective_model_with_source(
+        &self,
+        role: Role,
+    ) -> Result<(&str, ModelSource), ConfigError> {
+        if let Some(model) = self
+            .role_config(role)
+            .and_then(|role_config| role_config.model.as_deref())
+        {
+            return Ok((model, ModelSource::RoleOverride));
+        }
+        if let Some(model) = self.defaults.model.as_deref() {
+            return Ok((model, ModelSource::InstanceDefault));
+        }
+        Err(ConfigError::ModelNotConfigured {
+            role: role.as_str(),
+        })
+    }
+}
+
+fn roles_are_default(roles: &RolesConfig) -> bool {
+    roles.planner.is_none()
+        && roles.implementer.is_none()
+        && roles.verifier.is_none()
+        && roles.gatekeeper.is_none()
+}
+
+fn validate_model(model: &str, key: &str) -> Result<(), ConfigError> {
+    if model.trim().is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "`{key}` must not be empty: expected `<provider>/<model>`"
+        )));
+    }
+    if model.chars().any(char::is_whitespace) {
+        return Err(ConfigError::Invalid(format!(
+            "`{key}` model `{model}` must not contain whitespace: expected `<provider>/<model>`"
+        )));
+    }
+    if !model.contains('/') {
+        return Err(ConfigError::Invalid(format!(
+            "`{key}` model `{model}` is missing a provider prefix: expected `<provider>/<model>`"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_bind(bind: &str) -> Result<(), ConfigError> {
+    let invalid = || {
+        ConfigError::Invalid(format!(
+            "`server.bind` value `{bind}` is not a valid bind address: expected `<host>:<port>`"
+        ))
+    };
+    let Some((host, port)) = bind.rsplit_once(':') else {
+        return Err(invalid());
+    };
+    if host.is_empty() || port.is_empty() || port.parse::<u16>().is_err() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("unicron-config-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_config(dir: &Path, contents: &str) {
+        std::fs::write(dir.join(CONFIG_FILE_NAME), contents).expect("write unicron.toml");
+    }
+
+    const MINIMAL: &str = "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/grok-code\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+";
+
+    const WITH_ENDPOINTS: &str = "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/grok-code\"
+
+[endpoints]
+postgres = \"postgres://file/db\"
+nats = \"nats://file:4222\"
+opencode = \"http://file:4096\"
+openchamber = \"http://file:4099\"
+
+[server]
+bind = \"127.0.0.1:9000\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+";
+
+    #[test]
+    fn builtin_defaults_apply_when_file_omits_values() {
+        let dir = temp_dir("defaults");
+        write_config(&dir, MINIMAL);
+        let config = Config::load_from(&dir).expect("load");
+
+        assert_eq!(config.opencode_base_url(), DEFAULT_OPENCODE_BASE_URL);
+        assert_eq!(config.bind_addr(), DEFAULT_BIND);
+        assert_eq!(config.openchamber_url(), None);
+        assert_eq!(config.postgres_url(), None);
+        assert_eq!(config.nats_url(), None);
+        assert_eq!(config.failure_threshold(), None);
+        assert_eq!(config.sources.opencode, ValueSource::Builtin);
+        assert_eq!(config.sources.bind, ValueSource::Builtin);
+        assert_eq!(config.sources.postgres, ValueSource::Builtin);
+        assert_eq!(config.config_dir(), Some(dir.as_path()));
+
+        for role in ROLES {
+            assert_eq!(
+                config.effective_model(role).expect("effective model"),
+                "opencode/grok-code"
+            );
+            let (model, source) = config
+                .effective_model_with_source(role)
+                .expect("with source");
+            assert_eq!(model, "opencode/grok-code");
+            assert_eq!(source, ModelSource::InstanceDefault);
+        }
+    }
+
+    #[test]
+    fn role_override_wins_over_instance_default() {
+        let dir = temp_dir("override");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/grok-code\"
+
+[roles.verifier]
+model = \"anthropic/claude-sonnet-4\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+
+        let (verifier, source) = config
+            .effective_model_with_source(Role::Verifier)
+            .expect("verifier");
+        assert_eq!(verifier, "anthropic/claude-sonnet-4");
+        assert_eq!(source, ModelSource::RoleOverride);
+
+        let (planner, source) = config
+            .effective_model_with_source(Role::Planner)
+            .expect("planner");
+        assert_eq!(planner, "opencode/grok-code");
+        assert_eq!(source, ModelSource::InstanceDefault);
+    }
+
+    #[test]
+    fn role_section_without_model_falls_back_to_default() {
+        let dir = temp_dir("empty-role");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/grok-code\"
+
+[roles.planner]
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+        let (model, source) = config
+            .effective_model_with_source(Role::Planner)
+            .expect("planner");
+        assert_eq!(model, "opencode/grok-code");
+        assert_eq!(source, ModelSource::InstanceDefault);
+    }
+
+    #[test]
+    fn environment_overrides_take_precedence_over_file() {
+        let dir = temp_dir("env");
+        write_config(&dir, WITH_ENDPOINTS);
+        let env = StaticEnv(&[
+            (ENV_PROJECT_PATH, "/shared/factory"),
+            (ENV_DATABASE_URL, "postgres://env/db"),
+            (ENV_NATS_URL, "nats://env:4222"),
+            (ENV_OPENCODE_BASE_URL, "http://env:4096"),
+            (ENV_OPENCHAMBER_URL, "http://env:4099"),
+            (ENV_BIND, "0.0.0.0:9000"),
+        ]);
+        let config = Config::load_from_with(&dir, &env).expect("load");
+
+        assert_eq!(config.project_path(), PathBuf::from("/shared/factory"));
+        assert_eq!(config.postgres_url(), Some("postgres://env/db"));
+        assert_eq!(config.nats_url(), Some("nats://env:4222"));
+        assert_eq!(config.opencode_base_url(), "http://env:4096");
+        assert_eq!(config.openchamber_url(), Some("http://env:4099"));
+        assert_eq!(config.bind_addr(), "0.0.0.0:9000");
+        assert_eq!(config.sources.postgres, ValueSource::Env);
+        assert_eq!(config.sources.nats, ValueSource::Env);
+        assert_eq!(config.sources.opencode, ValueSource::Env);
+        assert_eq!(config.sources.openchamber, ValueSource::Env);
+        assert_eq!(config.sources.bind, ValueSource::Env);
+    }
+
+    #[test]
+    fn empty_environment_values_count_as_unset() {
+        let dir = temp_dir("env-empty");
+        write_config(&dir, WITH_ENDPOINTS);
+        let env = StaticEnv(&[(ENV_DATABASE_URL, ""), (ENV_BIND, "")]);
+        let config = Config::load_from_with(&dir, &env).expect("load");
+
+        assert_eq!(config.postgres_url(), Some("postgres://file/db"));
+        assert_eq!(config.sources.postgres, ValueSource::File);
+        assert_eq!(config.bind_addr(), "127.0.0.1:9000");
+        assert_eq!(config.sources.bind, ValueSource::File);
+    }
+
+    #[test]
+    fn relative_project_path_resolves_against_config_dir() {
+        let dir = temp_dir("relative");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"../factory\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+        assert_eq!(config.project_path(), dir.join("../factory"));
+    }
+
+    #[test]
+    fn missing_config_file_names_init_as_the_fix() {
+        let dir = temp_dir("missing");
+        let error = Config::load_from(&dir).expect_err("missing file");
+        assert!(matches!(error, ConfigError::NotFound { .. }));
+        assert!(error.to_string().contains("unicron init"));
+    }
+
+    #[test]
+    fn unknown_role_name_is_rejected() {
+        let dir = temp_dir("unknown-role");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+
+[roles.reviewer]
+model = \"anthropic/claude-sonnet-4\"
+",
+        );
+        let error = Config::load_from(&dir).expect_err("unknown role");
+        assert!(matches!(error, ConfigError::Parse(_)), "{error}");
+        assert!(error.to_string().contains("reviewer"));
+    }
+
+    #[test]
+    fn unknown_top_level_key_is_rejected() {
+        let dir = temp_dir("unknown-key");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+
+[database]
+url = \"postgres://x\"
+",
+        );
+        let error = Config::load_from(&dir).expect_err("unknown key");
+        assert!(matches!(error, ConfigError::Parse(_)), "{error}");
+    }
+
+    #[test]
+    fn missing_project_binding_is_rejected() {
+        let dir = temp_dir("no-project");
+        write_config(
+            &dir,
+            "\
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let error = Config::load_from(&dir).expect_err("no project");
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("project"));
+    }
+
+    #[test]
+    fn missing_sidecar_reference_is_rejected() {
+        let dir = temp_dir("no-sidecar");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+",
+        );
+        let error = Config::load_from(&dir).expect_err("no sidecar");
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("sidecar"));
+    }
+
+    #[test]
+    fn invalid_model_ids_are_rejected() {
+        for model in ["", "no-slash", "has space/model"] {
+            let dir = temp_dir("bad-model");
+            write_config(
+                &dir,
+                &format!(
+                    "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"{model}\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+"
+                ),
+            );
+            let error = Config::load_from(&dir).expect_err(model);
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            assert!(error.to_string().contains("<provider>/<model>"));
+        }
+    }
+
+    #[test]
+    fn role_model_ids_are_validated_too() {
+        let dir = temp_dir("bad-role-model");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/grok-code\"
+
+[roles.gatekeeper]
+model = \"gatekeeper-model\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let error = Config::load_from(&dir).expect_err("bad role model");
+        assert!(error.to_string().contains("roles.gatekeeper"));
+    }
+
+    #[test]
+    fn orchestration_failure_threshold_override_is_loaded_and_round_trips() {
+        let dir = temp_dir("orchestration-threshold");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/grok-code\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+
+[orchestration]
+failure_threshold = 5
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+        assert_eq!(config.failure_threshold(), Some(5));
+
+        // The override survives a write/read round trip (unicron init).
+        let body = config.to_toml().expect("serialize");
+        assert!(body.contains("failure_threshold"), "{body}");
+        let dir_roundtrip = temp_dir("orchestration-roundtrip");
+        write_config(&dir_roundtrip, &body);
+        let reloaded = Config::load_from(&dir_roundtrip).expect("reload");
+        assert_eq!(reloaded.failure_threshold(), Some(5));
+    }
+
+    #[test]
+    fn zero_failure_threshold_is_rejected() {
+        let dir = temp_dir("orchestration-zero");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+
+[orchestration]
+failure_threshold = 0
+",
+        );
+        let error = Config::load_from(&dir).expect_err("zero threshold");
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("failure_threshold"));
+    }
+
+    #[test]
+    fn invalid_bind_address_is_rejected() {
+        for bind in ["127.0.0.1", "127.0.0.1:99999", ":8080", "127.0.0.1:port"] {
+            let dir = temp_dir("bad-bind");
+            write_config(
+                &dir,
+                &format!(
+                    "\
+[project]
+path = \"/tmp/factory\"
+
+[server]
+bind = \"{bind}\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+"
+                ),
+            );
+            let error = Config::load_from(&dir).expect_err(bind);
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        }
+    }
+
+    #[test]
+    fn missing_default_model_is_reported_per_role() {
+        let dir = temp_dir("no-model");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load is valid without models");
+        let error = config.effective_model(Role::Planner).expect_err("no model");
+        assert!(
+            matches!(error, ConfigError::ModelNotConfigured { role: "planner" }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn written_config_round_trips_through_load() {
+        let config = Config {
+            project: ProjectConfig {
+                path: Some(PathBuf::from("/tmp/factory")),
+            },
+            defaults: DefaultsConfig {
+                model: Some("opencode/grok-code".to_string()),
+            },
+            roles: RolesConfig {
+                verifier: Some(RoleConfig {
+                    model: Some("anthropic/claude-sonnet-4".to_string()),
+                }),
+                ..RolesConfig::default()
+            },
+            endpoints: EndpointsConfig {
+                postgres: Some(DEFAULT_POSTGRES_URL.to_string()),
+                nats: Some(DEFAULT_NATS_URL.to_string()),
+                opencode: Some(DEFAULT_OPENCODE_BASE_URL.to_string()),
+                openchamber: None,
+            },
+            sidecar: SidecarConfig {
+                source: Some("https://github.com/handbrianc/bestpractices".to_string()),
+            },
+            server: ServerConfig {
+                bind: Some(DEFAULT_BIND.to_string()),
+            },
+            ..Config::default()
+        };
+
+        let body = toml::to_string(&config).expect("serialize");
+        let dir = temp_dir("roundtrip");
+        write_config(&dir, &body);
+        let loaded = Config::load_from(&dir).expect("load");
+
+        assert_eq!(loaded.project_path(), PathBuf::from("/tmp/factory"));
+        assert_eq!(
+            loaded.effective_model(Role::Verifier).expect("verifier"),
+            "anthropic/claude-sonnet-4"
+        );
+        assert_eq!(
+            loaded.effective_model(Role::Planner).expect("planner"),
+            "opencode/grok-code"
+        );
+        assert_eq!(loaded.postgres_url(), Some(DEFAULT_POSTGRES_URL));
+        assert_eq!(loaded.nats_url(), Some(DEFAULT_NATS_URL));
+        assert_eq!(loaded.opencode_base_url(), DEFAULT_OPENCODE_BASE_URL);
+        assert_eq!(loaded.openchamber_url(), None);
+        assert_eq!(
+            loaded.sidecar_source(),
+            "https://github.com/handbrianc/bestpractices"
+        );
+        assert_eq!(loaded.bind_addr(), DEFAULT_BIND);
+    }
+}

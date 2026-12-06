@@ -1,0 +1,74 @@
+[package]
+name = "unicron-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Shared (native + wasm): the wire DTOs and the Leptos app (islands) compile on
+# both sides; everything server-side is behind the `ssr` feature.
+leptos = { version = "0.8", features = ["islands"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+# --- ssr (Axum server, ports, OpenCode client) ---
+anyhow = { workspace = true, optional = true }
+leptos_axum = { version = "0.8", optional = true }
+axum = { version = "0.8", optional = true }
+tower = { version = "0.5", optional = true }
+tower-http = { version = "0.6", optional = true, features = ["fs"] }
+tokio = { workspace = true, optional = true }
+tokio-stream = { version = "0.1", optional = true, features = ["sync"] }
+futures-util = { version = "0.3", optional = true }
+thiserror = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+unicron-core = { path = "../core", optional = true }
+unicron-config = { path = "../config", optional = true }
+unicron-opencode-client = { path = "../opencode-client", optional = true }
+
+# --- real stack (ssr only): the NATS orchestrator lane (task 8.1) ---
+async-nats = { version = "0.53", optional = true }
+unicron-orchestrator = { path = "../orchestrator", optional = true }
+
+# --- hydrate (WASM islands) ---
+web-sys = { version = "0.3", optional = true, features = ["EventSource", "MessageEvent"] }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[features]
+default = ["ssr"]
+ssr = [
+    "leptos/ssr",
+    "dep:anyhow",
+    "dep:leptos_axum",
+    "dep:axum",
+    "dep:tower",
+    "dep:tower-http",
+    "dep:tokio",
+    "dep:tokio-stream",
+    "dep:futures-util",
+    "dep:thiserror",
+    "dep:chrono",
+    "dep:uuid",
+    "dep:unicron-core",
+    "dep:unicron-config",
+    "dep:unicron-opencode-client",
+    # The real stack (UNICRON_STACK=real): Postgres ports + NATS orchestrator.
+    "unicron-core/postgres",
+    "dep:unicron-orchestrator",
+    "dep:async-nats",
+]
+hydrate = ["leptos/hydrate", "dep:web-sys", "dep:wasm-bindgen"]
+
+[dev-dependencies]
+reqwest = { version = "0.12", features = ["json"] }
+tempfile = "3"
+
+# The stub OpenCode server the Playwright suite points unicron at. It lives in
+# dev-dependencies so the example binary pulls no extra deps into the release
+# build; axum/tokio are already in the ssr feature for the lib itself.
+axum = { version = "0.8" }
+tokio = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1.5"

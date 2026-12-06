@@ -1,0 +1,161 @@
+//! Router construction, bind resolution, and the serve loop.
+//!
+//! The server binds loopback by default (spec: the dashboard is reachable
+//! only from the local machine) and warns loudly — with the fact that it is
+//! unauthenticated — for any explicitly configured non-loopback bind.
+
+use std::net::{IpAddr, SocketAddr};
+
+use axum::Router;
+use axum::routing::{get, post};
+use leptos_axum::{LeptosRoutes, generate_route_list};
+use unicron_config::Config;
+
+use crate::app::shell;
+use crate::state::AppServices;
+
+/// Router-level state: the Leptos options (served static files) plus the
+/// application services (also provided to server functions via context).
+#[derive(Clone)]
+pub struct AppState {
+    pub leptos_options: leptos::config::LeptosOptions,
+    pub services: AppServices,
+}
+
+impl axum::extract::FromRef<AppState> for leptos::config::LeptosOptions {
+    fn from_ref(state: &AppState) -> Self {
+        state.leptos_options.clone()
+    }
+}
+
+impl axum::extract::FromRef<AppState> for AppServices {
+    fn from_ref(state: &AppState) -> Self {
+        state.services.clone()
+    }
+}
+
+/// The Leptos static-file layout, matching trunk's build output
+/// (`dist/pkg/board_hydrate.js` + `board_hydrate_bg.wasm`). The trunk output
+/// lives in the workspace root while the server may be started from any
+/// directory (e.g. the factory project), so the root is resolved by walking
+/// up from the current directory.
+pub fn leptos_options() -> leptos::config::LeptosOptions {
+    let site_root = dist_root().unwrap_or_else(|| std::path::PathBuf::from("dist"));
+    leptos::config::LeptosOptions::builder()
+        .output_name("board_hydrate")
+        .site_root(site_root.to_string_lossy().into_owned())
+        .site_pkg_dir("pkg")
+        .build()
+}
+
+/// The trunk output directory (`dist/`), found by walking up from the current
+/// directory until one contains `dist/pkg`; `None` falls back to the plain
+/// relative `dist` (the deployment layout, with the binary run from the
+/// directory that contains the built assets).
+fn dist_root() -> Option<std::path::PathBuf> {
+    let mut dir = std::env::current_dir().ok()?;
+    loop {
+        if dir.join("dist/pkg").is_dir() {
+            return Some(dir.join("dist"));
+        }
+        dir = dir.parent()?.to_owned();
+    }
+}
+
+/// The startup warning for a non-loopback bind, if the bind needs one. The
+/// dashboard has no authentication in v0, so this says so.
+pub fn non_loopback_warning(addr: &SocketAddr) -> Option<String> {
+    let loopback = match addr.ip() {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    };
+    (!loopback).then(|| {
+        format!(
+            "binding to non-loopback address {addr}: the dashboard is unauthenticated \
+             (no authentication in v0); do not expose it to untrusted networks"
+        )
+    })
+}
+
+/// Build the full application router, state applied (exported for
+/// integration tests).
+pub fn build_router(services: AppServices) -> Router {
+    let state = AppState {
+        leptos_options: leptos_options(),
+        services: services.clone(),
+    };
+    let app: Router<AppState> = Router::new()
+        .route("/api/health", get(crate::api::health))
+        .route("/api/board", get(crate::api::board))
+        .route("/api/tickets", post(crate::api::create_ticket))
+        .route("/api/tickets/{id}", get(crate::api::ticket_detail))
+        .route("/api/tickets/{id}/advance", post(crate::api::advance))
+        .route("/api/tickets/{id}/approve", post(crate::api::approve))
+        .route("/api/tickets/{id}/escalate", post(crate::api::escalate))
+        .route("/api/tickets/{id}/resume", post(crate::api::resume))
+        .route("/api/tickets/{id}/stop", post(crate::api::stop_sessions))
+        .route("/api/tickets/{id}/sessions", post(crate::api::open_session))
+        .route(
+            "/api/tickets/{id}/sessions/{session_id}/transcript",
+            get(crate::api::transcript),
+        )
+        .route("/api/events", get(crate::sse::events))
+        .leptos_routes_with_context(
+            &state,
+            generate_route_list(crate::app::App),
+            {
+                let services = services.clone();
+                move || {
+                    leptos::prelude::provide_context(services.clone());
+                    // Resolve the initial board data before the shell renders so
+                    // the island is server-rendered inline (the page stays
+                    // readable without JavaScript). `block_in_place` is legal
+                    // here: `serve` runs on tokio's multi-thread runtime.
+                    let initial = tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(services.board())
+                    })
+                    .unwrap_or_default();
+                    leptos::prelude::provide_context(initial);
+                }
+            },
+            {
+                let options = state.leptos_options.clone();
+                move || shell(options.clone())
+            },
+        )
+        .fallback(leptos_axum::file_and_error_handler::<AppState, _>(shell));
+    app.with_state(state)
+}
+
+/// Run the dashboard until the process is stopped.
+pub async fn serve(config: Config) -> anyhow::Result<()> {
+    let bind: SocketAddr = config
+        .bind_addr()
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid bind address `{}`: {e}", config.bind_addr()))?;
+
+    if let Some(warning) = non_loopback_warning(&bind) {
+        tracing::warn!("{warning}");
+        println!("{warning}");
+    }
+
+    // The wiring seam: `UNICRON_STACK=real` runs the factory against
+    // Postgres + NATS with the orchestrator lane (task 8.1); the default
+    // stays the in-memory stack (tests and the dev loop).
+    let services = match std::env::var(crate::real::ENV_STACK).as_deref() {
+        Ok("real") => crate::real::start(&config).await?,
+        _ => {
+            let services = AppServices::in_memory(&config)
+                .map_err(|e| anyhow::anyhow!("invalid OpenCode endpoint: {e}"))?;
+            crate::relay::spawn(services.clone());
+            services
+        }
+    };
+
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let local = listener.local_addr()?;
+    println!("unicron dashboard listening on http://{local}");
+
+    axum::serve(listener, build_router(services).into_make_service()).await?;
+    Ok(())
+}

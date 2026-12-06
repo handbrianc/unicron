@@ -1,0 +1,49 @@
+//! The unicron web server: Axum API + Leptos SSR board with islands.
+//!
+//! Layout:
+//! - [`dto`] — wire types shared by SSR and the WASM islands.
+//! - [`app`] — the Leptos app: shell, routes, pages, islands, server functions.
+//! - [`events`] — board event fan-out (SSE source seam).
+//! - [`state`] — application state over the core ports + shared domain actions.
+//! - [`api`] — the JSON API (`/api/…`).
+//! - [`sse`] — `GET /api/events` (SSE live updates).
+//! - [`relay`] — OpenCode event relay (session activity, transcript updates).
+//! - [`serve`] — router construction, bind resolution, and the serve loop.
+//!
+//! Feature gates follow the Leptos conventions: `ssr` (default) builds the
+//! server, `hydrate` builds the WASM islands entry (`bin/board_hydrate.rs`).
+
+pub mod dto;
+
+/// The Leptos app (shell, islands, server functions). Compiled on both sides:
+/// the `ssr` build server-renders the page, the `hydrate` build links the
+/// island components into the WASM module (the islands runtime calls their
+/// generated `#[wasm_bindgen]` hydrate functions by name).
+pub mod app;
+
+/// WASM islands entry, called by the `board_hydrate` bin's exported
+/// `hydrate()` (which the Leptos islands script invokes on page load).
+/// Kept in the lib so the island components are linked into the wasm module.
+#[cfg(feature = "hydrate")]
+pub fn hydrate_islands_entry() {
+    leptos::mount::hydrate_islands();
+}
+
+#[cfg(feature = "ssr")]
+pub mod api;
+#[cfg(feature = "ssr")]
+pub mod events;
+#[cfg(feature = "ssr")]
+pub mod real;
+#[cfg(feature = "ssr")]
+pub mod relay;
+#[cfg(feature = "ssr")]
+pub mod serve;
+
+/// Run the dashboard (re-exported so callers use `unicron_server::serve`).
+#[cfg(feature = "ssr")]
+pub use serve::serve;
+#[cfg(feature = "ssr")]
+pub mod sse;
+#[cfg(feature = "ssr")]
+pub mod state;

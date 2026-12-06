@@ -1,0 +1,12 @@
+{
+  "name": "unicron-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Playwright suite for the unicron factory board (tasks 7.2-7.5).",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.56.0"
+  }
+}

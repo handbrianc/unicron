@@ -1,0 +1,20 @@
+[package]
+name = "unicron-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"], optional = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[features]
+# PostgreSQL persistence (design D8): the default build stays framework-free.
+postgres = ["dep:sqlx"]
