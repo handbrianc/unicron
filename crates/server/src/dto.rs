@@ -1,0 +1,265 @@
+//! Wire DTOs shared by the SSR server and the WASM islands.
+//!
+//! These mirror the domain types but use plain `String`s for ids and
+//! timestamps so the `hydrate` build needs no `uuid`/`chrono`; the server maps
+//! from `unicron-core` types into these (feature `ssr`).
+
+use serde::{Deserialize, Serialize};
+
+/// A ticket as shown on the board (one card) and in drill-down summaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TicketSummary {
+    pub id: String,
+    pub title: String,
+    /// Pipeline status, snake_case (`idea`, `proposed`, …, `blocked`).
+    pub status: String,
+    /// The linked OpenSpec change id, when any.
+    pub change_id: Option<String>,
+    /// Whether a proposal exists (stored on the ticket or on disk).
+    pub has_proposal: bool,
+    pub dashboard_facing: bool,
+    /// Escalation info while blocked.
+    pub blocked: Option<BlockedInfo>,
+    /// Whether a linked agent session is currently generating.
+    pub active: bool,
+    /// How many agent sessions have worked this ticket.
+    pub session_count: u32,
+    pub updated_at: String,
+}
+
+/// Escalation details for a blocked card: the human-in-the-loop case, the
+/// reason, and the evidence the escalation carried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BlockedInfo {
+    /// The escalation case, snake_case (e.g. `failing_tests`).
+    pub case: String,
+    /// Human-facing case label ("failing tests").
+    pub case_label: String,
+    pub reason: String,
+    pub evidence: Vec<String>,
+    /// Status the ticket returns to when resumed.
+    pub prior_status: String,
+    pub blocked_at: String,
+}
+
+/// An agent session bound to a ticket (session-linkage spec).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SessionInfo {
+    pub session_id: String,
+    pub ticket_id: String,
+    /// The agent role driving the session (`planner`, `implementer`, …).
+    pub role: String,
+    pub model: Option<String>,
+    pub opened_at: String,
+    /// Currently generating (live indicator).
+    pub active: bool,
+    /// Closed by a human stop action.
+    pub closed: bool,
+}
+
+/// A rendered document (proposal or supplemental doc) in the drill-down.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Doc {
+    pub name: String,
+    pub content: String,
+}
+
+/// Board columns in pipeline order (matches `unicron_core::Status::ALL`).
+pub const COLUMNS: [&str; 7] = [
+    "idea",
+    "proposed",
+    "ready",
+    "implementing",
+    "verifying",
+    "done",
+    "blocked",
+];
+
+/// Full drill-down data for one ticket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TicketDetail {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub change_id: Option<String>,
+    pub dashboard_facing: bool,
+    pub blocked: Option<BlockedInfo>,
+    /// The proposal, when one exists (disk first, then the stored snapshot).
+    pub proposal: Option<Doc>,
+    /// Supplemental documents.
+    pub supplemental_docs: Vec<Doc>,
+    /// True when an OpenSpec change is linked but no proposal exists anywhere;
+    /// the UI shows the missing-proposal state with the factory-rule link.
+    pub proposal_missing: bool,
+    /// The factory project directory (the `file://` link target for the
+    /// factory rule lives under `<project>/openspec/`).
+    pub project: String,
+    pub sessions: Vec<SessionInfo>,
+    /// OpenChamber base URL when configured; deep links fall back to
+    /// OpenCode (`opencode_base`) otherwise, with a "not connected" note.
+    pub openchamber: Option<String>,
+    /// OpenCode base URL, used for deep links when OpenChamber is unset.
+    pub opencode_base: String,
+}
+
+/// One transcript entry of a linked session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TranscriptMessage {
+    pub id: Option<String>,
+    /// `user`, `assistant`, or the raw message kind for other entries.
+    pub role: String,
+    pub text: String,
+    /// RFC 3339 timestamp when known.
+    pub at: Option<String>,
+}
+
+/// The transcript of a session plus its live state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TranscriptData {
+    pub session_id: String,
+    pub messages: Vec<TranscriptMessage>,
+    pub generating: bool,
+    /// Set when the transcript could not be read (OpenCode unreachable).
+    pub error: Option<String>,
+}
+
+/// The whole board payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BoardData {
+    pub tickets: Vec<TicketSummary>,
+}
+
+/// Events fanned out over `GET /api/events` (SSE) and fed by every source
+/// (in-process mutations, the OpenCode relay, and later the NATS lane).
+///
+/// Consumers use them as refetch hints: the board refetches on any
+/// ticket/session event, the transcript pane refetches on `transcript_updated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BoardEvent {
+    TicketCreated {
+        ticket_id: String,
+        status: String,
+    },
+    TicketUpdated {
+        ticket_id: String,
+        status: String,
+    },
+    SessionActivity {
+        ticket_id: String,
+        session_id: String,
+        generating: bool,
+    },
+    TranscriptUpdated {
+        ticket_id: String,
+        session_id: String,
+    },
+    /// Consumer fell behind or an ambiguous change happened; refetch all.
+    Refresh,
+}
+
+/// A structured mutation failure, carried from the server functions to the
+/// islands so the UI can render refusal reasons (the JSON API returns the
+/// same shape with proper HTTP status codes). The payload is boxed so the
+/// error stays small to move around.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MutationError(Box<MutationErrorInner>);
+
+/// The error payload (see [`MutationError`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationErrorInner {
+    /// `ticket_not_found` | `gate_refused` | `illegal_transition` |
+    /// `invalid_state` | `invalid_status` | `invalid_case` | `invalid_input`
+    /// | `storage` | `gateway` | `internal`.
+    pub code: String,
+    pub message: String,
+    /// Gate slug for `gate_refused` (`proposal`, `definition_of_ready`,
+    /// `definition_of_done`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmet_criteria: Vec<String>,
+    /// From/to statuses for `illegal_transition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed: Vec<String>,
+}
+
+impl MutationError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self(Box::new(MutationErrorInner {
+            code: code.to_string(),
+            message: message.into(),
+            gate: None,
+            unmet_criteria: Vec::new(),
+            from: None,
+            to: None,
+            allowed: Vec::new(),
+        }))
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new("internal", message)
+    }
+
+    /// Attach the refusing gate's slug.
+    pub fn with_gate(mut self, gate: impl Into<String>) -> Self {
+        self.gate = Some(gate.into());
+        self
+    }
+
+    /// Attach the unmet gate criteria.
+    pub fn with_unmet_criteria(mut self, criteria: Vec<String>) -> Self {
+        self.unmet_criteria = criteria;
+        self
+    }
+
+    /// Attach the refused transition (from/to statuses and allowed targets).
+    pub fn with_transition(
+        mut self,
+        from: impl Into<String>,
+        to: impl Into<String>,
+        allowed: Vec<String>,
+    ) -> Self {
+        self.from = Some(from.into());
+        self.to = Some(to.into());
+        self.allowed = allowed;
+        self
+    }
+}
+
+impl std::fmt::Display for MutationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::ops::Deref for MutationError {
+    type Target = MutationErrorInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for MutationError {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl std::error::Error for MutationError {}
+
+impl leptos::server_fn::error::FromServerFnError for MutationError {
+    type Encoder = leptos::server_fn::codec::JsonEncoding;
+
+    fn from_server_fn_error(value: leptos::server_fn::error::ServerFnErrorErr) -> Self {
+        Self::internal(value.to_string())
+    }
+}

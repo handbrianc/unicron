@@ -1,0 +1,252 @@
+//! The JSON API (`/api/…`): the machine-facing surface the orchestrator and
+//! the test suites use. The Leptos server functions in [`crate::app`] share
+//! the same [`AppServices`] operations; this module adds the HTTP semantics
+//! (status codes + structured refusal payloads).
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use serde::Deserialize;
+use serde_json::json;
+use unicron_core::{Escalation, Status, TicketId};
+
+use crate::dto::{
+    BoardData, MutationError, SessionInfo, TicketDetail, TicketSummary, TranscriptData,
+};
+use crate::state::{self, AppServices};
+
+/// An API error: HTTP status + the structured payload. The refusal payloads
+/// (`gate_refused`, `illegal_transition`) are part of the API contract.
+pub struct ApiError {
+    status: StatusCode,
+    error: MutationError,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, error: MutationError) -> Self {
+        Self { status, error }
+    }
+
+    fn from_action(error: MutationError) -> Self {
+        let status = match error.code.as_str() {
+            "ticket_not_found" => StatusCode::NOT_FOUND,
+            "gate_refused" | "illegal_transition" | "invalid_state" => StatusCode::CONFLICT,
+            "invalid_input" | "invalid_status" | "invalid_case" => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(status, error)
+    }
+}
+
+impl axum::response::IntoResponse for ApiError {
+    fn into_response(self) -> axum::response::Response {
+        let body = json!({
+            "code": self.error.code,
+            "message": self.error.message,
+            "gate": self.error.gate,
+            "unmet_criteria": self.error.unmet_criteria,
+            "from": self.error.from,
+            "to": self.error.to,
+            "allowed": self.error.allowed,
+        });
+        (self.status, Json(body)).into_response()
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+fn parse_ticket_id(raw: &str) -> Result<TicketId, ApiError> {
+    raw.parse::<TicketId>().map_err(|_| {
+        ApiError::from_action(MutationError::new(
+            "invalid_input",
+            format!("invalid ticket id `{raw}`"),
+        ))
+    })
+}
+
+fn parse_status(raw: &str) -> Result<Status, ApiError> {
+    state::parse_status_slug(raw).ok_or_else(|| {
+        ApiError::from_action(MutationError::new(
+            "invalid_status",
+            format!("unknown pipeline status `{raw}`"),
+        ))
+    })
+}
+
+// --- handlers ---------------------------------------------------------------
+
+pub async fn health() -> &'static str {
+    "ok"
+}
+
+pub async fn board(State(services): State<AppServices>) -> ApiResult<BoardData> {
+    Ok(Json(services.board().await.map_err(ApiError::from_action)?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateTicketRequest {
+    pub title: String,
+    /// OpenSpec change id; when the change's proposal exists on disk the
+    /// ticket starts `proposed`, otherwise it starts `idea` (missing
+    /// proposal) — and when absent the ticket is a raw idea.
+    #[serde(default)]
+    pub change_id: Option<String>,
+}
+
+pub async fn create_ticket(
+    State(services): State<AppServices>,
+    Json(request): Json<CreateTicketRequest>,
+) -> Result<(StatusCode, Json<TicketSummary>), ApiError> {
+    let summary = services
+        .create_ticket(&request.title, request.change_id.as_deref())
+        .await
+        .map_err(ApiError::from_action)?;
+    Ok((StatusCode::CREATED, Json(summary)))
+}
+
+pub async fn ticket_detail(
+    State(services): State<AppServices>,
+    Path(id): Path<String>,
+) -> ApiResult<TicketDetail> {
+    let id = parse_ticket_id(&id)?;
+    Ok(Json(
+        services
+            .ticket_detail(id)
+            .await
+            .map_err(ApiError::from_action)?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdvanceRequest {
+    /// Target pipeline status (snake_case).
+    pub to: String,
+}
+
+pub async fn advance(
+    State(services): State<AppServices>,
+    Path(id): Path<String>,
+    Json(request): Json<AdvanceRequest>,
+) -> ApiResult<TicketSummary> {
+    let id = parse_ticket_id(&id)?;
+    let to = parse_status(&request.to)?;
+    Ok(Json(
+        services
+            .advance(id, to)
+            .await
+            .map_err(ApiError::from_action)?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EscalateRequest {
+    /// Escalation case slug (snake_case, e.g. `failing_tests`).
+    pub case: String,
+    pub reason: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+pub async fn escalate(
+    State(services): State<AppServices>,
+    Path(id): Path<String>,
+    Json(request): Json<EscalateRequest>,
+) -> ApiResult<TicketSummary> {
+    let id = parse_ticket_id(&id)?;
+    let case = state::parse_case(&request.case).ok_or_else(|| {
+        ApiError::from_action(MutationError::new(
+            "invalid_case",
+            format!("unknown escalation case `{}`", request.case),
+        ))
+    })?;
+    if request.reason.trim().is_empty() {
+        return Err(ApiError::from_action(MutationError::new(
+            "invalid_input",
+            "escalation reason must not be empty",
+        )));
+    }
+    let escalation = Escalation {
+        case,
+        reason: request.reason,
+        evidence: request.evidence,
+    };
+    Ok(Json(
+        services
+            .escalate(id, escalation)
+            .await
+            .map_err(ApiError::from_action)?,
+    ))
+}
+
+pub async fn resume(
+    State(services): State<AppServices>,
+    Path(id): Path<String>,
+) -> ApiResult<TicketSummary> {
+    let id = parse_ticket_id(&id)?;
+    Ok(Json(
+        services.resume(id).await.map_err(ApiError::from_action)?,
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct OpenSessionRequest {
+    /// Agent role slug; defaults to the ticket status's configured role.
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+pub async fn open_session(
+    State(services): State<AppServices>,
+    Path(id): Path<String>,
+    body: Option<Json<OpenSessionRequest>>,
+) -> Result<(StatusCode, Json<SessionInfo>), ApiError> {
+    let id = parse_ticket_id(&id)?;
+    let request = body.map(|Json(body)| body).unwrap_or_default();
+    let role = match request.role.as_deref() {
+        Some(slug) => Some(state::parse_role(slug).ok_or_else(|| {
+            ApiError::from_action(MutationError::new(
+                "invalid_input",
+                format!("unknown agent role `{slug}`"),
+            ))
+        })?),
+        None => None,
+    };
+    let session = services
+        .open_session(id, role, request.model)
+        .await
+        .map_err(ApiError::from_action)?;
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+/// Result of stopping a blocked ticket's sessions.
+#[derive(Debug, serde::Serialize)]
+pub struct StopSummary {
+    pub closed: u32,
+}
+
+pub async fn stop_sessions(
+    State(services): State<AppServices>,
+    Path(id): Path<String>,
+) -> ApiResult<StopSummary> {
+    let id = parse_ticket_id(&id)?;
+    let closed = services
+        .stop_sessions(id)
+        .await
+        .map_err(ApiError::from_action)?;
+    Ok(Json(StopSummary { closed }))
+}
+
+pub async fn transcript(
+    State(services): State<AppServices>,
+    Path((id, session_id)): Path<(String, String)>,
+) -> ApiResult<TranscriptData> {
+    let id = parse_ticket_id(&id)?;
+    Ok(Json(
+        services
+            .transcript(id, &session_id)
+            .await
+            .map_err(ApiError::from_action)?,
+    ))
+}

@@ -75,8 +75,6 @@ enum ConfigCommand {
     Check,
 }
 
-use tokio::io::AsyncWriteExt;
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -371,24 +369,57 @@ fn print_endpoint(name: &str, value: Option<&str>, source: ValueSource, required
     }
 }
 
-/// Placeholder server loop; replaced by the Axum + Leptos server in task 7.1.
+/// Runs the dashboard + API server (task 7.1). Configuration comes from
+/// `unicron.toml` when present; without one (fresh checkout, quick demo) the
+/// server starts with the in-memory defaults, honoring `UNICRON_BIND` and
+/// `UNICRON_OPENCHAMBER_URL` from the environment.
 async fn serve() -> anyhow::Result<()> {
-    let bind = std::env::var("UNICRON_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
-    if !(bind.starts_with("127.0.0.1")
-        || bind.starts_with("[::1]")
-        || bind.starts_with("localhost"))
-    {
-        tracing::warn!(
-            "binding to non-loopback address {bind}: the dashboard has no authentication in v0"
-        );
-    }
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
-    tracing::info!("unicron server (baseline stub) listening on http://{bind}");
-    // Minimal handshake so probes get a response; the real server replaces this loop.
-    loop {
-        let (mut socket, _) = listener.accept().await?;
-        let _ = socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nunicron v0\n")
-            .await;
+    let config = match Config::load() {
+        Ok(config) => config,
+        Err(unicron_config::ConfigError::NotFound { path }) => {
+            tracing::warn!(
+                "`{}` not found — serving with in-memory defaults (bind {}, project {})",
+                path.display(),
+                std::env::var(unicron_config::ENV_BIND)
+                    .unwrap_or_else(|_| unicron_config::DEFAULT_BIND.to_string()),
+                std::env::current_dir()
+                    .map(|dir| dir.display().to_string())
+                    .unwrap_or_else(|_| ".".to_string()),
+            );
+            fallback_config()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    unicron_server::serve(config).await
+}
+
+/// In-memory defaults for running without `unicron.toml`: the current
+/// directory is the factory project, and the environment still wins for
+/// OpenCode/OpenChamber/bind.
+fn fallback_config() -> Config {
+    let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    Config {
+        project: ProjectConfig {
+            path: Some(project),
+        },
+        endpoints: EndpointsConfig {
+            postgres: None,
+            nats: None,
+            opencode: std::env::var(unicron_config::ENV_OPENCODE_BASE_URL)
+                .ok()
+                .filter(|value| !value.is_empty()),
+            openchamber: std::env::var(unicron_config::ENV_OPENCHAMBER_URL)
+                .ok()
+                .filter(|value| !value.is_empty()),
+        },
+        server: ServerConfig {
+            bind: Some(
+                std::env::var(unicron_config::ENV_BIND)
+                    .ok()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| unicron_config::DEFAULT_BIND.to_string()),
+            ),
+        },
+        ..Config::default()
     }
 }

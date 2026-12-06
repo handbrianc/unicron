@@ -37,12 +37,12 @@
 
 ## 7. Web server and board UI (`server` crate)
 
-- [ ] 7.1 Implement the Axum API (create/list tickets, validated transitions with refusal reasons, drill-down data, SSE stream); verify integration tests cover the endpoints and refusal payloads
-- [ ] 7.2 Build the Leptos board (SSR + islands): left-to-right columns, cards, empty-state hint; verify Playwright smoke test renders all columns from the Compose stack
-- [ ] 7.3 Wire live updates over SSE (card moves without reload, active-work indicator on generating sessions); verify Playwright test moves a ticket via the API and observes the card move
-- [ ] 7.4 Build the drill-down view (proposal and supplemental docs rendering, session list with roles, live transcript pane, OpenChamber deep links that hide gracefully when unconfigured); verify Playwright tests for drill-down and live transcript against a stub event feed
-- [ ] 7.5 Build the blocked UX (distinct blocked cards, escalation reason + case, resume/stop actions); verify Playwright test escalates and unblocks a ticket
-- [ ] 7.6 Enforce loopback default bind with a startup warning for any non-loopback bind; verify integration test asserts the default bind and the warning log
+- [x] 7.1 Implement the Axum API (create/list tickets, validated transitions with refusal reasons, drill-down data, SSE stream); verify integration tests cover the endpoints and refusal payloads
+- [x] 7.2 Build the Leptos board (SSR + islands): left-to-right columns, cards, empty-state hint; verify Playwright smoke test renders all columns from the Compose stack
+- [x] 7.3 Wire live updates over SSE (card moves without reload, active-work indicator on generating sessions); verify Playwright test moves a ticket via the API and observes the card move
+- [x] 7.4 Build the drill-down view (proposal and supplemental docs rendering, session list with roles, live transcript pane, OpenChamber deep links that hide gracefully when unconfigured); verify Playwright tests for drill-down and live transcript against a stub event feed
+- [x] 7.5 Build the blocked UX (distinct blocked cards, escalation reason + case, resume/stop actions); verify Playwright test escalates and unblocks a ticket
+- [x] 7.6 Enforce loopback default bind with a startup warning for any non-loopback bind; verify integration test asserts the default bind and the warning log
 
 ## 8. End-to-end integration
 

@@ -4083,6 +4083,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "serde_json",
+ "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4090,6 +4091,7 @@ dependencies = [
  "unicron-core",
  "unicron-opencode-client",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
@@ -4100,6 +4102,7 @@ dependencies = [
  "axum",
  "chrono",
  "futures-util",
+ "http-body-util",
  "leptos",
  "leptos_axum",
  "reqwest",

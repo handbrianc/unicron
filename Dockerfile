@@ -5,6 +5,8 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY src ./src
+# Compile-time-checked queries resolve from the committed .sqlx/ cache.
+ENV SQLX_OFFLINE=true
 RUN cargo build --release -p unicron
 
 # Runtime stage: minimal image with the binary.

@@ -1,0 +1,123 @@
+//! The Leptos server functions: the data/mutation surface the islands call.
+//! They share [`crate::state::AppServices`] with the JSON API, so the board
+//! and the machine-facing endpoints always agree.
+//!
+//! Server function bodies only compile with the `ssr` feature (the `#[server]`
+//! macro compiles them out of the WASM build and replaces them with fetch
+//! stubs).
+
+use leptos::prelude::*;
+
+#[cfg(feature = "ssr")]
+use unicron_core::TicketId;
+
+use crate::dto::{
+    BoardData, MutationError, SessionInfo, TicketDetail, TicketSummary, TranscriptData,
+};
+#[cfg(feature = "ssr")]
+use crate::state::AppServices;
+
+/// The application services, provided to every request via context.
+#[cfg(feature = "ssr")]
+fn services() -> Result<AppServices, MutationError> {
+    use_context::<AppServices>()
+        .ok_or_else(|| MutationError::internal("application context not available"))
+}
+
+#[cfg(feature = "ssr")]
+fn parse_ticket_id(raw: &str) -> Result<TicketId, MutationError> {
+    raw.parse::<TicketId>()
+        .map_err(|_| MutationError::new("invalid_input", format!("invalid ticket id `{raw}`")))
+}
+
+/// The whole board.
+#[server(prefix = "/fn", endpoint = "board")]
+pub async fn get_board() -> Result<BoardData, MutationError> {
+    services()?.board().await
+}
+
+/// Drill-down data for one ticket.
+#[server(prefix = "/fn", endpoint = "ticket_detail")]
+pub async fn get_ticket_detail(id: String) -> Result<TicketDetail, MutationError> {
+    let id = parse_ticket_id(&id)?;
+    services()?.ticket_detail(id).await
+}
+
+/// Create a ticket from a raw idea or an OpenSpec change.
+#[server(prefix = "/fn", endpoint = "create_ticket")]
+pub async fn create_ticket(
+    title: String,
+    change_id: Option<String>,
+) -> Result<TicketSummary, MutationError> {
+    services()?
+        .create_ticket(&title, change_id.as_deref())
+        .await
+}
+
+/// Advance a ticket to the next pipeline column (gate refusals come back as
+/// structured errors).
+#[server(prefix = "/fn", endpoint = "advance_ticket")]
+pub async fn advance_ticket(id: String, to: String) -> Result<TicketSummary, MutationError> {
+    let id = parse_ticket_id(&id)?;
+    let to = crate::state::parse_status_slug(&to).ok_or_else(|| {
+        MutationError::new("invalid_status", format!("unknown pipeline status `{to}`"))
+    })?;
+    services()?.advance(id, to).await
+}
+
+/// Escalate a ticket into the blocked column.
+#[server(prefix = "/fn", endpoint = "escalate_ticket")]
+pub async fn escalate_ticket(
+    id: String,
+    case: String,
+    reason: String,
+    evidence: Vec<String>,
+) -> Result<TicketSummary, MutationError> {
+    let id = parse_ticket_id(&id)?;
+    let case = crate::state::parse_case(&case).ok_or_else(|| {
+        MutationError::new("invalid_case", format!("unknown escalation case `{case}`"))
+    })?;
+    let escalation = unicron_core::Escalation::new(case, reason).with_evidence(evidence);
+    services()?.escalate(id, escalation).await
+}
+
+/// Resume a blocked ticket to its prior pipeline status.
+#[server(prefix = "/fn", endpoint = "resume_ticket")]
+pub async fn resume_ticket(id: String) -> Result<TicketSummary, MutationError> {
+    let id = parse_ticket_id(&id)?;
+    services()?.resume(id).await
+}
+
+/// Stop every open agent session linked to a ticket.
+#[server(prefix = "/fn", endpoint = "stop_sessions")]
+pub async fn stop_sessions(id: String) -> Result<u32, MutationError> {
+    let id = parse_ticket_id(&id)?;
+    services()?.stop_sessions(id).await
+}
+
+/// Open a new agent session for a ticket.
+#[server(prefix = "/fn", endpoint = "open_session")]
+pub async fn open_session(
+    id: String,
+    role: Option<String>,
+    model: Option<String>,
+) -> Result<SessionInfo, MutationError> {
+    let id = parse_ticket_id(&id)?;
+    let role = match role.as_deref() {
+        Some(slug) => Some(crate::state::parse_role(slug).ok_or_else(|| {
+            MutationError::new("invalid_input", format!("unknown agent role `{slug}`"))
+        })?),
+        None => None,
+    };
+    services()?.open_session(id, role, model).await
+}
+
+/// The transcript of a linked session (passive read).
+#[server(prefix = "/fn", endpoint = "transcript")]
+pub async fn get_transcript(
+    id: String,
+    session_id: String,
+) -> Result<TranscriptData, MutationError> {
+    let id = parse_ticket_id(&id)?;
+    services()?.transcript(id, &session_id).await
+}
