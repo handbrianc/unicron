@@ -30,10 +30,10 @@
 
 ## 6. Orchestrator (`orchestrator` crate)
 
-- [ ] 6.1 Set up NATS JetStream: `unicron.ticket.*` subjects, one durable pull consumer per role; verify integration tests with real NATS: trigger delivery with ack, and durable resume after a forced reconnect
-- [ ] 6.2 Implement the role runner (consume trigger → open OpenCode session with the role's agent definition and configured model → publish result events); verify with the stub OpenCode client and unit tests over role/model resolution
-- [ ] 6.3 Implement the escalation engine (consecutive-failure threshold, failing-test-suite case, contradictory-requirements case) publishing blocked transitions through the core state machine; verify unit + integration tests for each escalation path
-- [ ] 6.4 Wire board event fan-out (orchestrator state changes → NATS → server broadcaster); verify an integration test observes a status change end to end
+- [x] 6.1 Set up NATS JetStream: `unicron.ticket.*` subjects, one durable pull consumer per role; verify integration tests with real NATS: trigger delivery with ack, and durable resume after a forced reconnect
+- [x] 6.2 Implement the role runner (consume trigger → open OpenCode session with the role's agent definition and configured model → publish result events); verify with the stub OpenCode client and unit tests over role/model resolution
+- [x] 6.3 Implement the escalation engine (consecutive-failure threshold, failing-test-suite case, contradictory-requirements case) publishing blocked transitions through the core state machine; verify unit + integration tests for each escalation path
+- [x] 6.4 Wire board event fan-out (orchestrator state changes → NATS → server broadcaster); verify an integration test observes a status change end to end
 
 ## 7. Web server and board UI (`server` crate)
 

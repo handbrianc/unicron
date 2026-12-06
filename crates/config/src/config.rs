@@ -126,6 +126,9 @@ pub struct Config {
     pub endpoints: EndpointsConfig,
     pub sidecar: SidecarConfig,
     pub server: ServerConfig,
+    /// Orchestration tuning: escalation thresholds.
+    #[serde(default, skip_serializing_if = "OrchestrationConfig::is_default")]
+    pub orchestration: OrchestrationConfig,
     /// Directory that contained `unicron.toml`; relative project paths resolve
     /// against it.
     #[serde(skip)]
@@ -211,6 +214,24 @@ pub struct ServerConfig {
     /// `<host>:<port>`; loopback by default (the dashboard has no auth in v0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
+}
+
+/// Orchestration tuning: escalation thresholds.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestrationConfig {
+    /// Consecutive step failures after which the repeatedly-failing-loop
+    /// escalation fires. When unset, the core default applies
+    /// (`core::DEFAULT_FAILURE_THRESHOLD`, currently 3). Must be at least 1:
+    /// a threshold of 0 would escalate on the very first failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_threshold: Option<u32>,
+}
+
+impl OrchestrationConfig {
+    fn is_default(&self) -> bool {
+        self.failure_threshold.is_none()
+    }
 }
 
 impl Config {
@@ -346,6 +367,14 @@ impl Config {
         if let Some(bind) = &self.server.bind {
             validate_bind(bind)?;
         }
+
+        if self.orchestration.failure_threshold == Some(0) {
+            return Err(ConfigError::Invalid(
+                "`orchestration.failure_threshold` must be at least 1: a threshold of 0 would \
+                 escalate on the very first failure"
+                    .to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -417,6 +446,13 @@ impl Config {
     /// file nor environment set it.
     pub fn bind_addr(&self) -> &str {
         self.server.bind.as_deref().unwrap_or(DEFAULT_BIND)
+    }
+
+    /// The consecutive-failure threshold override for the
+    /// repeatedly-failing-loop escalation; `None` means the core default
+    /// applies (`core::DEFAULT_FAILURE_THRESHOLD`).
+    pub fn failure_threshold(&self) -> Option<u32> {
+        self.orchestration.failure_threshold
     }
 
     /// The model a role runs with: its `[roles.<role>]` override, else the
@@ -545,6 +581,7 @@ source = \"/tmp/bestpractices\"
         assert_eq!(config.openchamber_url(), None);
         assert_eq!(config.postgres_url(), None);
         assert_eq!(config.nats_url(), None);
+        assert_eq!(config.failure_threshold(), None);
         assert_eq!(config.sources.opencode, ValueSource::Builtin);
         assert_eq!(config.sources.bind, ValueSource::Builtin);
         assert_eq!(config.sources.postgres, ValueSource::Builtin);
@@ -803,6 +840,58 @@ source = \"/tmp/bestpractices\"
         );
         let error = Config::load_from(&dir).expect_err("bad role model");
         assert!(error.to_string().contains("roles.gatekeeper"));
+    }
+
+    #[test]
+    fn orchestration_failure_threshold_override_is_loaded_and_round_trips() {
+        let dir = temp_dir("orchestration-threshold");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/grok-code\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+
+[orchestration]
+failure_threshold = 5
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+        assert_eq!(config.failure_threshold(), Some(5));
+
+        // The override survives a write/read round trip (unicron init).
+        let body = config.to_toml().expect("serialize");
+        assert!(body.contains("failure_threshold"), "{body}");
+        let dir_roundtrip = temp_dir("orchestration-roundtrip");
+        write_config(&dir_roundtrip, &body);
+        let reloaded = Config::load_from(&dir_roundtrip).expect("reload");
+        assert_eq!(reloaded.failure_threshold(), Some(5));
+    }
+
+    #[test]
+    fn zero_failure_threshold_is_rejected() {
+        let dir = temp_dir("orchestration-zero");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+
+[orchestration]
+failure_threshold = 0
+",
+        );
+        let error = Config::load_from(&dir).expect_err("zero threshold");
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("failure_threshold"));
     }
 
     #[test]

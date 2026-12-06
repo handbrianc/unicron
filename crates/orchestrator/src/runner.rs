@@ -1,0 +1,986 @@
+//! Role runner (task 6.2): the observer-pattern worker.
+//!
+//! Consume a work trigger → open an OpenCode session with the role's agent
+//! definition and configured model → deliver the ticket's proposal and
+//! documentation as context → read the transcript → publish the step's result
+//! events (audit + board fan-out), advancing the pipeline and delegating to
+//! the next role when the step completes.
+//!
+//! # Step outcomes and the verdict protocol
+//!
+//! The baseline runner judges what it can observe mechanically: a session
+//! that opens, accepts the prompt, and yields a transcript is a completed
+//! step; any gateway failure is a failed step (and feeds the escalation
+//! engine). Agents report semantic outcomes with a machine-readable verdict
+//! line at the end of their final message (see [`VERDICT_PREFIX`]); the
+//! runner parses the last such line of the last assistant message and passes
+//! it to the [`EscalationEngine`]. Absence of a verdict line counts as
+//! completed — the baseline errs on the side of not escalating.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tracing::{debug, info, warn};
+use unicron_config::Role;
+use unicron_core::{
+    ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, RuleBasedGateDecider,
+    SessionGateway, SessionRequest, Status, Ticket, TicketRepository, TranscriptEntry, WorkQueue,
+    WorkTrigger, machine,
+};
+
+use crate::engine::{EscalationEngine, OutcomeKind, RoleOutcome};
+use crate::error::OrchestrationError;
+use crate::fanout::EventFanout;
+use crate::models::{RoleModels, config_role};
+
+/// Prefix of the machine-readable verdict line an agent ends its final
+/// message with (see the module docs for the grammar).
+pub const VERDICT_PREFIX: &str = "unicron-verdict:";
+
+/// The verdict an agent reported for its step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// No verdict line, or an explicit `ok`: the step completed.
+    Completed,
+    /// `unicron-verdict: failed: <summary>`
+    Failed { summary: String },
+    /// `unicron-verdict: failing-tests: <summary>` (verifier)
+    FailingTests { summary: String },
+    /// `unicron-verdict: contradictory-requirements: <reason>` (gatekeeper)
+    ContradictoryRequirements { reason: String },
+}
+
+/// Parses the last verdict line of the last assistant message in a
+/// transcript. Unknown verdict kinds are ignored (completed) — the baseline
+/// errs on the side of not escalating.
+pub fn parse_verdict(transcript: &[TranscriptEntry]) -> Verdict {
+    let Some(entry) = transcript
+        .iter()
+        .rev()
+        .find(|entry| entry.speaker == "assistant")
+    else {
+        return Verdict::Completed;
+    };
+    let Some(line) = entry
+        .content
+        .lines()
+        .rev()
+        .find(|line| line.trim().starts_with(VERDICT_PREFIX))
+    else {
+        return Verdict::Completed;
+    };
+    parse_verdict_line(line).unwrap_or_else(|| {
+        debug!(line, "ignoring unknown verdict marker");
+        Verdict::Completed
+    })
+}
+
+fn parse_verdict_line(line: &str) -> Option<Verdict> {
+    let rest = line.trim().strip_prefix(VERDICT_PREFIX)?.trim();
+    let (head, detail) = match rest.split_once(':') {
+        Some((head, detail)) => (head.trim(), detail.trim()),
+        None => (rest, ""),
+    };
+    let detail = (!detail.is_empty()).then(|| detail.to_string());
+    match head {
+        "ok" => Some(Verdict::Completed),
+        "failed" => Some(Verdict::Failed {
+            summary: detail.unwrap_or_else(|| "agent reported a failure without detail".into()),
+        }),
+        "failing-tests" => Some(Verdict::FailingTests {
+            summary: detail.unwrap_or_else(|| "agent reported failing test suites".into()),
+        }),
+        "contradictory-requirements" => Some(Verdict::ContradictoryRequirements {
+            reason: detail.unwrap_or_else(|| "agent reported contradictory requirements".into()),
+        }),
+        _ => None,
+    }
+}
+
+/// The audit-trail name of a role's step action.
+fn step_action(role: ActorRole) -> &'static str {
+    match role {
+        ActorRole::Planner => "draft proposal",
+        ActorRole::Implementer => "implement change",
+        ActorRole::Verifier => "verify implementation",
+        ActorRole::Gatekeeper => "review readiness",
+        ActorRole::Human | ActorRole::System => "manual step",
+    }
+}
+
+/// What the role is asked to do for the ticket's current status.
+fn step_ask(status: Status, role: ActorRole) -> String {
+    match (status, role) {
+        (Status::Idea, ActorRole::Planner) => {
+            "Draft the OpenSpec proposal for this idea in INVEST format and break it down \
+             atomically so the Definition of Ready can be met."
+                .to_string()
+        }
+        (Status::Proposed, ActorRole::Gatekeeper) => {
+            "Review the proposal: assess atomicity, prepare the Definition of Ready inputs, \
+             and flag any contradiction with current or past requirements."
+                .to_string()
+        }
+        (Status::Ready, ActorRole::Implementer) => {
+            "Confirm the Definition of Ready is met and begin implementing the proposal."
+                .to_string()
+        }
+        (Status::Implementing, ActorRole::Implementer) => {
+            "Implement the proposal and prove the change with unit and integration tests."
+                .to_string()
+        }
+        (Status::Verifying, ActorRole::Verifier) => {
+            "Run the test suites, record the results, and report pass/fail with evidence."
+                .to_string()
+        }
+        (status, role) => format!(
+            "Complete the {role} step for this ticket in status {status} and report the outcome."
+        ),
+    }
+}
+
+/// The prompt delivered to a role's session: instruction context (sidecar
+/// guardrails, when configured), the ticket's proposal and documentation, the
+/// step's ask, and the verdict protocol.
+fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) -> String {
+    let mut prompt = String::new();
+    if let Some(instructions) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str(instructions);
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str(&format!(
+        "You are acting as the {role} for ticket {} (\"{}\"), currently in status {}.\n",
+        ticket.id, ticket.title, ticket.status
+    ));
+    if let Some(link) = &ticket.openspec {
+        prompt.push_str(&format!("\nOpenSpec change: {}\n", link.change_id));
+        if let Some(proposal) = &link.proposal {
+            prompt.push_str(&format!("\n## Proposal\n{}\n", proposal.trim()));
+        }
+        for doc in &link.supplemental_docs {
+            prompt.push_str(&format!(
+                "\n## Supplemental documentation\n{}\n",
+                doc.trim()
+            ));
+        }
+    }
+    if let Some(doc) = &ticket.current_state_doc {
+        prompt.push_str(&format!(
+            "\n## Current-state documentation\n{}\n",
+            doc.trim()
+        ));
+    }
+    prompt.push_str(&format!(
+        "\n## Your step\n{}\n",
+        step_ask(ticket.status, role)
+    ));
+    prompt.push_str(&format!(
+        "\nEnd your final message with a machine-readable verdict line \
+         (`{VERDICT_PREFIX} ok`, `{VERDICT_PREFIX} failed: <summary>`, \
+         `{VERDICT_PREFIX} failing-tests: <summary>`, or \
+         `{VERDICT_PREFIX} contradictory-requirements: <reason>`).\n"
+    ));
+    prompt
+}
+
+/// Tuning for a [`RoleRunner`].
+#[derive(Debug, Clone)]
+pub struct RunnerOptions {
+    /// Role instruction context (sidecar guardrails/guidance) injected into
+    /// each role's prompt at session creation (design D6).
+    pub instructions: HashMap<Role, String>,
+    /// How long to wait between polls when the queue is empty.
+    pub poll_interval: Duration,
+    /// Consecutive-failure threshold for the repeatedly-failing-loop case
+    /// (the `[orchestration]` `failure_threshold` override, else core's
+    /// default).
+    pub failure_threshold: u32,
+}
+
+impl Default for RunnerOptions {
+    fn default() -> Self {
+        Self {
+            instructions: HashMap::new(),
+            poll_interval: Duration::from_millis(500),
+            failure_threshold: DEFAULT_FAILURE_THRESHOLD,
+        }
+    }
+}
+
+/// Drives one role's share of the factory: consumes work triggers, runs the
+/// role's step through the session gateway, applies the escalation engine,
+/// and publishes every resulting domain event to the board fan-out.
+///
+/// Generic over the ports so the same runner runs against the NATS queue in
+/// production and the in-memory stack in tests (the ports are not
+/// dyn-compatible, so the composition is static).
+pub struct RoleRunner<Q, G, R, F> {
+    queue: Q,
+    repo: R,
+    gateway: G,
+    fanout: F,
+    models: RoleModels,
+    engine: EscalationEngine,
+    instructions: HashMap<Role, String>,
+    poll_interval: Duration,
+}
+
+impl<Q, G, R, F> RoleRunner<Q, G, R, F>
+where
+    Q: WorkQueue,
+    G: SessionGateway,
+    R: TicketRepository,
+    F: EventFanout,
+{
+    pub fn new(
+        queue: Q,
+        repo: R,
+        gateway: G,
+        fanout: F,
+        models: RoleModels,
+        options: RunnerOptions,
+    ) -> Self {
+        let engine = EscalationEngine::new(options.failure_threshold);
+        Self {
+            queue,
+            repo,
+            gateway,
+            fanout,
+            models,
+            engine,
+            instructions: options.instructions,
+            poll_interval: options.poll_interval,
+        }
+    }
+
+    /// Access to the underlying ports (tests publish extra triggers or read
+    /// tickets back through these).
+    pub fn queue(&self) -> &Q {
+        &self.queue
+    }
+
+    pub fn repo(&self) -> &R {
+        &self.repo
+    }
+
+    pub fn gateway(&self) -> &G {
+        &self.gateway
+    }
+
+    pub fn fanout(&self) -> &F {
+        &self.fanout
+    }
+
+    /// Polls the queue once. `Ok(true)` when a trigger was received (whether
+    /// or not it led to work), `Ok(false)` when the queue is empty.
+    pub async fn run_once(&self) -> Result<bool, OrchestrationError> {
+        let Some(trigger) = self.queue.receive().await? else {
+            return Ok(false);
+        };
+        self.process_trigger(trigger).await?;
+        Ok(true)
+    }
+
+    /// Processes triggers until the queue is empty or `max_steps` triggers
+    /// have been processed (a delegation chain is finite, but the bound keeps
+    /// a misconfigured pipeline from spinning forever).
+    pub async fn run_until_idle(&self, max_steps: usize) -> Result<usize, OrchestrationError> {
+        let mut processed = 0;
+        while processed < max_steps && self.run_once().await? {
+            processed += 1;
+        }
+        Ok(processed)
+    }
+
+    /// Polls the queue until `shutdown` flips to `true`. Per-trigger errors
+    /// are logged and the loop continues — one poisoned trigger must not kill
+    /// the runner.
+    pub async fn run_loop(&self, mut shutdown: watch::Receiver<bool>) {
+        loop {
+            if *shutdown.borrow_and_update() {
+                return;
+            }
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return;
+                    }
+                }
+                result = self.run_once() => match result {
+                    Ok(true) => {}
+                    Ok(false) => tokio::time::sleep(self.poll_interval).await,
+                    Err(error) => {
+                        warn!("trigger processing failed, continuing: {error}");
+                        tokio::time::sleep(self.poll_interval).await;
+                    }
+                },
+            }
+        }
+    }
+
+    /// One trigger: load the ticket, run the role's step, apply the
+    /// escalation engine, advance/delegate on success, persist, fan out.
+    async fn process_trigger(&self, trigger: WorkTrigger) -> Result<(), OrchestrationError> {
+        let Some(role) = trigger.role else {
+            // Status without a configured role: no agent is invoked and the
+            // ticket waits (agent-orchestration spec).
+            debug!(
+                ticket = %trigger.ticket_id,
+                status = %trigger.status,
+                "no role configured; the ticket waits"
+            );
+            return Ok(());
+        };
+        let Some(config_role) = config_role(role) else {
+            warn!(ticket = %trigger.ticket_id, %role, "trigger for a non-agent role; ignoring");
+            return Ok(());
+        };
+        let Some(mut ticket) = self.repo.get(trigger.ticket_id).await? else {
+            warn!(ticket = %trigger.ticket_id, "trigger for an unknown ticket; dropping");
+            return Ok(());
+        };
+        if ticket.status != trigger.status {
+            // Stale trigger: the ticket moved on (advanced, was blocked, or
+            // was completed) meanwhile; a newer trigger covers the work.
+            debug!(
+                ticket = %ticket.id,
+                trigger_status = %trigger.status,
+                ticket_status = %ticket.status,
+                "stale trigger; skipping"
+            );
+            return Ok(());
+        }
+
+        // Every event appended from here on belongs to this step.
+        let before = ticket.events.len();
+
+        let outcome = self.run_step(&ticket, role, config_role).await;
+        let completed = matches!(outcome.kind, OutcomeKind::Completed);
+
+        // Audit: which role acted, when, and with what result (spec).
+        let actor = Actor::agent(
+            role,
+            outcome
+                .session_id
+                .clone()
+                .unwrap_or_else(|| "no-session".to_string()),
+        );
+        ticket.record_agent_action(
+            actor.clone(),
+            step_action(role),
+            if completed {
+                ActionOutcome::Succeeded
+            } else {
+                ActionOutcome::Failed
+            },
+        );
+
+        // Escalation engine: failures, failing tests, and contradictions move
+        // the ticket to blocked through the core state machine.
+        if let Err(error) = self.engine.apply(&mut ticket, &outcome, actor.clone()) {
+            warn!(
+                ticket = %ticket.id,
+                "escalation engine could not apply the outcome (continuing): {error}"
+            );
+        }
+
+        // On a completed step, advance the pipeline and delegate: the new
+        // status's role is invoked via a fresh work trigger ("agents delegate
+        // to each other"). Gate refusals are recorded on the ticket and wait
+        // for a human or later gate input — they are not step failures.
+        let mut delegated = false;
+        if completed
+            && !ticket.is_blocked()
+            && let Some(next) = ticket.status.next_pipeline()
+        {
+            match machine::advance(&mut ticket, next, actor.clone(), &RuleBasedGateDecider) {
+                Ok(_) => delegated = true,
+                Err(error) => {
+                    debug!(
+                        ticket = %ticket.id,
+                        "advance to {next} refused; the gate result is recorded on the ticket: {error}"
+                    );
+                }
+            }
+        }
+
+        // The board state is the source of truth: persist before fanning out.
+        self.repo.save(&ticket).await?;
+
+        if delegated && ticket.status.default_role().is_some() {
+            let trigger = WorkTrigger::for_status(ticket.id, ticket.status);
+            info!(ticket = %ticket.id, to = %ticket.status, "delegating to the next role");
+            self.queue.publish(trigger).await?;
+        }
+
+        // Board fan-out: every event this step appended, verbatim.
+        let events: Vec<DomainEvent> = ticket.events[before..].to_vec();
+        if let Err(error) = self.fanout.publish_all(&events).await {
+            // Best-effort by design (D8): observers miss one update; the
+            // persisted state is unaffected.
+            warn!(
+                ticket = %ticket.id,
+                events = events.len(),
+                "event fan-out failed: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Runs one role step: open the session (role agent definition + the
+    /// role's effective model), deliver the prompt, read the transcript,
+    /// parse the verdict. Gateway failures become failed outcomes — they are
+    /// escalation input, not orchestrator errors.
+    async fn run_step(&self, ticket: &Ticket, role: ActorRole, config_role: Role) -> RoleOutcome {
+        let instructions = self.instructions.get(&config_role).map(String::as_str);
+        let model = match self.models.for_actor(role) {
+            Some(model) => model.to_string(),
+            None => {
+                return RoleOutcome::failed(
+                    None,
+                    format!("no model configured for role {role}"),
+                    Vec::new(),
+                );
+            }
+        };
+
+        let request = SessionRequest {
+            ticket_id: ticket.id,
+            role,
+            model: Some(model),
+            instructions: instructions.map(str::to_string),
+        };
+        let handle = match self.gateway.open(request).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                return RoleOutcome::failed(
+                    None,
+                    format!("failed to open the {role} session: {error}"),
+                    Vec::new(),
+                );
+            }
+        };
+
+        let prompt = build_prompt(ticket, role, instructions);
+        if let Err(error) = self.gateway.send_prompt(&handle.session_id, prompt).await {
+            return RoleOutcome::failed(
+                Some(handle.session_id),
+                format!("failed to deliver the {role} prompt: {error}"),
+                Vec::new(),
+            );
+        }
+
+        let transcript = match self.gateway.transcript(&handle.session_id).await {
+            Ok(transcript) => transcript,
+            Err(error) => {
+                return RoleOutcome::failed(
+                    Some(handle.session_id),
+                    format!("failed to read the {role} transcript: {error}"),
+                    Vec::new(),
+                );
+            }
+        };
+
+        match parse_verdict(&transcript) {
+            Verdict::Completed => RoleOutcome::completed(&handle.session_id),
+            Verdict::Failed { summary } => {
+                RoleOutcome::failed(Some(handle.session_id), summary, Vec::new())
+            }
+            Verdict::FailingTests { summary } => {
+                RoleOutcome::failing_tests(handle.session_id, summary, Vec::new())
+            }
+            Verdict::ContradictoryRequirements { reason } => {
+                RoleOutcome::contradictory_requirements(handle.session_id, reason, Vec::new())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fanout::CollectorFanout;
+    use crate::models::RoleModels;
+    use crate::stub::StubSessionGateway;
+    use unicron_config::{DefaultsConfig, ProjectConfig, RoleConfig, RolesConfig};
+    use unicron_core::{
+        EscalationCase, EventKind, GateKind, GatewayError, SuiteResult, TestResults, advance,
+        memory::{InMemoryTicketRepository, InMemoryWorkQueue},
+    };
+
+    fn config() -> unicron_config::Config {
+        unicron_config::Config {
+            project: ProjectConfig {
+                path: Some("/tmp/factory".into()),
+            },
+            defaults: DefaultsConfig {
+                model: Some("test-provider/test-model".into()),
+            },
+            roles: RolesConfig {
+                verifier: Some(RoleConfig {
+                    model: Some("other/verifier-model".into()),
+                }),
+                ..RolesConfig::default()
+            },
+            ..unicron_config::Config::default()
+        }
+    }
+
+    type TestRunner = RoleRunner<
+        InMemoryWorkQueue,
+        StubSessionGateway,
+        InMemoryTicketRepository,
+        CollectorFanout,
+    >;
+
+    /// An owned runner over the in-memory stack; the ports stay reachable
+    /// through the runner's accessors for scripting and assertions.
+    fn test_runner() -> TestRunner {
+        RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions::default(),
+        )
+    }
+
+    /// A fixture ticket advanced to `status` through every gate (mirrors
+    /// core's `test_support` fixtures).
+    fn ticket_in(status: Status) -> Ticket {
+        let mut ticket = Ticket::for_openspec_change(
+            "Ship login",
+            "add-login",
+            "INVEST: add cookie-based login as one deliverable",
+        );
+        ticket.approve_proposal("alice");
+        ticket.record_atomicity(
+            true,
+            "one independently deliverable outcome",
+            Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
+        );
+        ticket.write_current_state_doc("current state: auth is ad hoc");
+        while ticket.status != status {
+            let next = ticket
+                .status
+                .next_pipeline()
+                .expect("target is on the pipeline");
+            advance(&mut ticket, next, Actor::system(), &RuleBasedGateDecider)
+                .expect("fixture ticket passes every gate");
+        }
+        ticket
+    }
+
+    fn assistant_entry(content: &str) -> TranscriptEntry {
+        TranscriptEntry {
+            speaker: "assistant".to_string(),
+            content: content.to_string(),
+            at: unicron_core::time::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_runner_opens_sessions_with_the_role_agent_and_resolved_model() {
+        let runner = test_runner();
+        let ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        // One session, opened for the verifier with ITS resolved model.
+        let requests = runner.gateway().requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].role, ActorRole::Verifier);
+        assert_eq!(requests[0].model.as_deref(), Some("other/verifier-model"));
+        assert_eq!(requests[0].ticket_id, ticket_id);
+
+        // The prompt carried the proposal, docs, and the step ask.
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 1);
+        let prompt = &prompts[0].1;
+        assert!(prompt.contains("acting as the verifier"), "{prompt}");
+        assert!(
+            prompt.contains("INVEST: add cookie-based login"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("current state: auth is ad hoc"), "{prompt}");
+        assert!(prompt.contains("Run the test suites"), "{prompt}");
+        assert!(prompt.contains(VERDICT_PREFIX), "{prompt}");
+
+        // The step is auditable and fanned out: succeeded, no escalation.
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        let activity: Vec<_> = saved.agent_activity().collect();
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].actor.role, ActorRole::Verifier);
+        assert!(matches!(
+            activity[0].kind,
+            EventKind::AgentAction {
+                outcome: ActionOutcome::Succeeded,
+                ..
+            }
+        ));
+        let fanout_names: Vec<_> = runner
+            .fanout()
+            .events()
+            .iter()
+            .map(|event| event.kind.name())
+            .collect();
+        assert!(fanout_names.contains(&"agent_action"), "{fanout_names:?}");
+    }
+
+    #[tokio::test]
+    async fn a_completed_step_advances_the_pipeline_and_delegates() {
+        let runner = test_runner();
+        let ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        // The implementer completed: implementing -> verifying (ungated) and
+        // the delegated verifier trigger was picked up and processed in the
+        // same idle loop — the delegation chain is visible as the verifier's
+        // own session.
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Verifying);
+        let requests = runner.gateway().requests();
+        assert_eq!(requests.len(), 2, "implementer + delegated verifier");
+        assert_eq!(requests[0].role, ActorRole::Implementer);
+        assert_eq!(requests[1].role, ActorRole::Verifier);
+        assert!(runner.queue().receive().await.unwrap().is_none());
+        // The status change reached the fan-out (board moves without reload).
+        assert!(runner.fanout().events().iter().any(|event| matches!(
+            event.kind,
+            EventKind::StatusChanged {
+                from: Status::Implementing,
+                to: Status::Verifying,
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_gate_refusal_is_recorded_and_the_ticket_waits() {
+        let runner = test_runner();
+        let ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        // The verifier's step completed, but the DoD is unmet (no test
+        // results recorded): the refusal is on the audit trail, the ticket
+        // stays, nothing is delegated, and no failure is counted.
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Verifying);
+        let refused = saved
+            .latest_gate_result(GateKind::DefinitionOfDone)
+            .expect("gate evaluated");
+        assert!(!refused.approved);
+        assert!(
+            saved
+                .events
+                .iter()
+                .any(|event| event.kind.name() == "gate_failed"),
+            "the refusal is on the audit trail"
+        );
+        assert_eq!(saved.consecutive_failures, 0);
+        assert!(runner.queue().receive().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_unknown_and_roleless_triggers_invoke_no_agent() {
+        let runner = test_runner();
+        let ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&ticket).await.unwrap();
+
+        // Roleless (status without a configured role): nothing to invoke.
+        runner
+            .queue()
+            .publish(WorkTrigger {
+                role: None,
+                ..WorkTrigger::for_status(ticket_id, Status::Verifying)
+            })
+            .await
+            .unwrap();
+        // Unknown ticket.
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                Ticket::new("ghost").id,
+                Status::Idea,
+            ))
+            .await
+            .unwrap();
+        // Stale: the ticket is in verifying, the trigger says ready.
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Ready))
+            .await
+            .unwrap();
+
+        let processed = runner.run_until_idle(8).await.unwrap();
+        assert_eq!(processed, 3);
+        assert!(
+            runner.gateway().requests().is_empty(),
+            "no session was opened"
+        );
+        assert!(runner.fanout().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_verdict_records_a_failure_toward_the_threshold() {
+        let runner = test_runner();
+        let ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "attempted the change\nunicron-verdict: failed: build broke on step 2",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.consecutive_failures, 1);
+        assert!(!saved.is_blocked(), "below the default threshold of 3");
+        assert_eq!(saved.failure_history.len(), 1);
+        assert!(
+            saved.failure_history[0]
+                .evidence
+                .iter()
+                .any(|link| link.starts_with("session:")),
+            "the failing session is linked: {:?}",
+            saved.failure_history[0].evidence
+        );
+        assert!(matches!(
+            saved.events.last().unwrap().kind,
+            EventKind::FailureRecorded { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn gateway_failures_become_failed_steps() {
+        let runner = test_runner();
+        let ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&ticket).await.unwrap();
+        runner
+            .gateway()
+            .fail_open(GatewayError::Backend("opencode is down".to_string()));
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.consecutive_failures, 1);
+        assert_eq!(saved.failure_history.len(), 1);
+        assert!(
+            saved.failure_history[0]
+                .summary
+                .contains("opencode is down")
+        );
+        assert!(
+            saved.failure_history[0].evidence.is_empty(),
+            "no session to link"
+        );
+        // The invocation is auditable as failed.
+        let activity: Vec<_> = saved.agent_activity().collect();
+        assert!(activity.iter().all(|event| matches!(
+            event.kind,
+            EventKind::AgentAction {
+                outcome: ActionOutcome::Failed,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn failing_results_recorded_on_the_ticket_escalate_to_blocked() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Verifying);
+        ticket.attach_test_results(TestResults {
+            unit: Some(SuiteResult {
+                passed: true,
+                summary: "12 passed".into(),
+                output_ref: None,
+            }),
+            integration: Some(SuiteResult {
+                passed: false,
+                summary: "2 failed".into(),
+                output_ref: Some("run://42".into()),
+            }),
+            e2e: None,
+        });
+        let ticket_id = ticket.id;
+        runner.repo().save(&ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Blocked);
+        assert_eq!(
+            saved.blocked.as_ref().expect("blocked").case,
+            EscalationCase::FailingTests
+        );
+        assert_eq!(saved.consecutive_failures, 0, "not a step failure");
+        assert!(
+            runner.queue().receive().await.unwrap().is_none(),
+            "blocked tickets delegate nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_run_loop_stops_on_shutdown() {
+        let runner = test_runner();
+        let (shutdown, receiver) = watch::channel(false);
+        let handle = tokio::spawn(async move { runner.run_loop(receiver).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shutdown.send(true).expect("send shutdown");
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("loop stopped")
+            .expect("no panic");
+    }
+
+    #[test]
+    fn verdicts_parse_from_the_last_assistant_message() {
+        let transcript = vec![
+            assistant_entry("thinking out loud"),
+            assistant_entry("all good\nunicron-verdict: ok"),
+        ];
+        assert_eq!(parse_verdict(&transcript), Verdict::Completed);
+
+        let transcript = vec![assistant_entry(
+            "worked on it\nunicron-verdict: failed: tests crashed on login",
+        )];
+        assert_eq!(
+            parse_verdict(&transcript),
+            Verdict::Failed {
+                summary: "tests crashed on login".to_string()
+            }
+        );
+
+        let transcript = vec![assistant_entry(
+            "ran suites\nunicron-verdict: failing-tests: integration fails on /login",
+        )];
+        assert_eq!(
+            parse_verdict(&transcript),
+            Verdict::FailingTests {
+                summary: "integration fails on /login".to_string()
+            }
+        );
+
+        let transcript = vec![assistant_entry(
+            "reviewed\nunicron-verdict: contradictory-requirements: conflicts with drop-legacy-auth",
+        )];
+        assert_eq!(
+            parse_verdict(&transcript),
+            Verdict::ContradictoryRequirements {
+                reason: "conflicts with drop-legacy-auth".to_string()
+            }
+        );
+
+        // No assistant message at all, or no verdict line: completed.
+        assert_eq!(
+            parse_verdict(&[TranscriptEntry {
+                speaker: "user".into(),
+                content: "do the thing".into(),
+                at: unicron_core::time::now(),
+            }]),
+            Verdict::Completed
+        );
+        assert_eq!(parse_verdict(&[]), Verdict::Completed);
+
+        // The LAST verdict line wins; unknown kinds are ignored.
+        let transcript = vec![assistant_entry(
+            "unicron-verdict: ok\nunicron-verdict: failed: late report",
+        )];
+        assert_eq!(
+            parse_verdict(&transcript),
+            Verdict::Failed {
+                summary: "late report".to_string()
+            }
+        );
+        let transcript = vec![assistant_entry(
+            "unicron-verdict: banana\nunicron-verdict: ok",
+        )];
+        assert_eq!(parse_verdict(&transcript), Verdict::Completed);
+    }
+
+    #[test]
+    fn prompts_carry_context_instructions_and_the_protocol() {
+        let mut ticket = ticket_in(Status::Verifying);
+        ticket
+            .openspec
+            .as_mut()
+            .expect("fixture links a change")
+            .supplemental_docs = vec!["notes: cookies only".into()];
+        let prompt = build_prompt(
+            &ticket,
+            ActorRole::Verifier,
+            Some("Never touch the auth middleware."),
+        );
+        assert!(
+            prompt.starts_with("Never touch the auth middleware."),
+            "{prompt}"
+        );
+        assert!(prompt.contains("## Proposal"), "{prompt}");
+        assert!(prompt.contains("notes: cookies only"), "{prompt}");
+        assert!(prompt.contains("## Supplemental documentation"), "{prompt}");
+        assert!(
+            prompt.contains("## Current-state documentation"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Run the test suites"), "{prompt}");
+
+        // Without instructions the prompt starts straight with the ticket.
+        let prompt = build_prompt(&ticket, ActorRole::Verifier, None);
+        assert!(
+            prompt.starts_with("You are acting as the verifier"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Run the test suites"), "{prompt}");
+    }
+
+    #[test]
+    fn step_asks_cover_the_pipeline() {
+        for status in Status::ALL {
+            if let Some(role) = status.default_role() {
+                let ask = step_ask(status, role);
+                assert!(!ask.is_empty());
+            }
+        }
+    }
+}

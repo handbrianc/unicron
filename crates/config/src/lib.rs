@@ -17,8 +17,8 @@ pub use config::{
     CONFIG_FILE_NAME, Config, ConfigSources, DEFAULT_BIND, DEFAULT_MODEL, DEFAULT_NATS_URL,
     DEFAULT_OPENCODE_BASE_URL, DEFAULT_POSTGRES_URL, DefaultsConfig, ENV_BIND, ENV_DATABASE_URL,
     ENV_NATS_URL, ENV_OPENCHAMBER_URL, ENV_OPENCODE_BASE_URL, EndpointsConfig, EnvSource,
-    ModelSource, ProcessEnv, ProjectConfig, RoleConfig, RolesConfig, ServerConfig, SidecarConfig,
-    StaticEnv, ValueSource,
+    ModelSource, OrchestrationConfig, ProcessEnv, ProjectConfig, RoleConfig, RolesConfig,
+    ServerConfig, SidecarConfig, StaticEnv, ValueSource,
 };
 pub use error::ConfigError;
 pub use reachability::{
