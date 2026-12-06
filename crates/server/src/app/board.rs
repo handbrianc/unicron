@@ -495,10 +495,16 @@ fn detail_view(
     } else {
         "OpenCode"
     };
-    let deep_link_base = data
-        .openchamber
-        .clone()
-        .unwrap_or_else(|| data.opencode_base.clone());
+    // A browser opens these on the dashboard viewer's machine: the
+    // unspecified address (`0.0.0.0`, `::`) is a bind wildcard — how a
+    // container listens on every interface — not a destination a browser
+    // can dial. Loopback is where deployments publish the port. The config
+    // normalizes ports at load, so only the ported forms appear here.
+    let deep_link_base = data.openchamber.clone().unwrap_or_else(|| {
+        data.opencode_base
+            .replace("://0.0.0.0:", "://127.0.0.1:")
+            .replace("://[::]:", "://[::1]:")
+    });
     let factory_rule = format!("file://{}/openspec/config.yaml", data.project);
 
     view! {

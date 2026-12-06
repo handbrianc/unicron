@@ -84,6 +84,18 @@ context: |
   - Compose: `app` serves the real stack on :8080; the `e2e` profile adds
     `stub-opencode` (STUB_OK_DELAY_MS widens transient board columns) and
     `e2e-app` on :8081 against database `unicron_e2e`.
+  - `serve` brings up OpenCode itself: an endpoint that already answers is
+    reused; otherwise (loopback only) unicron spawns `opencode serve` on the
+    configured host/port and waits, bounded. OpenCode v2 always requires
+    basic auth, so spawned servers run with the environment's
+    `OPENCODE_PASSWORD` or a generated one, and the client (both stacks)
+    applies the same credentials (`apply_opencode_auth`). Knobs:
+    `UNICRON_OPENCODE_AUTOSTART`, `UNICRON_OPENCODE_BIN`.
+  - The CLI (`ticket create/list`, `status`'s board section) is a thin HTTP
+    client of the running instance at `http://<bind>` — same unicron.toml +
+    `UNICRON_BIND` the server honors; no second write path.
+  - The Compose image ships the OpenCode v2 CLI; `app` self-hosts OpenCode
+    on its loopback (port published for board deep links).
   - Integration tests skip (with a notice) when Postgres/NATS are not
     reachable, so `cargo test --workspace` passes on fresh clones.
 

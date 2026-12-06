@@ -58,9 +58,9 @@ pub const ENV_STACK: &str = "UNICRON_STACK";
 /// The reconcile-loop interval override, in milliseconds.
 const ENV_RECONCILE_MS: &str = "UNICRON_RECONCILE_MS";
 
-/// Basic-auth credentials for the OpenCode endpoint (both required).
-const ENV_OPENCODE_USERNAME: &str = "OPENCODE_USERNAME";
-const ENV_OPENCODE_PASSWORD: &str = "OPENCODE_PASSWORD";
+// Basic-auth username for the OpenCode endpoint lives with the shared auth
+// helper (`crate::state`); the spawned-instance password arrives as a
+// parameter, the environment's as its fallback.
 
 /// Default cadence for the reconcile loop.
 const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
@@ -81,7 +81,10 @@ impl SessionObserver for SessionRegistry {
 /// Builds the real stack and spawns every backing task. Errors are fatal to
 /// `serve`: a factory configured for the real stack must not silently fall
 /// back to in-memory.
-pub async fn start(config: &Config) -> anyhow::Result<AppServices> {
+pub async fn start(
+    config: &Config,
+    opencode_password: Option<&str>,
+) -> anyhow::Result<AppServices> {
     let instructions = load_sidecar_instructions(config.sidecar_source())
         .map_err(|error| anyhow::anyhow!("loading configured bestpractices sidecar: {error}"))?;
     let database_url = config.postgres_url().ok_or_else(|| {
@@ -105,15 +108,11 @@ pub async fn start(config: &Config) -> anyhow::Result<AppServices> {
         .await
         .with_context(|| format!("connecting to NATS at {nats_url}"))?;
 
-    let mut client = OpenCodeClient::new(config.opencode_base_url())
-        .map_err(|error| anyhow::anyhow!("invalid OpenCode endpoint: {error}"))?;
-    if let (Some(username), Some(password)) = (
-        std::env::var(ENV_OPENCODE_USERNAME).ok(),
-        std::env::var(ENV_OPENCODE_PASSWORD).ok(),
-    ) {
-        client = client.with_basic_auth(username, password);
-    }
-    let client = Arc::new(client);
+    let client = Arc::new(crate::state::apply_opencode_auth(
+        OpenCodeClient::new(config.opencode_base_url())
+            .map_err(|error| anyhow::anyhow!("invalid OpenCode endpoint: {error}"))?,
+        opencode_password,
+    ));
 
     let session_store = PgSessionStore::new(pool.clone());
     let services = AppServices {

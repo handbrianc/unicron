@@ -9,3 +9,4 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 toml = "0.9"
 ureq = "2"
+uuid = { workspace = true }

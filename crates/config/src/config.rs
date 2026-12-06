@@ -261,6 +261,16 @@ impl Config {
         let mut config: Config = toml::from_str(&raw)?;
         config.config_dir = Some(dir.to_path_buf());
         config.apply_env_overrides(env);
+        // One normalization on the single load path: every consumer of
+        // `opencode_base_url()` — the HTTP client, the spawn, the polling,
+        // the status check — sees an explicit port, so an endpoint written
+        // without one (say `http://localhost`) cannot mean port 80 to one
+        // caller and 4096 to another.
+        config.endpoints.opencode = config
+            .endpoints
+            .opencode
+            .take()
+            .map(|url| crate::opencode::normalize_opencode_url(&url));
         config.validate()?;
         Ok(config)
     }
@@ -573,6 +583,36 @@ bind = \"127.0.0.1:9000\"
 [sidecar]
 source = \"/tmp/bestpractices\"
 ";
+
+    /// The OpenCode endpoint written without a port — legal in the file, and
+    /// the load path must pin it to OpenCode's default before anything dials
+    /// or spawns it.
+    const PORTLESS_OPENCODE: &str = "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/grok-code\"
+
+[endpoints]
+opencode = \"http://file\"
+
+[server]
+bind = \"127.0.0.1:9000\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+";
+
+    #[test]
+    fn opencode_url_without_a_port_gets_the_default() {
+        let dir = temp_dir("portless-opencode");
+        write_config(&dir, PORTLESS_OPENCODE);
+        let config = Config::load_from(&dir).expect("load");
+        // Every consumer — HTTP client, spawn, poll — sees the same
+        // explicit port.
+        assert_eq!(config.opencode_base_url(), "http://file:4096");
+    }
 
     #[test]
     fn builtin_defaults_apply_when_file_omits_values() {

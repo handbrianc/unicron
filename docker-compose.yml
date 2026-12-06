@@ -35,17 +35,32 @@ services:
       UNICRON_BIND: 0.0.0.0:8080
       # Real stack: Postgres persistence, NATS orchestration, runner + mirror.
       UNICRON_STACK: real
-      # Use the caller's project path unchanged so the host OpenCode process
-      # and the container address the same files.
+      # Use the caller's project path unchanged so the OpenCode sessions and
+      # the host address the same files.
       UNICRON_PROJECT_PATH: ${PWD}
       DATABASE_URL: postgres://unicron:unicron@postgres:5432/unicron
       NATS_URL: nats://nats:4222
-      OPENCODE_BASE_URL: http://host.docker.internal:4096
+      # OpenCode runs in this container: the image ships the v2 CLI and
+      # `unicron serve` spawns `opencode serve` on this endpoint when
+      # nothing answers there. 0.0.0.0, not localhost, on purpose: Docker
+      # forwards the published port to the container's interface, which a
+      # loopback-only bind never answers. Sessions carry the project
+      # directory, so agents work on the mounted factory project. To reuse
+      # a host-installed server instead, point this at
+      # http://host.docker.internal:4096 and add the extra_hosts mapping
+      # back.
+      OPENCODE_BASE_URL: http://0.0.0.0:4096
+      # The spawned OpenCode requires basic auth. Set OPENCODE_PASSWORD in
+      # a .env file to choose the browser password; when unset, unicron
+      # generates one and prints it once at startup (`docker compose logs
+      # app`).
+      OPENCODE_PASSWORD: ${OPENCODE_PASSWORD:-}
     volumes:
       - "${PWD}:${PWD}"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     ports:
+      # The board's OpenCode deep links (no OpenChamber configured) point at
+      # this port from the operator's browser — publish it loopback-only.
+      - "127.0.0.1:4096:4096"
       - "8080:8080"
     depends_on:
       postgres:

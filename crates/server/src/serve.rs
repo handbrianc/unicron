@@ -9,7 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use axum::Router;
 use axum::routing::{get, post};
 use leptos_axum::{LeptosRoutes, generate_route_list};
-use unicron_config::Config;
+use unicron_config::{Config, OpenCodeProvisioned};
 
 use crate::app::shell;
 use crate::state::AppServices;
@@ -139,16 +139,83 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         println!("{warning}");
     }
 
+    // OpenCode must be up before the stack starts: the real runners
+    // subscribe to it immediately, and agent sessions need it. Provisioning
+    // is blocking by design (std Command + ureq), so it runs off the async
+    // runtime. A server that cannot be brought up never refuses startup —
+    // the factory degrades gracefully without OpenCode.
+    let base_url = config.opencode_base_url().to_string();
+    let probe_url = base_url.clone();
+    let provisioned =
+        tokio::task::spawn_blocking(move || unicron_config::ensure_opencode(&probe_url))
+            .await
+            .expect("ensure_opencode panicked");
+    match &provisioned.outcome {
+        OpenCodeProvisioned::AlreadyRunning => {
+            println!("opencode: {base_url} — already running");
+        }
+        OpenCodeProvisioned::Spawned {
+            pid,
+            base_url,
+            password,
+            generated,
+        } => {
+            println!("opencode: {base_url} — started (pid {pid})");
+            // A generated password exists only so unicron can reach the
+            // server it started; the operator needs it to authenticate a
+            // browser to the web UI (the board's deep links). Printed once,
+            // here — never logged. A password the environment chose belongs
+            // to the operator already and is not echoed.
+            if *generated {
+                println!(
+                    "opencode web UI password: {password} (shown once — set OPENCODE_PASSWORD to choose your own)"
+                );
+            }
+        }
+        OpenCodeProvisioned::Disabled => {}
+        OpenCodeProvisioned::Unavailable { reason } => {
+            tracing::warn!("opencode autostart unavailable: {reason}");
+            println!(
+                "opencode: NOT available ({reason}); agent sessions will fail until an OpenCode server is reachable"
+            );
+        }
+    }
+
     // The wiring seam: `UNICRON_STACK=real` runs the factory against
     // Postgres + NATS with the orchestrator lane (task 8.1); the default
-    // stays the in-memory stack (tests and the dev loop).
-    let services = match std::env::var(crate::real::ENV_STACK).as_deref() {
-        Ok("real") => crate::real::start(&config).await?,
-        _ => {
-            let services = AppServices::in_memory(&config)
-                .map_err(|e| anyhow::anyhow!("invalid OpenCode endpoint: {e}"))?;
-            crate::relay::spawn(services.clone());
-            services
+    // stays the in-memory stack (tests and the dev loop). Both stacks talk
+    // to the same OpenCode server, so both get the same credentials: the
+    // spawned instance's password when unicron started it, the
+    // environment's when an already-running server is reused. A generated
+    // password is echoed once (above), never logged.
+    let opencode_password: Option<String> = match &provisioned.outcome {
+        OpenCodeProvisioned::Spawned { password, .. } => Some(password.clone()),
+        OpenCodeProvisioned::AlreadyRunning => std::env::var(unicron_config::ENV_OPENCODE_PASSWORD)
+            .or_else(|_| std::env::var(unicron_config::ENV_OPENCODE_SERVER_PASSWORD))
+            .ok()
+            .filter(|value| !value.is_empty()),
+        _ => None,
+    };
+    let started = match std::env::var(crate::real::ENV_STACK).as_deref() {
+        Ok("real") => crate::real::start(&config, opencode_password.as_deref()).await,
+        _ => AppServices::in_memory(&config, opencode_password.as_deref())
+            .map_err(|e| anyhow::anyhow!("invalid OpenCode endpoint: {e}"))
+            .inspect(|services| crate::relay::spawn(services.clone())),
+    };
+
+    // The spawned OpenCode child is unicron's to clean up: when the stack
+    // never comes up (Postgres or NATS down, a bad endpoint), stop it — an
+    // orphan would keep the port bound with a generated password nobody can
+    // retrieve, and the next `serve` would find it "already running" but
+    // impossible to authenticate to.
+    let services = match started {
+        Ok(services) => services,
+        Err(error) => {
+            if let Some(mut child) = provisioned.child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(error);
         }
     };
 
