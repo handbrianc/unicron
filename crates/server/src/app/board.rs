@@ -29,10 +29,16 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     view! {
         <div class="board-wrap">
             <div class="board-toolbar">
-                <input class="input" placeholder="Ticket title" bind:value=new_title />
+                <input
+                    class="input"
+                    placeholder="Ticket title"
+                    data-testid="create-title"
+                    bind:value=new_title
+                />
                 <input
                     class="input"
                     placeholder="OpenSpec change id (optional)"
+                    data-testid="create-change-id"
                     bind:value=new_change
                 />
                 <button class="button primary" on:click=move |_| create_ticket_action(
