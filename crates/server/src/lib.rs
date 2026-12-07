@@ -15,6 +15,11 @@
 
 pub mod dto;
 
+/// The SSE endpoint: the route the server registers ([`crate::serve`]) and
+/// the board island subscribes to ([`crate::app::board`]) — one spelling for
+/// both sides of the wire.
+pub const EVENTS_PATH: &str = "/api/events";
+
 /// The Leptos app (shell, islands, server functions). Compiled on both sides:
 /// the `ssr` build server-renders the page, the `hydrate` build links the
 /// island components into the WASM module (the islands runtime calls their
