@@ -6,7 +6,8 @@ reviewed PR — nothing merges to main directly.
 ## Change lifecycle
 
 - [ ] The work has its own branch or worktree (nothing was committed directly to `main`)
-- [ ] An OpenSpec proposal covers the change (`openspec/changes/<change-id>/`), or the PR is a tooling/docs change marked `skip_specs: true` in its `.openspec.yaml`
+- [ ] An OpenSpec proposal covers the change (`openspec/changes/<change-id>/`)
+- [ ] The OpenSpec change is archived and its spec deltas are synced to `openspec/specs/` (mark `skip_specs: true` in `.openspec.yaml` if there are no spec deltas)
 - [ ] Tests are green (`cargo fmt --check && cargo clippy --workspace --all-targets && cargo test --workspace`; the compose e2e for dashboard-facing behavior)
 
 ## What
