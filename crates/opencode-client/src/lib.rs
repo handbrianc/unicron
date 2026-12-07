@@ -133,19 +133,28 @@ impl OpenCodeClient {
         builder
     }
 
-    async fn send_json<T: DeserializeOwned>(
-        &self,
-        builder: reqwest::RequestBuilder,
-    ) -> Result<T, ClientError> {
+    /// Sends the request and maps non-success statuses to
+    /// [`ClientError::Status`] with the response body attached — the shared
+    /// error path under the three decoders. The success body is returned as
+    /// text for the caller to decode.
+    async fn send(&self, builder: reqwest::RequestBuilder) -> Result<String, ClientError> {
         let response = builder.send().await?;
         let status = response.status();
-        let body = response.text().await?;
         if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
             return Err(ClientError::Status {
                 status: status.as_u16(),
                 body,
             });
         }
+        Ok(response.text().await?)
+    }
+
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<T, ClientError> {
+        let body = self.send(builder).await?;
         let envelope: DataEnvelope<T> =
             serde_json::from_str(&body).map_err(|source| ClientError::Decode {
                 source,
@@ -160,15 +169,7 @@ impl OpenCodeClient {
         &self,
         builder: reqwest::RequestBuilder,
     ) -> Result<T, ClientError> {
-        let response = builder.send().await?;
-        let status = response.status();
-        let body = response.text().await?;
-        if !status.is_success() {
-            return Err(ClientError::Status {
-                status: status.as_u16(),
-                body,
-            });
-        }
+        let body = self.send(builder).await?;
         serde_json::from_str(&body).map_err(|source| ClientError::Decode {
             source,
             body: error::truncate_body(&body),
@@ -176,16 +177,7 @@ impl OpenCodeClient {
     }
 
     async fn send_empty(&self, builder: reqwest::RequestBuilder) -> Result<(), ClientError> {
-        let response = builder.send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(ClientError::Status {
-                status: status.as_u16(),
-                body,
-            });
-        }
-        Ok(())
+        self.send(builder).await.map(|_| ())
     }
 
     /// Create a session (`POST /api/session`).

@@ -419,6 +419,12 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// Whether the default OpenCode port is free — the spawn test below
+    /// binds it, and a real OpenCode server on the machine occupies it.
+    fn port_4096_available() -> bool {
+        std::net::TcpListener::bind(("127.0.0.1", 4096)).is_ok()
+    }
+
     /// A stand-in `opencode` binary: a Python script that accepts the same
     /// flags (`serve --hostname … --port …`) and serves HTTP on that port,
     /// so a spawn reaches the `Spawned` outcome in tests. Written to the
@@ -563,6 +569,10 @@ mod tests {
     fn spawned_servers_report_the_normalized_url_and_password_provenance() {
         if !python3_available() {
             eprintln!("skipping: python3 is unavailable");
+            return;
+        }
+        if !port_4096_available() {
+            eprintln!("skipping: port 4096 is occupied");
             return;
         }
         let script = write_serving_stub();

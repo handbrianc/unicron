@@ -341,37 +341,22 @@ impl Config {
     }
 
     fn apply_env_overrides(&mut self, env: &dyn EnvSource) {
+        // Which fields the config file provided (env overrides below mark
+        // themselves `Env`): `File` when present, `Builtin` at the default.
+        let file_source = |provided: bool| {
+            if provided {
+                ValueSource::File
+            } else {
+                ValueSource::Builtin
+            }
+        };
         let file_sources = ConfigSources {
-            project: if self.project.path.is_some() {
-                ValueSource::File
-            } else {
-                ValueSource::Builtin
-            },
-            postgres: if self.endpoints.postgres.is_some() {
-                ValueSource::File
-            } else {
-                ValueSource::Builtin
-            },
-            nats: if self.endpoints.nats.is_some() {
-                ValueSource::File
-            } else {
-                ValueSource::Builtin
-            },
-            opencode: if self.endpoints.opencode.is_some() {
-                ValueSource::File
-            } else {
-                ValueSource::Builtin
-            },
-            openchamber: if self.endpoints.openchamber.is_some() {
-                ValueSource::File
-            } else {
-                ValueSource::Builtin
-            },
-            bind: if self.server.bind.is_some() {
-                ValueSource::File
-            } else {
-                ValueSource::Builtin
-            },
+            project: file_source(self.project.path.is_some()),
+            postgres: file_source(self.endpoints.postgres.is_some()),
+            nats: file_source(self.endpoints.nats.is_some()),
+            opencode: file_source(self.endpoints.opencode.is_some()),
+            openchamber: file_source(self.endpoints.openchamber.is_some()),
+            bind: file_source(self.server.bind.is_some()),
         };
         self.sources = file_sources;
 
