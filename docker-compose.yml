@@ -82,6 +82,9 @@ services:
       # the E2E assertions to observe it. Failures stay fast.
       STUB_OK_DELAY_MS: "1500"
     ports:
+      # The e2e harness reads the stub's published port from E2E_STUB_PORT
+      # (e2e/compose-global-setup.ts, fallback 4097): change it here and set
+      # the env var to match.
       - "127.0.0.1:4097:4096"
     profiles: ["e2e"]
 
@@ -94,11 +97,17 @@ services:
       # One reconcile attempt per second: the stub's steps take milliseconds,
       # so failed implementer steps retry on this cadence (design D8).
       UNICRON_RECONCILE_MS: "1000"
+      # The database name must match `e2eDatabase` in
+      # e2e/compose-global-setup.ts (exported to the harness through
+      # .compose-state.json); a rename updates both.
       DATABASE_URL: postgres://unicron:unicron@postgres:5432/unicron_e2e
       NATS_URL: nats://nats:4222
       OPENCODE_BASE_URL: http://stub-opencode:4096
       RUST_LOG: info
     ports:
+      # The e2e harness reads the app's published port from E2E_APP_PORT
+      # (e2e/compose-global-setup.ts, fallback 8081): change it here and set
+      # the env var to match.
       - "127.0.0.1:8081:8080"
     depends_on:
       postgres:
