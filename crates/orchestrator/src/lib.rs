@@ -35,5 +35,7 @@ pub use queue::{
     NatsWorkQueue, STREAM_NAME, STREAM_SUBJECTS, TRIGGER_SEGMENT, role_filter_subject,
     trigger_subject,
 };
-pub use runner::{RoleRunner, RunnerOptions, VERDICT_PREFIX, Verdict, parse_verdict};
+pub use runner::{
+    DEFAULT_RUNNER_POLL_MS, RoleRunner, RunnerOptions, VERDICT_PREFIX, Verdict, parse_verdict,
+};
 pub use stub::StubSessionGateway;

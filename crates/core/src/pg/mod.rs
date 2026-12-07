@@ -28,9 +28,15 @@ pub use session_store::PgSessionStore;
 pub use ticket_repo::PgTicketRepository;
 pub use transcript_store::PgTranscriptStore;
 
-/// Connect a pool to the factory database.
-pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
-    PgPoolOptions::new().max_connections(5).connect(url).await
+/// Connect a pool to the factory database, allowing at most
+/// `max_connections` connections in the pool. The value comes from the
+/// caller (`UNICRON_PG_MAX_CONNECTIONS`, resolved by the server) — core
+/// reads no environment.
+pub async fn connect(url: &str, max_connections: u32) -> Result<PgPool, sqlx::Error> {
+    PgPoolOptions::new()
+        .max_connections(max_connections)
+        .connect(url)
+        .await
 }
 
 /// Run the embedded migrations (`crates/core/migrations`). The binary calls

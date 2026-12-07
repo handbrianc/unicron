@@ -115,6 +115,12 @@ fn step_action(role: ActorRole) -> &'static str {
 /// path instead of spinning.
 const STEP_REAPPLIES: u32 = 2;
 
+/// Default cadence between queue polls when the queue is empty: the
+/// prod-effective value, and the built-in default of the
+/// `UNICRON_RUNNER_POLL_MS` knob (the server wiring resolves that knob and
+/// passes the resolved interval in; this const is the fallback it shares).
+pub const DEFAULT_RUNNER_POLL_MS: Duration = Duration::from_millis(250);
+
 /// The decisions a trigger still needs to write at one save point (design
 /// D2's re-apply surface). On a save conflict they re-run on the fresh
 /// aggregate — the domain operations are deterministic and regenerate their
@@ -252,7 +258,7 @@ impl Default for RunnerOptions {
     fn default() -> Self {
         Self {
             instructions: HashMap::new(),
-            poll_interval: Duration::from_millis(500),
+            poll_interval: DEFAULT_RUNNER_POLL_MS,
             failure_threshold: DEFAULT_FAILURE_THRESHOLD,
         }
     }

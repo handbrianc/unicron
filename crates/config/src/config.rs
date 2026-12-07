@@ -4,8 +4,13 @@
 //! the factory project (the OpenSpec root unicron drives). Environment
 //! variables override file values: `UNICRON_PROJECT_PATH`, `DATABASE_URL`,
 //! `NATS_URL`, `OPENCODE_BASE_URL`, `UNICRON_OPENCHAMBER_URL`, `UNICRON_BIND`.
+//! Two deployment knobs are environment-only (there is no file section for
+//! them, like `UNICRON_RECONCILE_MS`): `UNICRON_PG_MAX_CONNECTIONS` (Postgres
+//! pool size) and `UNICRON_RUNNER_POLL_MS` (role-runner poll interval); an
+//! unparsable value for either is a startup error naming the variable.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +40,23 @@ pub const ENV_NATS_URL: &str = "NATS_URL";
 pub const ENV_OPENCODE_BASE_URL: &str = "OPENCODE_BASE_URL";
 pub const ENV_OPENCHAMBER_URL: &str = "UNICRON_OPENCHAMBER_URL";
 pub const ENV_BIND: &str = "UNICRON_BIND";
+
+/// Environment knob for the Postgres connection-pool size. Environment-only
+/// (there is no `unicron.toml` section for it); the built-in default is
+/// [`DEFAULT_PG_MAX_CONNECTIONS`]. An unparsable value refuses startup.
+pub const ENV_PG_MAX_CONNECTIONS: &str = "UNICRON_PG_MAX_CONNECTIONS";
+
+/// Built-in Postgres pool size — the value `pg::connect` hardcoded before
+/// the knob existed. Big enough for a laptop deployment; enterprise setups
+/// raise it via the environment.
+pub const DEFAULT_PG_MAX_CONNECTIONS: u32 = 5;
+
+/// Environment knob for the role-runner poll interval, in milliseconds
+/// between queue polls when the queue is empty. Environment-only; the
+/// built-in default cadence lives with the runner
+/// (`unicron_orchestrator::DEFAULT_RUNNER_POLL_MS`), which the wiring passes
+/// in as the fallback — one owner for the number.
+pub const ENV_RUNNER_POLL_MS: &str = "UNICRON_RUNNER_POLL_MS";
 
 /// Where an effective value came from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -565,6 +587,66 @@ fn validate_bind(bind: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// The Postgres connection-pool size: `UNICRON_PG_MAX_CONNECTIONS` when set
+/// (and non-empty), else [`DEFAULT_PG_MAX_CONNECTIONS`]. An unparsable or
+/// zero value is a startup error naming the variable — unlike the reconcile
+/// knob's silent fallback, a pool size that silently did not apply would
+/// change how much concurrent load the database takes, and a pool of zero
+/// could never serve a query at all.
+pub fn pg_max_connections(env: &dyn EnvSource) -> Result<u32, ConfigError> {
+    let Some(raw) = env.get(ENV_PG_MAX_CONNECTIONS) else {
+        return Ok(DEFAULT_PG_MAX_CONNECTIONS);
+    };
+    let parsed = raw.parse::<u32>().map_err(|_| {
+        invalid_env_value(
+            ENV_PG_MAX_CONNECTIONS,
+            &raw,
+            "a positive integer (connection-pool size)",
+        )
+    })?;
+    if parsed == 0 {
+        return Err(ConfigError::Invalid(format!(
+            "`{ENV_PG_MAX_CONNECTIONS}` must be at least 1: a pool of 0 connections can never \
+             serve a query"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// The role-runner poll interval: `UNICRON_RUNNER_POLL_MS` (milliseconds)
+/// when set (and non-empty), else `default` — the runner's own
+/// `DEFAULT_RUNNER_POLL_MS`, passed in by the wiring so the cadence has one
+/// owner. An unparsable or zero value is a startup error naming the
+/// variable: a zero interval would busy-loop the queue, not speed up the
+/// factory.
+pub fn runner_poll_ms(env: &dyn EnvSource, default: Duration) -> Result<Duration, ConfigError> {
+    let Some(raw) = env.get(ENV_RUNNER_POLL_MS) else {
+        return Ok(default);
+    };
+    let parsed = raw.parse::<u64>().map_err(|_| {
+        invalid_env_value(
+            ENV_RUNNER_POLL_MS,
+            &raw,
+            "a positive integer (milliseconds between runner polls)",
+        )
+    })?;
+    if parsed == 0 {
+        return Err(ConfigError::Invalid(format!(
+            "`{ENV_RUNNER_POLL_MS}` must be at least 1: a 0 ms poll interval is a busy loop"
+        )));
+    }
+    Ok(Duration::from_millis(parsed))
+}
+
+/// The startup error for an environment knob whose value cannot be used:
+/// names the variable and the expected format (the spec requires startup to
+/// refuse with both).
+fn invalid_env_value(name: &str, raw: &str, expected: &str) -> ConfigError {
+    ConfigError::Invalid(format!(
+        "`{name}` value `{raw}` is not a usable value: expected {expected}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,6 +852,66 @@ source = \"/tmp/bestpractices\"
         assert_eq!(config.sources.postgres, ValueSource::File);
         assert_eq!(config.bind_addr(), "127.0.0.1:9000");
         assert_eq!(config.sources.bind, ValueSource::File);
+    }
+
+    #[test]
+    fn pg_max_connections_knob_parses_or_refuses() {
+        // Absent — and empty (the shared empty-means-unset rule) — resolves
+        // to the built-in default.
+        assert_eq!(
+            pg_max_connections(&StaticEnv(&[])).expect("absent"),
+            DEFAULT_PG_MAX_CONNECTIONS
+        );
+        assert_eq!(
+            pg_max_connections(&StaticEnv(&[(ENV_PG_MAX_CONNECTIONS, "")])).expect("empty"),
+            DEFAULT_PG_MAX_CONNECTIONS
+        );
+        // A valid override passes through.
+        assert_eq!(
+            pg_max_connections(&StaticEnv(&[(ENV_PG_MAX_CONNECTIONS, "20")])).expect("20"),
+            20
+        );
+        // Unparsable: refused, naming the variable and its format.
+        let error = pg_max_connections(&StaticEnv(&[(ENV_PG_MAX_CONNECTIONS, "abc")]))
+            .expect_err("unparsable");
+        let message = error.to_string();
+        assert!(message.contains(ENV_PG_MAX_CONNECTIONS), "{message}");
+        assert!(message.contains("abc"), "{message}");
+        assert!(message.contains("positive integer"), "{message}");
+        // Zero can never serve a query; refused the same way.
+        let error = pg_max_connections(&StaticEnv(&[(ENV_PG_MAX_CONNECTIONS, "0")]))
+            .expect_err("zero pool");
+        assert!(error.to_string().contains(ENV_PG_MAX_CONNECTIONS), "{error}");
+    }
+
+    #[test]
+    fn runner_poll_ms_knob_parses_or_refuses() {
+        let default = Duration::from_millis(250);
+        // Absent — and empty — resolves to the passed-in default.
+        assert_eq!(
+            runner_poll_ms(&StaticEnv(&[]), default).expect("absent"),
+            default
+        );
+        assert_eq!(
+            runner_poll_ms(&StaticEnv(&[(ENV_RUNNER_POLL_MS, "")]), default).expect("empty"),
+            default
+        );
+        // A valid override wins.
+        assert_eq!(
+            runner_poll_ms(&StaticEnv(&[(ENV_RUNNER_POLL_MS, "100")]), default).expect("100"),
+            Duration::from_millis(100)
+        );
+        // Unparsable: refused, naming the variable and its format.
+        let error = runner_poll_ms(&StaticEnv(&[(ENV_RUNNER_POLL_MS, "abc")]), default)
+            .expect_err("unparsable");
+        let message = error.to_string();
+        assert!(message.contains(ENV_RUNNER_POLL_MS), "{message}");
+        assert!(message.contains("abc"), "{message}");
+        assert!(message.contains("milliseconds"), "{message}");
+        // Zero is a busy loop; refused the same way.
+        let error = runner_poll_ms(&StaticEnv(&[(ENV_RUNNER_POLL_MS, "0")]), default)
+            .expect_err("zero interval");
+        assert!(error.to_string().contains(ENV_RUNNER_POLL_MS), "{error}");
     }
 
     #[test]

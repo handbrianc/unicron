@@ -77,6 +77,18 @@ impl ScratchDb {
         .expect("drop the scratch database");
         admin.close().await;
     }
+
+    /// The scratch database's connection URL (DATABASE_URL with the scratch
+    /// database as the path), for tests that open their own pool. Shared
+    /// module, so this compiles into every pg test binary; only the pool
+    /// passthrough test currently opens a pool of its own.
+    #[allow(dead_code)]
+    pub fn url(&self) -> String {
+        match server_url().rsplit_once('/') {
+            Some((prefix, last)) if !last.is_empty() => format!("{prefix}/{}", self.name),
+            _ => format!("{}/{}", server_url(), self.name),
+        }
+    }
 }
 
 /// Connect to the admin database, `None` when Postgres is unreachable. The
