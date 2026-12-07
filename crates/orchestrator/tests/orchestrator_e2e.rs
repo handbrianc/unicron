@@ -77,9 +77,9 @@ async fn escalation_over_the_queue_reaches_blocked() {
         return;
     }
     let repo = unicron_core::memory::InMemoryTicketRepository::new();
-    let ticket = implementing_ticket();
+    let mut ticket = implementing_ticket();
     let ticket_id = ticket.id;
-    repo.save(&ticket).await.expect("save");
+    repo.save(&mut ticket).await.expect("save");
 
     let durable = format!("test-escalate-{}", common::unique_suffix());
     let queue = NatsWorkQueue::connect_scoped(
@@ -161,9 +161,9 @@ async fn status_changes_fan_out_to_a_plain_nats_subscriber() {
         return;
     }
     let repo = unicron_core::memory::InMemoryTicketRepository::new();
-    let ticket = implementing_ticket();
+    let mut ticket = implementing_ticket();
     let ticket_id = ticket.id;
-    repo.save(&ticket).await.expect("save");
+    repo.save(&mut ticket).await.expect("save");
 
     let queue = NatsWorkQueue::connect_scoped(
         &nats_url(),
@@ -263,9 +263,9 @@ async fn a_completed_step_delegates_and_fans_out_over_the_queue() {
         return;
     }
     let repo = unicron_core::memory::InMemoryTicketRepository::new();
-    let ticket = implementing_ticket();
+    let mut ticket = implementing_ticket();
     let ticket_id = ticket.id;
-    repo.save(&ticket).await.expect("save");
+    repo.save(&mut ticket).await.expect("save");
 
     let queue = NatsWorkQueue::connect_scoped(
         &nats_url(),

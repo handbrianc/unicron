@@ -15,6 +15,7 @@
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
+use tracing::warn;
 use unicron_core::{
     ActorRole, GatewayError, SessionGateway, SessionHandle, SessionRequest, TicketId,
     TranscriptEntry,
@@ -125,7 +126,21 @@ impl SessionGateway for OpenCodeSessionGateway {
             pages += 1;
             match response.cursor.next.clone() {
                 Some(cursor) if pages < MAX_TRANSCRIPT_PAGES => query.cursor = Some(cursor),
-                _ => break,
+                Some(_) => {
+                    // The cap tripped with a next cursor still pending: the
+                    // transcript is truncated. A verdict read from a
+                    // truncated tail could pass a step that failed — the
+                    // verdict is unavailable, so the transcript fails (D5).
+                    warn!(
+                        session = %session_id,
+                        pages,
+                        "transcript truncated at the pagination cap"
+                    );
+                    return Err(GatewayError::Backend(
+                        "transcript truncated at the pagination cap".to_string(),
+                    ));
+                }
+                None => break,
             }
         }
         Ok(entries)
