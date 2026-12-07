@@ -54,6 +54,12 @@ the configured endpoint
 `UNICRON_OPENCODE_AUTOSTART=0` to opt out and `UNICRON_OPENCODE_BIN` to
 choose another binary. An already-running OpenCode is reused as-is.
 
+Two more knobs tune the running factory without a rebuild:
+`UNICRON_PG_MAX_CONNECTIONS` (Postgres connection-pool size, default 5) and
+`UNICRON_RUNNER_POLL_MS` (how often role runners poll for work, in
+milliseconds, default 250). Both expect a positive integer; an unparsable
+value refuses startup with an error naming the variable.
+
 OpenCode v2 always answers behind HTTP basic auth. A spawned server runs
 with the environment's `OPENCODE_PASSWORD` when one is set, and otherwise
 with a generated one that unicron prints once at startup — that is the
