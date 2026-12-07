@@ -422,7 +422,14 @@ mod tests {
     /// Whether the default OpenCode port is free — the spawn test below
     /// binds it, and a real OpenCode server on the machine occupies it.
     fn port_4096_available() -> bool {
-        std::net::TcpListener::bind(("127.0.0.1", 4096)).is_ok()
+        // Probe the URL the test itself will use, not a bind check: a bind
+        // to 127.0.0.1 misses a listener on ::1, and `localhost` resolves
+        // to whichever family the resolver prefers (an orphaned autostart
+        // bound to ::1 once sailed past the bind check and panicked this
+        // test with AlreadyRunning). `check_opencode` is the same probe
+        // `ensure_opencode_with` uses for its AlreadyRunning decision, so
+        // the two can no longer disagree.
+        crate::check_opencode("http://localhost:4096").is_err()
     }
 
     /// A stand-in `opencode` binary: a Python script that accepts the same
