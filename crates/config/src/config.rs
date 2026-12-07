@@ -81,9 +81,10 @@ impl ValueSource {
     }
 }
 
-/// Provenance of the effective endpoint/bind values.
+/// Provenance of the effective project path and endpoint/bind values.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConfigSources {
+    pub project: ValueSource,
     pub postgres: ValueSource,
     pub nats: ValueSource,
     pub opencode: ValueSource,
@@ -303,7 +304,15 @@ impl Config {
         config.sidecar = SidecarConfig {
             source: Some(crate::reachability::DEFAULT_SIDECAR_SOURCE.to_string()),
         };
-        config.finished(env)
+        let mut config = config.finished(env)?;
+        // `finished` labeled the project path "from unicron.toml" because the
+        // fallback had already filled it in; it is the fallback's own rule —
+        // the directory IS the factory project — so report the built-in
+        // default unless the environment set it.
+        if config.sources.project == ValueSource::File {
+            config.sources.project = ValueSource::Builtin;
+        }
+        Ok(config)
     }
 
     /// Shared tail of every load path: environment overrides win over the
@@ -316,6 +325,12 @@ impl Config {
         // the status check — sees an explicit port, so an endpoint written
         // without one (say `http://localhost`) cannot mean port 80 to one
         // caller and 4096 to another.
+        //
+        // OpenChamber is deliberately NOT normalized (design D3): unicron
+        // never spawns it and there is no canonical OpenChamber port, so a
+        // synthesized one would be wrong rather than convenient — the
+        // operator writes the full URL. It gets the same authority
+        // validation as OpenCode below, just no port rewrite.
         self.endpoints.opencode = self
             .endpoints
             .opencode
@@ -327,6 +342,11 @@ impl Config {
 
     fn apply_env_overrides(&mut self, env: &dyn EnvSource) {
         let file_sources = ConfigSources {
+            project: if self.project.path.is_some() {
+                ValueSource::File
+            } else {
+                ValueSource::Builtin
+            },
             postgres: if self.endpoints.postgres.is_some() {
                 ValueSource::File
             } else {
@@ -357,6 +377,7 @@ impl Config {
 
         if let Some(value) = env.get(ENV_PROJECT_PATH) {
             self.project.path = Some(PathBuf::from(value));
+            self.sources.project = ValueSource::Env;
         }
         if let Some(value) = env.get(ENV_DATABASE_URL) {
             self.endpoints.postgres = Some(value);
@@ -425,6 +446,22 @@ impl Config {
         ] {
             if value.is_some_and(|value| value.trim().is_empty()) {
                 return Err(ConfigError::Invalid(format!("`{key}` must not be empty")));
+            }
+            // Authority validation (design D4): a URL that names a scheme
+            // must also name a host. `http://` and `postgres://` used to
+            // pass the check only to die later with worse errors
+            // (`InvalidBaseUrl` at client construction, the autostart
+            // "not a usable http(s) URL"); refusing them on the single load
+            // path gives file, environment, and fallback values the same
+            // early, named refusal.
+            if let Some(url) = value
+                && let Some(host) = url_host(url)
+                && host.is_empty()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "`{key}` URL `{url}` has no host: write the full endpoint URL \
+                     (e.g. `http://localhost:4096`)"
+                )));
             }
         }
 
@@ -585,6 +622,23 @@ fn validate_bind(bind: &str) -> Result<(), ConfigError> {
         return Err(invalid());
     }
     Ok(())
+}
+
+/// The host of a `scheme://…` URL's authority (userinfo stripped), `None`
+/// when the value carries no `scheme://` prefix at all. Hand-parsed like
+/// `opencode::parse_host_port` — the config crate has no URL dependency —
+/// but scheme-agnostic, so postgres/nats endpoints get the same check as
+/// the http(s) ones. Scheme-less values are left alone: their consumers
+/// already refuse them with their own errors, and the authority check only
+/// exists to catch URLs that name a scheme but no host.
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    Some(
+        authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host),
+    )
 }
 
 /// The Postgres connection-pool size: `UNICRON_PG_MAX_CONNECTIONS` when set
@@ -845,12 +899,24 @@ source = \"/tmp/bestpractices\"
     fn empty_environment_values_count_as_unset() {
         let dir = temp_dir("env-empty");
         write_config(&dir, WITH_ENDPOINTS);
-        let env = StaticEnv(&[(ENV_DATABASE_URL, ""), (ENV_BIND, "")]);
+        let env = StaticEnv(&[
+            (ENV_PROJECT_PATH, ""),
+            (ENV_DATABASE_URL, ""),
+            (ENV_NATS_URL, ""),
+            (ENV_OPENCODE_BASE_URL, ""),
+            (ENV_OPENCHAMBER_URL, ""),
+            (ENV_BIND, ""),
+        ]);
         let config = Config::load_from_with(&dir, &env).expect("load");
 
+        // Every empty override falls through to the file's value.
+        assert_eq!(config.project_path(), PathBuf::from("/tmp/factory"));
         assert_eq!(config.postgres_url(), Some("postgres://file/db"));
-        assert_eq!(config.sources.postgres, ValueSource::File);
+        assert_eq!(config.nats_url(), Some("nats://file:4222"));
+        assert_eq!(config.opencode_base_url(), "http://file:4096");
+        assert_eq!(config.openchamber_url(), Some("http://file:4099"));
         assert_eq!(config.bind_addr(), "127.0.0.1:9000");
+        assert_eq!(config.sources.postgres, ValueSource::File);
         assert_eq!(config.sources.bind, ValueSource::File);
     }
 
@@ -881,7 +947,10 @@ source = \"/tmp/bestpractices\"
         // Zero can never serve a query; refused the same way.
         let error = pg_max_connections(&StaticEnv(&[(ENV_PG_MAX_CONNECTIONS, "0")]))
             .expect_err("zero pool");
-        assert!(error.to_string().contains(ENV_PG_MAX_CONNECTIONS), "{error}");
+        assert!(
+            error.to_string().contains(ENV_PG_MAX_CONNECTIONS),
+            "{error}"
+        );
     }
 
     #[test]
@@ -912,6 +981,101 @@ source = \"/tmp/bestpractices\"
         let error = runner_poll_ms(&StaticEnv(&[(ENV_RUNNER_POLL_MS, "0")]), default)
             .expect_err("zero interval");
         assert!(error.to_string().contains(ENV_RUNNER_POLL_MS), "{error}");
+    }
+
+    #[test]
+    fn authority_less_endpoint_urls_are_rejected() {
+        for (key, url) in [
+            ("opencode", "http://"),
+            ("openchamber", "http://"),
+            ("postgres", "postgres://"),
+            ("nats", "nats://"),
+        ] {
+            let dir = temp_dir("authority-less");
+            write_config(
+                &dir,
+                &format!(
+                    "\
+[project]
+path = \"/tmp/factory\"
+
+[endpoints]
+{key} = \"{url}\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+"
+                ),
+            );
+            let error = Config::load_from(&dir).expect_err(url);
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(key), "{message}");
+            assert!(message.contains("no host"), "{message}");
+        }
+    }
+
+    #[test]
+    fn openchamber_is_validated_but_never_port_normalized() {
+        // A host without a port: legal (validated), and no port is
+        // synthesized — no canonical OpenChamber port exists, the operator
+        // writes the full URL (design D3).
+        let dir = temp_dir("openchamber-no-port");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[endpoints]
+openchamber = \"http://file\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+        assert_eq!(config.openchamber_url(), Some("http://file"));
+
+        // An authority-less OpenChamber URL is rejected like OpenCode's.
+        let dir = temp_dir("openchamber-authority-less");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[endpoints]
+openchamber = \"http://\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let error = Config::load_from(&dir).expect_err("authority-less openchamber");
+        assert!(error.to_string().contains("openchamber"), "{error}");
+    }
+
+    #[test]
+    fn project_path_provenance_is_tracked() {
+        let dir = temp_dir("project-source");
+        write_config(&dir, MINIMAL);
+        let config = Config::load_from(&dir).expect("load");
+        assert_eq!(config.sources.project, ValueSource::File);
+
+        // The environment override is labeled too.
+        let config =
+            Config::load_from_with(&dir, &StaticEnv(&[(ENV_PROJECT_PATH, "/shared/factory")]))
+                .expect("load");
+        assert_eq!(config.sources.project, ValueSource::Env);
+
+        // The config-less fallback's directory-as-project rule is the
+        // built-in default, not a file value.
+        let config = Config::fallback_with(&dir, &StaticEnv(&[])).expect("fallback");
+        assert_eq!(config.sources.project, ValueSource::Builtin);
+        let config = Config::fallback_with(&dir, &StaticEnv(&[(ENV_PROJECT_PATH, "/other")]))
+            .expect("fallback with override");
+        assert_eq!(config.sources.project, ValueSource::Env);
     }
 
     #[test]

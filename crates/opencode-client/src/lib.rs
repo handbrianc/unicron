@@ -93,9 +93,14 @@ impl OpenCodeClient {
     }
 
     /// Create a client from the environment: `OPENCODE_BASE_URL` if set,
-    /// otherwise [`DEFAULT_BASE_URL`].
+    /// otherwise [`DEFAULT_BASE_URL`]. An empty value means unset — the same
+    /// rule every config layer applies, so `OPENCODE_BASE_URL=""` falls
+    /// through to the default instead of failing URL parsing.
     pub fn from_env() -> Result<Self, ClientError> {
-        let base_url = std::env::var(BASE_URL_ENV).unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
+        let base_url = std::env::var(BASE_URL_ENV)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
         Self::new(&base_url)
     }
 
@@ -321,6 +326,12 @@ mod tests {
         unsafe { std::env::set_var(BASE_URL_ENV, "http://127.0.0.1:1234") };
         let client = OpenCodeClient::from_env().unwrap();
         assert_eq!(client.base_url(), "http://127.0.0.1:1234");
+
+        // An empty value means unset, matching the config layer: it falls
+        // through to the default instead of failing URL parsing.
+        unsafe { std::env::set_var(BASE_URL_ENV, "") };
+        let client = OpenCodeClient::from_env().unwrap();
+        assert_eq!(client.base_url(), DEFAULT_BASE_URL);
         unsafe { std::env::remove_var(BASE_URL_ENV) };
     }
 
