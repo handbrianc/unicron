@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use tracing::warn;
 use unicron_core::{
     ActorRole, GatewayError, SessionGateway, SessionHandle, SessionRequest, TicketId,
-    TranscriptEntry,
+    TranscriptEntry, USER_SPEAKER,
 };
 use unicron_opencode_client::{
     AssistantContent, ClientError, CreateSessionRequest, KnownContent, KnownMessage,
@@ -183,7 +183,9 @@ fn client_error(error: ClientError, session: &str) -> GatewayError {
 /// client crate keeps them decodable for the raw-transcript lane.
 fn transcript_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
     let (speaker, content, created) = match message {
-        SessionMessage::Known(KnownMessage::User(m)) => ("user", m.text.clone(), m.time.created),
+        SessionMessage::Known(KnownMessage::User(m)) => {
+            (USER_SPEAKER, m.text.clone(), m.time.created)
+        }
         SessionMessage::Known(KnownMessage::Assistant(m)) => {
             let text = m
                 .content
@@ -202,14 +204,14 @@ fn transcript_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
         SessionMessage::Known(KnownMessage::Synthetic(m)) => {
             ("synthetic", m.text.clone(), m.time.created)
         }
-        SessionMessage::Known(KnownMessage::Idle(m)) => {
-            let outcome = match m.outcome {
-                MessageOutcome::Succeeded => "succeeded",
-                MessageOutcome::Failed => "failed",
-                MessageOutcome::Interrupted => "interrupted",
-            };
-            ("idle", format!("run {outcome}"), m.time.created)
-        }
+        SessionMessage::Known(KnownMessage::Idle(m)) => (
+            SPEAKER_IDLE,
+            run_marker(
+                m.outcome,
+                m.error.as_ref().map(|error| error.message.as_str()),
+            ),
+            m.time.created,
+        ),
         SessionMessage::Known(KnownMessage::Shell(m)) => {
             ("shell", m.command.clone(), m.time.created)
         }
@@ -233,13 +235,37 @@ fn transcript_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
     Some(TranscriptEntry {
         speaker: speaker.to_string(),
         content,
-        at: entry_time(created),
+        at: epoch_millis_to_utc(Some(created)),
     })
 }
 
-/// OpenCode timestamps are epoch milliseconds.
-fn entry_time(epoch_millis: f64) -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(epoch_millis as i64).unwrap_or_else(Utc::now)
+/// Speaker names the two transcript renderers share: the gateway's
+/// message-level path and the mirror's event-level path must spell them
+/// identically, so the persisted transcript reads as one stream.
+pub(crate) const SPEAKER_ASSISTANT: &str = "assistant";
+pub(crate) const SPEAKER_IDLE: &str = "idle";
+
+/// The run-marker text for an execution outcome: `run succeeded`,
+/// `run interrupted`, or `run failed: <error>`. One formatter for both
+/// renderers — they had drifted, the message-level path dropping the error
+/// text the event-level path carried.
+pub(crate) fn run_marker(outcome: MessageOutcome, error: Option<&str>) -> String {
+    match outcome {
+        MessageOutcome::Succeeded => "run succeeded".to_string(),
+        MessageOutcome::Failed => match error.filter(|error| !error.is_empty()) {
+            Some(error) => format!("run failed: {error}"),
+            None => "run failed".to_string(),
+        },
+        MessageOutcome::Interrupted => "run interrupted".to_string(),
+    }
+}
+
+/// OpenCode timestamps are epoch milliseconds (`created`, optional on the
+/// event envelope); an absent or out-of-range stamp falls back to now.
+pub(crate) fn epoch_millis_to_utc(millis: Option<f64>) -> DateTime<Utc> {
+    millis
+        .and_then(|millis| DateTime::from_timestamp_millis(millis as i64))
+        .unwrap_or_else(Utc::now)
 }
 
 #[cfg(test)]

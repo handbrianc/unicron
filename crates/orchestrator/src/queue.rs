@@ -153,12 +153,6 @@ impl NatsWorkQueue {
             .await
             .map_err(|error| QueueError::Backend(format!("consumer info: {error}")))
     }
-
-    /// Direct access to the underlying pull consumer (operations tooling and
-    /// tests that need raw fetches).
-    pub fn consumer(&self) -> &PullConsumer {
-        &self.consumer
-    }
 }
 
 impl WorkQueue for NatsWorkQueue {

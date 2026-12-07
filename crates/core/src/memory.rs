@@ -401,7 +401,6 @@ mod tests {
             ticket_id,
             role,
             model: Some("test-model".to_string()),
-            instructions: None,
         }
     }
 

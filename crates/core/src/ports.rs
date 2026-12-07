@@ -107,8 +107,6 @@ pub struct SessionRequest {
     pub ticket_id: TicketId,
     pub role: ActorRole,
     pub model: Option<String>,
-    /// Role instruction context (guardrails/guidance injected at creation).
-    pub instructions: Option<String>,
 }
 
 /// The handle returned when a session is opened.

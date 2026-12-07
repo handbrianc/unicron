@@ -660,7 +660,6 @@ impl AppServices {
                 ticket_id: id,
                 role,
                 model,
-                instructions: None,
             })
             .await
             .map_err(|e| MutationError::new("gateway", e.to_string()))?;

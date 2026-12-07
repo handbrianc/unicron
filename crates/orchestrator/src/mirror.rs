@@ -43,17 +43,27 @@
 //! decode errors, so no reconnect is needed for them.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use unicron_core::{SessionHandle, SessionStore, StorageError, TranscriptEntry, TranscriptStore};
 use unicron_opencode_client::{
-    Event, EventStream, KnownEvent, ModelRef, OpenCodeClient, types::event::SessionCreatedEvent,
+    Event, EventStream, KnownEvent, MessageOutcome, ModelRef, OpenCodeClient,
+    types::event::SessionCreatedEvent,
 };
+
+use crate::gateway::{SPEAKER_ASSISTANT, SPEAKER_IDLE, epoch_millis_to_utc, run_marker};
+
+/// Locks a std mutex, recovering the guarded data after a poison (design
+/// D2): poisoning only happens after another panic already unwound through
+/// the lock, and the watched-registry map is small — recovering beats
+/// killing the mirror task.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Receives the lifecycle of sessions bound by the mirror.
 pub trait SessionObserver: Send + Sync {
@@ -105,13 +115,7 @@ impl<S, T> TranscriptMirror<S, T> {
 
     /// The watched sessions, oldest first.
     pub fn watched(&self) -> Vec<SessionHandle> {
-        let mut handles: Vec<SessionHandle> = self
-            .watched
-            .lock()
-            .expect("transcript mirror poisoned")
-            .values()
-            .cloned()
-            .collect();
+        let mut handles: Vec<SessionHandle> = lock(&self.watched).values().cloned().collect();
         handles.sort_by_key(|handle| handle.opened_at);
         handles
     }
@@ -147,17 +151,14 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
         // watches could both pass the check and double-bind. A store
         // failure rolls the claim back.
         {
-            let mut watched = self.watched.lock().expect("transcript mirror poisoned");
+            let mut watched = lock(&self.watched);
             if watched.contains_key(&handle.session_id) {
                 return Ok(());
             }
             watched.insert(handle.session_id.clone(), handle.clone());
         }
         if let Err(error) = self.sessions.record_opened(handle).await {
-            self.watched
-                .lock()
-                .expect("transcript mirror poisoned")
-                .remove(&handle.session_id);
+            lock(&self.watched).remove(&handle.session_id);
             return Err(error);
         }
         if let Some(observer) = &self.observer {
@@ -186,10 +187,7 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
         // the close can be retried — instead of silently severing the
         // mirror on the first error.
         self.sessions.record_closed(session_id).await?;
-        self.watched
-            .lock()
-            .expect("transcript mirror poisoned")
-            .remove(session_id);
+        lock(&self.watched).remove(session_id);
         if let Some(observer) = &self.observer {
             observer.session_closed(session_id);
         }
@@ -269,10 +267,7 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
                 // event — instead of permanently severing the mirror.
                 match self.sessions.record_closed(session_id).await {
                     Ok(()) => {
-                        self.watched
-                            .lock()
-                            .expect("transcript mirror poisoned")
-                            .remove(session_id);
+                        lock(&self.watched).remove(session_id);
                         if let Some(observer) = &self.observer {
                             observer.session_closed(session_id);
                         }
@@ -331,7 +326,7 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
         // check-then-act spanned an await point. The claim makes exactly one
         // of them proceed; a store failure rolls the claim back.
         {
-            let mut watched = self.watched.lock().expect("transcript mirror poisoned");
+            let mut watched = lock(&self.watched);
             if watched.contains_key(&handle.session_id) {
                 return; // already bound (an explicit watch won the race)
             }
@@ -339,10 +334,7 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
         }
         if let Err(error) = self.sessions.record_opened(&handle).await {
             warn!(session = %handle.session_id, "could not record the session binding: {error}");
-            self.watched
-                .lock()
-                .expect("transcript mirror poisoned")
-                .remove(&handle.session_id);
+            lock(&self.watched).remove(&handle.session_id);
             return;
         }
         if let Some(observer) = &self.observer {
@@ -357,10 +349,7 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
     }
 
     fn is_watched(&self, session_id: &str) -> bool {
-        self.watched
-            .lock()
-            .expect("transcript mirror poisoned")
-            .contains_key(session_id)
+        lock(&self.watched).contains_key(session_id)
     }
 }
 
@@ -384,7 +373,7 @@ fn bind_handle(created: &SessionCreatedEvent) -> Option<SessionHandle> {
         ticket_id,
         role,
         model,
-        opened_at: event_time(created.envelope.created),
+        opened_at: epoch_millis_to_utc(created.envelope.created),
     })
 }
 
@@ -397,40 +386,40 @@ fn model_id(model: &ModelRef) -> String {
 /// mirroring the gateway's message-level rendering (see the module docs).
 fn transcript_entry(event: &KnownEvent) -> Option<TranscriptEntry> {
     let (speaker, content, created) = match event {
-        KnownEvent::SessionTextEnded(e) => ("assistant", e.data.text.clone(), e.envelope.created),
+        KnownEvent::SessionTextEnded(e) => {
+            (SPEAKER_ASSISTANT, e.data.text.clone(), e.envelope.created)
+        }
         KnownEvent::SessionReasoningEnded(e) => {
             ("reasoning", e.data.text.clone(), e.envelope.created)
         }
-        KnownEvent::SessionExecutionSucceeded(e) => {
-            ("idle", "run succeeded".to_string(), e.envelope.created)
-        }
-        KnownEvent::SessionExecutionFailed(e) => (
-            "idle",
-            format!("run failed: {}", e.data.error.message),
+        KnownEvent::SessionExecutionSucceeded(e) => (
+            SPEAKER_IDLE,
+            run_marker(MessageOutcome::Succeeded, None),
             e.envelope.created,
         ),
-        KnownEvent::SessionExecutionInterrupted(e) => {
-            ("idle", "run interrupted".to_string(), e.envelope.created)
-        }
+        KnownEvent::SessionExecutionFailed(e) => (
+            SPEAKER_IDLE,
+            run_marker(MessageOutcome::Failed, Some(&e.data.error.message)),
+            e.envelope.created,
+        ),
+        KnownEvent::SessionExecutionInterrupted(e) => (
+            SPEAKER_IDLE,
+            run_marker(MessageOutcome::Interrupted, None),
+            e.envelope.created,
+        ),
         _ => return None,
     };
     Some(TranscriptEntry {
         speaker: speaker.to_string(),
         content,
-        at: event_time(created),
+        at: epoch_millis_to_utc(created),
     })
-}
-
-/// OpenCode event timestamps are epoch milliseconds (`created`, optional).
-fn event_time(created: Option<f64>) -> DateTime<Utc> {
-    created
-        .and_then(|millis| DateTime::from_timestamp_millis(millis as i64))
-        .unwrap_or_else(Utc::now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{DateTime, Utc};
     use serde_json::json;
     use unicron_core::ActorRole;
     use unicron_core::memory::{InMemorySessionStore, InMemoryTranscriptStore};
