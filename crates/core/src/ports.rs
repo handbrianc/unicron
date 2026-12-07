@@ -16,6 +16,7 @@ use crate::escalation::{Escalation, EscalationCase};
 use crate::event::ActorRole;
 use crate::status::Status;
 use crate::ticket::{Ticket, TicketId};
+use crate::time::now;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StorageError {
@@ -73,7 +74,7 @@ impl WorkTrigger {
             ticket_id,
             status,
             role: status.default_role(),
-            at: Utc::now(),
+            at: now(),
         }
     }
 }
@@ -127,6 +128,12 @@ pub struct TranscriptEntry {
     pub content: String,
     pub at: DateTime<Utc>,
 }
+
+/// The speaker name of the entries the factory itself produces when it sends
+/// a prompt: the transcript pane's `user` role. One spelling for every
+/// producer ([`crate::memory`]'s gateway, the OpenCode gateway, the server's
+/// snapshot path).
+pub const USER_SPEAKER: &str = "user";
 
 /// Session gateway port: drive agent sessions for tickets and read their
 /// transcripts (the live transcript pane and failure evidence both come

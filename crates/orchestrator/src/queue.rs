@@ -34,13 +34,17 @@ use async_nats::jetstream::{
 use futures_util::StreamExt;
 use tracing::{debug, warn};
 use unicron_config::Role;
-use unicron_core::{QueueError, WorkQueue, WorkTrigger};
+use unicron_core::{NATS_SUBJECT_PREFIX, QueueError, WorkQueue, WorkTrigger};
 
 /// Name of the JetStream stream holding all factory ticket traffic.
 pub const STREAM_NAME: &str = "unicron";
 
 /// Subject wildcard the stream captures: every `factory.ticket.*` subject.
-pub const STREAM_SUBJECTS: [&str; 1] = ["factory.ticket.>"];
+/// Built from [`unicron_core::NATS_SUBJECT_PREFIX`] so the scheme has one
+/// spelling (design D1); a `const` cannot format, so this is a function.
+pub fn stream_subjects() -> Vec<String> {
+    vec![format!("{NATS_SUBJECT_PREFIX}>")]
+}
 
 /// Subject segment marking work triggers (as opposed to domain events).
 pub const TRIGGER_SEGMENT: &str = "trigger";
@@ -59,10 +63,10 @@ const RECEIVE_EXPIRES: Duration = Duration::from_millis(250);
 pub fn trigger_subject(trigger: &WorkTrigger) -> String {
     let role = trigger
         .role
-        .map(|role| role.to_string())
-        .unwrap_or_else(|| NO_ROLE_SEGMENT.to_string());
+        .map(|role| role.as_str())
+        .unwrap_or(NO_ROLE_SEGMENT);
     format!(
-        "factory.ticket.{}.{}.{}",
+        "{NATS_SUBJECT_PREFIX}{}.{}.{}",
         trigger.ticket_id, TRIGGER_SEGMENT, role
     )
 }
@@ -70,7 +74,7 @@ pub fn trigger_subject(trigger: &WorkTrigger) -> String {
 /// The filter subject of a role's durable pull consumer:
 /// `factory.ticket.*.trigger.<role>`.
 pub fn role_filter_subject(role: Role) -> String {
-    format!("factory.ticket.*.{TRIGGER_SEGMENT}.{role}")
+    format!("{NATS_SUBJECT_PREFIX}*.{TRIGGER_SEGMENT}.{role}")
 }
 
 /// Work queue over NATS JetStream: one durable pull consumer per role.
@@ -113,7 +117,7 @@ impl NatsWorkQueue {
         let stream = context
             .get_or_create_stream(jetstream::stream::Config {
                 name: stream_name.clone(),
-                subjects: STREAM_SUBJECTS.iter().map(|s| s.to_string()).collect(),
+                subjects: stream_subjects(),
                 ..Default::default()
             })
             .await

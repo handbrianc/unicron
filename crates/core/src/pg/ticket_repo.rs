@@ -23,7 +23,10 @@ use uuid::Uuid;
 
 use crate::event::{DomainEvent, EventKind};
 use crate::gate::GateResult;
-use crate::pg::{case_name, outcome_name, role_name, status_from_str, status_name, storage_error};
+use crate::pg::{
+    case_name, from_json, outcome_name, role_name, status_from_str, status_name, storage_error,
+    to_json,
+};
 use crate::ports::{StorageError, TicketRepository};
 use crate::ticket::{
     AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, OpenSpecLink, TestResults, Ticket,
@@ -421,19 +424,11 @@ fn extracted_matches(json: Option<&str>, column: Option<&str>) -> Result<(), Sto
     }
 }
 
-fn to_json<T: Serialize + ?Sized>(value: &T, field: &'static str) -> Result<Value, StorageError> {
-    serde_json::to_value(value).map_err(|error| StorageError::Serde(format!("{field}: {error}")))
-}
-
 fn optional_json<T: Serialize>(
     value: Option<&T>,
     field: &'static str,
 ) -> Result<Option<Value>, StorageError> {
     value.map(|value| to_json(value, field)).transpose()
-}
-
-fn from_json<T: DeserializeOwned>(value: Value, field: &'static str) -> Result<T, StorageError> {
-    serde_json::from_value(value).map_err(|error| StorageError::Serde(format!("{field}: {error}")))
 }
 
 fn from_optional_json<T: DeserializeOwned>(

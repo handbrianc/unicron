@@ -32,7 +32,7 @@ pub use gateway::{OpenCodeSessionGateway, parse_session_title, session_title};
 pub use mirror::{SessionObserver, TranscriptMirror};
 pub use models::{RoleModels, config_role};
 pub use queue::{
-    NatsWorkQueue, STREAM_NAME, STREAM_SUBJECTS, TRIGGER_SEGMENT, role_filter_subject,
+    NatsWorkQueue, STREAM_NAME, TRIGGER_SEGMENT, role_filter_subject, stream_subjects,
     trigger_subject,
 };
 pub use runner::{

@@ -43,7 +43,10 @@ pub use escalation::{
     DEFAULT_FAILURE_THRESHOLD, Escalation, EscalationCase, escalate, failing_tests, failure_loop,
     proposal_awaiting_approval, record_failure, resume,
 };
-pub use event::{ActionOutcome, Actor, ActorRole, DomainEvent, EventKind};
+pub use event::{
+    ActionOutcome, Actor, ActorRole, DomainEvent, EventKind, NATS_SUBJECT_PREFIX,
+    ParseActorRoleError, SYSTEM_ACTOR_NAME,
+};
 pub use gate::{
     GateDecider, GateKind, GateResult, GateVerdict, RuleBasedGateDecider, check_definition_of_done,
     check_definition_of_ready, check_proposal_present,
@@ -52,7 +55,7 @@ pub use machine::{TransitionError, advance};
 pub use ports::{
     EscalationRecord, EscalationStore, GatewayError, QueueError, SessionGateway, SessionHandle,
     SessionRequest, SessionStore, StorageError, TicketRepository, TranscriptEntry, TranscriptStore,
-    WorkQueue, WorkTrigger,
+    USER_SPEAKER, WorkQueue, WorkTrigger,
 };
 pub use status::Status;
 pub use ticket::{

@@ -45,7 +45,9 @@ use unicron_core::pg::{
     PgEscalationStore, PgSessionStore, PgTicketRepository, PgTranscriptStore, connect,
     run_migrations,
 };
-use unicron_core::{DEFAULT_FAILURE_THRESHOLD, Status, TicketId, WorkTrigger, machine};
+use unicron_core::{
+    DEFAULT_FAILURE_THRESHOLD, NATS_SUBJECT_PREFIX, Status, TicketId, WorkTrigger, machine,
+};
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
     DEFAULT_RUNNER_POLL_MS, NatsEventFanout, NatsWorkQueue, OpenCodeSessionGateway, RoleModels,
@@ -293,7 +295,7 @@ impl TriggerSink for NatsTriggerSink {
 /// subjects (`factory.ticket.<id>.trigger.<role>`) are not board events.
 async fn nats_bridge(services: AppServices, client: async_nats::Client) {
     loop {
-        let mut subscription = match client.subscribe("factory.ticket.>").await {
+        let mut subscription = match client.subscribe(format!("{NATS_SUBJECT_PREFIX}>")).await {
             Ok(subscription) => subscription,
             Err(error) => {
                 warn!("subscribing to the orchestrator lane failed: {error}; retrying");

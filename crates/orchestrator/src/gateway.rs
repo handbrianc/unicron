@@ -13,6 +13,7 @@
 //! administrative cleanup).
 
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use tracing::warn;
@@ -64,15 +65,7 @@ pub fn session_title(role: ActorRole, ticket_id: TicketId) -> String {
 pub fn parse_session_title(title: &str) -> Option<(ActorRole, TicketId)> {
     let rest = title.strip_prefix("unicron ")?;
     let (role, ticket) = rest.split_once(" for ticket ")?;
-    let role = match role {
-        "planner" => ActorRole::Planner,
-        "implementer" => ActorRole::Implementer,
-        "verifier" => ActorRole::Verifier,
-        "gatekeeper" => ActorRole::Gatekeeper,
-        "human" => ActorRole::Human,
-        "system" => ActorRole::System,
-        _ => return None,
-    };
+    let role = ActorRole::from_str(role).ok()?;
     Some((role, ticket.parse().ok()?))
 }
 

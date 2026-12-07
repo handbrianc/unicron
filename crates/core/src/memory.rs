@@ -6,17 +6,24 @@
 //! so the generated futures stay `Send`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
-use chrono::Utc;
 use uuid::Uuid;
 
 use crate::escalation::Escalation;
 use crate::ports::{
     EscalationRecord, GatewayError, QueueError, SessionHandle, SessionRequest, StorageError,
-    TranscriptEntry, WorkTrigger,
+    TranscriptEntry, USER_SPEAKER, WorkTrigger,
 };
 use crate::ticket::{Ticket, TicketId};
+
+/// Locks a std mutex, recovering the guarded data after a poison (design D2):
+/// poisoning only happens after another panic already unwound through the
+/// lock, and the guarded state here is individually small — recovering beats
+/// panicking the caller.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 // --- TicketRepository -------------------------------------------------------
 
@@ -41,7 +48,7 @@ impl crate::ports::TicketRepository for InMemoryTicketRepository {
             .version
             .checked_add(1)
             .ok_or_else(|| StorageError::Backend("ticket version overflow".to_string()))?;
-        let mut tickets = self.tickets.lock().expect("ticket repository poisoned");
+        let mut tickets = lock(&self.tickets);
         if let Some(stored) = tickets.get(&ticket.id) {
             if stored.version != ticket.version {
                 return Err(StorageError::Conflict(format!(
@@ -77,22 +84,11 @@ impl crate::ports::TicketRepository for InMemoryTicketRepository {
     }
 
     async fn get(&self, id: TicketId) -> Result<Option<Ticket>, StorageError> {
-        Ok(self
-            .tickets
-            .lock()
-            .expect("ticket repository poisoned")
-            .get(&id)
-            .cloned())
+        Ok(lock(&self.tickets).get(&id).cloned())
     }
 
     async fn list(&self) -> Result<Vec<Ticket>, StorageError> {
-        let mut tickets: Vec<Ticket> = self
-            .tickets
-            .lock()
-            .expect("ticket repository poisoned")
-            .values()
-            .cloned()
-            .collect();
+        let mut tickets: Vec<Ticket> = lock(&self.tickets).values().cloned().collect();
         tickets.sort_by_key(|ticket| ticket.id);
         Ok(tickets)
     }
@@ -112,7 +108,7 @@ impl InMemoryWorkQueue {
 
     /// Number of triggers waiting, for tests and assertions.
     pub fn len(&self) -> usize {
-        self.queue.lock().expect("work queue poisoned").len()
+        lock(&self.queue).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -122,15 +118,12 @@ impl InMemoryWorkQueue {
 
 impl crate::ports::WorkQueue for InMemoryWorkQueue {
     async fn publish(&self, trigger: WorkTrigger) -> Result<(), QueueError> {
-        self.queue
-            .lock()
-            .expect("work queue poisoned")
-            .push_back(trigger);
+        lock(&self.queue).push_back(trigger);
         Ok(())
     }
 
     async fn receive(&self) -> Result<Option<WorkTrigger>, QueueError> {
-        Ok(self.queue.lock().expect("work queue poisoned").pop_front())
+        Ok(lock(&self.queue).pop_front())
     }
 }
 
@@ -154,10 +147,7 @@ impl InMemorySessionGateway {
 
     /// Handles of the sessions still open, oldest first.
     pub fn active_sessions(&self) -> Vec<SessionHandle> {
-        let mut handles: Vec<SessionHandle> = self
-            .sessions
-            .lock()
-            .expect("session gateway poisoned")
+        let mut handles: Vec<SessionHandle> = lock(&self.sessions)
             .values()
             .filter(|record| !record.closed)
             .map(|record| record.handle.clone())
@@ -174,24 +164,21 @@ impl crate::ports::SessionGateway for InMemorySessionGateway {
             ticket_id: request.ticket_id,
             role: request.role,
             model: request.model,
-            opened_at: Utc::now(),
+            opened_at: crate::time::now(),
         };
-        self.sessions
-            .lock()
-            .expect("session gateway poisoned")
-            .insert(
-                handle.session_id.clone(),
-                SessionRecord {
-                    handle: handle.clone(),
-                    closed: false,
-                    transcript: Vec::new(),
-                },
-            );
+        lock(&self.sessions).insert(
+            handle.session_id.clone(),
+            SessionRecord {
+                handle: handle.clone(),
+                closed: false,
+                transcript: Vec::new(),
+            },
+        );
         Ok(handle)
     }
 
     async fn send_prompt(&self, session_id: &str, prompt: String) -> Result<(), GatewayError> {
-        let mut sessions = self.sessions.lock().expect("session gateway poisoned");
+        let mut sessions = lock(&self.sessions);
         let record = sessions
             .get_mut(session_id)
             .ok_or_else(|| GatewayError::SessionNotFound(session_id.to_string()))?;
@@ -199,15 +186,15 @@ impl crate::ports::SessionGateway for InMemorySessionGateway {
             return Err(GatewayError::SessionClosed(session_id.to_string()));
         }
         record.transcript.push(TranscriptEntry {
-            speaker: "user".to_string(),
+            speaker: USER_SPEAKER.to_string(),
             content: prompt,
-            at: Utc::now(),
+            at: crate::time::now(),
         });
         Ok(())
     }
 
     async fn transcript(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, GatewayError> {
-        let sessions = self.sessions.lock().expect("session gateway poisoned");
+        let sessions = lock(&self.sessions);
         let record = sessions
             .get(session_id)
             .ok_or_else(|| GatewayError::SessionNotFound(session_id.to_string()))?;
@@ -215,7 +202,7 @@ impl crate::ports::SessionGateway for InMemorySessionGateway {
     }
 
     async fn close(&self, session_id: &str) -> Result<(), GatewayError> {
-        let mut sessions = self.sessions.lock().expect("session gateway poisoned");
+        let mut sessions = lock(&self.sessions);
         let record = sessions
             .get_mut(session_id)
             .ok_or_else(|| GatewayError::SessionNotFound(session_id.to_string()))?;
@@ -242,7 +229,7 @@ impl InMemorySessionStore {
 
 impl crate::ports::SessionStore for InMemorySessionStore {
     async fn record_opened(&self, handle: &SessionHandle) -> Result<(), StorageError> {
-        let mut sessions = self.sessions.lock().expect("session store poisoned");
+        let mut sessions = lock(&self.sessions);
         match sessions.get(&handle.session_id) {
             // Idempotent for an identical binding (the API and the
             // transcript mirror both record runner sessions), refused for
@@ -270,9 +257,7 @@ impl crate::ports::SessionStore for InMemorySessionStore {
     }
 
     async fn record_closed(&self, session_id: &str) -> Result<(), StorageError> {
-        self.sessions
-            .lock()
-            .expect("session store poisoned")
+        lock(&self.sessions)
             .get(session_id)
             .ok_or_else(|| StorageError::Backend(format!("session {session_id} not found")))?;
         Ok(())
@@ -282,10 +267,7 @@ impl crate::ports::SessionStore for InMemorySessionStore {
         &self,
         ticket_id: TicketId,
     ) -> Result<Vec<SessionHandle>, StorageError> {
-        let mut handles: Vec<SessionHandle> = self
-            .sessions
-            .lock()
-            .expect("session store poisoned")
+        let mut handles: Vec<SessionHandle> = lock(&self.sessions)
             .values()
             .filter(|handle| handle.ticket_id == ticket_id)
             .cloned()
@@ -313,9 +295,7 @@ impl InMemoryTranscriptStore {
 
 impl crate::ports::TranscriptStore for InMemoryTranscriptStore {
     async fn append(&self, session_id: &str, entry: &TranscriptEntry) -> Result<(), StorageError> {
-        self.transcripts
-            .lock()
-            .expect("transcript store poisoned")
+        lock(&self.transcripts)
             .entry(session_id.to_string())
             .or_default()
             .push(entry.clone());
@@ -323,10 +303,7 @@ impl crate::ports::TranscriptStore for InMemoryTranscriptStore {
     }
 
     async fn read(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, StorageError> {
-        Ok(self
-            .transcripts
-            .lock()
-            .expect("transcript store poisoned")
+        Ok(lock(&self.transcripts)
             .get(session_id)
             .cloned()
             .unwrap_or_default())
@@ -352,16 +329,13 @@ impl crate::ports::EscalationStore for InMemoryEscalationStore {
         ticket_id: TicketId,
         escalation: &Escalation,
     ) -> Result<(), StorageError> {
-        self.escalations
-            .lock()
-            .expect("escalation store poisoned")
-            .push(EscalationRecord {
-                ticket_id,
-                case: escalation.case,
-                reason: escalation.reason.clone(),
-                evidence: escalation.evidence.clone(),
-                at: Utc::now(),
-            });
+        lock(&self.escalations).push(EscalationRecord {
+            ticket_id,
+            case: escalation.case,
+            reason: escalation.reason.clone(),
+            evidence: escalation.evidence.clone(),
+            at: crate::time::now(),
+        });
         Ok(())
     }
 
@@ -369,10 +343,7 @@ impl crate::ports::EscalationStore for InMemoryEscalationStore {
         &self,
         ticket_id: TicketId,
     ) -> Result<Vec<EscalationRecord>, StorageError> {
-        let mut records: Vec<EscalationRecord> = self
-            .escalations
-            .lock()
-            .expect("escalation store poisoned")
+        let mut records: Vec<EscalationRecord> = lock(&self.escalations)
             .iter()
             .filter(|record| record.ticket_id == ticket_id)
             .cloned()
@@ -893,7 +864,7 @@ mod tests {
             ticket_id: ticket.id,
             role: ActorRole::Planner,
             model: None,
-            opened_at: Utc::now(),
+            opened_at: crate::time::now(),
         };
         store.record_opened(&handle).await.unwrap();
         // The API and the transcript mirror both record runner sessions —
@@ -920,7 +891,7 @@ mod tests {
             ticket_id: ticket.id,
             role,
             model: Some("test-model".to_string()),
-            opened_at: Utc::now(),
+            opened_at: crate::time::now(),
         };
         store
             .record_opened(&open(ActorRole::Planner, "s-2"))
@@ -957,7 +928,7 @@ mod tests {
         let entry = |speaker: &str, content: &str| TranscriptEntry {
             speaker: speaker.to_string(),
             content: content.to_string(),
-            at: Utc::now(),
+            at: crate::time::now(),
         };
         store.append("s-1", &entry("user", "first")).await.unwrap();
         store
