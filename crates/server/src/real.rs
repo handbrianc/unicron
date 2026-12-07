@@ -1,12 +1,14 @@
-//! The real stack (task 8.1): Postgres ports + the NATS orchestrator lane.
+//! The persisted stack: Postgres ports + the NATS orchestrator lane.
 //!
-//! Selected with `UNICRON_STACK=real` in [`serve`](crate::serve) (the default
-//! stays the in-memory stack, so tests and the dev loop are unaffected). The
-//! construction is the counterpart of the in-memory
-//! [`AppServices::in_memory`]: the same [`AppServices`], real ports.
+//! The only stack [`serve`](crate::serve) runs — board state lives in
+//! Postgres, orchestration over the broker, and the in-memory
+//! [`AppServices::in_memory`] stays the test harness. The construction is
+//! its counterpart: the same [`AppServices`], real ports.
 //!
-//! Requires `DATABASE_URL` and `NATS_URL` (config `endpoints.postgres` /
-//! `endpoints.nats`; the environment wins). The OpenCode endpoint comes from
+//! Requires a configured Postgres and broker endpoint (`DATABASE_URL` /
+//! `endpoints.postgres`, `NATS_URL` / `endpoints.nats`; the environment
+//! wins) — missing endpoints and unreachable ones are startup errors. The
+//! OpenCode endpoint comes from
 //! `OPENCODE_BASE_URL`, optionally with basic auth via `OPENCODE_USERNAME` +
 //! `OPENCODE_PASSWORD`.
 //!
@@ -51,10 +53,6 @@ use crate::dto::BoardEvent;
 use crate::events::InMemoryFanout;
 use crate::state::{AppServices, SessionRegistry, TriggerSink};
 
-/// The stack selection environment variable (`real` switches the factory on;
-/// anything else keeps the in-memory stack).
-pub const ENV_STACK: &str = "UNICRON_STACK";
-
 /// The reconcile-loop interval override, in milliseconds.
 const ENV_RECONCILE_MS: &str = "UNICRON_RECONCILE_MS";
 
@@ -78,23 +76,42 @@ impl SessionObserver for SessionRegistry {
     }
 }
 
+/// The endpoints `serve` cannot run without, as operator-facing errors:
+/// each missing endpoint is named with its configuration surface (an
+/// environment variable or the `unicron.toml` section — `unicron init`
+/// writes the working defaults). Checked before OpenCode provisioning — a
+/// start that is about to fail on configuration must not spawn a server —
+/// and again at the top of [`start`], which needs both.
+pub fn require_endpoints(config: &Config) -> anyhow::Result<()> {
+    if config.postgres_url().is_none() {
+        anyhow::bail!(
+            "no Postgres endpoint configured — set DATABASE_URL or add [endpoints] postgres to unicron.toml (`unicron init` writes the defaults)"
+        );
+    }
+    if config.nats_url().is_none() {
+        anyhow::bail!(
+            "no broker endpoint configured — set NATS_URL or add [endpoints] nats to unicron.toml (`unicron init` writes the defaults)"
+        );
+    }
+    Ok(())
+}
+
 /// Builds the real stack and spawns every backing task. Errors are fatal to
-/// `serve`: a factory configured for the real stack must not silently fall
-/// back to in-memory.
+/// `serve`: the factory must not start half-up against missing backing
+/// services.
 pub async fn start(
     config: &Config,
     opencode_password: Option<&str>,
 ) -> anyhow::Result<AppServices> {
+    require_endpoints(config)?;
     let instructions = load_sidecar_instructions(config.sidecar_source())
         .map_err(|error| anyhow::anyhow!("loading configured bestpractices sidecar: {error}"))?;
-    let database_url = config.postgres_url().ok_or_else(|| {
-        anyhow::anyhow!(
-            "UNICRON_STACK=real requires a Postgres endpoint (DATABASE_URL / endpoints.postgres)"
-        )
-    })?;
-    let nats_url = config.nats_url().ok_or_else(|| {
-        anyhow::anyhow!("UNICRON_STACK=real requires a NATS endpoint (NATS_URL / endpoints.nats)")
-    })?;
+    let database_url = config
+        .postgres_url()
+        .expect("require_endpoints validated the endpoints");
+    let nats_url = config
+        .nats_url()
+        .expect("require_endpoints validated the endpoints");
 
     let pool = connect(database_url)
         .await

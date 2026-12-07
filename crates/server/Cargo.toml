@@ -54,7 +54,7 @@ ssr = [
     "dep:unicron-core",
     "dep:unicron-config",
     "dep:unicron-opencode-client",
-    # The real stack (UNICRON_STACK=real): Postgres ports + NATS orchestrator.
+    # The persisted stack: Postgres ports + NATS orchestrator.
     "unicron-core/postgres",
     "dep:unicron-orchestrator",
     "dep:async-nats",

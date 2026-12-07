@@ -18,8 +18,7 @@ server is not one: `unicron serve` brings up OpenCode itself when nothing is
 reachable at the configured endpoint (the Compose image ships the OpenCode v2
 CLI), and reuses an already-running one otherwise.
 
-1. Start the stack (Postgres + NATS + the unicron app, wired to the real
-   orchestration stack):
+1. Start the stack (Postgres + NATS + the unicron app):
 
    ```bash
    docker compose up -d
@@ -44,8 +43,13 @@ cargo run -- init --project /path/to/your/project
 cargo run -- serve
 ```
 
-`unicron serve` binds `127.0.0.1:8080` by default (set `UNICRON_BIND` for a
-different port) and starts an OpenCode server on the configured endpoint
+`unicron serve` runs the persisted stack: board state lives in Postgres and
+orchestration over NATS, so it needs both endpoints configured (`unicron
+init` writes working defaults to `unicron.toml`; the environment —
+`DATABASE_URL`, `NATS_URL` — wins) and reachable, and it refuses to start
+with an actionable error otherwise. It binds `127.0.0.1:8080` by default
+(set `UNICRON_BIND` for a different port) and starts an OpenCode server on
+the configured endpoint
 (default `http://localhost:4096`) when none is reachable there — set
 `UNICRON_OPENCODE_AUTOSTART=0` to opt out and `UNICRON_OPENCODE_BIN` to
 choose another binary. An already-running OpenCode is reused as-is.

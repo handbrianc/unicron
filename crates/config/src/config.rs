@@ -260,19 +260,47 @@ impl Config {
         })?;
         let mut config: Config = toml::from_str(&raw)?;
         config.config_dir = Some(dir.to_path_buf());
-        config.apply_env_overrides(env);
+        config.finished(env)
+    }
+
+    /// The config for running without `unicron.toml`: the directory is the
+    /// factory project, built-in defaults apply, and the environment still
+    /// wins — the same overrides (and OpenCode URL normalization) the
+    /// file-based load applies, so an operator's `DATABASE_URL`/`NATS_URL`
+    /// reach `serve` without an init-written file.
+    pub fn fallback(dir: &Path) -> Result<Self, ConfigError> {
+        Self::fallback_with(dir, &ProcessEnv)
+    }
+
+    /// [`Config::fallback`] with an injectable environment source (unit tests).
+    pub fn fallback_with(dir: &Path, env: &dyn EnvSource) -> Result<Self, ConfigError> {
+        let mut config = Config::default();
+        config.project.path = Some(dir.to_path_buf());
+        // The sidecar default `unicron init` writes: agent guidance must
+        // resolve even without a config file.
+        config.sidecar = SidecarConfig {
+            source: Some(crate::reachability::DEFAULT_SIDECAR_SOURCE.to_string()),
+        };
+        config.finished(env)
+    }
+
+    /// Shared tail of every load path: environment overrides win over the
+    /// parsed file (or built-in defaults), the OpenCode endpoint is
+    /// normalized to an explicit port, and the result is validated.
+    fn finished(mut self, env: &dyn EnvSource) -> Result<Self, ConfigError> {
+        self.apply_env_overrides(env);
         // One normalization on the single load path: every consumer of
         // `opencode_base_url()` — the HTTP client, the spawn, the polling,
         // the status check — sees an explicit port, so an endpoint written
         // without one (say `http://localhost`) cannot mean port 80 to one
         // caller and 4096 to another.
-        config.endpoints.opencode = config
+        self.endpoints.opencode = self
             .endpoints
             .opencode
             .take()
             .map(|url| crate::opencode::normalize_opencode_url(&url));
-        config.validate()?;
-        Ok(config)
+        self.validate()?;
+        Ok(self)
     }
 
     fn apply_env_overrides(&mut self, env: &dyn EnvSource) {
@@ -742,6 +770,44 @@ source = \"/tmp/bestpractices\"
         assert_eq!(config.sources.postgres, ValueSource::File);
         assert_eq!(config.bind_addr(), "127.0.0.1:9000");
         assert_eq!(config.sources.bind, ValueSource::File);
+    }
+
+    #[test]
+    fn fallback_honors_endpoint_env_overrides() {
+        // No `unicron.toml` anywhere: the directory is the factory project
+        // and the environment still configures the persisted stack's
+        // endpoints — the remediation `serve` prints must actually work.
+        let dir = temp_dir("fallback-env");
+        let env = StaticEnv(&[
+            (ENV_DATABASE_URL, "postgres://env/db"),
+            (ENV_NATS_URL, "nats://env:4222"),
+            (ENV_OPENCODE_BASE_URL, "http://env"),
+            (ENV_BIND, "127.0.0.1:9100"),
+        ]);
+        let config = Config::fallback_with(&dir, &env).expect("fallback");
+
+        assert_eq!(config.project_path(), dir);
+        assert_eq!(config.postgres_url(), Some("postgres://env/db"));
+        assert_eq!(config.nats_url(), Some("nats://env:4222"));
+        // The fallback normalizes like the file-based load: a portless URL
+        // means the same port to every consumer.
+        assert_eq!(config.opencode_base_url(), "http://env:4096");
+        assert_eq!(config.bind_addr(), "127.0.0.1:9100");
+        assert_eq!(config.sources.postgres, ValueSource::Env);
+        assert_eq!(config.sources.nats, ValueSource::Env);
+    }
+
+    #[test]
+    fn fallback_without_environment_has_no_endpoints() {
+        // Built-in defaults only: the accessors stay Option-returning, so
+        // `serve` fails fast instead of guessing an endpoint.
+        let dir = temp_dir("fallback-bare");
+        let config = Config::fallback_with(&dir, &StaticEnv(&[])).expect("fallback");
+
+        assert_eq!(config.project_path(), dir);
+        assert_eq!(config.postgres_url(), None);
+        assert_eq!(config.nats_url(), None);
+        assert_eq!(config.bind_addr(), DEFAULT_BIND);
     }
 
     #[test]

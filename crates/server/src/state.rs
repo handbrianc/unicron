@@ -237,12 +237,12 @@ pub struct AppServices {
 }
 
 impl AppServices {
-    /// The wiring seam: every port is the in-memory implementation for the
-    /// factory baseline; the persistence change replaces this constructor
-    /// body (and nothing else). `opencode_password` is the password of the
-    /// OpenCode server unicron talks to — the spawned instance's, when serve
-    /// started one; `None` falls back to the environment's
-    /// `OPENCODE_PASSWORD`/`OPENCODE_SERVER_PASSWORD`.
+    /// The test harness: every port in memory, no infrastructure to run —
+    /// the workspace tests construct this directly, while `serve` runs the
+    /// persisted stack ([`crate::real::start`]). `opencode_password` is the
+    /// password of the OpenCode server unicron talks to — the spawned
+    /// instance's, when serve started one; `None` falls back to the
+    /// environment's `OPENCODE_PASSWORD`/`OPENCODE_SERVER_PASSWORD`.
     pub fn in_memory(
         config: &Config,
         opencode_password: Option<&str>,

@@ -70,9 +70,9 @@ context: |
   - Roles: planner, implementer, verifier, gatekeeper. Per-role models in
     `unicron.toml` (`[roles.<role>] model`) with `[defaults] model` fallback;
     env overrides beat file values.
-  - `serve` wiring: default is the in-memory stack (tests, quick dev);
-    `UNICRON_STACK=real` runs Postgres + NATS + four role runners + the
-    transcript mirror + a reconcile loop (`UNICRON_RECONCILE_MS`).
+  - `serve` wiring: the persisted stack is the only serve stack — Postgres +
+    NATS + four role runners + the transcript mirror + a reconcile loop
+    (`UNICRON_RECONCILE_MS`); the in-memory services are the test harness.
   - Orchestration retry model: triggers publish only on status change; a
     failed step is terminal for its trigger — the reconcile loop re-derives
     triggers for quiet non-terminal tickets.

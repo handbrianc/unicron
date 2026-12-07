@@ -139,6 +139,14 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         println!("{warning}");
     }
 
+    // The persisted stack cannot run without its backing services, so the
+    // endpoints are validated before anything is started — most importantly
+    // before OpenCode provisioning: a start that is about to fail on
+    // configuration must not spawn a server. Missing endpoints fail here;
+    // unreachable ones fail in `real::start`, whose error handling below
+    // still stops the spawned child.
+    crate::real::require_endpoints(&config)?;
+
     // OpenCode must be up before the stack starts: the real runners
     // subscribe to it immediately, and agent sessions need it. Provisioning
     // is blocking by design (std Command + ureq), so it runs off the async
@@ -181,13 +189,10 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         }
     }
 
-    // The wiring seam: `UNICRON_STACK=real` runs the factory against
-    // Postgres + NATS with the orchestrator lane (task 8.1); the default
-    // stays the in-memory stack (tests and the dev loop). Both stacks talk
-    // to the same OpenCode server, so both get the same credentials: the
-    // spawned instance's password when unicron started it, the
-    // environment's when an already-running server is reused. A generated
-    // password is echoed once (above), never logged.
+    // Both stacks talk to the same OpenCode server, so both get the same
+    // credentials: the spawned instance's password when unicron started it,
+    // the environment's when an already-running server is reused. A
+    // generated password is echoed once (above), never logged.
     let opencode_password: Option<String> = match &provisioned.outcome {
         OpenCodeProvisioned::Spawned { password, .. } => Some(password.clone()),
         OpenCodeProvisioned::AlreadyRunning => std::env::var(unicron_config::ENV_OPENCODE_PASSWORD)
@@ -196,12 +201,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             .filter(|value| !value.is_empty()),
         _ => None,
     };
-    let started = match std::env::var(crate::real::ENV_STACK).as_deref() {
-        Ok("real") => crate::real::start(&config, opencode_password.as_deref()).await,
-        _ => AppServices::in_memory(&config, opencode_password.as_deref())
-            .map_err(|e| anyhow::anyhow!("invalid OpenCode endpoint: {e}"))
-            .inspect(|services| crate::relay::spawn(services.clone())),
-    };
+    let started = crate::real::start(&config, opencode_password.as_deref()).await;
 
     // The spawned OpenCode child is unicron's to clean up: when the stack
     // never comes up (Postgres or NATS down, a bad endpoint), stop it — an
