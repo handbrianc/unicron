@@ -39,6 +39,7 @@ Development follows OpenSpec (spec-driven): propose → apply → sync → archi
 
 - Use the OpenCode commands `/opsx-propose`, `/opsx-apply`, `/opsx-sync`, `/opsx-archive`, `/opsx-update`, `/opsx-explore` for that workflow.
 - Non-trivial work starts as a proposal in `openspec/changes/<change-id>/` before implementation.
+- Don't watch pull requests: never arm a PR watcher or leave one running. Check a PR's state on demand, when work actually depends on the outcome.
 
 ## Conventions
 

@@ -19,6 +19,9 @@ of it at the moment they open one.
   lifecycle as a checklist every new PR starts from: own branch/worktree,
   OpenSpec proposal linked (or `skip_specs` tooling change noted), tests
   green.
+- `AGENTS.md`'s workflow gains the no-watching clause: PRs are never armed
+  with a watcher — their state is checked on demand, when work depends on
+  the outcome.
 
 ## Capabilities
 
@@ -34,6 +37,7 @@ of it at the moment they open one.
 
 - `.gitignore`, `.dockerignore` — one pattern each (`.opencode/`).
 - `.github/pull_request_template.md` — new.
+- `AGENTS.md` — one workflow bullet (no PR watching).
 - No product code, no specs delta (`skip_specs: true`), no dependency or
   behavior change; `openspec/` workflow files under `.opencode/` remain
   tracked and functional.
