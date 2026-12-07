@@ -44,7 +44,7 @@ use crate::events::InMemoryFanout;
 pub trait BoardTickets: Send + Sync {
     fn save<'a>(
         &'a self,
-        ticket: &'a Ticket,
+        ticket: &'a mut Ticket,
     ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
     fn get(
         &self,
@@ -56,7 +56,7 @@ pub trait BoardTickets: Send + Sync {
 impl<R: unicron_core::TicketRepository> BoardTickets for R {
     fn save<'a>(
         &'a self,
-        ticket: &'a Ticket,
+        ticket: &'a mut Ticket,
     ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
         Box::pin(unicron_core::TicketRepository::save(self, ticket))
     }
@@ -528,7 +528,7 @@ impl AppServices {
         }
 
         self.tickets
-            .save(&ticket)
+            .save(&mut ticket)
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?;
         self.fanout.publish(BoardEvent::TicketCreated {
@@ -557,7 +557,7 @@ impl AppServices {
                 unmet_criteria,
             }) => {
                 // The refusal (gate result) is recorded on the ticket — keep it.
-                self.save_and_publish(&ticket).await?;
+                self.save_and_publish(&mut ticket).await?;
                 return Err(MutationError::new(
                     "gate_refused",
                     format!("{gate} refused the transition to {to}"),
@@ -580,7 +580,7 @@ impl AppServices {
                 return Err(MutationError::new("invalid_state", message));
             }
         }
-        self.save_and_publish(&ticket).await?;
+        self.save_and_publish(&mut ticket).await?;
         Ok(self.summary(&ticket))
     }
 
@@ -603,7 +603,7 @@ impl AppServices {
             .record(id, &escalation)
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?;
-        self.save_and_publish(&ticket).await?;
+        self.save_and_publish(&mut ticket).await?;
         Ok(self.summary(&ticket))
     }
 
@@ -617,7 +617,7 @@ impl AppServices {
             }
             Err(other) => return Err(MutationError::new("invalid_state", other.to_string())),
         }
-        self.save_and_publish(&ticket).await?;
+        self.save_and_publish(&mut ticket).await?;
         Ok(self.summary(&ticket))
     }
 
@@ -632,7 +632,7 @@ impl AppServices {
     ) -> Result<TicketSummary, MutationError> {
         let mut ticket = self.ticket(id).await?;
         ticket.approve_proposal(approved_by);
-        self.save_and_publish(&ticket).await?;
+        self.save_and_publish(&mut ticket).await?;
         Ok(self.summary(&ticket))
     }
 
@@ -694,8 +694,14 @@ impl AppServices {
                 .await
             {
                 for message in &response.data {
-                    if let Some((session_id, transcript)) = store_entry(message) {
-                        let _ = self.transcripts.append(&session_id, &transcript).await;
+                    if let Some(transcript) = store_entry(message) {
+                        // Keyed by the registry's session id: the message's
+                        // own id is a message id, not a session id — the
+                        // snapshot must land on the session's transcript.
+                        let _ = self
+                            .transcripts
+                            .append(&entry.session_id, &transcript)
+                            .await;
                     }
                 }
             }
@@ -733,17 +739,15 @@ impl AppServices {
             .ok_or_else(|| MutationError::new("ticket_not_found", format!("ticket {id} not found")))
     }
 
-    async fn save_and_publish(&self, ticket: &Ticket) -> Result<(), MutationError> {
+    async fn save_and_publish(&self, ticket: &mut Ticket) -> Result<(), MutationError> {
         // The prior status decides whether the change delegates to an agent:
         // triggers publish only on status changes (a repeated trigger would
-        // run the same step twice).
-        let prior_status = self
-            .tickets
-            .get(ticket.id)
-            .await
-            .ok()
-            .flatten()
-            .map(|stored| stored.status);
+        // run the same step twice). A failed prior read is a real storage
+        // problem — refusing the save beats guessing at the trigger (bug 2).
+        let prior_status = match self.tickets.get(ticket.id).await {
+            Ok(stored) => stored.map(|stored| stored.status),
+            Err(error) => return Err(MutationError::new("storage", error.to_string())),
+        };
         self.tickets
             .save(ticket)
             .await
@@ -752,7 +756,10 @@ impl AppServices {
             ticket_id: ticket.id.to_string(),
             status: ticket.status.to_string(),
         });
-        if prior_status != Some(ticket.status) {
+        // A fresh ticket has no prior status: its trigger is published
+        // directly by `create_ticket`. A repeated trigger for an unchanged
+        // status would run the same step twice.
+        if prior_status.is_some() && prior_status != Some(ticket.status) {
             self.publish_status_trigger(ticket);
         }
         Ok(())
@@ -1141,8 +1148,10 @@ fn epoch_to_rfc3339(epoch_ms: f64) -> String {
 }
 
 /// Best-effort transcript mirror entry for the store (user/assistant text
-/// only; the full history lives in OpenCode).
-fn store_entry(message: &SessionMessage) -> Option<(String, TranscriptEntry)> {
+/// only; the full history lives in OpenCode). The caller owns the session id
+/// the entry is keyed under — a message's own id is a message id, not a
+/// session id.
+fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
     let (speaker, content) = match message {
         SessionMessage::Known(KnownMessage::User(user)) => ("user", user.text.clone()),
         SessionMessage::Known(KnownMessage::Assistant(assistant)) => {
@@ -1164,15 +1173,11 @@ fn store_entry(message: &SessionMessage) -> Option<(String, TranscriptEntry)> {
         }
         _ => return None,
     };
-    let session_id = message.id().map(str::to_string)?;
-    Some((
-        session_id,
-        TranscriptEntry {
-            speaker: speaker.to_string(),
-            content,
-            at: unicron_core::time::now(),
-        },
-    ))
+    Some(TranscriptEntry {
+        speaker: speaker.to_string(),
+        content,
+        at: unicron_core::time::now(),
+    })
 }
 
 /// Reconnect backoff for the OpenCode relay.
