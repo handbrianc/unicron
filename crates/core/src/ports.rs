@@ -23,13 +23,22 @@ pub enum StorageError {
     Backend(String),
     #[error("serialization failure: {0}")]
     Serde(String),
+    /// The writer's view of the aggregate is stale (another writer saved
+    /// first, design D2): the save was refused, nothing was overwritten.
+    #[error("concurrent modification: {0}")]
+    Conflict(String),
 }
 
-/// Persistence port for the ticket aggregate. `save` upserts the ticket
-/// including its appended events (the sqlx implementation persists events
-/// with sequence numbers greater than what it already stored).
+/// Persistence port for the ticket aggregate. `save` persists with
+/// optimistic concurrency (design D2): the ticket's `version` is the
+/// writer's view of the aggregate, the store refuses with
+/// [`StorageError::Conflict`] when another writer saved since, and on
+/// success bumps the ticket's version to the stored one — consecutive saves
+/// from one aggregate keep comparing correctly. The caller's event list must
+/// be the gap-free, 1-based audit trail; only the events the store does not
+/// hold yet are appended.
 pub trait TicketRepository: Send + Sync {
-    fn save(&self, ticket: &Ticket) -> impl Future<Output = Result<(), StorageError>> + Send;
+    fn save(&self, ticket: &mut Ticket) -> impl Future<Output = Result<(), StorageError>> + Send;
 
     fn get(
         &self,

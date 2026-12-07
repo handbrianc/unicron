@@ -1,12 +1,16 @@
 //! The [`TicketRepository`] port over Postgres (design D8).
 //!
-//! `save` upserts the ticket row and appends its new audit events in one
-//! transaction (only events with sequence numbers greater than what is
-//! already stored — the port contract). `get`/`list` reassemble the
-//! aggregate from the row plus its events in sequence order. Structural
-//! domain objects (gate inputs, block info) ride in JSONB columns; extracted
-//! text columns (`openspec_change`, `blocked_case`, `blocked_reason`) exist
-//! for querying and are derived at save time.
+//! `save` persists with optimistic concurrency (design D2): the row is
+//! written through a compare-and-swap on the writer's `version` — refused
+//! with [`StorageError::Conflict`] when another writer saved first — and
+//! appends its new audit events in the same transaction (only events with
+//! sequence numbers greater than what is already stored; an incoming list
+//! that breaks the gap-free 1-based invariant is refused instead of silently
+//! losing events). `get`/`list` reassemble the aggregate from the row plus
+//! its events in sequence order. Structural domain objects (gate inputs,
+//! block info) ride in JSONB columns; extracted text columns
+//! (`openspec_change`, `blocked_case`, `blocked_reason`) exist for querying
+//! and are derived at save time.
 
 use std::collections::HashMap;
 
@@ -23,7 +27,7 @@ use crate::pg::{case_name, outcome_name, role_name, status_from_str, status_name
 use crate::ports::{StorageError, TicketRepository};
 use crate::ticket::{
     AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, OpenSpecLink, TestResults, Ticket,
-    TicketId,
+    TicketId, check_event_sequences,
 };
 
 /// The ticket aggregate repository over `tickets` + `ticket_events`.
@@ -39,7 +43,27 @@ impl PgTicketRepository {
 }
 
 impl TicketRepository for PgTicketRepository {
-    async fn save(&self, ticket: &Ticket) -> Result<(), StorageError> {
+    async fn save(&self, ticket: &mut Ticket) -> Result<(), StorageError> {
+        // The caller's event list must be the gap-free, 1-based audit trail
+        // (design D4): a broken list would corrupt it silently — the append
+        // filter below only keeps sequences above what is stored.
+        check_event_sequences(&ticket.events)?;
+        let expected_version = i64::try_from(ticket.version).map_err(|_| {
+            StorageError::Backend(format!(
+                "ticket version {} does not fit the version column",
+                ticket.version
+            ))
+        })?;
+        let next_version = expected_version
+            .checked_add(1)
+            .ok_or_else(|| StorageError::Backend("ticket version overflow".to_string()))?;
+        let consecutive_failures = i32::try_from(ticket.consecutive_failures).map_err(|_| {
+            StorageError::Backend(format!(
+                "consecutive_failures {} does not fit i32",
+                ticket.consecutive_failures
+            ))
+        })?;
+
         let openspec = ticket
             .openspec
             .as_ref()
@@ -62,15 +86,20 @@ impl TicketRepository for PgTicketRepository {
 
         let mut tx = self.pool.begin().await.map_err(storage_error)?;
 
-        sqlx::query!(
+        // Compare-and-swap on the writer's version (design D2): the write
+        // only lands when the stored row still carries the version this
+        // writer read; on success the row's version moves past it. A row
+        // that is gone (no delete path exists today) would be recreated —
+        // the write itself carries the full aggregate.
+        let result = sqlx::query!(
             r#"
             INSERT INTO tickets (
-                id, title, status, created_at, updated_at,
+                id, title, status, created_at, updated_at, version,
                 openspec, openspec_change, approval, atomicity,
                 current_state_doc, dashboard_facing, test_results,
                 blocked, blocked_case, blocked_reason, consecutive_failures,
                 failure_history, gate_results
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+            ) VALUES ($1, $2, $3, $4, $5, $20, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 status = EXCLUDED.status,
@@ -87,13 +116,16 @@ impl TicketRepository for PgTicketRepository {
                 blocked_reason = EXCLUDED.blocked_reason,
                 consecutive_failures = EXCLUDED.consecutive_failures,
                 failure_history = EXCLUDED.failure_history,
-                gate_results = EXCLUDED.gate_results
+                gate_results = EXCLUDED.gate_results,
+                version = tickets.version + 1
+            WHERE tickets.version = $6
             "#,
             ticket.id,
             ticket.title,
             status_name(ticket.status),
             ticket.created_at,
             ticket.updated_at,
+            expected_version,
             openspec,
             openspec_change,
             approval,
@@ -104,18 +136,27 @@ impl TicketRepository for PgTicketRepository {
             blocked,
             blocked_case,
             blocked_reason,
-            i32::try_from(ticket.consecutive_failures).unwrap_or(i32::MAX),
+            consecutive_failures,
             failure_history,
             gate_results,
+            next_version,
         )
         .execute(&mut *tx)
         .await
         .map_err(storage_error)?;
+        if result.rows_affected() == 0 {
+            // The stored row's version moved past this writer's view: the
+            // save was refused, nothing was overwritten.
+            return Err(StorageError::Conflict(format!(
+                "ticket {} was saved by another writer (expected version {expected_version})",
+                ticket.id
+            )));
+        }
 
         // Append only the events the database does not have yet (the port
         // contract; sequences are per-ticket, gap-free, 1-based).
         let stored_max = sqlx::query!(
-            "SELECT COALESCE(MAX(sequence), 0) AS max_sequence
+            "SELECT COALESCE(MAX(sequence), 0) AS \"max_sequence!\"
              FROM ticket_events WHERE ticket_id = $1",
             ticket.id,
         )
@@ -123,7 +164,25 @@ impl TicketRepository for PgTicketRepository {
         .await
         .map_err(storage_error)?
         .max_sequence;
-        let stored_max = u64::try_from(stored_max.unwrap_or(0)).unwrap_or(0);
+        let stored_max = u64::try_from(stored_max).map_err(|_| {
+            StorageError::Backend(format!(
+                "stored event sequence {stored_max} does not fit u64"
+            ))
+        })?;
+        let max_incoming = ticket
+            .events
+            .last()
+            .map(|event| event.sequence)
+            .unwrap_or(0);
+        if stored_max > max_incoming {
+            // The append filter would drop every incoming event: this
+            // writer's view is behind the store and must reload, not save.
+            return Err(StorageError::Conflict(format!(
+                "the stored events of ticket {} run ahead of the incoming list \
+                 (stored up to {stored_max}, incoming up to {max_incoming})",
+                ticket.id
+            )));
+        }
 
         for event in ticket
             .events
@@ -138,12 +197,18 @@ impl TicketRepository for PgTicketRepository {
                 ),
                 _ => (None, None),
             };
+            let sequence = i64::try_from(event.sequence).map_err(|_| {
+                StorageError::Backend(format!(
+                    "event sequence {} does not fit i64",
+                    event.sequence
+                ))
+            })?;
             sqlx::query!(
                 "INSERT INTO ticket_events
                     (ticket_id, sequence, ts, role, actor_name, event, action, outcome, payload)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                 event.ticket_id,
-                i64::try_from(event.sequence).unwrap_or(i64::MAX),
+                sequence,
                 event.at,
                 role_name(event.actor.role),
                 event.actor.name,
@@ -158,6 +223,12 @@ impl TicketRepository for PgTicketRepository {
         }
 
         tx.commit().await.map_err(storage_error)?;
+
+        // The writer's view now matches the stored row: consecutive saves
+        // from this aggregate compare against the bumped version.
+        ticket.version = u64::try_from(next_version).map_err(|_| {
+            StorageError::Backend("stored ticket version does not fit u64".to_string())
+        })?;
         Ok(())
     }
 
@@ -165,7 +236,7 @@ impl TicketRepository for PgTicketRepository {
         let Some(row) = sqlx::query_as!(
             TicketRow,
             r#"
-            SELECT id, title, status, created_at, updated_at,
+            SELECT id, title, status, created_at, updated_at, version,
                    openspec, openspec_change, approval, atomicity,
                    current_state_doc, dashboard_facing, test_results,
                    blocked, blocked_case, blocked_reason, consecutive_failures,
@@ -189,7 +260,7 @@ impl TicketRepository for PgTicketRepository {
         let rows = sqlx::query_as!(
             TicketRow,
             r#"
-            SELECT id, title, status, created_at, updated_at,
+            SELECT id, title, status, created_at, updated_at, version,
                    openspec, openspec_change, approval, atomicity,
                    current_state_doc, dashboard_facing, test_results,
                    blocked, blocked_case, blocked_reason, consecutive_failures,
@@ -255,6 +326,7 @@ struct TicketRow {
     status: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    version: i64,
     openspec: Option<Value>,
     openspec_change: Option<String>,
     approval: Option<Value>,
@@ -303,6 +375,12 @@ impl TicketRow {
             from_json(self.failure_history, "failure_history")?;
         let gate_results: Vec<GateResult> = from_json(self.gate_results, "gate_results")?;
 
+        let version = u64::try_from(self.version).map_err(|_| {
+            StorageError::Backend(format!(
+                "stored ticket version {} does not fit u64",
+                self.version
+            ))
+        })?;
         Ok(Ticket::reassemble(
             self.id,
             self.title,
@@ -316,7 +394,13 @@ impl TicketRow {
             self.dashboard_facing,
             test_results,
             blocked,
-            u32::try_from(self.consecutive_failures).unwrap_or(0),
+            u32::try_from(self.consecutive_failures).map_err(|_| {
+                StorageError::Backend(format!(
+                    "stored consecutive_failures {} does not fit u32",
+                    self.consecutive_failures
+                ))
+            })?,
+            version,
             failure_history,
             gate_results,
             events,

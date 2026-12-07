@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::escalation::EscalationCase;
 use crate::event::{ActionOutcome, Actor, DomainEvent, EventKind};
 use crate::gate::{GateKind, GateResult};
+use crate::ports::StorageError;
 use crate::status::Status;
 
 /// Ticket identifiers are UUIDv7 (sortable, serde- and sqlx-friendly).
@@ -104,6 +105,11 @@ pub struct Ticket {
     pub gate_results: Vec<GateResult>,
     pub events: Vec<DomainEvent>,
     next_sequence: u64,
+    /// The aggregate's optimistic-concurrency version (design D2): the
+    /// writer's view of the row. 0 until the first save; the repository
+    /// bumps it to the stored version on every successful save and refuses
+    /// the save with a conflict when another writer saved since.
+    pub version: u64,
 }
 
 impl Ticket {
@@ -129,6 +135,7 @@ impl Ticket {
             gate_results: Vec::new(),
             events: Vec::new(),
             next_sequence: 0,
+            version: 0,
         };
         ticket.emit(
             Actor::system(),
@@ -253,6 +260,20 @@ impl Ticket {
         event
     }
 
+    /// Append events that were produced against a stale snapshot — the
+    /// runner's conflict re-apply (design D2): they are renumbered at this
+    /// aggregate's next sequence so the audit trail stays gap-free, and
+    /// recorded verbatim otherwise. No aggregate field is touched: the
+    /// caller decides which decisions still apply to the moved state.
+    pub fn append_replayed(&mut self, events: Vec<DomainEvent>) {
+        for mut event in events {
+            self.next_sequence += 1;
+            event.sequence = self.next_sequence;
+            event.ticket_id = self.id;
+            self.events.push(event);
+        }
+    }
+
     /// Rebuild a ticket from persisted parts (crate-internal: the sqlx
     /// repository reassembles the aggregate after loading it). `events`
     /// must be in per-ticket sequence order; `next_sequence` resumes after
@@ -273,10 +294,18 @@ impl Ticket {
         test_results: Option<TestResults>,
         blocked: Option<BlockInfo>,
         consecutive_failures: u32,
+        version: u64,
         failure_history: Vec<FailureRecord>,
         gate_results: Vec<GateResult>,
         events: Vec<DomainEvent>,
     ) -> Self {
+        debug_assert!(
+            events
+                .iter()
+                .enumerate()
+                .all(|(index, event)| event.sequence == index as u64 + 1),
+            "reassembled events must be gap-free and 1-based (design D4)"
+        );
         let next_sequence = events.last().map(|event| event.sequence).unwrap_or(0);
         Self {
             id,
@@ -292,6 +321,7 @@ impl Ticket {
             test_results,
             blocked,
             consecutive_failures,
+            version,
             failure_history,
             gate_results,
             events,
@@ -301,6 +331,15 @@ impl Ticket {
 
     pub fn is_blocked(&self) -> bool {
         self.status == Status::Blocked
+    }
+
+    /// The audit-trail invariant the persistence ports enforce on save: the
+    /// events are the gap-free, 1-based audit trail, in order (design D4).
+    /// A list that breaks it would corrupt the trail silently — the append
+    /// filter only keeps sequences above what the store already holds — so
+    /// callers are refused instead.
+    pub(crate) fn check_audit_trail(&self) -> Result<(), StorageError> {
+        check_event_sequences(&self.events)
     }
 
     /// The agent invocations in order: role, timestamp, and outcome
@@ -315,4 +354,20 @@ impl Ticket {
     pub fn latest_gate_result(&self, gate: GateKind) -> Option<&GateResult> {
         self.gate_results.iter().rev().find(|r| r.gate == gate)
     }
+}
+
+/// The audit-trail invariant (design D4): sequences are 1-based, gap-free,
+/// and in order. Used by the persistence ports on save.
+pub(crate) fn check_event_sequences(events: &[DomainEvent]) -> Result<(), StorageError> {
+    for (index, event) in events.iter().enumerate() {
+        let expected = index as u64 + 1;
+        if event.sequence != expected {
+            return Err(StorageError::Backend(format!(
+                "event {} carries sequence {}, expected {expected}: the audit trail must be gap-free and 1-based",
+                index + 1,
+                event.sequence
+            )));
+        }
+    }
+    Ok(())
 }
