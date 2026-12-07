@@ -394,48 +394,13 @@ async fn serve() -> anyhow::Result<()> {
         Ok(config) => config,
         Err(unicron_config::ConfigError::NotFound { path }) => {
             tracing::warn!(
-                "`{}` not found — serving with in-memory defaults (bind {}, project {})",
+                "`{}` not found — the current directory is the factory project; \
+                 endpoints come from the environment (DATABASE_URL, NATS_URL)",
                 path.display(),
-                std::env::var(unicron_config::ENV_BIND)
-                    .unwrap_or_else(|_| unicron_config::DEFAULT_BIND.to_string()),
-                std::env::current_dir()
-                    .map(|dir| dir.display().to_string())
-                    .unwrap_or_else(|_| ".".to_string()),
             );
-            fallback_config()
+            Config::fallback(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))?
         }
         Err(error) => return Err(error.into()),
     };
     unicron_server::serve(config).await
-}
-
-/// In-memory defaults for running without `unicron.toml`: the current
-/// directory is the factory project, and the environment still wins for
-/// OpenCode/OpenChamber/bind.
-fn fallback_config() -> Config {
-    let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    Config {
-        project: ProjectConfig {
-            path: Some(project),
-        },
-        endpoints: EndpointsConfig {
-            postgres: None,
-            nats: None,
-            opencode: std::env::var(unicron_config::ENV_OPENCODE_BASE_URL)
-                .ok()
-                .filter(|value| !value.is_empty()),
-            openchamber: std::env::var(unicron_config::ENV_OPENCHAMBER_URL)
-                .ok()
-                .filter(|value| !value.is_empty()),
-        },
-        server: ServerConfig {
-            bind: Some(
-                std::env::var(unicron_config::ENV_BIND)
-                    .ok()
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| unicron_config::DEFAULT_BIND.to_string()),
-            ),
-        },
-        ..Config::default()
-    }
 }

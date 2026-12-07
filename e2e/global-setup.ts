@@ -73,6 +73,7 @@ export async function globalSetup() {
   // the suite is unaffected by other workspace members' work in progress.
   run("cargo", ["build", "-p", "unicron"]);
   run("cargo", ["build", "-p", "unicron-server", "--example", "stub_opencode"]);
+  run("cargo", ["build", "-p", "unicron-server", "--example", "test_server"]);
   run("trunk", ["build"]);
 
   // 2. Stub OpenCode (SSE feed + message store).
@@ -86,9 +87,12 @@ export async function globalSetup() {
   );
 
   // 3. The dashboard, pointed at the stub; the factory project is the cwd.
+  // The board suite runs the in-memory test server — `unicron serve` runs
+  // the persisted stack and requires Postgres + NATS, which this suite
+  // deliberately does not need (the compose harness covers that path).
   const server = await waitLine(
-    path.join(repoRoot, "target/debug/unicron"),
-    ["serve"],
+    path.join(repoRoot, "target/debug/examples/test_server"),
+    [],
     path.join(here, "fixtures/factory"),
     {
       UNICRON_BIND: "127.0.0.1:0",

@@ -38,7 +38,10 @@ a project created by the CLI always carries the endpoints `serve` needs.
 deleted. `AppServices::in_memory` keeps its exact body — it is the test
 harness (the bin's CLI round-trip tests construct it directly) — and its
 docs now say test-only. Compose drops `UNICRON_STACK: real` from `app` and
-`e2e-app`.
+`e2e-app`. The board E2E suite (tasks 7.2–7.5), which deliberately runs
+without infrastructure, starts a test-only example instead of `serve`:
+`crates/server/examples/test_server.rs` wires `AppServices::in_memory`
+behind the same router and prints the same listening line.
 
 ### D2 — Fail fast, name the surface
 
@@ -49,6 +52,11 @@ operator language: "no Postgres endpoint configured — set
 init` writes the defaults)"; same shape for the broker. Unreachable
 endpoints already fail with the endpoint named in the context chain
 ("connecting to Postgres at …"); `serve` propagates them as its exit error.
+The config-less path (no `unicron.toml`) honors the same environment
+overrides — `Config::fallback` shares the load tail (env overrides, OpenCode
+URL normalization, validation) with the file-based load and supplies the
+sidecar default `unicron init` writes — so the remediation the error prints
+actually works without an init-written file.
 
 ### D3 — Validate endpoints before provisioning OpenCode
 
