@@ -6,12 +6,21 @@ use clap::{Parser, Subcommand};
 use unicron_config::{
     CONFIG_FILE_NAME, Config, DEFAULT_BIND, DEFAULT_MODEL, DEFAULT_NATS_URL,
     DEFAULT_OPENCODE_BASE_URL, DEFAULT_POSTGRES_URL, DEFAULT_SIDECAR_SOURCE, DefaultsConfig,
-    EndpointsConfig, ProjectConfig, ROLES, RolesConfig, ServerConfig, SidecarConfig, ValueSource,
-    check_opencode, check_sidecar, install_agent_definitions,
+    ENV_BIND, ENV_OPENCHAMBER_URL, ENV_OPENCODE_BASE_URL, EndpointsConfig, ProjectConfig, ROLES,
+    RolesConfig, ServerConfig, SidecarConfig, ValueSource, check_opencode, check_sidecar,
+    install_agent_definitions,
 };
 
 // The commands that talk to the running instance (design D3) live in cli.rs.
 mod cli;
+
+/// Reads an environment variable as an optional override: an empty value
+/// means unset — the same rule every config layer applies, so
+/// `OPENCODE_BASE_URL=""` falls through to the next layer instead of
+/// poisoning the endpoint it names.
+fn env_opt(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
 
 /// Dark Factory AI harness: agent-driven software factory control plane.
 #[derive(Parser)]
@@ -156,10 +165,8 @@ fn init(args: &InitArgs) -> anyhow::Result<()> {
 
     // OpenCode being down is not fatal (the factory degrades gracefully
     // without it), but init says so loudly instead of failing.
-    let opencode_url = std::env::var("OPENCODE_BASE_URL")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_OPENCODE_BASE_URL.to_string());
+    let opencode_url =
+        env_opt(ENV_OPENCODE_BASE_URL).unwrap_or_else(|| DEFAULT_OPENCODE_BASE_URL.to_string());
     match check_opencode(&opencode_url) {
         Ok(()) => println!("  opencode: {opencode_url} — reachable"),
         Err(message) => println!(
@@ -211,20 +218,13 @@ fn init(args: &InitArgs) -> anyhow::Result<()> {
             postgres: Some(DEFAULT_POSTGRES_URL.to_string()),
             nats: Some(DEFAULT_NATS_URL.to_string()),
             opencode: Some(opencode_url),
-            openchamber: std::env::var("UNICRON_OPENCHAMBER_URL")
-                .ok()
-                .filter(|value| !value.is_empty()),
+            openchamber: env_opt(ENV_OPENCHAMBER_URL),
         },
         sidecar: SidecarConfig {
             source: Some(args.sidecar.clone()),
         },
         server: ServerConfig {
-            bind: Some(
-                std::env::var("UNICRON_BIND")
-                    .ok()
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| DEFAULT_BIND.to_string()),
-            ),
+            bind: Some(env_opt(ENV_BIND).unwrap_or_else(|| DEFAULT_BIND.to_string())),
         },
         ..Config::default()
     };
@@ -274,7 +274,7 @@ fn status() -> anyhow::Result<()> {
     // summary, so the section degrades to a hint instead of an error (design
     // D3). The instance lives at the bind address the config just resolved —
     // the same unicron.toml + UNICRON_BIND the server honored.
-    let base = format!("http://{}", config.bind_addr());
+    let base = cli::instance_url(config.bind_addr());
     cli::print_board_section(&base)
 }
 
@@ -288,17 +288,21 @@ fn print_config_summary(config: &Config) -> Vec<String> {
         None => println!("config file:  (not loaded from disk)"),
     }
 
+    // The project path's provenance is reported like the endpoints'
+    // (spec: the summary covers every endpoint-like value).
     let project = config.project_path();
+    let project_source = config.sources.project.describe();
     if project.exists() {
         let openspec_dir = project.join("openspec");
         if openspec_dir.exists() {
             println!(
-                "project:      {} — bound, openspec/ present",
+                "project:      {} — bound, openspec/ present ({project_source})",
                 project.display()
             );
         } else {
             println!(
-                "project:      {} — bound, but openspec/ is missing (not an OpenSpec root)",
+                "project:      {} — bound, but openspec/ is missing (not an OpenSpec root) \
+                 ({project_source})",
                 project.display()
             );
             failures.push(format!(
@@ -307,7 +311,10 @@ fn print_config_summary(config: &Config) -> Vec<String> {
             ));
         }
     } else {
-        println!("project:      {} — MISSING", project.display());
+        println!(
+            "project:      {} — MISSING ({project_source})",
+            project.display()
+        );
         failures.push(format!(
             "project directory {} does not exist",
             project.display()
