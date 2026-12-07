@@ -2,6 +2,10 @@
 //! (wiremock) for replaying event streams, and — for the Postgres variant —
 //! the scratch-database pattern from core's pg tests (never touch the
 //! `unicron` database itself).
+//!
+//! Each including test uses a subset of these helpers; the rest are dead
+//! code from that test's point of view.
+#![allow(dead_code)]
 
 use std::time::Duration;
 
@@ -56,6 +60,127 @@ where
             "condition not reached within 5s"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+// --- session-store test doubles ---------------------------------------------
+
+/// A session store that delays and counts `record_opened` calls, making the
+/// bind race (explicit watch vs the session-created stream) observable: the
+/// claim-then-await mirror (design D6) must reach the store exactly once.
+#[derive(Clone, Default)]
+pub struct CountingSessionStore {
+    inner: std::sync::Arc<unicron_core::memory::InMemorySessionStore>,
+    opens: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    delay: Duration,
+}
+
+impl CountingSessionStore {
+    pub fn new(delay: Duration) -> Self {
+        Self {
+            inner: std::sync::Arc::new(unicron_core::memory::InMemorySessionStore::new()),
+            opens: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            delay,
+        }
+    }
+
+    /// How many times the store was asked to record an opening.
+    pub fn opens(&self) -> usize {
+        self.opens.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl unicron_core::SessionStore for CountingSessionStore {
+    async fn record_opened(
+        &self,
+        handle: &unicron_core::SessionHandle,
+    ) -> Result<(), unicron_core::StorageError> {
+        self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        self.inner.record_opened(handle).await
+    }
+
+    async fn record_closed(&self, session_id: &str) -> Result<(), unicron_core::StorageError> {
+        self.inner.record_closed(session_id).await
+    }
+
+    async fn list_for_ticket(
+        &self,
+        ticket_id: unicron_core::TicketId,
+    ) -> Result<Vec<unicron_core::SessionHandle>, unicron_core::StorageError> {
+        self.inner.list_for_ticket(ticket_id).await
+    }
+}
+
+/// A session store whose `record_opened`/`record_closed` fail while armed —
+/// the transient database error of the mirror-ordering scenarios (design
+/// D6): a failed close must leave the session watched.
+#[derive(Clone, Default)]
+pub struct FlakySessionStore {
+    inner: std::sync::Arc<unicron_core::memory::InMemorySessionStore>,
+    fail_opens: std::sync::Arc<std::sync::Mutex<bool>>,
+    fail_closes: std::sync::Arc<std::sync::Mutex<bool>>,
+}
+
+impl FlakySessionStore {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(unicron_core::memory::InMemorySessionStore::new()),
+            ..Self::default()
+        }
+    }
+
+    /// The next `record_opened` call fails (once).
+    pub fn fail_next_open(&self) {
+        *self.fail_opens.lock().expect("flaky store poisoned") = true;
+    }
+
+    /// `record_closed` calls fail while armed (once per call).
+    pub fn arm_close_failures(&self) {
+        *self.fail_closes.lock().expect("flaky store poisoned") = true;
+    }
+
+    pub fn heal(&self) {
+        *self.fail_opens.lock().expect("flaky store poisoned") = false;
+        *self.fail_closes.lock().expect("flaky store poisoned") = false;
+    }
+}
+
+impl unicron_core::SessionStore for FlakySessionStore {
+    async fn record_opened(
+        &self,
+        handle: &unicron_core::SessionHandle,
+    ) -> Result<(), unicron_core::StorageError> {
+        let failing = {
+            let mut flag = self.fail_opens.lock().expect("flaky store poisoned");
+            std::mem::take(&mut *flag)
+        };
+        if failing {
+            return Err(unicron_core::StorageError::Backend(
+                "injected open failure".to_string(),
+            ));
+        }
+        self.inner.record_opened(handle).await
+    }
+
+    async fn record_closed(&self, session_id: &str) -> Result<(), unicron_core::StorageError> {
+        let failing = {
+            let mut flag = self.fail_closes.lock().expect("flaky store poisoned");
+            std::mem::take(&mut *flag)
+        };
+        if failing {
+            return Err(unicron_core::StorageError::Backend(
+                "injected close failure".to_string(),
+            ));
+        }
+        self.inner.record_closed(session_id).await
+    }
+
+    async fn list_for_ticket(
+        &self,
+        ticket_id: unicron_core::TicketId,
+    ) -> Result<Vec<unicron_core::SessionHandle>, unicron_core::StorageError> {
+        self.inner.list_for_ticket(ticket_id).await
     }
 }
 

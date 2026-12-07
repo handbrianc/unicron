@@ -142,10 +142,24 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
     /// [`SessionHandle`]). Idempotent — an already watched session is left
     /// alone.
     pub async fn watch(&self, handle: &SessionHandle) -> Result<(), StorageError> {
-        if self.is_watched(&handle.session_id) {
-            return Ok(());
+        // Claim the watched slot before the store round-trip (design D6):
+        // the check-then-act spanned an await point, so two concurrent
+        // watches could both pass the check and double-bind. A store
+        // failure rolls the claim back.
+        {
+            let mut watched = self.watched.lock().expect("transcript mirror poisoned");
+            if watched.contains_key(&handle.session_id) {
+                return Ok(());
+            }
+            watched.insert(handle.session_id.clone(), handle.clone());
         }
-        self.sessions.record_opened(handle).await?;
+        if let Err(error) = self.sessions.record_opened(handle).await {
+            self.watched
+                .lock()
+                .expect("transcript mirror poisoned")
+                .remove(&handle.session_id);
+            return Err(error);
+        }
         if let Some(observer) = &self.observer {
             observer.session_bound(handle);
         }
@@ -155,10 +169,6 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
             role = %handle.role,
             "watching session for ticket"
         );
-        self.watched
-            .lock()
-            .expect("transcript mirror poisoned")
-            .insert(handle.session_id.clone(), handle.clone());
         Ok(())
     }
 
@@ -166,17 +176,20 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
     /// session's `session.deleted` event does the same). Errors for sessions
     /// that were never watched.
     pub async fn close_session(&self, session_id: &str) -> Result<(), StorageError> {
-        let watched = self
-            .watched
-            .lock()
-            .expect("transcript mirror poisoned")
-            .remove(session_id);
-        if watched.is_none() {
+        if !self.is_watched(session_id) {
             return Err(StorageError::Backend(format!(
                 "session {session_id} is not watched"
             )));
         }
+        // Record the close BEFORE un-watching (design D6): a transient
+        // store error leaves the session watched — it keeps mirroring and
+        // the close can be retried — instead of silently severing the
+        // mirror on the first error.
         self.sessions.record_closed(session_id).await?;
+        self.watched
+            .lock()
+            .expect("transcript mirror poisoned")
+            .remove(session_id);
         if let Some(observer) = &self.observer {
             observer.session_closed(session_id);
         }
@@ -247,24 +260,32 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
             }
             Event::Known(KnownEvent::SessionDeleted(deleted)) => {
                 let session_id = deleted.data.session_id.as_str();
-                let was_watched = {
-                    let mut watched = self.watched.lock().expect("transcript mirror poisoned");
-                    watched.remove(session_id).is_some()
-                };
-                if was_watched {
-                    if let Err(error) = self.sessions.record_closed(session_id).await {
-                        warn!(
-                            session = session_id,
-                            "could not record the session close: {error}"
-                        );
-                    } else {
+                if !self.is_watched(session_id) {
+                    return;
+                }
+                // Record the close BEFORE un-watching (design D6): a
+                // transient store error leaves the session watched — it
+                // keeps mirroring and the close is retried on the next
+                // event — instead of permanently severing the mirror.
+                match self.sessions.record_closed(session_id).await {
+                    Ok(()) => {
+                        self.watched
+                            .lock()
+                            .expect("transcript mirror poisoned")
+                            .remove(session_id);
+                        if let Some(observer) = &self.observer {
+                            observer.session_closed(session_id);
+                        }
                         debug!(
                             session = session_id,
                             "session deleted; closed and unwatched"
                         );
                     }
-                    if let Some(observer) = &self.observer {
-                        observer.session_closed(session_id);
+                    Err(error) => {
+                        warn!(
+                            session = session_id,
+                            "could not record the session close: {error}"
+                        );
                     }
                 }
             }
@@ -301,15 +322,27 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
     /// Binds a `session.created` event when the session was started for a
     /// ticket; other sessions are neither bound nor mirrored.
     async fn bind_created(&self, created: &SessionCreatedEvent) {
-        if self.is_watched(&created.data.session_id) {
-            return; // already bound (an explicit watch won the race)
-        }
         let Some(handle) = bind_handle(created) else {
             debug!(session = %created.data.session_id, "session.created for a non-ticket session; not tracked");
             return;
         };
+        // Claim the watched slot before the store round-trip (design D6):
+        // an explicit watch and this path race on the same session, and the
+        // check-then-act spanned an await point. The claim makes exactly one
+        // of them proceed; a store failure rolls the claim back.
+        {
+            let mut watched = self.watched.lock().expect("transcript mirror poisoned");
+            if watched.contains_key(&handle.session_id) {
+                return; // already bound (an explicit watch won the race)
+            }
+            watched.insert(handle.session_id.clone(), handle.clone());
+        }
         if let Err(error) = self.sessions.record_opened(&handle).await {
             warn!(session = %handle.session_id, "could not record the session binding: {error}");
+            self.watched
+                .lock()
+                .expect("transcript mirror poisoned")
+                .remove(&handle.session_id);
             return;
         }
         if let Some(observer) = &self.observer {
@@ -321,10 +354,6 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
             role = %handle.role,
             "session bound to ticket"
         );
-        self.watched
-            .lock()
-            .expect("transcript mirror poisoned")
-            .insert(handle.session_id.clone(), handle);
     }
 
     fn is_watched(&self, session_id: &str) -> bool {

@@ -274,3 +274,142 @@ async fn watch_and_close_drive_the_registry_and_the_session_store() {
         .expect("mirror stops on shutdown")
         .expect("no panic");
 }
+
+/// Concurrent bind attempts (two explicit watches here; the session-created
+/// path shares the same claim) reach the store exactly once — the
+/// claim-then-await mirror (design D6) closes the check-then-act race that
+/// spanned the store round-trip.
+#[tokio::test]
+async fn concurrent_binds_record_the_session_once() {
+    let server = wiremock::MockServer::start().await;
+    // The store round-trip is delayed so both binds would overlap without
+    // the watched-slot claim.
+    let store = mirror_common::CountingSessionStore::new(Duration::from_millis(100));
+    let client = OpenCodeClient::new(&server.uri()).expect("valid base URL");
+    let mirror = Arc::new(TranscriptMirror::new(
+        client,
+        store.clone(),
+        InMemoryTranscriptStore::new(),
+    ));
+
+    let handle = SessionHandle {
+        session_id: "ses_race".to_string(),
+        ticket_id: uuid::Uuid::now_v7(),
+        role: ActorRole::Planner,
+        model: None,
+        opened_at: unicron_core::time::now(),
+    };
+    let (first, second) = tokio::join!(mirror.watch(&handle), mirror.watch(&handle));
+    first.unwrap();
+    second.unwrap();
+
+    assert_eq!(
+        store.opens(),
+        1,
+        "the concurrent binds recorded the session once"
+    );
+    assert_eq!(mirror.watched().len(), 1);
+    assert_eq!(
+        mirror
+            .sessions()
+            .list_for_ticket(handle.ticket_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// A store failure while closing must not sever the mirror (design D6):
+/// the session stays watched, its events keep mirroring, and the close
+/// lands on a later attempt.
+#[tokio::test]
+async fn a_failed_close_keeps_the_session_watched() {
+    let server = wiremock::MockServer::start().await;
+    let ticket = uuid::Uuid::now_v7();
+    let store = mirror_common::FlakySessionStore::new();
+    let client = OpenCodeClient::new(&server.uri()).expect("valid base URL");
+    let mirror = Arc::new(TranscriptMirror::new(
+        client,
+        store.clone(),
+        InMemoryTranscriptStore::new(),
+    ));
+
+    let handle = SessionHandle {
+        session_id: "ses_flaky".to_string(),
+        ticket_id: ticket,
+        role: ActorRole::Implementer,
+        model: None,
+        opened_at: unicron_core::time::now(),
+    };
+    mirror.watch(&handle).await.unwrap();
+
+    // The close fails (transient store error): the session stays watched.
+    store.arm_close_failures();
+    assert!(mirror.close_session("ses_flaky").await.is_err());
+    assert_eq!(
+        mirror.watched().len(),
+        1,
+        "a failed close does not un-watch the session"
+    );
+
+    // Its events keep mirroring on the live stream.
+    let body = sse_body(&[text_ended("ses_flaky", "still mirroring")]);
+    mount_stream(&server, &body, 1).await;
+    let (shutdown, receiver) = watch::channel(false);
+    let task = mirror.clone().spawn(receiver);
+    until(|| async { mirror.transcripts().read("ses_flaky").await.unwrap().len() == 1 }).await;
+
+    // The close lands once the store recovers (the deletion event or the
+    // explicit close retries).
+    store.heal();
+    mirror.close_session("ses_flaky").await.unwrap();
+    assert!(
+        mirror.watched().is_empty(),
+        "the recovered close un-watches the session"
+    );
+
+    shutdown.send(true).unwrap();
+    tokio::time::timeout(STOP, task)
+        .await
+        .expect("mirror stops on shutdown")
+        .expect("no panic");
+}
+
+/// A store refusal while binding rolls the watched-slot claim back (design
+/// D6): the mirror does not believe a binding the store does not hold, so a
+/// retry can bind cleanly.
+#[tokio::test]
+async fn a_failed_bind_rolls_the_claim_back() {
+    let server = wiremock::MockServer::start().await;
+    let store = mirror_common::FlakySessionStore::new();
+    let client = OpenCodeClient::new(&server.uri()).expect("valid base URL");
+    let mirror = TranscriptMirror::new(client, store.clone(), InMemoryTranscriptStore::new());
+
+    let handle = SessionHandle {
+        session_id: "ses_rollback".to_string(),
+        ticket_id: uuid::Uuid::now_v7(),
+        role: ActorRole::Planner,
+        model: None,
+        opened_at: unicron_core::time::now(),
+    };
+    store.fail_next_open();
+    assert!(mirror.watch(&handle).await.is_err());
+    assert!(
+        mirror.watched().is_empty(),
+        "the failed bind does not leave a claimed watched slot"
+    );
+
+    // The retry binds cleanly.
+    mirror.watch(&handle).await.unwrap();
+    assert_eq!(mirror.watched().len(), 1);
+    assert_eq!(
+        mirror
+            .sessions()
+            .list_for_ticket(handle.ticket_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
