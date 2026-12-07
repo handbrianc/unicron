@@ -404,3 +404,23 @@ async fn serve() -> anyhow::Result<()> {
     };
     unicron_server::serve(config).await
 }
+
+#[cfg(test)]
+mod tests {
+    /// The client crate deliberately does not depend on the config crate
+    /// (adding the dependency would invert the layering; design D2), so its
+    /// endpoint consts are pinned here — the root crate is the one place
+    /// that depends on both. Drift between the two "4096" defaults must
+    /// break the test run, not an operator's deployment.
+    #[test]
+    fn opencode_client_consts_match_the_config_crate() {
+        assert_eq!(
+            unicron_opencode_client::DEFAULT_BASE_URL,
+            unicron_config::DEFAULT_OPENCODE_BASE_URL
+        );
+        assert_eq!(
+            unicron_opencode_client::BASE_URL_ENV,
+            unicron_config::ENV_OPENCODE_BASE_URL
+        );
+    }
+}

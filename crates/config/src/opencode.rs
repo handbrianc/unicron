@@ -47,6 +47,14 @@ pub const ENV_OPENCODE_BIN: &str = "UNICRON_OPENCODE_BIN";
 pub const ENV_OPENCODE_PASSWORD: &str = "OPENCODE_PASSWORD";
 pub const ENV_OPENCODE_SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
 
+/// The basic-auth username environment variable for an already-running
+/// OpenCode server (a spawned one gets unicron's own credentials).
+pub const ENV_OPENCODE_USERNAME: &str = "OPENCODE_USERNAME";
+
+/// The basic-auth username used when [`ENV_OPENCODE_USERNAME`] is unset —
+/// OpenCode v2's own default.
+pub const DEFAULT_OPENCODE_USERNAME: &str = "opencode";
+
 /// The OpenCode binary spawned when autostart kicks in.
 pub const DEFAULT_OPENCODE_BIN: &str = "opencode";
 

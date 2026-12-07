@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use unicron_config::Config;
+use unicron_config::{
+    Config, DEFAULT_OPENCODE_USERNAME, ENV_OPENCODE_PASSWORD, ENV_OPENCODE_SERVER_PASSWORD,
+    ENV_OPENCODE_USERNAME,
+};
 use unicron_core::memory::{
     InMemoryEscalationStore, InMemorySessionGateway, InMemorySessionStore,
     InMemoryTicketRepository, InMemoryTranscriptStore,
@@ -949,16 +952,15 @@ impl SessionRegistry {
 
 // --- OpenCode auth ----------------------------------------------------------
 
-/// Basic-auth username and password environment variables for an
-/// already-running OpenCode server. OpenCode v2 always answers behind basic
-/// auth: the username is `opencode` unless `OPENCODE_USERNAME` says
-/// otherwise, and the password comes from `OPENCODE_PASSWORD` (or its legacy
-/// alias) unless the caller hands one over — a spawned instance's generated
-/// password, which no environment ever carries.
-pub const ENV_OPENCODE_USERNAME: &str = "OPENCODE_USERNAME";
-pub const ENV_OPENCODE_PASSWORD: &str = "OPENCODE_PASSWORD";
-pub const ENV_OPENCODE_SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
-
+/// Basic-auth username and password for an already-running OpenCode server.
+/// OpenCode v2 always answers behind basic auth: the username is
+/// `DEFAULT_OPENCODE_USERNAME` unless `ENV_OPENCODE_USERNAME` says
+/// otherwise, and the password comes from `ENV_OPENCODE_PASSWORD` (or its
+/// legacy alias) unless the caller hands one over — a spawned instance's
+/// generated password, which no environment ever carries. The variable
+/// names and the default username live in `unicron-config`, the single
+/// source of env names (`serve.rs` reads the same consts).
+///
 /// Attaches basic auth to the client: the caller's password when it has one
 /// (a spawned instance's), the environment's otherwise. Without either, the
 /// client stays unauthenticated — right for passwordless servers (the stub),
@@ -971,8 +973,10 @@ pub fn apply_opencode_auth(client: OpenCodeClient, password: Option<&str>) -> Op
         .filter(|value| !value.is_empty());
     match resolved {
         Some(password) => {
-            let username =
-                std::env::var(ENV_OPENCODE_USERNAME).unwrap_or_else(|_| "opencode".into());
+            let username = std::env::var(ENV_OPENCODE_USERNAME)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| DEFAULT_OPENCODE_USERNAME.to_string());
             client.with_basic_auth(username, password)
         }
         None => client,

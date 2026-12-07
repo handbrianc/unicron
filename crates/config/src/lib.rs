@@ -26,9 +26,9 @@ pub use config::{
 };
 pub use error::ConfigError;
 pub use opencode::{
-    DEFAULT_OPENCODE_BIN, DEFAULT_OPENCODE_WAIT, ENV_OPENCODE_AUTOSTART, ENV_OPENCODE_BIN,
-    ENV_OPENCODE_PASSWORD, ENV_OPENCODE_SERVER_PASSWORD, OpenCodeProvisioned, ensure_opencode,
-    ensure_opencode_with,
+    DEFAULT_OPENCODE_BIN, DEFAULT_OPENCODE_USERNAME, DEFAULT_OPENCODE_WAIT, ENV_OPENCODE_AUTOSTART,
+    ENV_OPENCODE_BIN, ENV_OPENCODE_PASSWORD, ENV_OPENCODE_SERVER_PASSWORD, ENV_OPENCODE_USERNAME,
+    OpenCodeProvisioned, ensure_opencode, ensure_opencode_with,
 };
 pub use reachability::{
     DEFAULT_SIDECAR_SOURCE, SidecarRef, check_opencode, check_sidecar, classify_sidecar,
