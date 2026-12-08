@@ -6,7 +6,6 @@ Factory configuration and the CLI bind a unicron instance to exactly one factory
 
 ## Requirements
 
-
 ### Requirement: One factory project per instance
 
 A unicron instance SHALL be bound to exactly one factory project directory — the OpenSpec root it drives — fixed at configuration time.
@@ -81,7 +80,9 @@ lives in Postgres and orchestration runs over the broker. `serve` SHALL
 require a configured Postgres endpoint and broker endpoint, and SHALL refuse
 to start — with an error naming the missing endpoint and where to configure
 it — when either is not configured or cannot be reached. Migrations SHALL
-run on boot.
+run on boot. Concurrent writes to a ticket SHALL NOT silently overwrite one
+another: a writer whose view of the ticket is stale SHALL be told so, and
+the losing write SHALL NOT erase a concurrent change.
 
 #### Scenario: Endpoints configured and reachable
 - **WHEN** `unicron serve` starts with the Postgres and broker endpoints configured and both reachable
@@ -98,3 +99,7 @@ run on boot.
 #### Scenario: Board state survives a restart
 - **WHEN** `unicron serve` is stopped and started again against the same Postgres endpoint
 - **THEN** tickets, session links, and escalations from before the restart are still on the board
+
+#### Scenario: Concurrent modification is not silently lost
+- **WHEN** an agent runner finishes a step on a ticket that a human moved (for example blocked) while the step was running
+- **THEN** the human's change stands, the step's outcome events are still recorded, and the ticket does not silently revert to its pre-step status
