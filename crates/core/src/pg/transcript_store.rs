@@ -69,8 +69,9 @@ impl TranscriptStore for PgTranscriptStore {
     async fn replace(
         &self,
         session_id: &str,
+        expected: &[TranscriptEntry],
         entries: &[TranscriptEntry],
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         let mut tx = self.pool.begin().await.map_err(storage_error)?;
         let session_exists = sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
             .bind(session_id)
@@ -81,6 +82,22 @@ impl TranscriptStore for PgTranscriptStore {
             return Err(StorageError::Backend(format!(
                 "session {session_id} not found"
             )));
+        }
+        let rows = sqlx::query_as!(
+            EntryRow,
+            "SELECT payload FROM transcripts
+             WHERE session_id = $1 ORDER BY ordinal",
+            session_id,
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+        let current: Vec<TranscriptEntry> = rows
+            .into_iter()
+            .map(|row| from_json(row.payload, "transcript entry"))
+            .collect::<Result<_, _>>()?;
+        if current != expected {
+            return Ok(false);
         }
         sqlx::query("DELETE FROM transcripts WHERE session_id = $1")
             .bind(session_id)
@@ -106,7 +123,7 @@ impl TranscriptStore for PgTranscriptStore {
             .map_err(storage_error)?;
         }
         tx.commit().await.map_err(storage_error)?;
-        Ok(())
+        Ok(true)
     }
 
     async fn read(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, StorageError> {

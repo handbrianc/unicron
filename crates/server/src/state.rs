@@ -160,8 +160,9 @@ pub trait TranscriptRecords: Send + Sync {
     fn replace<'a>(
         &'a self,
         session_id: &'a str,
+        expected: &'a [TranscriptEntry],
         entries: &'a [TranscriptEntry],
-    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
+    ) -> BoxFuture<'a, Result<bool, unicron_core::StorageError>>;
     fn read<'a>(
         &'a self,
         session_id: &'a str,
@@ -172,10 +173,11 @@ impl<T: unicron_core::TranscriptStore> TranscriptRecords for T {
     fn replace<'a>(
         &'a self,
         session_id: &'a str,
+        expected: &'a [TranscriptEntry],
         entries: &'a [TranscriptEntry],
-    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+    ) -> BoxFuture<'a, Result<bool, unicron_core::StorageError>> {
         Box::pin(unicron_core::TranscriptStore::replace(
-            self, session_id, entries,
+            self, session_id, expected, entries,
         ))
     }
 
@@ -688,33 +690,8 @@ impl AppServices {
         let mut closed = 0u32;
         for entry in open {
             // Snapshot first: closing a real OpenCode session discards it.
-            let mut query = MessageListQuery::default();
-            let mut snapshot = Vec::new();
-            for page in 0..50 {
-                match self.client.list_messages(&entry.session_id, &query).await {
-                    Ok(response) => {
-                        snapshot.extend(response.data.iter().filter_map(store_entry));
-                        match response.cursor.next {
-                            Some(cursor) if page < 49 => query.cursor = Some(cursor),
-                            Some(_) => {
-                                tracing::warn!(session = %entry.session_id, "transcript snapshot truncated at the pagination cap");
-                                break;
-                            }
-                            None => {
-                                if let Err(e) =
-                                    self.transcripts.replace(&entry.session_id, &snapshot).await
-                                {
-                                    tracing::warn!(session = %entry.session_id, "saving transcript snapshot failed: {e}");
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(session = %entry.session_id, "fetching transcript snapshot failed: {e}");
-                        break;
-                    }
-                }
+            if let Err(e) = self.snapshot_transcript(&entry.session_id).await {
+                tracing::warn!(session = %entry.session_id, "saving transcript snapshot failed: {e}");
             }
             if let Err(e) = self.sessions.close(&entry.session_id).await {
                 tracing::warn!(session = %entry.session_id, "closing session failed: {e}");
@@ -738,6 +715,47 @@ impl AppServices {
             });
         }
         Ok(closed)
+    }
+
+    async fn snapshot_transcript(&self, session_id: &str) -> Result<(), String> {
+        for _ in 0..3 {
+            let expected = self
+                .transcripts
+                .read(session_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut query = MessageListQuery::default();
+            let mut snapshot = Vec::new();
+            for page in 0..50 {
+                match self.client.list_messages(session_id, &query).await {
+                    Ok(response) => {
+                        snapshot.extend(response.data.iter().filter_map(store_entry));
+                        match response.cursor.next {
+                            Some(cursor) if page < 49 => query.cursor = Some(cursor),
+                            Some(_) => {
+                                return Err("transcript snapshot truncated at the pagination cap"
+                                    .to_string());
+                            }
+                            None => {
+                                if self
+                                    .transcripts
+                                    .replace(session_id, &expected, &snapshot)
+                                    .await
+                                    .map_err(|e| e.to_string())?
+                                {
+                                    return Ok(());
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        return Err(e.to_string());
+                    }
+                }
+            }
+        }
+        Err("transcript changed during snapshot".to_string())
     }
 
     // --- helpers ------------------------------------------------------------

@@ -740,6 +740,74 @@ async fn stop_replaces_only_after_fetching_every_snapshot_page() {
     }
 }
 
+#[tokio::test]
+async fn stop_retries_when_mirror_writes_during_snapshot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Semaphore;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let router = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get({
+            let calls = calls.clone();
+            let started = started.clone();
+            let release = release.clone();
+            move || {
+                let calls = calls.clone();
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        started.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                        axum::Json(json!({"data": []}))
+                    } else {
+                        axum::Json(json!({"data": [
+                            {"type": "user", "id": "msg_1", "time": {"created": 1700000000000i64}, "text": "prompt"},
+                            {"type": "assistant", "id": "msg_2", "time": {"created": 1700000001000i64},
+                             "agent": "stub", "model": {"id": "stub-model", "providerID": "stub"},
+                             "content": [{"type": "text", "text": "reply"}]}
+                        ]}))
+                    }
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "race"})).await;
+    let id: uuid::Uuid = ticket["id"].as_str().unwrap().parse().unwrap();
+    let (_, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap();
+    let services = app.services.clone();
+    let stop = tokio::spawn(async move { services.stop_sessions(id).await });
+    started.acquire().await.unwrap().forget();
+    app.transcripts
+        .append(
+            session_id,
+            &unicron_core::TranscriptEntry {
+                speaker: "assistant".to_string(),
+                content: "reply".to_string(),
+                at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    release.add_permits(1);
+    stop.await.unwrap().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let stored = app.transcripts.read(session_id).await.unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].content, "prompt");
+    assert_eq!(stored[1].content, "reply");
+    server.abort();
+}
+
 /// A board repository whose `get` fails from the second call on: the
 /// handler's read succeeds, `save_and_publish`'s prior-status read (the read
 /// between the mutation and the publish) fails. The mutation must be refused
