@@ -40,6 +40,7 @@ async fn migrations_create_the_baseline_schema() {
         "status",
         "created_at",
         "updated_at",
+        "version",
         "openspec",
         "openspec_change",
         "approval",

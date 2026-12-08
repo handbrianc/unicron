@@ -166,7 +166,7 @@ async fn saved_ticket_round_trips_every_field() {
     .unwrap();
 
     microsecond_precision(&mut ticket);
-    repo.save(&ticket).await.unwrap();
+    repo.save(&mut ticket).await.unwrap();
     let loaded = repo.get(ticket.id).await.unwrap().expect("ticket found");
     assert_eq!(
         loaded, ticket,
@@ -185,7 +185,7 @@ async fn saved_ticket_round_trips_every_field() {
     )
     .expect("definition of done is met");
     microsecond_precision(&mut ticket);
-    repo.save(&ticket).await.unwrap();
+    repo.save(&mut ticket).await.unwrap();
     let loaded = repo.get(ticket.id).await.unwrap().expect("ticket found");
     assert_eq!(loaded, ticket);
     assert_eq!(loaded.status, Status::Done);
@@ -202,7 +202,7 @@ async fn save_appends_only_the_new_audit_events() {
 
     let mut ticket = Ticket::new("audit trail");
     microsecond_precision(&mut ticket);
-    repo.save(&ticket).await.unwrap();
+    repo.save(&mut ticket).await.unwrap();
     assert_eq!(event_row_count(&pool, ticket.id).await, 1);
 
     ticket.record_agent_action(
@@ -211,12 +211,12 @@ async fn save_appends_only_the_new_audit_events() {
         ActionOutcome::Succeeded,
     );
     microsecond_precision(&mut ticket);
-    repo.save(&ticket).await.unwrap();
+    repo.save(&mut ticket).await.unwrap();
     assert_eq!(event_row_count(&pool, ticket.id).await, 2);
 
     // Saving again without new events must not duplicate anything.
     microsecond_precision(&mut ticket);
-    repo.save(&ticket).await.unwrap();
+    repo.save(&mut ticket).await.unwrap();
     assert_eq!(event_row_count(&pool, ticket.id).await, 2);
 
     let loaded = repo.get(ticket.id).await.unwrap().unwrap();
@@ -237,7 +237,7 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
     let mut ticket = Ticket::new("Ship cookie login");
     ticket.attach_openspec(CHANGE_ID, PROPOSAL, Vec::new());
     microsecond_precision(&mut ticket);
-    repo.save(&ticket).await.unwrap();
+    repo.save(&mut ticket).await.unwrap();
 
     // idea -> proposed: proposal gate; then a human approval and the
     // gatekeeper's DoR inputs; then implementing -> verifying -> done.
@@ -254,7 +254,7 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
     )
     .expect("proposal is linked");
     microsecond_precision(&mut ticket);
-    repo.save(&ticket).await.unwrap();
+    repo.save(&mut ticket).await.unwrap();
     assert_eq!(
         repo.get(ticket.id).await.unwrap().unwrap().status,
         Status::Proposed
@@ -292,7 +292,7 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
         ActionOutcome::Succeeded,
     );
     microsecond_precision(&mut ticket);
-    repo.save(&ticket).await.unwrap();
+    repo.save(&mut ticket).await.unwrap();
 
     ticket.record_agent_action(
         Actor::agent(ActorRole::Implementer, "implementer-session"),
@@ -307,7 +307,7 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
     )
     .unwrap();
     microsecond_precision(&mut ticket);
-    repo.save(&ticket).await.unwrap();
+    repo.save(&mut ticket).await.unwrap();
 
     ticket.attach_test_results(passing_results(false));
     ticket.record_agent_action(
@@ -323,7 +323,7 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
     )
     .expect("definition of done is met");
     microsecond_precision(&mut ticket);
-    repo.save(&ticket).await.unwrap();
+    repo.save(&mut ticket).await.unwrap();
 
     let loaded = repo.get(ticket.id).await.unwrap().unwrap();
     assert_eq!(loaded, ticket);
@@ -405,7 +405,7 @@ async fn escalation_records_persist_across_resume() {
     )
     .unwrap();
     microsecond_precision(&mut ticket);
-    repo.save(&ticket).await.unwrap();
+    repo.save(&mut ticket).await.unwrap();
 
     // Escalate to blocked with case, reason, and evidence, then reload.
     escalate(
@@ -416,7 +416,7 @@ async fn escalation_records_persist_across_resume() {
     )
     .unwrap();
     microsecond_precision(&mut ticket);
-    repo.save(&ticket).await.unwrap();
+    repo.save(&mut ticket).await.unwrap();
 
     let blocked = repo.get(ticket.id).await.unwrap().unwrap();
     assert_eq!(blocked.status, Status::Blocked);
@@ -458,7 +458,7 @@ async fn escalation_records_persist_across_resume() {
     let mut ticket = blocked;
     resume(&mut ticket, Actor::human("carol")).unwrap();
     microsecond_precision(&mut ticket);
-    repo.save(&ticket).await.unwrap();
+    repo.save(&mut ticket).await.unwrap();
     let resumed = repo.get(ticket.id).await.unwrap().unwrap();
     assert_eq!(resumed.status, Status::Verifying);
     assert!(resumed.blocked.is_none());
@@ -491,10 +491,10 @@ async fn list_returns_tickets_ordered_by_id() {
         return;
     };
 
-    let first = Ticket::new("first");
-    let second = proposal_ticket("second");
-    let third = verifying_ticket("third");
-    for ticket in [&first, &second, &third] {
+    let mut first = Ticket::new("first");
+    let mut second = proposal_ticket("second");
+    let mut third = verifying_ticket("third");
+    for ticket in [&mut first, &mut second, &mut third] {
         repo.save(ticket).await.unwrap();
     }
 
@@ -523,4 +523,209 @@ async fn loading_an_unknown_ticket_is_none() {
     assert!(repo.list().await.unwrap().is_empty());
 
     db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn a_stale_writer_is_refused_and_reapplies_on_the_fresh_aggregate() {
+    let Some((db, pool, repo)) = setup("ticket_cas").await else {
+        return;
+    };
+
+    let mut ticket = Ticket::new("contended");
+    microsecond_precision(&mut ticket);
+    repo.save(&mut ticket).await.unwrap();
+    assert_eq!(ticket.version, 1, "the first save stores version 1");
+
+    // A second writer loads the same aggregate...
+    let mut stale = repo.get(ticket.id).await.unwrap().unwrap();
+    assert_eq!(stale.version, 1);
+    let stale_loaded_events = stale.events.len();
+    // ...while the first writer appends an event and saves again.
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Implementer, "impl-session"),
+        "implement change",
+        ActionOutcome::Succeeded,
+    );
+    microsecond_precision(&mut ticket);
+    repo.save(&mut ticket).await.unwrap();
+    assert_eq!(ticket.version, 2);
+
+    // The stale writer appends its own event and saves: refused with a
+    // conflict, nothing was overwritten (design D2).
+    stale.record_agent_action(
+        Actor::agent(ActorRole::Human, "human"),
+        "block ticket",
+        ActionOutcome::Succeeded,
+    );
+    let error = repo.save(&mut stale).await.expect_err("refused");
+    assert!(
+        matches!(error, unicron_core::StorageError::Conflict(_)),
+        "{error:?}"
+    );
+    let loaded = repo.get(ticket.id).await.unwrap().unwrap();
+    assert_eq!(loaded, ticket, "the concurrent save survived untouched");
+
+    // Re-applying on the fresh aggregate (design D2): the stale writer's
+    // new events append renumbered at the fresh sequence numbers.
+    let mut fresh = repo.get(ticket.id).await.unwrap().unwrap();
+    let replayed = stale.events[stale_loaded_events..].to_vec();
+    fresh.append_replayed(replayed);
+    microsecond_precision(&mut fresh);
+    repo.save(&mut fresh).await.unwrap();
+
+    let loaded = repo.get(ticket.id).await.unwrap().unwrap();
+    let sequences: Vec<u64> = loaded.events.iter().map(|event| event.sequence).collect();
+    let expected: Vec<u64> = (1..=loaded.events.len() as u64).collect();
+    assert_eq!(sequences, expected, "the audit trail stays gap-free");
+    assert_eq!(loaded.version, 3);
+    assert_eq!(
+        loaded.events.last().unwrap().actor.role,
+        ActorRole::Human,
+        "the re-applied event is recorded once"
+    );
+    assert_eq!(event_row_count(&pool, ticket.id).await, 3);
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn a_stale_writer_cannot_overwrite_a_concurrent_block() {
+    let Some((db, pool, repo)) = setup("ticket_midstep_block").await else {
+        return;
+    };
+
+    let mut ticket = verifying_ticket("Ship cookie login");
+    microsecond_precision(&mut ticket);
+    repo.save(&mut ticket).await.unwrap();
+
+    // The runner's snapshot: loaded before the human acts.
+    let mut snapshot = repo.get(ticket.id).await.unwrap().unwrap();
+
+    // A human blocks the ticket while the step runs.
+    let mut human_view = repo.get(ticket.id).await.unwrap().unwrap();
+    escalate(
+        &mut human_view,
+        Escalation::new(EscalationCase::FailingTests, "human blocked the ticket")
+            .with_evidence(vec!["board".to_string()]),
+        Actor::human("carol"),
+    )
+    .unwrap();
+    microsecond_precision(&mut human_view);
+    repo.save(&mut human_view).await.unwrap();
+    let human_events = human_view.events.len();
+
+    // The runner's save must not overwrite the human's decision (design D2).
+    snapshot.record_agent_action(
+        Actor::agent(ActorRole::Implementer, "impl-session"),
+        "implement change",
+        ActionOutcome::Succeeded,
+    );
+    let error = repo.save(&mut snapshot).await.expect_err("refused");
+    assert!(
+        matches!(error, unicron_core::StorageError::Conflict(_)),
+        "{error:?}"
+    );
+
+    let loaded = repo.get(ticket.id).await.unwrap().unwrap();
+    assert_eq!(loaded.status, Status::Blocked, "the human block survives");
+    assert!(loaded.blocked.is_some());
+    assert_eq!(
+        loaded.events.len(),
+        human_events,
+        "the refused save recorded nothing beyond the human's own events"
+    );
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn save_refuses_events_the_append_filter_would_drop() {
+    let Some((db, pool, repo)) = setup("ticket_dropped_events").await else {
+        return;
+    };
+
+    let mut ticket = Ticket::new("dropped");
+    microsecond_precision(&mut ticket);
+    repo.save(&mut ticket).await.unwrap();
+
+    // A row written outside the port (or by a writer that bypassed the
+    // aggregate) puts the stored trail ahead of the incoming list.
+    sqlx::query(
+        "INSERT INTO ticket_events
+            (ticket_id, sequence, ts, role, actor_name, event, action, outcome, payload)
+         VALUES ($1, 2, $2, 'system', 'outside', 'agent_action', NULL, NULL, '{}')",
+    )
+    .bind(ticket.id)
+    .bind(chrono::Utc::now())
+    .execute(&pool)
+    .await
+    .expect("outside event inserted");
+
+    let error = repo.save(&mut ticket).await.expect_err("refused");
+    assert!(
+        matches!(error, unicron_core::StorageError::Conflict(_)),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("run ahead"),
+        "the refusal names the divergence: {error}"
+    );
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
+async fn save_rejects_a_broken_audit_trail() {
+    let Some((db, pool, repo)) = setup("ticket_gappy").await else {
+        return;
+    };
+
+    let mut ticket = Ticket::new("gappy");
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Implementer, "impl-session"),
+        "implement change",
+        ActionOutcome::Succeeded,
+    );
+    // A renumbering bug (e.g. an unrenumbered re-apply) must be refused —
+    // the append filter would silently drop the duplicate-sequence event.
+    ticket.events[0].sequence = 9;
+    let error = repo.save(&mut ticket).await.expect_err("refused");
+    assert!(
+        error.to_string().contains("gap-free"),
+        "the refusal names the invariant: {error}"
+    );
+
+    db.dispose(pool).await;
+}
+
+/// `reassemble` asserts the loaded trail is gap-free and 1-based (design
+/// D4); a trail corrupted outside the port must surface, not load.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn loading_a_corrupted_audit_trail_asserts() {
+    let Some((db, pool, repo)) = setup("ticket_corrupted_trail").await else {
+        return;
+    };
+
+    let mut ticket = Ticket::new("corrupted");
+    microsecond_precision(&mut ticket);
+    repo.save(&mut ticket).await.unwrap();
+    // Corrupt the stored trail directly (the event payload carries the
+    // sequence the aggregate reassembles from): it jumps to 5.
+    sqlx::query("UPDATE ticket_events SET payload = jsonb_set(payload, '{sequence}', '5')")
+        .execute(&pool)
+        .await
+        .expect("corrupted the trail");
+
+    let result = tokio::spawn(async move { repo.get(ticket.id).await }).await;
+    db.dispose(pool).await;
+
+    let panic = result.expect_err("loading the corrupted trail must panic");
+    let payload = panic.into_panic();
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(message.contains("gap-free"), "unexpected panic: {message}");
 }

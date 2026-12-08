@@ -70,16 +70,34 @@ impl SessionStore for PgSessionStore {
         .await
         .map_err(storage_error)?;
         if result.rows_affected() == 0 {
-            let ticket_id =
-                sqlx::query_scalar::<_, Uuid>("SELECT ticket_id FROM sessions WHERE id = $1")
-                    .bind(&handle.session_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(storage_error)?;
-            if ticket_id != Some(handle.ticket_id) {
+            // The insert was skipped because the session row exists.
+            // Idempotent only for an identical binding — same ticket AND
+            // same role (design D7, one contract with the in-memory
+            // store); anything else is a double bind and refused.
+            let existing = sqlx::query("SELECT ticket_id, role FROM sessions WHERE id = $1")
+                .bind(&handle.session_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(storage_error)?;
+            let Some(existing) = existing else {
                 return Err(StorageError::Backend(format!(
-                    "session {} is already bound to another ticket",
+                    "session {} is recorded but its binding could not be re-read",
                     handle.session_id
+                )));
+            };
+            let ticket_id: Uuid = existing.try_get("ticket_id").map_err(storage_error)?;
+            if ticket_id != handle.ticket_id {
+                return Err(StorageError::Backend(format!(
+                    "session {} is already bound to ticket {ticket_id}, not ticket {}",
+                    handle.session_id, handle.ticket_id
+                )));
+            }
+            let role: String = existing.try_get("role").map_err(storage_error)?;
+            let role = role_from_str(&role)?;
+            if role != handle.role {
+                return Err(StorageError::Backend(format!(
+                    "session {} is already bound to the {role} role, not the {} role",
+                    handle.session_id, handle.role
                 )));
             }
         }

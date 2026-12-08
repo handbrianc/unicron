@@ -61,6 +61,27 @@ pub trait SessionObserver: Send + Sync {
     fn session_closed(&self, session_id: &str);
 }
 
+enum Binding {
+    Pending(SessionHandle, watch::Receiver<()>),
+    Committed(SessionHandle),
+}
+
+/// Cancelling a bind releases its claim and wakes competing callers.
+struct BindClaim<'a> {
+    watched: &'a Mutex<HashMap<String, Binding>>,
+    session_id: &'a str,
+    _sender: watch::Sender<()>,
+}
+
+impl Drop for BindClaim<'_> {
+    fn drop(&mut self) {
+        let mut watched = self.watched.lock().expect("transcript mirror poisoned");
+        if matches!(watched.get(self.session_id), Some(Binding::Pending(_, _))) {
+            watched.remove(self.session_id);
+        }
+    }
+}
+
 /// First wait before re-subscribing after a lost or failed stream.
 const RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 
@@ -79,8 +100,8 @@ pub struct TranscriptMirror<S, T> {
     sessions: S,
     transcripts: T,
     observer: Option<Arc<dyn SessionObserver>>,
-    /// Tracked sessions keyed by the OpenCode session id.
-    watched: Mutex<HashMap<String, SessionHandle>>,
+    /// Pending claims and committed sessions keyed by the OpenCode session id.
+    watched: Mutex<HashMap<String, Binding>>,
 }
 
 impl<S, T> std::fmt::Debug for TranscriptMirror<S, T> {
@@ -110,7 +131,10 @@ impl<S, T> TranscriptMirror<S, T> {
             .lock()
             .expect("transcript mirror poisoned")
             .values()
-            .cloned()
+            .filter_map(|binding| match binding {
+                Binding::Committed(handle) => Some(handle.clone()),
+                Binding::Pending(_, _) => None,
+            })
             .collect();
         handles.sort_by_key(|handle| handle.opened_at);
         handles
@@ -140,43 +164,140 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
     /// Starts mirroring an already-known session and records the ticket
     /// binding (the deterministic path: the caller holds the
     /// [`SessionHandle`]). Idempotent — an already watched session is left
-    /// alone.
+    /// alone. Concurrent binds wait for persistence and retry a rolled-back
+    /// claim; pending sessions are not exposed as watched.
     pub async fn watch(&self, handle: &SessionHandle) -> Result<(), StorageError> {
-        if self.is_watched(&handle.session_id) {
-            return Ok(());
-        }
-        self.sessions.record_opened(handle).await?;
-        if let Some(observer) = &self.observer {
-            observer.session_bound(handle);
-        }
+        self.bind(handle).await?;
         info!(
             session = %handle.session_id,
             ticket = %handle.ticket_id,
             role = %handle.role,
             "watching session for ticket"
         );
-        self.watched
-            .lock()
-            .expect("transcript mirror poisoned")
-            .insert(handle.session_id.clone(), handle.clone());
         Ok(())
+    }
+
+    async fn bind(&self, handle: &SessionHandle) -> Result<(), StorageError> {
+        self.bind_with_shutdown(handle, &mut None).await
+    }
+
+    async fn bind_with_shutdown(
+        &self,
+        handle: &SessionHandle,
+        shutdown: &mut Option<&mut watch::Receiver<bool>>,
+    ) -> Result<(), StorageError> {
+        loop {
+            let (sender, receiver) = watch::channel(());
+            let pending = {
+                let mut watched = self.watched.lock().expect("transcript mirror poisoned");
+                match watched.get(&handle.session_id) {
+                    Some(Binding::Committed(existing)) => {
+                        if existing.ticket_id == handle.ticket_id && existing.role == handle.role {
+                            return Ok(());
+                        }
+                        return Err(StorageError::Backend(format!(
+                            "session {} is already bound to ticket {} as {}, not ticket {} as {}",
+                            handle.session_id,
+                            existing.ticket_id,
+                            existing.role,
+                            handle.ticket_id,
+                            handle.role
+                        )));
+                    }
+                    Some(Binding::Pending(_, receiver)) => Some(receiver.clone()),
+                    None => {
+                        watched.insert(
+                            handle.session_id.clone(),
+                            Binding::Pending(handle.clone(), receiver),
+                        );
+                        None
+                    }
+                }
+            };
+            if let Some(mut receiver) = pending {
+                // Sender closure means the claim committed, failed, or was cancelled.
+                if !wait_for_binding(&mut receiver, shutdown).await {
+                    return Err(StorageError::Backend("mirror shutting down".to_string()));
+                }
+                continue;
+            }
+            let claim = BindClaim {
+                watched: &self.watched,
+                session_id: &handle.session_id,
+                _sender: sender,
+            };
+            self.sessions.record_opened(handle).await?;
+            self.watched
+                .lock()
+                .expect("transcript mirror poisoned")
+                .insert(
+                    handle.session_id.clone(),
+                    Binding::Committed(handle.clone()),
+                );
+            if let Some(observer) = &self.observer {
+                observer.session_bound(handle);
+            }
+            drop(claim);
+            return Ok(());
+        }
+    }
+
+    /// Waits for an observed claim and retries its binding once on rollback.
+    /// A failed retry or a session with no claim is not eligible for mirroring.
+    async fn wait_until_committed(&self, session_id: &str) -> bool {
+        self.wait_until_committed_with_shutdown(session_id, &mut None)
+            .await
+    }
+
+    async fn wait_until_committed_with_shutdown(
+        &self,
+        session_id: &str,
+        shutdown: &mut Option<&mut watch::Receiver<bool>>,
+    ) -> bool {
+        let mut pending_handle = None;
+        loop {
+            let receiver = {
+                let watched = self.watched.lock().expect("transcript mirror poisoned");
+                match watched.get(session_id) {
+                    Some(Binding::Committed(_)) => return true,
+                    Some(Binding::Pending(handle, receiver)) => {
+                        pending_handle = Some(handle.clone());
+                        Some(receiver.clone())
+                    }
+                    None => None,
+                }
+            };
+            let Some(mut receiver) = receiver else {
+                return match pending_handle {
+                    // Retry only an observed claim, never an unrelated session.
+                    Some(handle) => self.bind_with_shutdown(&handle, shutdown).await.is_ok(),
+                    None => false,
+                };
+            };
+            if !wait_for_binding(&mut receiver, shutdown).await {
+                return false;
+            }
+        }
     }
 
     /// Stops mirroring a session and records it closed (deleting the
     /// session's `session.deleted` event does the same). Errors for sessions
     /// that were never watched.
     pub async fn close_session(&self, session_id: &str) -> Result<(), StorageError> {
-        let watched = self
-            .watched
-            .lock()
-            .expect("transcript mirror poisoned")
-            .remove(session_id);
-        if watched.is_none() {
+        if !self.wait_until_committed(session_id).await {
             return Err(StorageError::Backend(format!(
                 "session {session_id} is not watched"
             )));
         }
+        // Record the close BEFORE un-watching (design D6): a transient
+        // store error leaves the session watched — it keeps mirroring and
+        // the close can be retried — instead of silently severing the
+        // mirror on the first error.
         self.sessions.record_closed(session_id).await?;
+        self.watched
+            .lock()
+            .expect("transcript mirror poisoned")
+            .remove(session_id);
         if let Some(observer) = &self.observer {
             observer.session_closed(session_id);
         }
@@ -226,10 +347,13 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
     /// decode errors.
     async fn pump(&self, mut stream: EventStream, shutdown: &mut watch::Receiver<bool>) {
         loop {
+            if *shutdown.borrow() || shutdown.has_changed().is_err() {
+                return;
+            }
             tokio::select! {
                 _ = shutdown.changed() => return,
                 item = stream.next() => match item {
-                    Some(Ok(event)) => self.handle_event(&event).await,
+                    Some(Ok(event)) => self.handle_event_with_shutdown(&event, &mut Some(shutdown)).await,
                     Some(Err(error)) => warn!("event stream item failed, continuing: {error}"),
                     None => {
                         debug!("event stream closed by the server; resubscribing");
@@ -240,31 +364,51 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
         }
     }
 
+    #[cfg(test)]
     async fn handle_event(&self, event: &Event) {
+        self.handle_event_with_shutdown(event, &mut None).await;
+    }
+
+    async fn handle_event_with_shutdown(
+        &self,
+        event: &Event,
+        shutdown: &mut Option<&mut watch::Receiver<bool>>,
+    ) {
         match event {
             Event::Known(KnownEvent::SessionCreated(created)) => {
-                self.bind_created(created).await;
+                self.bind_created(created, shutdown).await;
             }
             Event::Known(KnownEvent::SessionDeleted(deleted)) => {
                 let session_id = deleted.data.session_id.as_str();
-                let was_watched = {
-                    let mut watched = self.watched.lock().expect("transcript mirror poisoned");
-                    watched.remove(session_id).is_some()
-                };
-                if was_watched {
-                    if let Err(error) = self.sessions.record_closed(session_id).await {
-                        warn!(
-                            session = session_id,
-                            "could not record the session close: {error}"
-                        );
-                    } else {
+                if !self
+                    .wait_until_committed_with_shutdown(session_id, shutdown)
+                    .await
+                {
+                    return;
+                }
+                // Record the close BEFORE un-watching (design D6): a
+                // transient store error leaves the session watched — it
+                // keeps mirroring and the close is retried on the next
+                // event — instead of permanently severing the mirror.
+                match self.sessions.record_closed(session_id).await {
+                    Ok(()) => {
+                        self.watched
+                            .lock()
+                            .expect("transcript mirror poisoned")
+                            .remove(session_id);
+                        if let Some(observer) = &self.observer {
+                            observer.session_closed(session_id);
+                        }
                         debug!(
                             session = session_id,
                             "session deleted; closed and unwatched"
                         );
                     }
-                    if let Some(observer) = &self.observer {
-                        observer.session_closed(session_id);
+                    Err(error) => {
+                        warn!(
+                            session = session_id,
+                            "could not record the session close: {error}"
+                        );
                     }
                 }
             }
@@ -272,7 +416,10 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
                 let Some(session_id) = kind.session_id() else {
                     return;
                 };
-                if !self.is_watched(session_id) {
+                if !self
+                    .wait_until_committed_with_shutdown(session_id, shutdown)
+                    .await
+                {
                     return;
                 }
                 if let Some(entry) = transcript_entry(kind)
@@ -300,38 +447,45 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
 
     /// Binds a `session.created` event when the session was started for a
     /// ticket; other sessions are neither bound nor mirrored.
-    async fn bind_created(&self, created: &SessionCreatedEvent) {
-        if self.is_watched(&created.data.session_id) {
-            return; // already bound (an explicit watch won the race)
-        }
+    async fn bind_created(
+        &self,
+        created: &SessionCreatedEvent,
+        shutdown: &mut Option<&mut watch::Receiver<bool>>,
+    ) {
         let Some(handle) = bind_handle(created) else {
             debug!(session = %created.data.session_id, "session.created for a non-ticket session; not tracked");
             return;
         };
-        if let Err(error) = self.sessions.record_opened(&handle).await {
+        if let Err(error) = self.bind_with_shutdown(&handle, shutdown).await {
             warn!(session = %handle.session_id, "could not record the session binding: {error}");
             return;
         }
-        if let Some(observer) = &self.observer {
-            observer.session_bound(&handle);
-        }
+
         debug!(
             session = %handle.session_id,
             ticket = %handle.ticket_id,
             role = %handle.role,
             "session bound to ticket"
         );
-        self.watched
-            .lock()
-            .expect("transcript mirror poisoned")
-            .insert(handle.session_id.clone(), handle);
     }
+}
 
-    fn is_watched(&self, session_id: &str) -> bool {
-        self.watched
-            .lock()
-            .expect("transcript mirror poisoned")
-            .contains_key(session_id)
+async fn wait_for_binding(
+    binding: &mut watch::Receiver<()>,
+    shutdown: &mut Option<&mut watch::Receiver<bool>>,
+) -> bool {
+    if let Some(shutdown) = shutdown {
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => false,
+            _ = binding.changed() => true,
+        }
+    } else {
+        let _ = binding.changed().await;
+        true
     }
 }
 
@@ -596,6 +750,18 @@ mod tests {
         };
         mirror.watch(&handle).await.unwrap();
         mirror.watch(&handle).await.unwrap();
+        for conflicting in [
+            SessionHandle {
+                ticket_id: uuid::Uuid::now_v7(),
+                ..handle.clone()
+            },
+            SessionHandle {
+                role: ActorRole::Verifier,
+                ..handle.clone()
+            },
+        ] {
+            assert!(mirror.watch(&conflicting).await.is_err());
+        }
         assert_eq!(mirror.watched().len(), 1);
         assert_eq!(
             mirror

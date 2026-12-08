@@ -72,8 +72,8 @@ async fn the_mirror_persists_bindings_and_transcripts_that_are_queryable() {
 
     // The session foreign key requires a recorded ticket.
     let repo = PgTicketRepository::new(pool.clone());
-    let ticket = Ticket::new("Ship cookie login");
-    repo.save(&ticket).await.expect("ticket saved");
+    let mut ticket = Ticket::new("Ship cookie login");
+    repo.save(&mut ticket).await.expect("ticket saved");
 
     // The scripted stream: a binding attempt for an unknown ticket (the
     // foreign key refuses it — the mirror must survive), then a real ticket

@@ -22,6 +22,12 @@ pub enum OrchestrationError {
     #[error("ticket transition refused: {0}")]
     Transition(#[from] TransitionError),
 
+    /// A step kept losing the optimistic-concurrency race against other
+    /// writers (design D2): its bounded re-applies ran out. The step fails
+    /// into the normal escalation path; the reconcile loop re-derives work.
+    #[error("step could not be persisted after concurrent changes: {0}")]
+    Contention(String),
+
     /// Configuration (per-role models, thresholds) is missing or invalid.
     #[error("configuration failure: {0}")]
     Config(#[from] ConfigError),

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id, title, status, created_at, updated_at,\n                   openspec, openspec_change, approval, atomicity,\n                   current_state_doc, dashboard_facing, test_results,\n                   blocked, blocked_case, blocked_reason, consecutive_failures,\n                   failure_history, gate_results\n            FROM tickets WHERE id = $1\n            ",
+  "query": "\n            SELECT id, title, status, created_at, updated_at, version,\n                   openspec, openspec_change, approval, atomicity,\n                   current_state_doc, dashboard_facing, test_results,\n                   blocked, blocked_case, blocked_reason, consecutive_failures,\n                   failure_history, gate_results\n            FROM tickets WHERE id = $1\n            ",
   "describe": {
     "columns": [
       {
@@ -60,6 +60,17 @@
       },
       {
         "ordinal": 5,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "openspec",
         "type_info": "Jsonb",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "openspec_change",
         "type_info": "Text",
         "origin": {
@@ -81,7 +92,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "approval",
         "type_info": "Jsonb",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "atomicity",
         "type_info": "Jsonb",
         "origin": {
@@ -103,7 +114,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "current_state_doc",
         "type_info": "Text",
         "origin": {
@@ -114,7 +125,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "dashboard_facing",
         "type_info": "Bool",
         "origin": {
@@ -125,7 +136,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "test_results",
         "type_info": "Jsonb",
         "origin": {
@@ -136,7 +147,7 @@
         }
       },
       {
-        "ordinal": 12,
+        "ordinal": 13,
         "name": "blocked",
         "type_info": "Jsonb",
         "origin": {
@@ -147,7 +158,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 14,
         "name": "blocked_case",
         "type_info": "Text",
         "origin": {
@@ -158,7 +169,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "blocked_reason",
         "type_info": "Text",
         "origin": {
@@ -169,7 +180,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 16,
         "name": "consecutive_failures",
         "type_info": "Int4",
         "origin": {
@@ -180,7 +191,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 17,
         "name": "failure_history",
         "type_info": "Jsonb",
         "origin": {
@@ -191,7 +202,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 18,
         "name": "gate_results",
         "type_info": "Jsonb",
         "origin": {
@@ -213,6 +224,7 @@
       false,
       false,
       false,
+      false,
       true,
       true,
       true,
@@ -228,5 +240,5 @@
       false
     ]
   },
-  "hash": "56da712151e562af529abc997c0e895519288ec91531f3a8eb7df67dd84247a5"
+  "hash": "c4ad2dad26f42561a9c53cd4819223faf09466d56cb40e4bcecbb610c5e2db05"
 }

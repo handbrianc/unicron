@@ -20,10 +20,10 @@ use unicron_core::{
     SessionHandle, SessionRequest, Status, Ticket, TicketId, TranscriptEntry, WorkTrigger, advance,
     escalate, resume,
 };
-use unicron_opencode_client::OpenCodeClient;
 use unicron_opencode_client::types::message::{
     AssistantContent, KnownContent, KnownMessage, SessionMessage, ToolState,
 };
+use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
 use crate::dto::{
     BlockedInfo, BoardData, BoardEvent, Doc, MutationError, SessionInfo, TicketDetail,
@@ -44,7 +44,7 @@ use crate::events::InMemoryFanout;
 pub trait BoardTickets: Send + Sync {
     fn save<'a>(
         &'a self,
-        ticket: &'a Ticket,
+        ticket: &'a mut Ticket,
     ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
     fn get(
         &self,
@@ -56,7 +56,7 @@ pub trait BoardTickets: Send + Sync {
 impl<R: unicron_core::TicketRepository> BoardTickets for R {
     fn save<'a>(
         &'a self,
-        ticket: &'a Ticket,
+        ticket: &'a mut Ticket,
     ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
         Box::pin(unicron_core::TicketRepository::save(self, ticket))
     }
@@ -157,11 +157,12 @@ impl<S: unicron_core::SessionStore> SessionRecords for S {
 
 /// Mirrored transcripts (mirrors [`unicron_core::TranscriptStore`]).
 pub trait TranscriptRecords: Send + Sync {
-    fn append<'a>(
+    fn replace<'a>(
         &'a self,
         session_id: &'a str,
-        entry: &'a TranscriptEntry,
-    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
+        expected: &'a [TranscriptEntry],
+        entries: &'a [TranscriptEntry],
+    ) -> BoxFuture<'a, Result<bool, unicron_core::StorageError>>;
     fn read<'a>(
         &'a self,
         session_id: &'a str,
@@ -169,13 +170,14 @@ pub trait TranscriptRecords: Send + Sync {
 }
 
 impl<T: unicron_core::TranscriptStore> TranscriptRecords for T {
-    fn append<'a>(
+    fn replace<'a>(
         &'a self,
         session_id: &'a str,
-        entry: &'a TranscriptEntry,
-    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
-        Box::pin(unicron_core::TranscriptStore::append(
-            self, session_id, entry,
+        expected: &'a [TranscriptEntry],
+        entries: &'a [TranscriptEntry],
+    ) -> BoxFuture<'a, Result<bool, unicron_core::StorageError>> {
+        Box::pin(unicron_core::TranscriptStore::replace(
+            self, session_id, expected, entries,
         ))
     }
 
@@ -528,7 +530,7 @@ impl AppServices {
         }
 
         self.tickets
-            .save(&ticket)
+            .save(&mut ticket)
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?;
         self.fanout.publish(BoardEvent::TicketCreated {
@@ -557,7 +559,7 @@ impl AppServices {
                 unmet_criteria,
             }) => {
                 // The refusal (gate result) is recorded on the ticket — keep it.
-                self.save_and_publish(&ticket).await?;
+                self.save_and_publish(&mut ticket).await?;
                 return Err(MutationError::new(
                     "gate_refused",
                     format!("{gate} refused the transition to {to}"),
@@ -580,7 +582,7 @@ impl AppServices {
                 return Err(MutationError::new("invalid_state", message));
             }
         }
-        self.save_and_publish(&ticket).await?;
+        self.save_and_publish(&mut ticket).await?;
         Ok(self.summary(&ticket))
     }
 
@@ -603,7 +605,7 @@ impl AppServices {
             .record(id, &escalation)
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?;
-        self.save_and_publish(&ticket).await?;
+        self.save_and_publish(&mut ticket).await?;
         Ok(self.summary(&ticket))
     }
 
@@ -617,7 +619,7 @@ impl AppServices {
             }
             Err(other) => return Err(MutationError::new("invalid_state", other.to_string())),
         }
-        self.save_and_publish(&ticket).await?;
+        self.save_and_publish(&mut ticket).await?;
         Ok(self.summary(&ticket))
     }
 
@@ -632,7 +634,7 @@ impl AppServices {
     ) -> Result<TicketSummary, MutationError> {
         let mut ticket = self.ticket(id).await?;
         ticket.approve_proposal(approved_by);
-        self.save_and_publish(&ticket).await?;
+        self.save_and_publish(&mut ticket).await?;
         Ok(self.summary(&ticket))
     }
 
@@ -688,16 +690,8 @@ impl AppServices {
         let mut closed = 0u32;
         for entry in open {
             // Snapshot first: closing a real OpenCode session discards it.
-            if let Ok(response) = self
-                .client
-                .list_messages(&entry.session_id, &Default::default())
-                .await
-            {
-                for message in &response.data {
-                    if let Some((session_id, transcript)) = store_entry(message) {
-                        let _ = self.transcripts.append(&session_id, &transcript).await;
-                    }
-                }
+            if let Err(e) = self.snapshot_transcript(&entry.session_id).await {
+                tracing::warn!(session = %entry.session_id, "saving transcript snapshot failed: {e}");
             }
             if let Err(e) = self.sessions.close(&entry.session_id).await {
                 tracing::warn!(session = %entry.session_id, "closing session failed: {e}");
@@ -723,6 +717,47 @@ impl AppServices {
         Ok(closed)
     }
 
+    async fn snapshot_transcript(&self, session_id: &str) -> Result<(), String> {
+        for _ in 0..3 {
+            let expected = self
+                .transcripts
+                .read(session_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut query = MessageListQuery::default();
+            let mut snapshot = Vec::new();
+            for page in 0..50 {
+                match self.client.list_messages(session_id, &query).await {
+                    Ok(response) => {
+                        snapshot.extend(response.data.iter().filter_map(store_entry));
+                        match response.cursor.next {
+                            Some(cursor) if page < 49 => query.cursor = Some(cursor),
+                            Some(_) => {
+                                return Err("transcript snapshot truncated at the pagination cap"
+                                    .to_string());
+                            }
+                            None => {
+                                if self
+                                    .transcripts
+                                    .replace(session_id, &expected, &snapshot)
+                                    .await
+                                    .map_err(|e| e.to_string())?
+                                {
+                                    return Ok(());
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        return Err(e.to_string());
+                    }
+                }
+            }
+        }
+        Err("transcript changed during snapshot".to_string())
+    }
+
     // --- helpers ------------------------------------------------------------
 
     async fn ticket(&self, id: TicketId) -> Result<Ticket, MutationError> {
@@ -733,17 +768,15 @@ impl AppServices {
             .ok_or_else(|| MutationError::new("ticket_not_found", format!("ticket {id} not found")))
     }
 
-    async fn save_and_publish(&self, ticket: &Ticket) -> Result<(), MutationError> {
+    async fn save_and_publish(&self, ticket: &mut Ticket) -> Result<(), MutationError> {
         // The prior status decides whether the change delegates to an agent:
         // triggers publish only on status changes (a repeated trigger would
-        // run the same step twice).
-        let prior_status = self
-            .tickets
-            .get(ticket.id)
-            .await
-            .ok()
-            .flatten()
-            .map(|stored| stored.status);
+        // run the same step twice). A failed prior read is a real storage
+        // problem — refusing the save beats guessing at the trigger (bug 2).
+        let prior_status = match self.tickets.get(ticket.id).await {
+            Ok(stored) => stored.map(|stored| stored.status),
+            Err(error) => return Err(MutationError::new("storage", error.to_string())),
+        };
         self.tickets
             .save(ticket)
             .await
@@ -752,7 +785,10 @@ impl AppServices {
             ticket_id: ticket.id.to_string(),
             status: ticket.status.to_string(),
         });
-        if prior_status != Some(ticket.status) {
+        // A fresh ticket has no prior status: its trigger is published
+        // directly by `create_ticket`. A repeated trigger for an unchanged
+        // status would run the same step twice.
+        if prior_status.is_some() && prior_status != Some(ticket.status) {
             self.publish_status_trigger(ticket);
         }
         Ok(())
@@ -1141,8 +1177,10 @@ fn epoch_to_rfc3339(epoch_ms: f64) -> String {
 }
 
 /// Best-effort transcript mirror entry for the store (user/assistant text
-/// only; the full history lives in OpenCode).
-fn store_entry(message: &SessionMessage) -> Option<(String, TranscriptEntry)> {
+/// only; the full history lives in OpenCode). The caller owns the session id
+/// the entry is keyed under — a message's own id is a message id, not a
+/// session id.
+fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
     let (speaker, content) = match message {
         SessionMessage::Known(KnownMessage::User(user)) => ("user", user.text.clone()),
         SessionMessage::Known(KnownMessage::Assistant(assistant)) => {
@@ -1164,15 +1202,11 @@ fn store_entry(message: &SessionMessage) -> Option<(String, TranscriptEntry)> {
         }
         _ => return None,
     };
-    let session_id = message.id().map(str::to_string)?;
-    Some((
-        session_id,
-        TranscriptEntry {
-            speaker: speaker.to_string(),
-            content,
-            at: unicron_core::time::now(),
-        },
-    ))
+    Some(TranscriptEntry {
+        speaker: speaker.to_string(),
+        content,
+        at: unicron_core::time::now(),
+    })
 }
 
 /// Reconnect backoff for the OpenCode relay.

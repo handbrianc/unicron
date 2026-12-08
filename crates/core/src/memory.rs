@@ -32,11 +32,47 @@ impl InMemoryTicketRepository {
 }
 
 impl crate::ports::TicketRepository for InMemoryTicketRepository {
-    async fn save(&self, ticket: &Ticket) -> Result<(), StorageError> {
-        self.tickets
-            .lock()
-            .expect("ticket repository poisoned")
-            .insert(ticket.id, ticket.clone());
+    async fn save(&self, ticket: &mut Ticket) -> Result<(), StorageError> {
+        // The caller's event list must be the gap-free, 1-based audit trail
+        // (design D4), and the save must compare-and-swap on the writer's
+        // version (design D2) — the mirror of the sqlx implementation.
+        ticket.check_audit_trail()?;
+        let next_version = ticket
+            .version
+            .checked_add(1)
+            .ok_or_else(|| StorageError::Backend("ticket version overflow".to_string()))?;
+        let mut tickets = self.tickets.lock().expect("ticket repository poisoned");
+        if let Some(stored) = tickets.get(&ticket.id) {
+            if stored.version != ticket.version {
+                return Err(StorageError::Conflict(format!(
+                    "ticket {} was saved by another writer (expected version {})",
+                    ticket.id, ticket.version
+                )));
+            }
+            if stored
+                .events
+                .last()
+                .map(|event| event.sequence)
+                .unwrap_or(0)
+                > ticket
+                    .events
+                    .last()
+                    .map(|event| event.sequence)
+                    .unwrap_or(0)
+            {
+                return Err(StorageError::Conflict(format!(
+                    "the stored events of ticket {} run ahead of the incoming list",
+                    ticket.id
+                )));
+            }
+        }
+        // The write stores the bumped version (the sqlx implementation's
+        // CAS does the same), so the writer's view matches the stored row
+        // and consecutive saves from this aggregate keep comparing
+        // correctly.
+        ticket.version = next_version;
+        tickets.insert(ticket.id, ticket.clone());
+        drop(tickets);
         Ok(())
     }
 
@@ -210,13 +246,20 @@ impl crate::ports::SessionStore for InMemorySessionStore {
         match sessions.get(&handle.session_id) {
             // Idempotent for an identical binding (the API and the
             // transcript mirror both record runner sessions), refused for
-            // another ticket — matching the Postgres store.
+            // another ticket or another role — one contract with the
+            // Postgres store (design D7).
             Some(existing)
                 if existing.ticket_id == handle.ticket_id && existing.role == handle.role => {}
             Some(existing) => {
+                if existing.ticket_id != handle.ticket_id {
+                    return Err(StorageError::Backend(format!(
+                        "session {} is already bound to ticket {}, not ticket {}",
+                        handle.session_id, existing.ticket_id, handle.ticket_id
+                    )));
+                }
                 return Err(StorageError::Backend(format!(
-                    "session {} is already bound to ticket {}, not ticket {}",
-                    handle.session_id, existing.ticket_id, handle.ticket_id
+                    "session {} is already bound to the {} role, not the {} role",
+                    handle.session_id, existing.role, handle.role
                 )));
             }
             None => {
@@ -277,6 +320,20 @@ impl crate::ports::TranscriptStore for InMemoryTranscriptStore {
             .or_default()
             .push(entry.clone());
         Ok(())
+    }
+
+    async fn replace(
+        &self,
+        session_id: &str,
+        expected: &[TranscriptEntry],
+        entries: &[TranscriptEntry],
+    ) -> Result<bool, StorageError> {
+        let mut transcripts = self.transcripts.lock().expect("transcript store poisoned");
+        if transcripts.get(session_id).map_or(&[][..], Vec::as_slice) != expected {
+            return Ok(false);
+        }
+        transcripts.insert(session_id.to_string(), entries.to_vec());
+        Ok(true)
     }
 
     async fn read(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, StorageError> {
@@ -371,7 +428,7 @@ mod tests {
 
     /// Persist the ticket and publish a work trigger for the status it now
     /// occupies (statuses without a configured role get no trigger).
-    async fn save_and_publish(stack: &Stack, ticket: &Ticket) {
+    async fn save_and_publish(stack: &Stack, ticket: &mut Ticket) {
         stack.repo.save(ticket).await.unwrap();
         if ticket.status.default_role().is_some() {
             stack
@@ -431,7 +488,7 @@ mod tests {
                         &decider,
                     )
                     .expect("planner links the proposal");
-                    save_and_publish(stack, &ticket).await;
+                    save_and_publish(stack, &mut ticket).await;
                 }
                 Status::Proposed => {
                     let session = stack
@@ -460,7 +517,7 @@ mod tests {
                         &decider,
                     )
                     .expect("ungated");
-                    save_and_publish(stack, &ticket).await;
+                    save_and_publish(stack, &mut ticket).await;
                 }
                 Status::Ready => {
                     let session = stack
@@ -481,7 +538,7 @@ mod tests {
                         &decider,
                     )
                     .expect("definition of ready is met");
-                    save_and_publish(stack, &ticket).await;
+                    save_and_publish(stack, &mut ticket).await;
                 }
                 Status::Implementing => {
                     let session = stack
@@ -507,7 +564,7 @@ mod tests {
                         &decider,
                     )
                     .expect("ungated");
-                    save_and_publish(stack, &ticket).await;
+                    save_and_publish(stack, &mut ticket).await;
                 }
                 Status::Verifying => {
                     let session = stack
@@ -529,7 +586,7 @@ mod tests {
                         &decider,
                     )
                     .expect("definition of done is met");
-                    save_and_publish(stack, &ticket).await;
+                    save_and_publish(stack, &mut ticket).await;
                 }
                 Status::Done | Status::Blocked => {
                     panic!("no work trigger is published for {trigger:?}");
@@ -543,10 +600,10 @@ mod tests {
     #[tokio::test]
     async fn in_memory_stack_drives_a_ticket_from_idea_to_done() {
         let stack = Stack::new();
-        let ticket = Ticket::new("Ship cookie login");
+        let mut ticket = Ticket::new("Ship cookie login");
         let ticket_id = ticket.id;
-        stack.repo.save(&ticket).await.unwrap();
-        save_and_publish(&stack, &ticket).await; // idea trigger
+        stack.repo.save(&mut ticket).await.unwrap();
+        save_and_publish(&stack, &mut ticket).await; // idea trigger
 
         let (ticket, sessions) = drive_to_done(&stack, ticket_id).await;
 
@@ -602,7 +659,7 @@ mod tests {
         let stack = Stack::new();
         let mut ticket = crate::test_support::verifying_ticket();
         let ticket_id = ticket.id;
-        stack.repo.save(&ticket).await.unwrap();
+        stack.repo.save(&mut ticket).await.unwrap();
 
         // Verification runs failing suites: the DoD gate refuses ...
         ticket.attach_test_results(TestResults {
@@ -626,7 +683,7 @@ mod tests {
             error,
             crate::machine::TransitionError::GateRefused { .. }
         ));
-        stack.repo.save(&ticket).await.unwrap();
+        stack.repo.save(&mut ticket).await.unwrap();
 
         // ... the failure is recorded, and the failing-tests escalation
         // moves the ticket to blocked.
@@ -645,7 +702,7 @@ mod tests {
             Actor::agent(ActorRole::Verifier, "verifier-session"),
         )
         .unwrap();
-        stack.repo.save(&ticket).await.unwrap();
+        stack.repo.save(&mut ticket).await.unwrap();
         assert!(ticket.is_blocked());
         assert_eq!(ticket.consecutive_failures, 1);
 
@@ -666,7 +723,7 @@ mod tests {
             &RuleBasedGateDecider,
         )
         .expect("definition of done is met");
-        stack.repo.save(&ticket).await.unwrap();
+        stack.repo.save(&mut ticket).await.unwrap();
 
         let final_ticket = stack.repo.get(ticket_id).await.unwrap().unwrap();
         assert_eq!(final_ticket.status, Status::Done);
@@ -740,9 +797,9 @@ mod tests {
     async fn ticket_repository_round_trips_the_aggregate() {
         let repo = InMemoryTicketRepository::new();
         let mut ticket = crate::test_support::verifying_ticket();
-        repo.save(&ticket).await.unwrap();
+        repo.save(&mut ticket).await.unwrap();
         ticket.attach_test_results(passing_results(false));
-        repo.save(&ticket).await.unwrap();
+        repo.save(&mut ticket).await.unwrap();
 
         let loaded = repo.get(ticket.id).await.unwrap().unwrap();
         assert_eq!(loaded, ticket);
@@ -762,6 +819,83 @@ mod tests {
         assert_eq!(listed[0].id, ticket.id);
 
         assert!(repo.get(Ticket::new("absent").id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn save_bumps_the_version_so_consecutive_saves_keep_comparing() {
+        let repo = InMemoryTicketRepository::new();
+        let mut ticket = Ticket::new("versioned");
+        assert_eq!(ticket.version, 0, "a fresh aggregate starts at version 0");
+        repo.save(&mut ticket).await.unwrap();
+        assert_eq!(ticket.version, 1, "the first save stores version 1");
+        ticket.record_agent_action(
+            Actor::agent(ActorRole::Implementer, "impl"),
+            "implement change",
+            ActionOutcome::Succeeded,
+        );
+        repo.save(&mut ticket).await.unwrap();
+        assert_eq!(ticket.version, 2);
+        let loaded = repo.get(ticket.id).await.unwrap().unwrap();
+        assert_eq!(loaded.version, 2, "the stored version is the writer's");
+    }
+
+    #[tokio::test]
+    async fn a_stale_writer_is_refused_with_a_conflict() {
+        let repo = InMemoryTicketRepository::new();
+        let mut ticket = Ticket::new("contended");
+        repo.save(&mut ticket).await.unwrap();
+
+        // A second writer loads the same aggregate...
+        let mut stale = repo.get(ticket.id).await.unwrap().unwrap();
+        let stale_loaded_events = stale.events.len();
+        // ...while the first writer saves again (e.g. an agent step lands).
+        ticket.record_agent_action(
+            Actor::agent(ActorRole::Implementer, "impl"),
+            "implement change",
+            ActionOutcome::Succeeded,
+        );
+        repo.save(&mut ticket).await.unwrap();
+
+        // The stale writer's save is refused, nothing was overwritten.
+        stale.record_agent_action(
+            Actor::agent(ActorRole::Human, "human"),
+            "block ticket",
+            ActionOutcome::Succeeded,
+        );
+        let error = repo.save(&mut stale).await.expect_err("refused");
+        assert!(matches!(error, StorageError::Conflict(_)), "{error:?}");
+        let loaded = repo.get(ticket.id).await.unwrap().unwrap();
+        assert_eq!(loaded, ticket, "the concurrent save survived");
+
+        // Re-applying on the fresh aggregate (design D2) succeeds: the new
+        // events renumber at the fresh sequence numbers and stay gap-free.
+        let mut fresh = repo.get(ticket.id).await.unwrap().unwrap();
+        let stale_events = stale.events[stale_loaded_events..].to_vec();
+        fresh.append_replayed(stale_events);
+        repo.save(&mut fresh).await.unwrap();
+        let loaded = repo.get(ticket.id).await.unwrap().unwrap();
+        let sequences: Vec<u64> = loaded.events.iter().map(|event| event.sequence).collect();
+        let expected: Vec<u64> = (1..=loaded.events.len() as u64).collect();
+        assert_eq!(sequences, expected, "the audit trail stays gap-free");
+    }
+
+    #[tokio::test]
+    async fn save_refuses_a_broken_audit_trail() {
+        let repo = InMemoryTicketRepository::new();
+        let mut ticket = Ticket::new("gappy");
+        ticket.record_agent_action(
+            Actor::agent(ActorRole::Implementer, "impl"),
+            "implement change",
+            ActionOutcome::Succeeded,
+        );
+        // A renumbering bug producing a duplicate sequence must be refused,
+        // not silently dropped by the append filter.
+        ticket.events[0].sequence = 5;
+        let error = repo.save(&mut ticket).await.expect_err("refused");
+        assert!(
+            error.to_string().contains("gap-free"),
+            "the refusal names the invariant: {error}"
+        );
     }
 
     #[tokio::test]
@@ -854,6 +988,14 @@ mod tests {
         assert_eq!(transcript[0].content, "first");
         assert_eq!(transcript[1].speaker, "assistant");
         assert!(store.read("absent").await.unwrap().is_empty());
+
+        let snapshot = vec![entry("user", "prompt"), entry("assistant", "reply")];
+        assert!(store.replace("s-1", &transcript, &snapshot).await.unwrap());
+        assert!(!store.replace("s-1", &transcript, &[]).await.unwrap());
+        assert_eq!(store.read("s-1").await.unwrap(), snapshot);
+        assert_eq!(store.read("s-2").await.unwrap().len(), 1);
+        assert!(store.replace("s-1", &snapshot, &[]).await.unwrap());
+        assert!(store.read("s-1").await.unwrap().is_empty());
     }
 
     #[tokio::test]

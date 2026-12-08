@@ -18,7 +18,7 @@ use unicron_core::memory::{
     InMemoryEscalationStore, InMemorySessionGateway, InMemorySessionStore,
     InMemoryTicketRepository, InMemoryTranscriptStore,
 };
-use unicron_core::{ActorRole, SessionHandle, TranscriptStore};
+use unicron_core::{ActorRole, SessionHandle, TicketRepository, TranscriptStore};
 use unicron_opencode_client::OpenCodeClient;
 
 use unicron_orchestrator::TranscriptMirror;
@@ -33,6 +33,10 @@ struct TestApp {
 }
 
 fn test_app(project: &Path) -> TestApp {
+    test_app_with_client(project, "http://127.0.0.1:1")
+}
+
+fn test_app_with_client(project: &Path, base_url: &str) -> TestApp {
     let transcripts = Arc::new(InMemoryTranscriptStore::new());
     let services = AppServices {
         tickets: Arc::new(InMemoryTicketRepository::new()),
@@ -41,9 +45,7 @@ fn test_app(project: &Path) -> TestApp {
         transcripts: transcripts.clone(),
         escalations: Arc::new(InMemoryEscalationStore::new()),
         fanout: InMemoryFanout::shared(64),
-        client: Arc::new(
-            OpenCodeClient::new("http://127.0.0.1:1").expect("client with unreachable endpoint"),
-        ),
+        client: Arc::new(OpenCodeClient::new(base_url).expect("client with unreachable endpoint")),
         registry: unicron_server::state::SessionRegistry::new(),
         project_path: project.to_path_buf(),
         openchamber: None,
@@ -567,4 +569,337 @@ async fn mirror_session_lifecycle_updates_the_shared_registry() {
 
     mirror.close_session(&handle.session_id).await.unwrap();
     assert!(registry.open_for_ticket(&handle.ticket_id).is_empty());
+}
+
+/// A stub OpenCode serving the transcript of any session, with a kill
+/// switch that makes later reads fail (the session is gone).
+async fn stub_opencode() -> (
+    String,
+    tokio::task::JoinHandle<()>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let down = Arc::new(AtomicBool::new(false));
+    let kill = down.clone();
+    let messages = json!({
+        "data": [
+            {"type": "user", "id": "msg_user_1", "time": {"created": 1700000000000i64}, "text": "do the step"},
+            {"type": "assistant", "id": "msg_asst_1", "time": {"created": 1700000001000i64},
+             "agent": "stub", "model": {"id": "stub-model", "providerID": "stub"},
+             "content": [{"type": "text", "text": "step done"}]}
+        ]
+    });
+    let app = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get(
+            move |axum::extract::Path(_): axum::extract::Path<String>| async move {
+                if kill.load(Ordering::SeqCst) {
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(Value::Null),
+                    );
+                }
+                (axum::http::StatusCode::OK, axum::Json(messages.clone()))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, handle, down)
+}
+
+/// Stopping a session snapshots its live transcript into the mirrored store
+/// under the session's id (bug 1), and the fallback reader finds it once the
+/// OpenCode session is gone.
+#[tokio::test]
+async fn stop_snapshots_the_transcript_for_the_fallback_reader() {
+    use std::sync::atomic::Ordering;
+
+    let (_dir, project) = tmp_project();
+    let (base, server, down) = stub_opencode().await;
+    let app = test_app_with_client(&project, &base);
+
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "snapshot me"})).await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let (_, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+
+    // The live read comes from the stub.
+    let (status, transcript) = get(
+        &app,
+        &format!("/api/tickets/{id}/sessions/{session_id}/transcript"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{transcript}");
+    assert_eq!(transcript["messages"].as_array().unwrap().len(), 2);
+
+    // The mirror may already have recorded the assistant's reply.
+    app.transcripts
+        .append(
+            &session_id,
+            &unicron_core::TranscriptEntry {
+                speaker: "assistant".to_string(),
+                content: "step done".to_string(),
+                at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Stop snapshots and closes: the transcript lands under the session id.
+    let (status, stopped) = post(&app, &format!("/api/tickets/{id}/stop"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert_eq!(stopped["closed"], 1);
+    let stored = app.transcripts.read(&session_id).await.unwrap();
+    assert_eq!(
+        stored.len(),
+        2,
+        "the snapshot is keyed by the session id, not the message ids"
+    );
+
+    // The OpenCode session is gone now; the fallback reader returns the
+    // snapshot instead of an "unavailable" stub.
+    down.store(true, Ordering::SeqCst);
+    let (status, transcript) = get(
+        &app,
+        &format!("/api/tickets/{id}/sessions/{session_id}/transcript"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{transcript}");
+    assert!(transcript["error"].is_null(), "{transcript}");
+    let messages = transcript["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["text"], "do the step");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["text"], "step done");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn stop_replaces_only_after_fetching_every_snapshot_page() {
+    for fail_second_page in [false, true] {
+        let router = axum::Router::new().route(
+            "/api/session/{session_id}/message",
+            axum::routing::get(
+                move |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    if query.contains_key("cursor") {
+                        if fail_second_page {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(Value::Null));
+                        }
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({"data": [
+                                {"type": "assistant", "id": "msg_2", "time": {"created": 1700000001000i64},
+                                 "agent": "stub", "model": {"id": "stub-model", "providerID": "stub"},
+                                 "content": [{"type": "text", "text": "reply"}]}
+                            ]})),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({"data": [
+                                {"type": "user", "id": "msg_1", "time": {"created": 1700000000000i64}, "text": "prompt"}
+                            ], "cursor": {"next": "page-2"}})),
+                        )
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (_dir, project) = tmp_project();
+        let app = test_app_with_client(&project, &base);
+        let (_, ticket) = post(&app, "/api/tickets", json!({"title": "pages"})).await;
+        let id = ticket["id"].as_str().unwrap();
+        let (_, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+        let session_id = session["session_id"].as_str().unwrap();
+        let mirrored = unicron_core::TranscriptEntry {
+            speaker: "assistant".to_string(),
+            content: "reply".to_string(),
+            at: chrono::Utc::now(),
+        };
+        app.transcripts.append(session_id, &mirrored).await.unwrap();
+        let (status, _) = post(&app, &format!("/api/tickets/{id}/stop"), json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let stored = app.transcripts.read(session_id).await.unwrap();
+        if fail_second_page {
+            assert_eq!(stored, vec![mirrored]);
+        } else {
+            assert_eq!(stored.len(), 2);
+            assert_eq!(stored[0].content, "prompt");
+            assert_eq!(stored[1].content, "reply");
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn stop_retries_when_mirror_writes_during_snapshot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Semaphore;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let router = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get({
+            let calls = calls.clone();
+            let started = started.clone();
+            let release = release.clone();
+            move || {
+                let calls = calls.clone();
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        started.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                        axum::Json(json!({"data": []}))
+                    } else {
+                        axum::Json(json!({"data": [
+                            {"type": "user", "id": "msg_1", "time": {"created": 1700000000000i64}, "text": "prompt"},
+                            {"type": "assistant", "id": "msg_2", "time": {"created": 1700000001000i64},
+                             "agent": "stub", "model": {"id": "stub-model", "providerID": "stub"},
+                             "content": [{"type": "text", "text": "reply"}]}
+                        ]}))
+                    }
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "race"})).await;
+    let id: uuid::Uuid = ticket["id"].as_str().unwrap().parse().unwrap();
+    let (_, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap();
+    let services = app.services.clone();
+    let stop = tokio::spawn(async move { services.stop_sessions(id).await });
+    started.acquire().await.unwrap().forget();
+    app.transcripts
+        .append(
+            session_id,
+            &unicron_core::TranscriptEntry {
+                speaker: "assistant".to_string(),
+                content: "reply".to_string(),
+                at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    release.add_permits(1);
+    stop.await.unwrap().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let stored = app.transcripts.read(session_id).await.unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].content, "prompt");
+    assert_eq!(stored[1].content, "reply");
+    server.abort();
+}
+
+/// A board repository whose `get` fails from the second call on: the
+/// handler's read succeeds, `save_and_publish`'s prior-status read (the read
+/// between the mutation and the publish) fails. The mutation must be refused
+/// and no work trigger emitted (design D3's double-run guard).
+#[tokio::test]
+async fn a_storage_failure_between_read_and_publish_emits_no_trigger() {
+    use std::sync::Mutex;
+
+    use unicron_core::{StorageError, TicketId, WorkTrigger};
+
+    struct FailingAfterFirstGet {
+        inner: InMemoryTicketRepository,
+        gets: Mutex<u32>,
+    }
+
+    impl unicron_core::TicketRepository for FailingAfterFirstGet {
+        async fn save(&self, ticket: &mut unicron_core::Ticket) -> Result<(), StorageError> {
+            self.inner.save(ticket).await
+        }
+
+        async fn get(&self, id: TicketId) -> Result<Option<unicron_core::Ticket>, StorageError> {
+            {
+                let mut gets = self.gets.lock().unwrap();
+                *gets += 1;
+                if *gets >= 2 {
+                    return Err(StorageError::Backend("injected read failure".into()));
+                }
+            }
+            self.inner.get(id).await
+        }
+
+        async fn list(&self) -> Result<Vec<unicron_core::Ticket>, StorageError> {
+            self.inner.list().await
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<WorkTrigger>>);
+
+    impl unicron_server::state::TriggerSink for RecordingSink {
+        fn publish_trigger(&self, trigger: WorkTrigger) {
+            self.0.lock().unwrap().push(trigger);
+        }
+    }
+
+    let (_dir, project) = tmp_project();
+    let repo = Arc::new(FailingAfterFirstGet {
+        inner: InMemoryTicketRepository::new(),
+        gets: Mutex::new(0),
+    });
+    let sink = Arc::new(RecordingSink::default());
+    let services = AppServices {
+        tickets: repo.clone(),
+        sessions: Arc::new(InMemorySessionGateway::new()),
+        session_store: Arc::new(InMemorySessionStore::new()),
+        transcripts: Arc::new(InMemoryTranscriptStore::new()),
+        escalations: Arc::new(InMemoryEscalationStore::new()),
+        fanout: InMemoryFanout::shared(64),
+        client: Arc::new(
+            OpenCodeClient::new("http://127.0.0.1:1").expect("client with unreachable endpoint"),
+        ),
+        registry: SessionRegistry::new(),
+        project_path: project.clone(),
+        openchamber: None,
+        triggers: Some(sink.clone()),
+    };
+    let app = TestApp {
+        router: build_router(services.clone()),
+        services,
+        transcripts: Arc::new(InMemoryTranscriptStore::new()),
+    };
+
+    // Seed the ticket (the repository's get still works for the first call).
+    let mut ticket = unicron_core::Ticket::new("guarded");
+    repo.save(&mut ticket).await.unwrap();
+    let id = ticket.id.to_string();
+
+    let (status, refusal) = post(
+        &app,
+        &format!("/api/tickets/{id}/escalate"),
+        json!({"case": "failing_tests", "reason": "read fails mid-flight"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refusal}");
+    assert_eq!(refusal["code"], "storage", "{refusal}");
+
+    // No trigger was emitted, and the mutation is not half-applied.
+    assert!(
+        sink.0.lock().unwrap().is_empty(),
+        "a failed save must not publish a work trigger"
+    );
+    let stored = repo.inner.get(ticket.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, unicron_core::Status::Idea, "{stored:?}");
+    assert!(stored.blocked.is_none(), "the escalation did not land");
 }

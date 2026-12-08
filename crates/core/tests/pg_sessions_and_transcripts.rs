@@ -17,8 +17,8 @@ async fn scratch(label: &str) -> Option<(pg_common::ScratchDb, sqlx::PgPool, Tic
         .await
         .expect("embedded migrations run in the scratch database");
     let repo = PgTicketRepository::new(pool.clone());
-    let ticket = Ticket::new("Ship cookie login");
-    repo.save(&ticket).await.expect("ticket saved");
+    let mut ticket = Ticket::new("Ship cookie login");
+    repo.save(&mut ticket).await.expect("ticket saved");
     Some((db, pool, ticket))
 }
 
@@ -82,6 +82,23 @@ async fn sessions_are_linked_to_tickets_and_listable() {
         store.record_opened(&conflicting).await,
         Err(StorageError::Backend(_))
     ));
+
+    // A different role on the same session is a double bind too (design D7:
+    // one idempotency contract in every store, matching on ticket AND role).
+    let hijacked_role = handle(ticket.id, ActorRole::Verifier, "sess-planner", Utc::now());
+    let error = store
+        .record_opened(&hijacked_role)
+        .await
+        .expect_err("refused");
+    assert!(
+        error.to_string().contains("verifier"),
+        "the refusal names the disagreeing role: {error}"
+    );
+    assert_eq!(
+        store.list_for_ticket(ticket.id).await.unwrap().len(),
+        2,
+        "the refused bind recorded nothing"
+    );
 
     // Sessions of other tickets do not leak in.
     assert!(
@@ -192,6 +209,53 @@ async fn transcripts_persist_in_ordinal_order() {
     assert_eq!(transcript[2].content, "done, requesting verification");
     assert_eq!(transcripts.read("sess-verifier").await.unwrap().len(), 1);
     assert!(transcripts.read("sess-absent").await.unwrap().is_empty());
+
+    let snapshot = vec![entry("user", "prompt"), entry("assistant", "reply")];
+    assert!(
+        transcripts
+            .replace("sess-impl", &transcript, &snapshot)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !transcripts
+            .replace("sess-impl", &transcript, &[])
+            .await
+            .unwrap()
+    );
+    assert_eq!(transcripts.read("sess-impl").await.unwrap(), snapshot);
+    assert_eq!(transcripts.read("sess-verifier").await.unwrap().len(), 1);
+    transcripts
+        .append("sess-impl", &entry("assistant", "later"))
+        .await
+        .unwrap();
+    let before_failure = transcripts.read("sess-impl").await.unwrap();
+    assert_eq!(before_failure.len(), 3);
+    sqlx::query(
+        "ALTER TABLE transcripts ADD CONSTRAINT reject_snapshot CHECK (payload->>'content' <> 'rejected')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        transcripts
+            .replace(
+                "sess-impl",
+                &before_failure,
+                &[entry("user", "new"), entry("assistant", "rejected")],
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(transcripts.read("sess-impl").await.unwrap(), before_failure);
+    assert!(
+        transcripts
+            .replace("sess-impl", &before_failure, &[])
+            .await
+            .unwrap()
+    );
+    assert!(transcripts.read("sess-impl").await.unwrap().is_empty());
+    assert!(transcripts.replace("sess-absent", &[], &[]).await.is_err());
 
     db.dispose(pool).await;
 }
