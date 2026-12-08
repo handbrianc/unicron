@@ -168,6 +168,14 @@ impl unicron_core::TranscriptStore for GatedTranscriptStore {
         self.inner.append(session_id, entry).await
     }
 
+    async fn replace(
+        &self,
+        session_id: &str,
+        entries: &[unicron_core::TranscriptEntry],
+    ) -> Result<(), unicron_core::StorageError> {
+        self.inner.replace(session_id, entries).await
+    }
+
     async fn read(
         &self,
         session_id: &str,

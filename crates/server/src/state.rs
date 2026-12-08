@@ -20,10 +20,10 @@ use unicron_core::{
     SessionHandle, SessionRequest, Status, Ticket, TicketId, TranscriptEntry, WorkTrigger, advance,
     escalate, resume,
 };
-use unicron_opencode_client::OpenCodeClient;
 use unicron_opencode_client::types::message::{
     AssistantContent, KnownContent, KnownMessage, SessionMessage, ToolState,
 };
+use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
 use crate::dto::{
     BlockedInfo, BoardData, BoardEvent, Doc, MutationError, SessionInfo, TicketDetail,
@@ -157,10 +157,10 @@ impl<S: unicron_core::SessionStore> SessionRecords for S {
 
 /// Mirrored transcripts (mirrors [`unicron_core::TranscriptStore`]).
 pub trait TranscriptRecords: Send + Sync {
-    fn append<'a>(
+    fn replace<'a>(
         &'a self,
         session_id: &'a str,
-        entry: &'a TranscriptEntry,
+        entries: &'a [TranscriptEntry],
     ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
     fn read<'a>(
         &'a self,
@@ -169,13 +169,13 @@ pub trait TranscriptRecords: Send + Sync {
 }
 
 impl<T: unicron_core::TranscriptStore> TranscriptRecords for T {
-    fn append<'a>(
+    fn replace<'a>(
         &'a self,
         session_id: &'a str,
-        entry: &'a TranscriptEntry,
+        entries: &'a [TranscriptEntry],
     ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
-        Box::pin(unicron_core::TranscriptStore::append(
-            self, session_id, entry,
+        Box::pin(unicron_core::TranscriptStore::replace(
+            self, session_id, entries,
         ))
     }
 
@@ -688,20 +688,31 @@ impl AppServices {
         let mut closed = 0u32;
         for entry in open {
             // Snapshot first: closing a real OpenCode session discards it.
-            if let Ok(response) = self
-                .client
-                .list_messages(&entry.session_id, &Default::default())
-                .await
-            {
-                for message in &response.data {
-                    if let Some(transcript) = store_entry(message) {
-                        // Keyed by the registry's session id: the message's
-                        // own id is a message id, not a session id — the
-                        // snapshot must land on the session's transcript.
-                        let _ = self
-                            .transcripts
-                            .append(&entry.session_id, &transcript)
-                            .await;
+            let mut query = MessageListQuery::default();
+            let mut snapshot = Vec::new();
+            for page in 0..50 {
+                match self.client.list_messages(&entry.session_id, &query).await {
+                    Ok(response) => {
+                        snapshot.extend(response.data.iter().filter_map(store_entry));
+                        match response.cursor.next {
+                            Some(cursor) if page < 49 => query.cursor = Some(cursor),
+                            Some(_) => {
+                                tracing::warn!(session = %entry.session_id, "transcript snapshot truncated at the pagination cap");
+                                break;
+                            }
+                            None => {
+                                if let Err(e) =
+                                    self.transcripts.replace(&entry.session_id, &snapshot).await
+                                {
+                                    tracing::warn!(session = %entry.session_id, "saving transcript snapshot failed: {e}");
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(session = %entry.session_id, "fetching transcript snapshot failed: {e}");
+                        break;
                     }
                 }
             }

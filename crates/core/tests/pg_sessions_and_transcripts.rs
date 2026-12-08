@@ -210,6 +210,36 @@ async fn transcripts_persist_in_ordinal_order() {
     assert_eq!(transcripts.read("sess-verifier").await.unwrap().len(), 1);
     assert!(transcripts.read("sess-absent").await.unwrap().is_empty());
 
+    let snapshot = vec![entry("user", "prompt"), entry("assistant", "reply")];
+    transcripts.replace("sess-impl", &snapshot).await.unwrap();
+    assert_eq!(transcripts.read("sess-impl").await.unwrap(), snapshot);
+    assert_eq!(transcripts.read("sess-verifier").await.unwrap().len(), 1);
+    transcripts
+        .append("sess-impl", &entry("assistant", "later"))
+        .await
+        .unwrap();
+    let before_failure = transcripts.read("sess-impl").await.unwrap();
+    assert_eq!(before_failure.len(), 3);
+    sqlx::query(
+        "ALTER TABLE transcripts ADD CONSTRAINT reject_snapshot CHECK (payload->>'content' <> 'rejected')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        transcripts
+            .replace(
+                "sess-impl",
+                &[entry("user", "new"), entry("assistant", "rejected")],
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(transcripts.read("sess-impl").await.unwrap(), before_failure);
+    transcripts.replace("sess-impl", &[]).await.unwrap();
+    assert!(transcripts.read("sess-impl").await.unwrap().is_empty());
+    assert!(transcripts.replace("sess-absent", &[]).await.is_err());
+
     db.dispose(pool).await;
 }
 

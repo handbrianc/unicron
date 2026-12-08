@@ -635,6 +635,19 @@ async fn stop_snapshots_the_transcript_for_the_fallback_reader() {
     assert_eq!(status, StatusCode::OK, "{transcript}");
     assert_eq!(transcript["messages"].as_array().unwrap().len(), 2);
 
+    // The mirror may already have recorded the assistant's reply.
+    app.transcripts
+        .append(
+            &session_id,
+            &unicron_core::TranscriptEntry {
+                speaker: "assistant".to_string(),
+                content: "step done".to_string(),
+                at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+
     // Stop snapshots and closes: the transcript lands under the session id.
     let (status, stopped) = post(&app, &format!("/api/tickets/{id}/stop"), json!({})).await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
@@ -664,6 +677,67 @@ async fn stop_snapshots_the_transcript_for_the_fallback_reader() {
     assert_eq!(messages[1]["text"], "step done");
 
     server.abort();
+}
+
+#[tokio::test]
+async fn stop_replaces_only_after_fetching_every_snapshot_page() {
+    for fail_second_page in [false, true] {
+        let router = axum::Router::new().route(
+            "/api/session/{session_id}/message",
+            axum::routing::get(
+                move |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    if query.contains_key("cursor") {
+                        if fail_second_page {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(Value::Null));
+                        }
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({"data": [
+                                {"type": "assistant", "id": "msg_2", "time": {"created": 1700000001000i64},
+                                 "agent": "stub", "model": {"id": "stub-model", "providerID": "stub"},
+                                 "content": [{"type": "text", "text": "reply"}]}
+                            ]})),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({"data": [
+                                {"type": "user", "id": "msg_1", "time": {"created": 1700000000000i64}, "text": "prompt"}
+                            ], "cursor": {"next": "page-2"}})),
+                        )
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (_dir, project) = tmp_project();
+        let app = test_app_with_client(&project, &base);
+        let (_, ticket) = post(&app, "/api/tickets", json!({"title": "pages"})).await;
+        let id = ticket["id"].as_str().unwrap();
+        let (_, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+        let session_id = session["session_id"].as_str().unwrap();
+        let mirrored = unicron_core::TranscriptEntry {
+            speaker: "assistant".to_string(),
+            content: "reply".to_string(),
+            at: chrono::Utc::now(),
+        };
+        app.transcripts.append(session_id, &mirrored).await.unwrap();
+        let (status, _) = post(&app, &format!("/api/tickets/{id}/stop"), json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let stored = app.transcripts.read(session_id).await.unwrap();
+        if fail_second_page {
+            assert_eq!(stored, vec![mirrored]);
+        } else {
+            assert_eq!(stored.len(), 2);
+            assert_eq!(stored[0].content, "prompt");
+            assert_eq!(stored[1].content, "reply");
+        }
+        server.abort();
+    }
 }
 
 /// A board repository whose `get` fails from the second call on: the

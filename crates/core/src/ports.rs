@@ -200,6 +200,13 @@ pub trait TranscriptStore: Send + Sync {
         entry: &TranscriptEntry,
     ) -> impl Future<Output = Result<(), StorageError>> + Send;
 
+    /// Atomically replace the transcript with an ordered session snapshot.
+    fn replace(
+        &self,
+        session_id: &str,
+        entries: &[TranscriptEntry],
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
+
     /// The full transcript in ordinal order.
     fn read(
         &self,

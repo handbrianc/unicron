@@ -322,6 +322,18 @@ impl crate::ports::TranscriptStore for InMemoryTranscriptStore {
         Ok(())
     }
 
+    async fn replace(
+        &self,
+        session_id: &str,
+        entries: &[TranscriptEntry],
+    ) -> Result<(), StorageError> {
+        self.transcripts
+            .lock()
+            .expect("transcript store poisoned")
+            .insert(session_id.to_string(), entries.to_vec());
+        Ok(())
+    }
+
     async fn read(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, StorageError> {
         Ok(self
             .transcripts
@@ -974,6 +986,13 @@ mod tests {
         assert_eq!(transcript[0].content, "first");
         assert_eq!(transcript[1].speaker, "assistant");
         assert!(store.read("absent").await.unwrap().is_empty());
+
+        let snapshot = vec![entry("user", "prompt"), entry("assistant", "reply")];
+        store.replace("s-1", &snapshot).await.unwrap();
+        assert_eq!(store.read("s-1").await.unwrap(), snapshot);
+        assert_eq!(store.read("s-2").await.unwrap().len(), 1);
+        store.replace("s-1", &[]).await.unwrap();
+        assert!(store.read("s-1").await.unwrap().is_empty());
     }
 
     #[tokio::test]

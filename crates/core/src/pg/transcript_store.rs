@@ -66,6 +66,49 @@ impl TranscriptStore for PgTranscriptStore {
         Ok(())
     }
 
+    async fn replace(
+        &self,
+        session_id: &str,
+        entries: &[TranscriptEntry],
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await.map_err(storage_error)?;
+        let session_exists = sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        if session_exists.is_none() {
+            return Err(StorageError::Backend(format!(
+                "session {session_id} not found"
+            )));
+        }
+        sqlx::query("DELETE FROM transcripts WHERE session_id = $1")
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        for (index, entry) in entries.iter().enumerate() {
+            let ordinal = i64::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_add(1))
+                .ok_or_else(|| StorageError::Backend("too many transcript entries".to_string()))?;
+            let payload = serde_json::to_value(entry)
+                .map_err(|error| StorageError::Serde(format!("transcript entry: {error}")))?;
+            sqlx::query(
+                "INSERT INTO transcripts (session_id, ordinal, payload, ts) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(session_id)
+            .bind(ordinal)
+            .bind(payload)
+            .bind(entry.at)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        }
+        tx.commit().await.map_err(storage_error)?;
+        Ok(())
+    }
+
     async fn read(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, StorageError> {
         let rows = sqlx::query_as!(
             EntryRow,
