@@ -702,10 +702,9 @@ async fn save_rejects_a_broken_audit_trail() {
 /// D4); a trail corrupted outside the port must surface, not load.
 #[cfg(debug_assertions)]
 #[tokio::test]
-#[should_panic(expected = "gap-free")]
 async fn loading_a_corrupted_audit_trail_asserts() {
     let Some((db, pool, repo)) = setup("ticket_corrupted_trail").await else {
-        panic!("postgres unavailable");
+        return;
     };
 
     let mut ticket = Ticket::new("corrupted");
@@ -718,7 +717,15 @@ async fn loading_a_corrupted_audit_trail_asserts() {
         .await
         .expect("corrupted the trail");
 
-    let _ = repo.get(ticket.id).await;
-
+    let result = tokio::spawn(async move { repo.get(ticket.id).await }).await;
     db.dispose(pool).await;
+
+    let panic = result.expect_err("loading the corrupted trail must panic");
+    let payload = panic.into_panic();
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(message.contains("gap-free"), "unexpected panic: {message}");
 }
