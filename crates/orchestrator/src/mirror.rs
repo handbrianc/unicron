@@ -178,6 +178,14 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
     }
 
     async fn bind(&self, handle: &SessionHandle) -> Result<(), StorageError> {
+        self.bind_with_shutdown(handle, &mut None).await
+    }
+
+    async fn bind_with_shutdown(
+        &self,
+        handle: &SessionHandle,
+        shutdown: &mut Option<&mut watch::Receiver<bool>>,
+    ) -> Result<(), StorageError> {
         loop {
             let (sender, receiver) = watch::channel(());
             let pending = {
@@ -208,7 +216,9 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
             };
             if let Some(mut receiver) = pending {
                 // Sender closure means the claim committed, failed, or was cancelled.
-                let _ = receiver.changed().await;
+                if !wait_for_binding(&mut receiver, shutdown).await {
+                    return Err(StorageError::Backend("mirror shutting down".to_string()));
+                }
                 continue;
             }
             let claim = BindClaim {
@@ -235,6 +245,15 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
     /// Waits for an observed claim and retries its binding once on rollback.
     /// A failed retry or a session with no claim is not eligible for mirroring.
     async fn wait_until_committed(&self, session_id: &str) -> bool {
+        self.wait_until_committed_with_shutdown(session_id, &mut None)
+            .await
+    }
+
+    async fn wait_until_committed_with_shutdown(
+        &self,
+        session_id: &str,
+        shutdown: &mut Option<&mut watch::Receiver<bool>>,
+    ) -> bool {
         let mut pending_handle = None;
         loop {
             let receiver = {
@@ -251,11 +270,13 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
             let Some(mut receiver) = receiver else {
                 return match pending_handle {
                     // Retry only an observed claim, never an unrelated session.
-                    Some(handle) => self.bind(&handle).await.is_ok(),
+                    Some(handle) => self.bind_with_shutdown(&handle, shutdown).await.is_ok(),
                     None => false,
                 };
             };
-            let _ = receiver.changed().await;
+            if !wait_for_binding(&mut receiver, shutdown).await {
+                return false;
+            }
         }
     }
 
@@ -326,13 +347,13 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
     /// decode errors.
     async fn pump(&self, mut stream: EventStream, shutdown: &mut watch::Receiver<bool>) {
         loop {
+            if *shutdown.borrow() || shutdown.has_changed().is_err() {
+                return;
+            }
             tokio::select! {
                 _ = shutdown.changed() => return,
                 item = stream.next() => match item {
-                    Some(Ok(event)) => tokio::select! {
-                        _ = shutdown.changed() => return,
-                        _ = self.handle_event(&event) => {}
-                    },
+                    Some(Ok(event)) => self.handle_event_with_shutdown(&event, &mut Some(shutdown)).await,
                     Some(Err(error)) => warn!("event stream item failed, continuing: {error}"),
                     None => {
                         debug!("event stream closed by the server; resubscribing");
@@ -343,14 +364,26 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
         }
     }
 
+    #[cfg(test)]
     async fn handle_event(&self, event: &Event) {
+        self.handle_event_with_shutdown(event, &mut None).await;
+    }
+
+    async fn handle_event_with_shutdown(
+        &self,
+        event: &Event,
+        shutdown: &mut Option<&mut watch::Receiver<bool>>,
+    ) {
         match event {
             Event::Known(KnownEvent::SessionCreated(created)) => {
-                self.bind_created(created).await;
+                self.bind_created(created, shutdown).await;
             }
             Event::Known(KnownEvent::SessionDeleted(deleted)) => {
                 let session_id = deleted.data.session_id.as_str();
-                if !self.wait_until_committed(session_id).await {
+                if !self
+                    .wait_until_committed_with_shutdown(session_id, shutdown)
+                    .await
+                {
                     return;
                 }
                 // Record the close BEFORE un-watching (design D6): a
@@ -383,7 +416,10 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
                 let Some(session_id) = kind.session_id() else {
                     return;
                 };
-                if !self.wait_until_committed(session_id).await {
+                if !self
+                    .wait_until_committed_with_shutdown(session_id, shutdown)
+                    .await
+                {
                     return;
                 }
                 if let Some(entry) = transcript_entry(kind)
@@ -411,21 +447,45 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
 
     /// Binds a `session.created` event when the session was started for a
     /// ticket; other sessions are neither bound nor mirrored.
-    async fn bind_created(&self, created: &SessionCreatedEvent) {
+    async fn bind_created(
+        &self,
+        created: &SessionCreatedEvent,
+        shutdown: &mut Option<&mut watch::Receiver<bool>>,
+    ) {
         let Some(handle) = bind_handle(created) else {
             debug!(session = %created.data.session_id, "session.created for a non-ticket session; not tracked");
             return;
         };
-        if let Err(error) = self.bind(&handle).await {
+        if let Err(error) = self.bind_with_shutdown(&handle, shutdown).await {
             warn!(session = %handle.session_id, "could not record the session binding: {error}");
             return;
         }
+
         debug!(
             session = %handle.session_id,
             ticket = %handle.ticket_id,
             role = %handle.role,
             "session bound to ticket"
         );
+    }
+}
+
+async fn wait_for_binding(
+    binding: &mut watch::Receiver<()>,
+    shutdown: &mut Option<&mut watch::Receiver<bool>>,
+) -> bool {
+    if let Some(shutdown) = shutdown {
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => false,
+            _ = binding.changed() => true,
+        }
+    } else {
+        let _ = binding.changed().await;
+        true
     }
 }
 

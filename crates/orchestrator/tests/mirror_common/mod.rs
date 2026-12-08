@@ -72,6 +72,7 @@ pub struct GatedSessionStore {
     started: std::sync::Arc<tokio::sync::Semaphore>,
     release: std::sync::Arc<tokio::sync::Semaphore>,
     fail_next: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    gate_closes: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl GatedSessionStore {
@@ -81,6 +82,7 @@ impl GatedSessionStore {
             started: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
             release: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
             fail_next: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            gate_closes: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -96,6 +98,11 @@ impl GatedSessionStore {
         self.fail_next
             .store(fail, std::sync::atomic::Ordering::SeqCst);
         self.release.add_permits(1);
+    }
+
+    pub fn gate_closes(&self) {
+        self.gate_closes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -118,6 +125,10 @@ impl unicron_core::SessionStore for GatedSessionStore {
     }
 
     async fn record_closed(&self, session_id: &str) -> Result<(), unicron_core::StorageError> {
+        if self.gate_closes.load(std::sync::atomic::Ordering::SeqCst) {
+            self.started.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+        }
         self.inner.record_closed(session_id).await
     }
 
@@ -126,6 +137,42 @@ impl unicron_core::SessionStore for GatedSessionStore {
         ticket_id: unicron_core::TicketId,
     ) -> Result<Vec<unicron_core::SessionHandle>, unicron_core::StorageError> {
         self.inner.list_for_ticket(ticket_id).await
+    }
+}
+
+#[derive(Clone)]
+pub struct GatedTranscriptStore {
+    inner: std::sync::Arc<unicron_core::memory::InMemoryTranscriptStore>,
+    pub started: std::sync::Arc<tokio::sync::Semaphore>,
+    pub release: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl GatedTranscriptStore {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(unicron_core::memory::InMemoryTranscriptStore::new()),
+            started: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+            release: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+        }
+    }
+}
+
+impl unicron_core::TranscriptStore for GatedTranscriptStore {
+    async fn append(
+        &self,
+        session_id: &str,
+        entry: &unicron_core::TranscriptEntry,
+    ) -> Result<(), unicron_core::StorageError> {
+        self.started.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+        self.inner.append(session_id, entry).await
+    }
+
+    async fn read(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<unicron_core::TranscriptEntry>, unicron_core::StorageError> {
+        self.inner.read(session_id).await
     }
 }
 

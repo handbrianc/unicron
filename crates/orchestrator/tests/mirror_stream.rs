@@ -502,12 +502,90 @@ async fn shutdown_cancels_a_pending_stream_binding() {
         store.clone(),
         InMemoryTranscriptStore::new(),
     ));
+    let binding_mirror = mirror.clone();
+    let binding = tokio::spawn(async move {
+        binding_mirror
+            .watch(&SessionHandle {
+                session_id: "ses_shutdown".to_string(),
+                ticket_id: uuid::Uuid::now_v7(),
+                role: ActorRole::Planner,
+                model: None,
+                opened_at: unicron_core::time::now(),
+            })
+            .await
+    });
+    store.opening_started().await;
     let (shutdown, receiver) = watch::channel(false);
     let task = mirror.clone().spawn(receiver);
-    store.opening_started().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     shutdown.send(true).unwrap();
     tokio::time::timeout(STOP, task).await.unwrap().unwrap();
     assert!(mirror.watched().is_empty());
+    binding.abort();
+    assert!(binding.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn shutdown_finishes_in_flight_transcript_and_close_writes() {
+    for close in [false, true] {
+        let server = wiremock::MockServer::start().await;
+        let store = mirror_common::GatedSessionStore::new();
+        let transcripts = mirror_common::GatedTranscriptStore::new();
+        let mirror = Arc::new(TranscriptMirror::new(
+            OpenCodeClient::new(&server.uri()).unwrap(),
+            store.clone(),
+            transcripts.clone(),
+        ));
+        let handle = SessionHandle {
+            session_id: "ses_persist".to_string(),
+            ticket_id: uuid::Uuid::now_v7(),
+            role: ActorRole::Planner,
+            model: None,
+            opened_at: unicron_core::time::now(),
+        };
+        store.finish_opening(false);
+        mirror.watch(&handle).await.unwrap();
+        store.opening_started().await;
+        store.gate_closes();
+        let event = if close {
+            json!({"id":"delete","type":"session.deleted","data":{"sessionID":"ses_persist"}})
+        } else {
+            text_ended("ses_persist", "persist before shutdown")
+        };
+        mount_stream(&server, &sse_body(&[event]), 1).await;
+        let (shutdown, receiver) = watch::channel(false);
+        let mut task = mirror.clone().spawn(receiver);
+        if close {
+            store.opening_started().await;
+        } else {
+            tokio::time::timeout(STOP, transcripts.started.acquire())
+                .await
+                .unwrap()
+                .unwrap()
+                .forget();
+        }
+        shutdown.send(true).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut task)
+                .await
+                .is_err(),
+            "shutdown must not cancel in-flight persistence"
+        );
+        if close {
+            store.finish_opening(false);
+        } else {
+            transcripts.release.add_permits(1);
+        }
+        tokio::time::timeout(STOP, task).await.unwrap().unwrap();
+        if close {
+            assert!(mirror.watched().is_empty());
+        } else {
+            assert_eq!(
+                mirror.transcripts().read("ses_persist").await.unwrap()[0].content,
+                "persist before shutdown"
+            );
+        }
+    }
 }
 
 #[tokio::test]
