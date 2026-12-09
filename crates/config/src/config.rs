@@ -619,11 +619,13 @@ fn validate_bind(bind: &str) -> Result<(), ConfigError> {
 fn url_host(url: &str) -> Option<&str> {
     let rest = url.split_once("://")?.1;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    Some(
-        authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host),
-    )
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        return Some(bracketed.split_once(']').map_or("", |(host, _)| host));
+    }
+    Some(authority.split(':').next().unwrap_or_default())
 }
 
 /// The Postgres connection-pool size: `UNICRON_PG_MAX_CONNECTIONS` when set
@@ -972,6 +974,8 @@ source = \"/tmp/bestpractices\"
     fn authority_less_endpoint_urls_are_rejected() {
         for (key, url) in [
             ("opencode", "http://"),
+            ("opencode", "http://:4096"),
+            ("opencode", "http://user@:4096"),
             ("openchamber", "http://"),
             ("postgres", "postgres://"),
             ("nats", "nats://"),
@@ -998,6 +1002,16 @@ source = \"/tmp/bestpractices\"
             assert!(message.contains(key), "{message}");
             assert!(message.contains("no host"), "{message}");
         }
+    }
+
+    #[test]
+    fn url_host_extracts_bracketed_ipv6_host() {
+        assert_eq!(url_host("http://[::1]:4096"), Some("::1"));
+        assert_eq!(
+            url_host("http://user@[2001:db8::1]:4096"),
+            Some("2001:db8::1")
+        );
+        assert_eq!(url_host("http://:4096"), Some(""));
     }
 
     #[test]

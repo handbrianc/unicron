@@ -158,22 +158,18 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
 
     // The board agrees, and the ticket stays in verifying: nothing (no
     // recorded test results, no agent) moves it past the DoD gate. Poll the
-    // API instead of sleeping a fixed wait — the status is sampled
-    // repeatedly, so a wrong move is caught by the poll instead of a single
-    // check after 4 s.
+    // Sample the API throughout a bounded window so a later wrong move is
+    // caught, not just a single successful response.
     await page.goto(boardUrl());
     await expect(cardInColumn(page, ticket.id, "verifying")).toBeVisible();
     let settled!: TicketDetail;
-    await expect
-      .poll(
-        async () => {
-          const response = await api("GET", `/api/tickets/${ticket.id}`);
-          settled = (await response.json()) as TicketDetail;
-          return settled.status;
-        },
-        { intervals: [250], timeout: 5_000 },
-      )
-      .toBe("verifying");
+    const observationDeadline = Date.now() + 5_000;
+    while (Date.now() < observationDeadline) {
+      const response = await api("GET", `/api/tickets/${ticket.id}`);
+      settled = (await response.json()) as TicketDetail;
+      expect(settled.status).toBe("verifying");
+      await page.waitForTimeout(250);
+    }
     expect(settled.blocked).toBeNull();
   });
 });
