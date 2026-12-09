@@ -123,9 +123,7 @@ impl OpenCodeProxy {
         };
 
         let mut builder = self.http.request(method, &url).headers(headers);
-        if inject_auth
-            && let Some((user, password)) = self.services.client.credentials()
-        {
+        if inject_auth && let Some((user, password)) = self.services.client.credentials() {
             builder = builder.basic_auth(user, Some(password));
         }
 
