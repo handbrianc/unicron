@@ -388,7 +388,54 @@ async fn websocket_upgrades_are_refused_not_forwarded() {
 }
 
 #[tokio::test]
-async fn static_files_still_serve_from_the_fallback_chain() {
+async fn pkg_assets_revalidate_and_proxied_responses_keep_their_headers() {
+    let Some(_bundle) = dist_pkg_file() else {
+        eprintln!("skipping: no trunk build output (dist/pkg) found");
+        return;
+    };
+    let (addr, _seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), None);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/pkg/board_hydrate.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .map(|value| value.to_str().unwrap()),
+        Some("no-cache"),
+        "stable island filenames must revalidate on every use"
+    );
+
+    // The header layer is scoped to /pkg: a proxied response keeps whatever
+    // the upstream sent (nothing here).
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/session/__probe")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers().get("cache-control").is_none(),
+        "the proxy must not rewrite upstream caching headers"
+    );
+}
+
+#[tokio::test]
+async fn static_files_still_serve_from_dist_not_from_the_upstream() {
     let Some(bundle) = dist_pkg_file() else {
         eprintln!("skipping: no trunk build output (dist/pkg) found");
         return;
