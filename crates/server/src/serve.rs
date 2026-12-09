@@ -99,7 +99,7 @@ pub fn build_router(services: AppServices) -> Router {
             "/api/tickets/{id}/sessions/{session_id}/transcript",
             get(crate::api::transcript),
         )
-        .route("/api/events", get(crate::sse::events))
+        .route(crate::EVENTS_PATH, get(crate::sse::events))
         .leptos_routes_with_context(
             &state,
             generate_route_list(crate::app::App),
@@ -157,7 +157,12 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let provisioned =
         tokio::task::spawn_blocking(move || unicron_config::ensure_opencode(&probe_url))
             .await
-            .expect("ensure_opencode panicked");
+            .map_err(|error| {
+                // A panicked probe task is a startup failure, not a process abort
+                // (design D2): report it through the normal error path so the
+                // spawned child (if any) is still cleaned up below.
+                anyhow::anyhow!("the OpenCode provisioning probe panicked: {error}")
+            })?;
     match &provisioned.outcome {
         OpenCodeProvisioned::AlreadyRunning => {
             println!("opencode: {base_url} — already running");

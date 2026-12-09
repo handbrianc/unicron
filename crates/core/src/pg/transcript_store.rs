@@ -5,11 +5,10 @@
 //! the session and is queryable later (tasks 4.1/5.2). The session-id
 //! foreign key enforces that only recorded sessions get transcripts.
 
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sqlx::PgPool;
 
-use crate::pg::storage_error;
+use crate::pg::{from_json, storage_error, to_json};
 use crate::ports::{StorageError, TranscriptEntry, TranscriptStore};
 
 #[derive(Debug, Clone)]
@@ -25,8 +24,7 @@ impl PgTranscriptStore {
 
 impl TranscriptStore for PgTranscriptStore {
     async fn append(&self, session_id: &str, entry: &TranscriptEntry) -> Result<(), StorageError> {
-        let payload = serde_json::to_value(entry)
-            .map_err(|error| StorageError::Serde(format!("transcript entry: {error}")))?;
+        let payload = to_json(entry, "transcript entry")?;
 
         // Lock the parent so every appender for this session allocates its
         // ordinal after the previous transaction has committed.
@@ -145,8 +143,4 @@ impl TranscriptStore for PgTranscriptStore {
 
 struct EntryRow {
     payload: Value,
-}
-
-fn from_json<T: DeserializeOwned>(value: Value, field: &'static str) -> Result<T, StorageError> {
-    serde_json::from_value(value).map_err(|error| StorageError::Serde(format!("{field}: {error}")))
 }

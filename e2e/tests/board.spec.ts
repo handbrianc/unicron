@@ -7,24 +7,15 @@
  */
 
 import { expect, test } from "@playwright/test";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const e2eDir = path.resolve(here, "..");
+import { cardInColumn, makeApi, state } from "./helpers";
 
-interface E2EState {
-  serverPort: number;
-  stubPort: number;
-}
+const stateFile = ".state.json";
 
-function state(): E2EState {
-  return JSON.parse(fs.readFileSync(path.join(e2eDir, ".state.json"), "utf8"));
-}
+const boardUrl = () => `http://127.0.0.1:${state(stateFile).serverPort}`;
+const stubUrl = () => `http://127.0.0.1:${state(stateFile).stubPort!}`;
 
-const boardUrl = () => `http://127.0.0.1:${state().serverPort}`;
-const stubUrl = () => `http://127.0.0.1:${state().stubPort}`;
+const api = makeApi(stateFile);
 
 const COLUMNS = [
   "idea",
@@ -35,19 +26,6 @@ const COLUMNS = [
   "done",
   "blocked",
 ] as const;
-
-async function api(
-  method: "GET" | "POST",
-  pathName: string,
-  body?: unknown,
-): Promise<{ status: number; json: () => Promise<unknown> }> {
-  const response = await fetch(`${boardUrl()}${pathName}`, {
-    method,
-    headers: body === undefined ? undefined : { "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  return { status: response.status, json: () => response.json() };
-}
 
 async function emitStub(payload: Record<string, unknown>): Promise<void> {
   const response = await fetch(`${stubUrl()}/stub/emit`, {
@@ -60,12 +38,6 @@ async function emitStub(payload: Record<string, unknown>): Promise<void> {
 
 const card = (page: import("@playwright/test").Page, id: string) =>
   page.locator(`.card[data-ticket-id="${id}"]`);
-
-const cardInColumn = (
-  page: import("@playwright/test").Page,
-  id: string,
-  column: string,
-) => page.locator(`.column[data-column="${column}"] .card[data-ticket-id="${id}"]`);
 
 test.describe("7.2 — the board renders", () => {
   test("all seven pipeline columns render server-side, without JS", async ({
@@ -93,8 +65,8 @@ test.describe("7.3 — live updates over SSE", () => {
     await page.goto(boardUrl());
 
     // Create a ticket from the OpenSpec change (proposal on disk) via the UI.
-    await page.fill('input[placeholder="Ticket title"]', "search bar");
-    await page.fill('input[placeholder="OpenSpec change id (optional)"]', "add-search");
+    await page.getByTestId("create-title").fill("search bar");
+    await page.getByTestId("create-change-id").fill("add-search");
     await page.getByRole("button", { name: "Create ticket" }).click();
     const board = await api("GET", "/api/board");
     const tickets = (await board.json()) as {
@@ -223,9 +195,10 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
     await expect(detail.locator(".missing-proposal")).toContainText(
       "requires an approved OpenSpec proposal",
     );
-    await expect(detail.locator(".missing-proposal a")).toHaveAttribute(
-      "href",
-      /openspec\/config\.yaml$/,
+    // Browsers refuse file:// navigation from an http page, so the factory
+    // rule's path is text to copy, not a link (board.rs).
+    await expect(detail.locator(".missing-proposal")).toContainText(
+      "openspec/config.yaml",
     );
   });
 });

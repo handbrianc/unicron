@@ -4,8 +4,13 @@
 //! the factory project (the OpenSpec root unicron drives). Environment
 //! variables override file values: `UNICRON_PROJECT_PATH`, `DATABASE_URL`,
 //! `NATS_URL`, `OPENCODE_BASE_URL`, `UNICRON_OPENCHAMBER_URL`, `UNICRON_BIND`.
+//! Two deployment knobs are environment-only (there is no file section for
+//! them, like `UNICRON_RECONCILE_MS`): `UNICRON_PG_MAX_CONNECTIONS` (Postgres
+//! pool size) and `UNICRON_RUNNER_POLL_MS` (role-runner poll interval); an
+//! unparsable value for either is a startup error naming the variable.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +41,23 @@ pub const ENV_OPENCODE_BASE_URL: &str = "OPENCODE_BASE_URL";
 pub const ENV_OPENCHAMBER_URL: &str = "UNICRON_OPENCHAMBER_URL";
 pub const ENV_BIND: &str = "UNICRON_BIND";
 
+/// Environment knob for the Postgres connection-pool size. Environment-only
+/// (there is no `unicron.toml` section for it); the built-in default is
+/// [`DEFAULT_PG_MAX_CONNECTIONS`]. An unparsable value refuses startup.
+pub const ENV_PG_MAX_CONNECTIONS: &str = "UNICRON_PG_MAX_CONNECTIONS";
+
+/// Built-in Postgres pool size — the value `pg::connect` hardcoded before
+/// the knob existed. Big enough for a laptop deployment; enterprise setups
+/// raise it via the environment.
+pub const DEFAULT_PG_MAX_CONNECTIONS: u32 = 5;
+
+/// Environment knob for the role-runner poll interval, in milliseconds
+/// between queue polls when the queue is empty. Environment-only; the
+/// built-in default cadence lives with the runner
+/// (`unicron_orchestrator::DEFAULT_RUNNER_POLL_MS`), which the wiring passes
+/// in as the fallback — one owner for the number.
+pub const ENV_RUNNER_POLL_MS: &str = "UNICRON_RUNNER_POLL_MS";
+
 /// Where an effective value came from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ValueSource {
@@ -59,9 +81,10 @@ impl ValueSource {
     }
 }
 
-/// Provenance of the effective endpoint/bind values.
+/// Provenance of the effective project path and endpoint/bind values.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConfigSources {
+    pub project: ValueSource,
     pub postgres: ValueSource,
     pub nats: ValueSource,
     pub opencode: ValueSource,
@@ -281,7 +304,15 @@ impl Config {
         config.sidecar = SidecarConfig {
             source: Some(crate::reachability::DEFAULT_SIDECAR_SOURCE.to_string()),
         };
-        config.finished(env)
+        let mut config = config.finished(env)?;
+        // `finished` labeled the project path "from unicron.toml" because the
+        // fallback had already filled it in; it is the fallback's own rule —
+        // the directory IS the factory project — so report the built-in
+        // default unless the environment set it.
+        if config.sources.project == ValueSource::File {
+            config.sources.project = ValueSource::Builtin;
+        }
+        Ok(config)
     }
 
     /// Shared tail of every load path: environment overrides win over the
@@ -294,6 +325,12 @@ impl Config {
         // the status check — sees an explicit port, so an endpoint written
         // without one (say `http://localhost`) cannot mean port 80 to one
         // caller and 4096 to another.
+        //
+        // OpenChamber is deliberately NOT normalized (design D3): unicron
+        // never spawns it and there is no canonical OpenChamber port, so a
+        // synthesized one would be wrong rather than convenient — the
+        // operator writes the full URL. It gets the same authority
+        // validation as OpenCode below, just no port rewrite.
         self.endpoints.opencode = self
             .endpoints
             .opencode
@@ -304,37 +341,28 @@ impl Config {
     }
 
     fn apply_env_overrides(&mut self, env: &dyn EnvSource) {
+        // Which fields the config file provided (env overrides below mark
+        // themselves `Env`): `File` when present, `Builtin` at the default.
+        let file_source = |provided: bool| {
+            if provided {
+                ValueSource::File
+            } else {
+                ValueSource::Builtin
+            }
+        };
         let file_sources = ConfigSources {
-            postgres: if self.endpoints.postgres.is_some() {
-                ValueSource::File
-            } else {
-                ValueSource::Builtin
-            },
-            nats: if self.endpoints.nats.is_some() {
-                ValueSource::File
-            } else {
-                ValueSource::Builtin
-            },
-            opencode: if self.endpoints.opencode.is_some() {
-                ValueSource::File
-            } else {
-                ValueSource::Builtin
-            },
-            openchamber: if self.endpoints.openchamber.is_some() {
-                ValueSource::File
-            } else {
-                ValueSource::Builtin
-            },
-            bind: if self.server.bind.is_some() {
-                ValueSource::File
-            } else {
-                ValueSource::Builtin
-            },
+            project: file_source(self.project.path.is_some()),
+            postgres: file_source(self.endpoints.postgres.is_some()),
+            nats: file_source(self.endpoints.nats.is_some()),
+            opencode: file_source(self.endpoints.opencode.is_some()),
+            openchamber: file_source(self.endpoints.openchamber.is_some()),
+            bind: file_source(self.server.bind.is_some()),
         };
         self.sources = file_sources;
 
         if let Some(value) = env.get(ENV_PROJECT_PATH) {
             self.project.path = Some(PathBuf::from(value));
+            self.sources.project = ValueSource::Env;
         }
         if let Some(value) = env.get(ENV_DATABASE_URL) {
             self.endpoints.postgres = Some(value);
@@ -403,6 +431,22 @@ impl Config {
         ] {
             if value.is_some_and(|value| value.trim().is_empty()) {
                 return Err(ConfigError::Invalid(format!("`{key}` must not be empty")));
+            }
+            // Authority validation (design D4): a URL that names a scheme
+            // must also name a host. `http://` and `postgres://` used to
+            // pass the check only to die later with worse errors
+            // (`InvalidBaseUrl` at client construction, the autostart
+            // "not a usable http(s) URL"); refusing them on the single load
+            // path gives file, environment, and fallback values the same
+            // early, named refusal.
+            if let Some(url) = value
+                && let Some(host) = url_host(url)
+                && host.is_empty()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "`{key}` URL `{url}` has no host: write the full endpoint URL \
+                     (e.g. `http://localhost:4096`)"
+                )));
             }
         }
 
@@ -563,6 +607,85 @@ fn validate_bind(bind: &str) -> Result<(), ConfigError> {
         return Err(invalid());
     }
     Ok(())
+}
+
+/// The host of a `scheme://…` URL's authority (userinfo stripped), `None`
+/// when the value carries no `scheme://` prefix at all. Hand-parsed like
+/// `opencode::parse_host_port` — the config crate has no URL dependency —
+/// but scheme-agnostic, so postgres/nats endpoints get the same check as
+/// the http(s) ones. Scheme-less values are left alone: their consumers
+/// already refuse them with their own errors, and the authority check only
+/// exists to catch URLs that name a scheme but no host.
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        return Some(bracketed.split_once(']').map_or("", |(host, _)| host));
+    }
+    Some(authority.split(':').next().unwrap_or_default())
+}
+
+/// The Postgres connection-pool size: `UNICRON_PG_MAX_CONNECTIONS` when set
+/// (and non-empty), else [`DEFAULT_PG_MAX_CONNECTIONS`]. An unparsable or
+/// zero value is a startup error naming the variable — unlike the reconcile
+/// knob's silent fallback, a pool size that silently did not apply would
+/// change how much concurrent load the database takes, and a pool of zero
+/// could never serve a query at all.
+pub fn pg_max_connections(env: &dyn EnvSource) -> Result<u32, ConfigError> {
+    let Some(raw) = env.get(ENV_PG_MAX_CONNECTIONS) else {
+        return Ok(DEFAULT_PG_MAX_CONNECTIONS);
+    };
+    let parsed = raw.parse::<u32>().map_err(|_| {
+        invalid_env_value(
+            ENV_PG_MAX_CONNECTIONS,
+            &raw,
+            "a positive integer (connection-pool size)",
+        )
+    })?;
+    if parsed == 0 {
+        return Err(ConfigError::Invalid(format!(
+            "`{ENV_PG_MAX_CONNECTIONS}` must be at least 1: a pool of 0 connections can never \
+             serve a query"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// The role-runner poll interval: `UNICRON_RUNNER_POLL_MS` (milliseconds)
+/// when set (and non-empty), else `default` — the runner's own
+/// `DEFAULT_RUNNER_POLL_MS`, passed in by the wiring so the cadence has one
+/// owner. An unparsable or zero value is a startup error naming the
+/// variable: a zero interval would busy-loop the queue, not speed up the
+/// factory.
+pub fn runner_poll_ms(env: &dyn EnvSource, default: Duration) -> Result<Duration, ConfigError> {
+    let Some(raw) = env.get(ENV_RUNNER_POLL_MS) else {
+        return Ok(default);
+    };
+    let parsed = raw.parse::<u64>().map_err(|_| {
+        invalid_env_value(
+            ENV_RUNNER_POLL_MS,
+            &raw,
+            "a positive integer (milliseconds between runner polls)",
+        )
+    })?;
+    if parsed == 0 {
+        return Err(ConfigError::Invalid(format!(
+            "`{ENV_RUNNER_POLL_MS}` must be at least 1: a 0 ms poll interval is a busy loop"
+        )));
+    }
+    Ok(Duration::from_millis(parsed))
+}
+
+/// The startup error for an environment knob whose value cannot be used:
+/// names the variable and the expected format (the spec requires startup to
+/// refuse with both).
+fn invalid_env_value(name: &str, raw: &str, expected: &str) -> ConfigError {
+    ConfigError::Invalid(format!(
+        "`{name}` value `{raw}` is not a usable value: expected {expected}"
+    ))
 }
 
 #[cfg(test)]
@@ -763,13 +886,195 @@ source = \"/tmp/bestpractices\"
     fn empty_environment_values_count_as_unset() {
         let dir = temp_dir("env-empty");
         write_config(&dir, WITH_ENDPOINTS);
-        let env = StaticEnv(&[(ENV_DATABASE_URL, ""), (ENV_BIND, "")]);
+        let env = StaticEnv(&[
+            (ENV_PROJECT_PATH, ""),
+            (ENV_DATABASE_URL, ""),
+            (ENV_NATS_URL, ""),
+            (ENV_OPENCODE_BASE_URL, ""),
+            (ENV_OPENCHAMBER_URL, ""),
+            (ENV_BIND, ""),
+        ]);
         let config = Config::load_from_with(&dir, &env).expect("load");
 
+        // Every empty override falls through to the file's value.
+        assert_eq!(config.project_path(), PathBuf::from("/tmp/factory"));
         assert_eq!(config.postgres_url(), Some("postgres://file/db"));
-        assert_eq!(config.sources.postgres, ValueSource::File);
+        assert_eq!(config.nats_url(), Some("nats://file:4222"));
+        assert_eq!(config.opencode_base_url(), "http://file:4096");
+        assert_eq!(config.openchamber_url(), Some("http://file:4099"));
         assert_eq!(config.bind_addr(), "127.0.0.1:9000");
+        assert_eq!(config.sources.postgres, ValueSource::File);
         assert_eq!(config.sources.bind, ValueSource::File);
+    }
+
+    #[test]
+    fn pg_max_connections_knob_parses_or_refuses() {
+        // Absent — and empty (the shared empty-means-unset rule) — resolves
+        // to the built-in default.
+        assert_eq!(
+            pg_max_connections(&StaticEnv(&[])).expect("absent"),
+            DEFAULT_PG_MAX_CONNECTIONS
+        );
+        assert_eq!(
+            pg_max_connections(&StaticEnv(&[(ENV_PG_MAX_CONNECTIONS, "")])).expect("empty"),
+            DEFAULT_PG_MAX_CONNECTIONS
+        );
+        // A valid override passes through.
+        assert_eq!(
+            pg_max_connections(&StaticEnv(&[(ENV_PG_MAX_CONNECTIONS, "20")])).expect("20"),
+            20
+        );
+        // Unparsable: refused, naming the variable and its format.
+        let error = pg_max_connections(&StaticEnv(&[(ENV_PG_MAX_CONNECTIONS, "abc")]))
+            .expect_err("unparsable");
+        let message = error.to_string();
+        assert!(message.contains(ENV_PG_MAX_CONNECTIONS), "{message}");
+        assert!(message.contains("abc"), "{message}");
+        assert!(message.contains("positive integer"), "{message}");
+        // Zero can never serve a query; refused the same way.
+        let error = pg_max_connections(&StaticEnv(&[(ENV_PG_MAX_CONNECTIONS, "0")]))
+            .expect_err("zero pool");
+        assert!(
+            error.to_string().contains(ENV_PG_MAX_CONNECTIONS),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn runner_poll_ms_knob_parses_or_refuses() {
+        let default = Duration::from_millis(250);
+        // Absent — and empty — resolves to the passed-in default.
+        assert_eq!(
+            runner_poll_ms(&StaticEnv(&[]), default).expect("absent"),
+            default
+        );
+        assert_eq!(
+            runner_poll_ms(&StaticEnv(&[(ENV_RUNNER_POLL_MS, "")]), default).expect("empty"),
+            default
+        );
+        // A valid override wins.
+        assert_eq!(
+            runner_poll_ms(&StaticEnv(&[(ENV_RUNNER_POLL_MS, "100")]), default).expect("100"),
+            Duration::from_millis(100)
+        );
+        // Unparsable: refused, naming the variable and its format.
+        let error = runner_poll_ms(&StaticEnv(&[(ENV_RUNNER_POLL_MS, "abc")]), default)
+            .expect_err("unparsable");
+        let message = error.to_string();
+        assert!(message.contains(ENV_RUNNER_POLL_MS), "{message}");
+        assert!(message.contains("abc"), "{message}");
+        assert!(message.contains("milliseconds"), "{message}");
+        // Zero is a busy loop; refused the same way.
+        let error = runner_poll_ms(&StaticEnv(&[(ENV_RUNNER_POLL_MS, "0")]), default)
+            .expect_err("zero interval");
+        assert!(error.to_string().contains(ENV_RUNNER_POLL_MS), "{error}");
+    }
+
+    #[test]
+    fn authority_less_endpoint_urls_are_rejected() {
+        for (key, url) in [
+            ("opencode", "http://"),
+            ("opencode", "http://:4096"),
+            ("opencode", "http://user@:4096"),
+            ("openchamber", "http://"),
+            ("postgres", "postgres://"),
+            ("nats", "nats://"),
+        ] {
+            let dir = temp_dir("authority-less");
+            write_config(
+                &dir,
+                &format!(
+                    "\
+[project]
+path = \"/tmp/factory\"
+
+[endpoints]
+{key} = \"{url}\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+"
+                ),
+            );
+            let error = Config::load_from(&dir).expect_err(url);
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(key), "{message}");
+            assert!(message.contains("no host"), "{message}");
+        }
+    }
+
+    #[test]
+    fn url_host_extracts_bracketed_ipv6_host() {
+        assert_eq!(url_host("http://[::1]:4096"), Some("::1"));
+        assert_eq!(
+            url_host("http://user@[2001:db8::1]:4096"),
+            Some("2001:db8::1")
+        );
+        assert_eq!(url_host("http://:4096"), Some(""));
+    }
+
+    #[test]
+    fn openchamber_is_validated_but_never_port_normalized() {
+        // A host without a port: legal (validated), and no port is
+        // synthesized — no canonical OpenChamber port exists, the operator
+        // writes the full URL (design D3).
+        let dir = temp_dir("openchamber-no-port");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[endpoints]
+openchamber = \"http://file\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+        assert_eq!(config.openchamber_url(), Some("http://file"));
+
+        // An authority-less OpenChamber URL is rejected like OpenCode's.
+        let dir = temp_dir("openchamber-authority-less");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[endpoints]
+openchamber = \"http://\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let error = Config::load_from(&dir).expect_err("authority-less openchamber");
+        assert!(error.to_string().contains("openchamber"), "{error}");
+    }
+
+    #[test]
+    fn project_path_provenance_is_tracked() {
+        let dir = temp_dir("project-source");
+        write_config(&dir, MINIMAL);
+        let config = Config::load_from(&dir).expect("load");
+        assert_eq!(config.sources.project, ValueSource::File);
+
+        // The environment override is labeled too.
+        let config =
+            Config::load_from_with(&dir, &StaticEnv(&[(ENV_PROJECT_PATH, "/shared/factory")]))
+                .expect("load");
+        assert_eq!(config.sources.project, ValueSource::Env);
+
+        // The config-less fallback's directory-as-project rule is the
+        // built-in default, not a file value.
+        let config = Config::fallback_with(&dir, &StaticEnv(&[])).expect("fallback");
+        assert_eq!(config.sources.project, ValueSource::Builtin);
+        let config = Config::fallback_with(&dir, &StaticEnv(&[(ENV_PROJECT_PATH, "/other")]))
+            .expect("fallback with override");
+        assert_eq!(config.sources.project, ValueSource::Env);
     }
 
     #[test]

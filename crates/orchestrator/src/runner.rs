@@ -39,6 +39,11 @@ use crate::models::{RoleModels, config_role};
 /// message with (see the module docs for the grammar).
 pub const VERDICT_PREFIX: &str = "unicron-verdict:";
 
+/// The actor name recorded in the audit trail when a step's outcome carries
+/// no session id (the gateway never opened one): one spelling for every
+/// fallback site.
+pub const NO_SESSION_ACTOR: &str = "no-session";
+
 /// The verdict an agent reported for its step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -113,6 +118,12 @@ fn step_action(role: ActorRole) -> &'static str {
 /// Conflict re-applies before an agent outcome becomes a persistence failure.
 /// Gate decisions instead keep retrying with backoff without invoking an agent.
 const STEP_REAPPLIES: u32 = 2;
+
+/// Default cadence between queue polls when the queue is empty: the
+/// prod-effective value, and the built-in default of the
+/// `UNICRON_RUNNER_POLL_MS` knob (the server wiring resolves that knob and
+/// passes the resolved interval in; this const is the fallback it shares).
+pub const DEFAULT_RUNNER_POLL_MS: Duration = Duration::from_millis(250);
 
 /// The decisions a trigger still needs to write at one save point (design
 /// D2's re-apply surface). On a save conflict they re-run on the fresh
@@ -258,7 +269,7 @@ impl Default for RunnerOptions {
     fn default() -> Self {
         Self {
             instructions: HashMap::new(),
-            poll_interval: Duration::from_millis(500),
+            poll_interval: DEFAULT_RUNNER_POLL_MS,
             failure_threshold: DEFAULT_FAILURE_THRESHOLD,
         }
     }
@@ -763,7 +774,7 @@ where
             outcome
                 .session_id
                 .clone()
-                .unwrap_or_else(|| "no-session".to_string()),
+                .unwrap_or_else(|| NO_SESSION_ACTOR.to_string()),
         );
         ticket.record_agent_action(
             actor.clone(),
@@ -836,7 +847,6 @@ where
             ticket_id: ticket.id,
             role,
             model: Some(model),
-            instructions: instructions.map(str::to_string),
         };
         let handle = match self.gateway.open(request).await {
             Ok(handle) => handle,

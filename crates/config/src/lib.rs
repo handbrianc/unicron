@@ -18,16 +18,17 @@ pub mod sidecar;
 pub use agents::{AGENT_DIR, InstalledAgents, install_agent_definitions};
 pub use config::{
     CONFIG_FILE_NAME, Config, ConfigSources, DEFAULT_BIND, DEFAULT_MODEL, DEFAULT_NATS_URL,
-    DEFAULT_OPENCODE_BASE_URL, DEFAULT_POSTGRES_URL, DefaultsConfig, ENV_BIND, ENV_DATABASE_URL,
-    ENV_NATS_URL, ENV_OPENCHAMBER_URL, ENV_OPENCODE_BASE_URL, ENV_PROJECT_PATH, EndpointsConfig,
-    EnvSource, ModelSource, OrchestrationConfig, ProcessEnv, ProjectConfig, RoleConfig,
-    RolesConfig, ServerConfig, SidecarConfig, StaticEnv, ValueSource,
+    DEFAULT_OPENCODE_BASE_URL, DEFAULT_PG_MAX_CONNECTIONS, DEFAULT_POSTGRES_URL, DefaultsConfig,
+    ENV_BIND, ENV_DATABASE_URL, ENV_NATS_URL, ENV_OPENCHAMBER_URL, ENV_OPENCODE_BASE_URL,
+    ENV_PG_MAX_CONNECTIONS, ENV_PROJECT_PATH, ENV_RUNNER_POLL_MS, EndpointsConfig, EnvSource,
+    ModelSource, OrchestrationConfig, ProcessEnv, ProjectConfig, RoleConfig, RolesConfig,
+    ServerConfig, SidecarConfig, StaticEnv, ValueSource, pg_max_connections, runner_poll_ms,
 };
 pub use error::ConfigError;
 pub use opencode::{
-    DEFAULT_OPENCODE_BIN, DEFAULT_OPENCODE_WAIT, ENV_OPENCODE_AUTOSTART, ENV_OPENCODE_BIN,
-    ENV_OPENCODE_PASSWORD, ENV_OPENCODE_SERVER_PASSWORD, OpenCodeProvisioned, ensure_opencode,
-    ensure_opencode_with,
+    DEFAULT_OPENCODE_BIN, DEFAULT_OPENCODE_USERNAME, DEFAULT_OPENCODE_WAIT, ENV_OPENCODE_AUTOSTART,
+    ENV_OPENCODE_BIN, ENV_OPENCODE_PASSWORD, ENV_OPENCODE_SERVER_PASSWORD, ENV_OPENCODE_USERNAME,
+    OpenCodeProvisioned, ensure_opencode, ensure_opencode_with,
 };
 pub use reachability::{
     DEFAULT_SIDECAR_SOURCE, SidecarRef, check_opencode, check_sidecar, classify_sidecar,

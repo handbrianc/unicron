@@ -34,7 +34,10 @@ use anyhow::Context;
 use async_nats::jetstream;
 use futures_util::StreamExt;
 use tracing::{debug, info, warn};
-use unicron_config::{Config, DEFAULT_MODEL, ROLES, load_sidecar_instructions};
+use unicron_config::{
+    Config, DEFAULT_MODEL, ProcessEnv, ROLES, load_sidecar_instructions, pg_max_connections,
+    runner_poll_ms,
+};
 use unicron_core::gate::{
     GateKind, check_definition_of_done, check_definition_of_ready, check_proposal_present,
 };
@@ -42,16 +45,18 @@ use unicron_core::pg::{
     PgEscalationStore, PgSessionStore, PgTicketRepository, PgTranscriptStore, connect,
     run_migrations,
 };
-use unicron_core::{DEFAULT_FAILURE_THRESHOLD, Status, TicketId, WorkTrigger, machine};
+use unicron_core::{
+    DEFAULT_FAILURE_THRESHOLD, NATS_SUBJECT_PREFIX, Status, TicketId, WorkTrigger, machine,
+};
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
-    NatsEventFanout, NatsWorkQueue, OpenCodeSessionGateway, RoleModels, RoleRunner, RunnerOptions,
-    SessionObserver, TranscriptMirror, trigger_subject,
+    DEFAULT_RUNNER_POLL_MS, NatsEventFanout, NatsWorkQueue, OpenCodeSessionGateway, RoleModels,
+    RoleRunner, RunnerOptions, SessionObserver, TranscriptMirror, trigger_subject,
 };
 
 use crate::dto::BoardEvent;
 use crate::events::InMemoryFanout;
-use crate::state::{AppServices, SessionRegistry, TriggerSink};
+use crate::state::{AppServices, FANOUT_CAPACITY, SessionRegistry, TriggerSink};
 
 /// The reconcile-loop interval override, in milliseconds.
 const ENV_RECONCILE_MS: &str = "UNICRON_RECONCILE_MS";
@@ -104,6 +109,12 @@ pub async fn start(
     opencode_password: Option<&str>,
 ) -> anyhow::Result<AppServices> {
     require_endpoints(config)?;
+    // The deployment knobs resolve before any backing service is touched:
+    // a start that is about to fail on configuration must not connect,
+    // migrate, or half-start the stack. An unparsable value is a startup
+    // error naming the variable.
+    let max_connections = pg_max_connections(&ProcessEnv)?;
+    let poll_interval = runner_poll_ms(&ProcessEnv, DEFAULT_RUNNER_POLL_MS)?;
     let instructions = load_sidecar_instructions(config.sidecar_source())
         .map_err(|error| anyhow::anyhow!("loading configured bestpractices sidecar: {error}"))?;
     let database_url = config
@@ -113,7 +124,10 @@ pub async fn start(
         .nats_url()
         .expect("require_endpoints validated the endpoints");
 
-    let pool = connect(database_url)
+    // The pool size is a deployment knob (`UNICRON_PG_MAX_CONNECTIONS`,
+    // default `DEFAULT_PG_MAX_CONNECTIONS`): resolved here and passed into
+    // core — core reads no environment.
+    let pool = connect(database_url, max_connections)
         .await
         .with_context(|| format!("connecting to Postgres at {database_url}"))?;
     run_migrations(&pool)
@@ -141,7 +155,7 @@ pub async fn start(
         session_store: Arc::new(session_store.clone()),
         transcripts: Arc::new(PgTranscriptStore::new(pool.clone())),
         escalations: Arc::new(PgEscalationStore::new(pool.clone())),
-        fanout: InMemoryFanout::shared(256),
+        fanout: InMemoryFanout::shared(FANOUT_CAPACITY),
         client,
         registry: SessionRegistry::new(),
         project_path: config.project_path(),
@@ -190,7 +204,7 @@ pub async fn start(
     let models = role_models(config)?;
     let options = RunnerOptions {
         instructions,
-        poll_interval: Duration::from_millis(250),
+        poll_interval,
         failure_threshold: config
             .failure_threshold()
             .unwrap_or(DEFAULT_FAILURE_THRESHOLD),
@@ -281,7 +295,7 @@ impl TriggerSink for NatsTriggerSink {
 /// subjects (`factory.ticket.<id>.trigger.<role>`) are not board events.
 async fn nats_bridge(services: AppServices, client: async_nats::Client) {
     loop {
-        let mut subscription = match client.subscribe("factory.ticket.>").await {
+        let mut subscription = match client.subscribe(format!("{NATS_SUBJECT_PREFIX}>")).await {
             Ok(subscription) => subscription,
             Err(error) => {
                 warn!("subscribing to the orchestrator lane failed: {error}; retrying");

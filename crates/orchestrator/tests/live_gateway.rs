@@ -48,7 +48,6 @@ async fn live_gateway_opens_prompts_transcribes_and_closes() {
         ticket_id: uuid::Uuid::new_v4(),
         role: ActorRole::Planner,
         model: None, // the server's default model
-        instructions: Some("Live gateway smoke test; answer briefly.".to_string()),
     };
     let handle = tokio::time::timeout(TIMEOUT, gateway.open(request))
         .await

@@ -47,6 +47,14 @@ pub const ENV_OPENCODE_BIN: &str = "UNICRON_OPENCODE_BIN";
 pub const ENV_OPENCODE_PASSWORD: &str = "OPENCODE_PASSWORD";
 pub const ENV_OPENCODE_SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
 
+/// The basic-auth username environment variable for an already-running
+/// OpenCode server (a spawned one gets unicron's own credentials).
+pub const ENV_OPENCODE_USERNAME: &str = "OPENCODE_USERNAME";
+
+/// The basic-auth username used when [`ENV_OPENCODE_USERNAME`] is unset —
+/// OpenCode v2's own default.
+pub const DEFAULT_OPENCODE_USERNAME: &str = "opencode";
+
 /// The OpenCode binary spawned when autostart kicks in.
 pub const DEFAULT_OPENCODE_BIN: &str = "opencode";
 
@@ -411,6 +419,19 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// Whether the default OpenCode port is free — the spawn test below
+    /// binds it, and a real OpenCode server on the machine occupies it.
+    fn port_4096_available() -> bool {
+        // Probe the URL the test itself will use, not a bind check: a bind
+        // to 127.0.0.1 misses a listener on ::1, and `localhost` resolves
+        // to whichever family the resolver prefers (an orphaned autostart
+        // bound to ::1 once sailed past the bind check and panicked this
+        // test with AlreadyRunning). `check_opencode` is the same probe
+        // `ensure_opencode_with` uses for its AlreadyRunning decision, so
+        // the two can no longer disagree.
+        crate::check_opencode("http://localhost:4096").is_err()
+    }
+
     /// A stand-in `opencode` binary: a Python script that accepts the same
     /// flags (`serve --hostname … --port …`) and serves HTTP on that port,
     /// so a spawn reaches the `Spawned` outcome in tests. Written to the
@@ -555,6 +576,10 @@ mod tests {
     fn spawned_servers_report_the_normalized_url_and_password_provenance() {
         if !python3_available() {
             eprintln!("skipping: python3 is unavailable");
+            return;
+        }
+        if !port_4096_available() {
+            eprintln!("skipping: port 4096 is occupied");
             return;
         }
         let script = write_serving_stub();

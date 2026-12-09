@@ -75,6 +75,23 @@ pub const COLUMNS: [&str; 7] = [
     "blocked",
 ];
 
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    /// The wire column list stays in lockstep with the domain pipeline. The
+    /// const cannot build from `Status::ALL` directly — dto compiles for the
+    /// hydrate (wasm) build, and unicron-core is ssr-only — so the derive
+    /// runs as this test instead: adding a status breaks the build here.
+    #[test]
+    fn columns_match_the_domain_pipeline_order() {
+        use unicron_core::Status;
+        let expected: Vec<String> = Status::ALL
+            .iter()
+            .map(|status| status.to_string())
+            .collect();
+        assert_eq!(super::COLUMNS.as_slice(), expected.as_slice());
+    }
+}
+
 /// Full drill-down data for one ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TicketDetail {

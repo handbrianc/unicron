@@ -90,6 +90,43 @@ fn check_remote_sidecar(url: &str) -> Result<(), String> {
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The outcome of waiting on a child process under a deadline.
+pub(crate) enum ChildWait {
+    /// The child exited; its output is collected (success shows in
+    /// [`std::process::Output::status`]).
+    Done(std::process::Output),
+    /// The deadline passed: the child was killed and reaped.
+    TimedOut,
+    /// Polling or reading the output failed.
+    Failed(std::io::Error),
+}
+
+/// Runs `child` to completion under `timeout`, polling every 50 ms and
+/// killing it at the deadline — the one bounded-child loop the config crate
+/// has. Takes the child by value: output is only read after exit, so the
+/// piped streams must stay small (or unpiped) — a chatty child could
+/// deadlock on a full pipe.
+pub(crate) fn wait_with_deadline(mut child: std::process::Child, timeout: Duration) -> ChildWait {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                return match child.wait_with_output() {
+                    Ok(output) => ChildWait::Done(output),
+                    Err(error) => ChildWait::Failed(error),
+                };
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return ChildWait::TimedOut;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => return ChildWait::Failed(error),
+        }
+    }
+}
+
 /// Runs `git ls-remote <url> HEAD` with a bounded runtime and no interactive
 /// prompts.
 fn git_ls_remote_head(url: &str) -> Result<(), String> {
@@ -108,39 +145,25 @@ fn git_ls_remote_head(url: &str) -> Result<(), String> {
         .stderr(Stdio::piped());
 
     let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
+    let child = command
         .spawn()
         .map_err(|error| format!("failed to run {program}: {error}"))?;
 
     // `git ls-remote` output is one line, so the piped stdout cannot fill up
     // while we poll; no deadlock risk from deferred reads.
-    let deadline = Instant::now() + GIT_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|error| format!("{program}: {error}"))?;
-                if status.success() {
-                    return Ok(());
-                }
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let detail = stderr.trim();
-                let detail = if detail.is_empty() {
-                    format!("exited with {status}")
-                } else {
-                    detail.to_string()
-                };
-                return Err(detail);
+    match wait_with_deadline(child, GIT_TIMEOUT) {
+        ChildWait::Done(output) if output.status.success() => Ok(()),
+        ChildWait::Done(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                Err(format!("exited with {}", output.status))
+            } else {
+                Err(detail.to_string())
             }
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("timed out after {}s", GIT_TIMEOUT.as_secs()));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => return Err(format!("{program}: {error}")),
         }
+        ChildWait::TimedOut => Err(format!("timed out after {}s", GIT_TIMEOUT.as_secs())),
+        ChildWait::Failed(error) => Err(format!("{program}: {error}")),
     }
 }
 

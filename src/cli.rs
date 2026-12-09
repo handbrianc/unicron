@@ -18,21 +18,29 @@ const ERROR_BODY_LIMIT: usize = 200;
 // --- instance URL -----------------------------------------------------------
 
 /// The instance base URL: `http://<bind>` from the same `unicron.toml` +
-/// `UNICRON_BIND` the server honors. Without a config file this mirrors
-/// `serve`'s fallback (environment first, built-in default last), so the CLI
-/// looks where a config-less server would actually be listening.
+/// `UNICRON_BIND` the server honors. Without a config file this reuses
+/// `serve`'s fallback (`Config::fallback`: the directory is the factory
+/// project, environment first, built-in default last), so the CLI looks
+/// where a config-less server would actually be listening — the exact
+/// precedence `serve` uses, not a second copy of it.
 pub fn base_url() -> anyhow::Result<String> {
     let bind = match unicron_config::Config::load() {
         Ok(config) => config.bind_addr().to_string(),
         Err(unicron_config::ConfigError::NotFound { .. }) => {
-            std::env::var(unicron_config::ENV_BIND)
-                .ok()
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| unicron_config::DEFAULT_BIND.to_string())
+            unicron_config::Config::fallback(&std::env::current_dir()?)?
+                .bind_addr()
+                .to_string()
         }
         Err(error) => return Err(error.into()),
     };
-    Ok(format!("http://{bind}"))
+    Ok(instance_url(&bind))
+}
+
+/// The running instance's base URL from a resolved bind address: the
+/// `http://` scheme is assembled in this one place (`base_url` and
+/// `status`'s board section address the same plain-HTTP instance).
+pub fn instance_url(bind: &str) -> String {
+    format!("http://{bind}")
 }
 
 // --- commands ---------------------------------------------------------------

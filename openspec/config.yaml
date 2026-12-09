@@ -73,6 +73,11 @@ context: |
   - `serve` wiring: the persisted stack is the only serve stack — Postgres +
     NATS + four role runners + the transcript mirror + a reconcile loop
     (`UNICRON_RECONCILE_MS`); the in-memory services are the test harness.
+  - Runtime tuning knobs are environment-only (no file sections), following
+    the `UNICRON_RECONCILE_MS` idiom: `UNICRON_PG_MAX_CONNECTIONS` (Postgres
+    connection-pool size, default 5) and `UNICRON_RUNNER_POLL_MS`
+    (role-runner poll interval in ms, default 250). Unlike the reconcile
+    knob, an unparsable value refuses startup naming the variable.
   - Orchestration retry model: triggers publish only on status change; a
     failed step is terminal for its trigger — the reconcile loop re-derives
     triggers for quiet non-terminal tickets.

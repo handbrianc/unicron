@@ -15,7 +15,7 @@ use crate::dto::{
     BoardData, MutationError, SessionInfo, TicketDetail, TicketSummary, TranscriptData,
 };
 #[cfg(feature = "ssr")]
-use crate::state::AppServices;
+use crate::state::{AppServices, DASHBOARD_ACTOR};
 
 /// The application services, provided to every request via context.
 #[cfg(feature = "ssr")]
@@ -93,7 +93,7 @@ pub async fn resume_ticket(id: String) -> Result<TicketSummary, MutationError> {
 #[server(prefix = "/fn", endpoint = "approve_ticket")]
 pub async fn approve_ticket(id: String) -> Result<TicketSummary, MutationError> {
     let id = parse_ticket_id(&id)?;
-    services()?.approve(id, "dashboard").await
+    services()?.approve(id, DASHBOARD_ACTOR).await
 }
 
 /// Stop every open agent session linked to a ticket.

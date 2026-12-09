@@ -1,0 +1,117 @@
+//! The live session registry: the server's in-memory view of the sessions it
+//! knows about (the persisted session store cannot carry the generating flag
+//! or list closed sessions).
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use chrono::{DateTime, Utc};
+use unicron_core::{SessionHandle, TicketId};
+
+/// One linked session's live state (the in-memory session store cannot carry
+/// the generating flag or list closed sessions, so the server keeps this).
+#[derive(Debug, Clone)]
+pub struct SessionEntry {
+    pub session_id: String,
+    pub ticket_id: TicketId,
+    pub role: unicron_core::ActorRole,
+    pub model: Option<String>,
+    pub opened_at: DateTime<Utc>,
+    /// The session is currently generating (OpenCode reported activity).
+    pub active: bool,
+    /// Closed by a human stop action.
+    pub closed: bool,
+}
+
+/// Live session registry (shared mutable state, mutex-guarded).
+#[derive(Debug, Default, Clone)]
+pub struct SessionRegistry {
+    entries: Arc<Mutex<Vec<SessionEntry>>>,
+}
+
+/// Locks the registry's mutex, recovering the entries after a poison (design
+/// D2): poisoning only happens after another panic already unwound through
+/// the lock, and the entry list is small — recovering beats panicking a
+/// request task.
+fn lock(mutex: &Mutex<Vec<SessionEntry>>) -> std::sync::MutexGuard<'_, Vec<SessionEntry>> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl SessionRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, handle: SessionHandle) {
+        let mut entries = lock(&self.entries);
+        if entries
+            .iter()
+            .any(|entry| entry.session_id == handle.session_id)
+        {
+            return;
+        }
+        entries.push(SessionEntry {
+            session_id: handle.session_id,
+            ticket_id: handle.ticket_id,
+            role: handle.role,
+            model: handle.model,
+            opened_at: handle.opened_at,
+            active: false,
+            closed: false,
+        });
+    }
+
+    /// Update the generating flag; returns whether the state changed (so the
+    /// relay only announces real transitions).
+    pub fn set_generating(&self, session_id: &str, active: bool) -> bool {
+        let mut entries = lock(&self.entries);
+        let Some(entry) = entries.iter_mut().find(|e| e.session_id == session_id) else {
+            return false;
+        };
+        if entry.active == active {
+            return false;
+        }
+        entry.active = active;
+        true
+    }
+
+    pub fn is_generating(&self, session_id: &str) -> bool {
+        lock(&self.entries)
+            .iter()
+            .any(|e| e.session_id == session_id && e.active && !e.closed)
+    }
+
+    pub fn mark_closed(&self, session_id: &str) {
+        if let Some(entry) = lock(&self.entries)
+            .iter_mut()
+            .find(|e| e.session_id == session_id)
+        {
+            entry.closed = true;
+            entry.active = false;
+        }
+    }
+
+    pub fn ticket_of(&self, session_id: &str) -> Option<TicketId> {
+        lock(&self.entries)
+            .iter()
+            .find(|e| e.session_id == session_id)
+            .map(|e| e.ticket_id)
+    }
+
+    pub fn list_for_ticket(&self, ticket_id: &TicketId) -> Vec<SessionEntry> {
+        let entries = lock(&self.entries);
+        let mut list: Vec<SessionEntry> = entries
+            .iter()
+            .filter(|e| &e.ticket_id == ticket_id)
+            .cloned()
+            .collect();
+        list.sort_by_key(|entry| entry.opened_at);
+        list
+    }
+
+    pub fn open_for_ticket(&self, ticket_id: &TicketId) -> Vec<SessionEntry> {
+        self.list_for_ticket(ticket_id)
+            .into_iter()
+            .filter(|e| !e.closed)
+            .collect()
+    }
+}

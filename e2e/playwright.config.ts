@@ -12,7 +12,6 @@ export default defineConfig({
   globalTeardown: "./global-teardown.ts",
   reporter: [["list"]],
   use: {
-    // The concrete port comes from the state file global-setup writes.
     trace: "retain-on-failure",
   },
   // One server pair for the whole suite (global setup owns the lifecycle).

@@ -7,6 +7,7 @@
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use std::future::Future;
 
 use crate::dto::{BoardData, COLUMNS, TicketDetail, TicketSummary, TranscriptData};
 
@@ -28,10 +29,16 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     view! {
         <div class="board-wrap">
             <div class="board-toolbar">
-                <input class="input" placeholder="Ticket title" bind:value=new_title />
+                <input
+                    class="input"
+                    placeholder="Ticket title"
+                    data-testid="create-title"
+                    bind:value=new_title
+                />
                 <input
                     class="input"
                     placeholder="OpenSpec change id (optional)"
+                    data-testid="create-change-id"
                     bind:value=new_change
                 />
                 <button class="button primary" on:click=move |_| create_ticket_action(
@@ -110,6 +117,29 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
 
 // --- actions ------------------------------------------------------------------
 
+/// Runs one ticket mutation and updates the UI around it: on success the
+/// error line clears, the board refetches, and an open drill-down refreshes
+/// for `id`; on failure the error line shows the message. `fut` is built by
+/// the caller — each action keeps its own server-function call (design D6).
+fn run_action<T>(
+    id: String,
+    fut: impl Future<Output = Result<T, crate::dto::MutationError>> + 'static,
+    board: RwSignal<BoardData>,
+    detail: RwSignal<Option<TicketDetail>>,
+    message: RwSignal<Option<String>>,
+) {
+    spawn_local(async move {
+        match fut.await {
+            Ok(_) => {
+                message.set(None);
+                refetch_board(board);
+                refresh_detail(detail, id).await;
+            }
+            Err(error) => message.set(Some(error.to_string())),
+        }
+    });
+}
+
 fn create_ticket_action(
     new_title: RwSignal<String>,
     new_change: RwSignal<String>,
@@ -130,97 +160,6 @@ fn create_ticket_action(
                 new_change.set(String::new());
                 message.set(None);
                 refetch_board(board);
-            }
-            Err(error) => message.set(Some(error.to_string())),
-        }
-    });
-}
-
-fn advance_action(
-    id: String,
-    to: &'static str,
-    board: RwSignal<BoardData>,
-    detail: RwSignal<Option<TicketDetail>>,
-    message: RwSignal<Option<String>>,
-) {
-    spawn_local(async move {
-        match crate::app::fns::advance_ticket(id.clone(), to.to_string()).await {
-            Ok(_) => {
-                message.set(None);
-                refetch_board(board);
-                refresh_detail(detail, id).await;
-            }
-            Err(error) => message.set(Some(error.to_string())),
-        }
-    });
-}
-
-fn resume_action(
-    id: String,
-    board: RwSignal<BoardData>,
-    detail: RwSignal<Option<TicketDetail>>,
-    message: RwSignal<Option<String>>,
-) {
-    spawn_local(async move {
-        match crate::app::fns::resume_ticket(id.clone()).await {
-            Ok(_) => {
-                message.set(None);
-                refetch_board(board);
-                refresh_detail(detail, id).await;
-            }
-            Err(error) => message.set(Some(error.to_string())),
-        }
-    });
-}
-
-fn approve_action(
-    id: String,
-    board: RwSignal<BoardData>,
-    detail: RwSignal<Option<TicketDetail>>,
-    message: RwSignal<Option<String>>,
-) {
-    spawn_local(async move {
-        match crate::app::fns::approve_ticket(id.clone()).await {
-            Ok(_) => {
-                message.set(None);
-                refetch_board(board);
-                refresh_detail(detail, id).await;
-            }
-            Err(error) => message.set(Some(error.to_string())),
-        }
-    });
-}
-
-fn stop_action(
-    id: String,
-    board: RwSignal<BoardData>,
-    detail: RwSignal<Option<TicketDetail>>,
-    message: RwSignal<Option<String>>,
-) {
-    spawn_local(async move {
-        match crate::app::fns::stop_sessions(id.clone()).await {
-            Ok(_) => {
-                message.set(None);
-                refetch_board(board);
-                refresh_detail(detail, id).await;
-            }
-            Err(error) => message.set(Some(error.to_string())),
-        }
-    });
-}
-
-fn start_session_action(
-    id: String,
-    board: RwSignal<BoardData>,
-    detail: RwSignal<Option<TicketDetail>>,
-    message: RwSignal<Option<String>>,
-) {
-    spawn_local(async move {
-        match crate::app::fns::open_session(id.clone(), None, None).await {
-            Ok(_) => {
-                message.set(None);
-                refetch_board(board);
-                refresh_detail(detail, id).await;
             }
             Err(error) => message.set(Some(error.to_string())),
         }
@@ -249,15 +188,18 @@ fn open_transcript_action(
     transcript_session.set(Some(session_id.clone()));
     transcript.set(None);
     spawn_local(async move {
-        match crate::app::fns::get_transcript(ticket_id, session_id).await {
+        match crate::app::fns::get_transcript(ticket_id, session_id.clone()).await {
             Ok(data) => transcript.set(Some(data)),
-            Err(error) => message_unavailable(error),
+            // The pane shows the failure instead of "Loading transcript…"
+            // forever: TranscriptData.error exists for exactly this (D6).
+            Err(error) => transcript.set(Some(TranscriptData {
+                session_id,
+                messages: Vec::new(),
+                generating: false,
+                error: Some(error.to_string()),
+            })),
         }
     });
-}
-
-fn message_unavailable(_error: crate::dto::MutationError) {
-    // The transcript pane is closed or unmounted; the next open refetches.
 }
 
 // --- refetch helpers ------------------------------------------------------------
@@ -277,7 +219,7 @@ fn connect_events(
     use crate::dto::BoardEvent;
 
     Effect::new(move |_| {
-        let Ok(source) = web_sys::EventSource::new("/api/events") else {
+        let Ok(source) = web_sys::EventSource::new(crate::EVENTS_PATH) else {
             return;
         };
         // Events published before (or during) hydration are not replayed by
@@ -413,7 +355,13 @@ fn card_view(
                         class="button"
                         on:click=move |event| {
                             event.stop_propagation();
-                            resume_action(resume_id.clone(), board, detail, message);
+                            run_action(
+                                resume_id.clone(),
+                                crate::app::fns::resume_ticket(resume_id.clone()),
+                                board,
+                                detail,
+                                message,
+                            );
                         }
                     >
                         "Resume"
@@ -422,7 +370,13 @@ fn card_view(
                         class="button"
                         on:click=move |event| {
                             event.stop_propagation();
-                            stop_action(stop_id.clone(), board, detail, message);
+                            run_action(
+                                stop_id.clone(),
+                                crate::app::fns::stop_sessions(stop_id.clone()),
+                                board,
+                                detail,
+                                message,
+                            );
                         }
                     >
                         "Stop"
@@ -442,7 +396,13 @@ fn card_view(
                     title=format!("Advance to {to}")
                     on:click=move |event| {
                         event.stop_propagation();
-                        advance_action(tid.clone(), to, board, detail, message);
+                        run_action(
+                            tid.clone(),
+                            crate::app::fns::advance_ticket(tid.clone(), to.to_string()),
+                            board,
+                            detail,
+                            message,
+                        );
                     }
                 >
                     {format!("→ {to}")}
@@ -489,7 +449,9 @@ fn detail_view(
     let resume_id = data.id.clone();
     let stop_id = data.id.clone();
     let approve_id = data.id.clone();
-    let session_id = data.id.clone();
+    // The detail's id is the ticket's — the session-open action targets the
+    // ticket (the server picks the role).
+    let ticket_id = data.id.clone();
     let deep_link_label = if data.openchamber.is_some() {
         "OpenChamber"
     } else {
@@ -549,7 +511,13 @@ fn detail_view(
                             <button
                                 class="button"
                                 on:click=move |_| {
-                                    resume_action(resume_id.clone(), board, detail, message)
+                                    run_action(
+                                        resume_id.clone(),
+                                        crate::app::fns::resume_ticket(resume_id.clone()),
+                                        board,
+                                        detail,
+                                        message,
+                                    );
                                 }
                             >
                                 "Resume"
@@ -557,7 +525,13 @@ fn detail_view(
                             <button
                                 class="button"
                                 on:click=move |_| {
-                                    stop_action(stop_id.clone(), board, detail, message)
+                                    run_action(
+                                        stop_id.clone(),
+                                        crate::app::fns::stop_sessions(stop_id.clone()),
+                                        board,
+                                        detail,
+                                        message,
+                                    );
                                 }
                             >
                                 "Stop sessions"
@@ -576,7 +550,13 @@ fn detail_view(
                                 class="button"
                                 title="Record the human approval (Definition of Ready input)"
                                 on:click=move |_| {
-                                    approve_action(approve_id.clone(), board, detail, message)
+                                    run_action(
+                                        approve_id.clone(),
+                                        crate::app::fns::approve_ticket(approve_id.clone()),
+                                        board,
+                                        detail,
+                                        message,
+                                    );
                                 }
                             >
                                 "Approve proposal"
@@ -598,9 +578,9 @@ fn detail_view(
                                     "No proposal exists yet. The factory requires an approved \
                                      OpenSpec proposal before code is written."
                                 </p>
-                                <p>
-                                    <a href=factory_rule>"Factory rule — openspec/config.yaml"</a>
-                                </p>
+                                // Browsers refuse to navigate to `file://` links from an
+                                // http page, so the path is text to copy instead of a link.
+                                <p class="muted">"Factory rule — "{factory_rule}</p>
                             </div>
                         }
                             .into_any()
@@ -687,7 +667,13 @@ fn detail_view(
                 <button
                     class="button"
                     on:click=move |_| {
-                        start_session_action(session_id.clone(), board, detail, message);
+                        run_action(
+                            ticket_id.clone(),
+                            crate::app::fns::open_session(ticket_id.clone(), None, None),
+                            board,
+                            detail,
+                            message,
+                        );
                     }
                 >
                     "Start session"

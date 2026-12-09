@@ -1,0 +1,208 @@
+//! Object-safe ports: mirrors of the core port traits the server wires
+//! against.
+//!
+//! Core's port traits use `impl Future` returns (RPITIT) and are therefore
+//! not dyn-compatible. The server needs trait objects (the wiring seam is one
+//! constructor), so these object-safe ports mirror the core ones, with
+//! blanket impls over any core port implementation: today the in-memory
+//! stack, in the persistence change the Postgres stack — without touching
+//! anything else.
+
+use futures_util::future::BoxFuture;
+use unicron_core::{
+    Escalation, SessionHandle, SessionRequest, Ticket, TicketId, TranscriptEntry, WorkTrigger,
+};
+
+/// Tickets (mirrors [`unicron_core::TicketRepository`]).
+pub trait BoardTickets: Send + Sync {
+    fn save<'a>(
+        &'a self,
+        ticket: &'a mut Ticket,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
+    fn get(
+        &self,
+        id: TicketId,
+    ) -> BoxFuture<'_, Result<Option<Ticket>, unicron_core::StorageError>>;
+    fn list(&self) -> BoxFuture<'_, Result<Vec<Ticket>, unicron_core::StorageError>>;
+}
+
+impl<R: unicron_core::TicketRepository> BoardTickets for R {
+    fn save<'a>(
+        &'a self,
+        ticket: &'a mut Ticket,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::TicketRepository::save(self, ticket))
+    }
+
+    fn get(
+        &self,
+        id: TicketId,
+    ) -> BoxFuture<'_, Result<Option<Ticket>, unicron_core::StorageError>> {
+        Box::pin(unicron_core::TicketRepository::get(self, id))
+    }
+
+    fn list(&self) -> BoxFuture<'_, Result<Vec<Ticket>, unicron_core::StorageError>> {
+        Box::pin(unicron_core::TicketRepository::list(self))
+    }
+}
+
+/// Agent sessions (mirrors [`unicron_core::SessionGateway`]).
+pub trait AgentSessions: Send + Sync {
+    fn open(
+        &self,
+        request: SessionRequest,
+    ) -> BoxFuture<'_, Result<SessionHandle, unicron_core::GatewayError>>;
+    fn send_prompt<'a>(
+        &'a self,
+        session_id: &'a str,
+        prompt: String,
+    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>>;
+    fn close<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>>;
+}
+
+impl<G: unicron_core::SessionGateway> AgentSessions for G {
+    fn open(
+        &self,
+        request: SessionRequest,
+    ) -> BoxFuture<'_, Result<SessionHandle, unicron_core::GatewayError>> {
+        Box::pin(unicron_core::SessionGateway::open(self, request))
+    }
+
+    fn send_prompt<'a>(
+        &'a self,
+        session_id: &'a str,
+        prompt: String,
+    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>> {
+        Box::pin(unicron_core::SessionGateway::send_prompt(
+            self, session_id, prompt,
+        ))
+    }
+
+    fn close<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>> {
+        Box::pin(unicron_core::SessionGateway::close(self, session_id))
+    }
+}
+
+/// Recorded sessions (mirrors [`unicron_core::SessionStore`]).
+pub trait SessionRecords: Send + Sync {
+    fn record_opened<'a>(
+        &'a self,
+        handle: &'a SessionHandle,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
+    fn record_closed<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
+    fn list_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> BoxFuture<'_, Result<Vec<SessionHandle>, unicron_core::StorageError>>;
+}
+
+impl<S: unicron_core::SessionStore> SessionRecords for S {
+    fn record_opened<'a>(
+        &'a self,
+        handle: &'a SessionHandle,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::SessionStore::record_opened(self, handle))
+    }
+
+    fn record_closed<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::SessionStore::record_closed(self, session_id))
+    }
+
+    fn list_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> BoxFuture<'_, Result<Vec<SessionHandle>, unicron_core::StorageError>> {
+        Box::pin(unicron_core::SessionStore::list_for_ticket(self, ticket_id))
+    }
+}
+
+/// Mirrored transcripts (mirrors [`unicron_core::TranscriptStore`]).
+pub trait TranscriptRecords: Send + Sync {
+    fn append<'a>(
+        &'a self,
+        session_id: &'a str,
+        entry: &'a TranscriptEntry,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
+    fn replace<'a>(
+        &'a self,
+        session_id: &'a str,
+        expected: &'a [TranscriptEntry],
+        entries: &'a [TranscriptEntry],
+    ) -> BoxFuture<'a, Result<bool, unicron_core::StorageError>>;
+    fn read<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<TranscriptEntry>, unicron_core::StorageError>>;
+}
+
+impl<T: unicron_core::TranscriptStore> TranscriptRecords for T {
+    fn append<'a>(
+        &'a self,
+        session_id: &'a str,
+        entry: &'a TranscriptEntry,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::TranscriptStore::append(
+            self, session_id, entry,
+        ))
+    }
+
+    fn replace<'a>(
+        &'a self,
+        session_id: &'a str,
+        expected: &'a [TranscriptEntry],
+        entries: &'a [TranscriptEntry],
+    ) -> BoxFuture<'a, Result<bool, unicron_core::StorageError>> {
+        Box::pin(unicron_core::TranscriptStore::replace(
+            self, session_id, expected, entries,
+        ))
+    }
+
+    fn read<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<TranscriptEntry>, unicron_core::StorageError>> {
+        Box::pin(unicron_core::TranscriptStore::read(self, session_id))
+    }
+}
+
+/// Escalation history (mirrors [`unicron_core::EscalationStore`]).
+pub trait EscalationRecords: Send + Sync {
+    fn record<'a>(
+        &'a self,
+        ticket_id: TicketId,
+        escalation: &'a Escalation,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
+}
+
+impl<E: unicron_core::EscalationStore> EscalationRecords for E {
+    fn record<'a>(
+        &'a self,
+        ticket_id: TicketId,
+        escalation: &'a Escalation,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::EscalationStore::record(
+            self, ticket_id, escalation,
+        ))
+    }
+}
+
+/// Work-trigger publisher: the seam between status changes and the
+/// orchestrator's queue. The in-memory stack has no lane (`None`); the real
+/// stack publishes into NATS JetStream. Fire-and-forget by design: triggers
+/// are re-derivable from ticket status (design D8), so a lost trigger costs
+/// latency, never correctness.
+pub trait TriggerSink: Send + Sync {
+    fn publish_trigger(&self, trigger: WorkTrigger);
+}

@@ -35,15 +35,23 @@ pub mod status;
 pub mod ticket;
 pub mod time;
 
-#[cfg(test)]
-pub(crate) mod test_support;
+/// Shared test fixtures: ticket builders and the change fixtures. Public
+/// (doc-hidden) rather than `cfg(test)` so the crate's own integration tests
+/// (`tests/pg_ticket_repo.rs`) import the same constants — an integration
+/// test compiles this crate without `cfg(test)`, and a feature gate would
+/// make `cargo test` skip it. Not part of the public API.
+#[doc(hidden)]
+pub mod test_support;
 
 // Core domain surface, re-exported for downstream crates.
 pub use escalation::{
     DEFAULT_FAILURE_THRESHOLD, Escalation, EscalationCase, escalate, failing_tests, failure_loop,
     proposal_awaiting_approval, record_failure, resume,
 };
-pub use event::{ActionOutcome, Actor, ActorRole, DomainEvent, EventKind};
+pub use event::{
+    ActionOutcome, Actor, ActorRole, DomainEvent, EventKind, NATS_SUBJECT_PREFIX,
+    ParseActorRoleError, SYSTEM_ACTOR_NAME,
+};
 pub use gate::{
     GateDecider, GateKind, GateResult, GateVerdict, RuleBasedGateDecider, check_definition_of_done,
     check_definition_of_ready, check_proposal_present,
@@ -52,7 +60,7 @@ pub use machine::{TransitionError, advance};
 pub use ports::{
     EscalationRecord, EscalationStore, GatewayError, QueueError, SessionGateway, SessionHandle,
     SessionRequest, SessionStore, StorageError, TicketRepository, TranscriptEntry, TranscriptStore,
-    WorkQueue, WorkTrigger,
+    USER_SPEAKER, WorkQueue, WorkTrigger,
 };
 pub use status::Status;
 pub use ticket::{

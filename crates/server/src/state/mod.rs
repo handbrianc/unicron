@@ -4,220 +4,60 @@
 //! objects here (the real Postgres stack arrives with the persistence change);
 //! swapping backends is a one-constructor change in
 //! [`AppServices::in_memory`].
+//!
+//! Layout: [`ports`] (object-safe port mirrors), [`registry`] (the live
+//! session registry), [`mapping`] (slug/DTO mapping helpers); this module
+//! keeps [`AppServices`] and the request paths.
+
+mod mapping;
+mod ports;
+mod registry;
+
+pub use mapping::{case_slug, gate_slug, parse_case, parse_role, parse_status_slug, role_slug};
+pub use ports::{
+    AgentSessions, BoardTickets, EscalationRecords, SessionRecords, TranscriptRecords, TriggerSink,
+};
+pub use registry::{SessionEntry, SessionRegistry};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
-use unicron_config::Config;
+use unicron_config::{
+    Config, DEFAULT_OPENCODE_USERNAME, ENV_OPENCODE_PASSWORD, ENV_OPENCODE_SERVER_PASSWORD,
+    ENV_OPENCODE_USERNAME,
+};
 use unicron_core::memory::{
     InMemoryEscalationStore, InMemorySessionGateway, InMemorySessionStore,
     InMemoryTicketRepository, InMemoryTranscriptStore,
 };
 use unicron_core::{
-    Actor, ActorRole, BlockInfo, Escalation, EscalationCase, GateKind, RuleBasedGateDecider,
-    SessionHandle, SessionRequest, Status, Ticket, TicketId, TranscriptEntry, WorkTrigger, advance,
-    escalate, resume,
-};
-use unicron_opencode_client::types::message::{
-    AssistantContent, KnownContent, KnownMessage, SessionMessage, ToolState,
+    Actor, ActorRole, Escalation, RuleBasedGateDecider, SessionRequest, Status, Ticket, TicketId,
+    WorkTrigger, advance, escalate, resume,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
 use crate::dto::{
-    BlockedInfo, BoardData, BoardEvent, Doc, MutationError, SessionInfo, TicketDetail,
-    TicketSummary, TranscriptData, TranscriptMessage,
+    BoardData, BoardEvent, Doc, MutationError, SessionInfo, TicketDetail, TicketSummary,
+    TranscriptData,
 };
-use crate::events::EventFanout;
-use crate::events::InMemoryFanout;
+use crate::events::{EventFanout, InMemoryFanout};
+use mapping::{
+    blocked_info, store_entry, supplemental_doc_names, transcript_message, valid_change_id,
+};
 
-// --- object-safe ports -------------------------------------------------------
-//
-// Core's port traits use `impl Future` returns (RPITIT) and are therefore not
-// dyn-compatible. The server needs trait objects (the wiring seam is one
-// constructor), so these object-safe ports mirror the core ones, with blanket
-// impls over any core port implementation: today the in-memory stack, in the
-// persistence change the Postgres stack — without touching anything else.
+/// Session slots the in-memory fan-out buffers before dropping the oldest for
+/// slow subscribers — one capacity for both stacks (the in-memory wiring and
+/// the real server's broadcaster).
+pub const FANOUT_CAPACITY: usize = 256;
 
-/// Tickets (mirrors [`unicron_core::TicketRepository`]).
-pub trait BoardTickets: Send + Sync {
-    fn save<'a>(
-        &'a self,
-        ticket: &'a mut Ticket,
-    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
-    fn get(
-        &self,
-        id: TicketId,
-    ) -> BoxFuture<'_, Result<Option<Ticket>, unicron_core::StorageError>>;
-    fn list(&self) -> BoxFuture<'_, Result<Vec<Ticket>, unicron_core::StorageError>>;
-}
+/// The actor name recorded for every action a human takes from the dashboard
+/// (advance, escalate, resume, approve) — the audit trail's spelling, agreed
+/// by the API's approve default and the server functions.
+pub const DASHBOARD_ACTOR: &str = "dashboard";
 
-impl<R: unicron_core::TicketRepository> BoardTickets for R {
-    fn save<'a>(
-        &'a self,
-        ticket: &'a mut Ticket,
-    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
-        Box::pin(unicron_core::TicketRepository::save(self, ticket))
-    }
-
-    fn get(
-        &self,
-        id: TicketId,
-    ) -> BoxFuture<'_, Result<Option<Ticket>, unicron_core::StorageError>> {
-        Box::pin(unicron_core::TicketRepository::get(self, id))
-    }
-
-    fn list(&self) -> BoxFuture<'_, Result<Vec<Ticket>, unicron_core::StorageError>> {
-        Box::pin(unicron_core::TicketRepository::list(self))
-    }
-}
-
-/// Agent sessions (mirrors [`unicron_core::SessionGateway`]).
-pub trait AgentSessions: Send + Sync {
-    fn open(
-        &self,
-        request: SessionRequest,
-    ) -> BoxFuture<'_, Result<SessionHandle, unicron_core::GatewayError>>;
-    fn send_prompt<'a>(
-        &'a self,
-        session_id: &'a str,
-        prompt: String,
-    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>>;
-    fn close<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>>;
-}
-
-impl<G: unicron_core::SessionGateway> AgentSessions for G {
-    fn open(
-        &self,
-        request: SessionRequest,
-    ) -> BoxFuture<'_, Result<SessionHandle, unicron_core::GatewayError>> {
-        Box::pin(unicron_core::SessionGateway::open(self, request))
-    }
-
-    fn send_prompt<'a>(
-        &'a self,
-        session_id: &'a str,
-        prompt: String,
-    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>> {
-        Box::pin(unicron_core::SessionGateway::send_prompt(
-            self, session_id, prompt,
-        ))
-    }
-
-    fn close<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>> {
-        Box::pin(unicron_core::SessionGateway::close(self, session_id))
-    }
-}
-
-/// Recorded sessions (mirrors [`unicron_core::SessionStore`]).
-pub trait SessionRecords: Send + Sync {
-    fn record_opened<'a>(
-        &'a self,
-        handle: &'a SessionHandle,
-    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
-    fn record_closed<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
-    fn list_for_ticket(
-        &self,
-        ticket_id: TicketId,
-    ) -> BoxFuture<'_, Result<Vec<SessionHandle>, unicron_core::StorageError>>;
-}
-
-impl<S: unicron_core::SessionStore> SessionRecords for S {
-    fn record_opened<'a>(
-        &'a self,
-        handle: &'a SessionHandle,
-    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
-        Box::pin(unicron_core::SessionStore::record_opened(self, handle))
-    }
-
-    fn record_closed<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
-        Box::pin(unicron_core::SessionStore::record_closed(self, session_id))
-    }
-
-    fn list_for_ticket(
-        &self,
-        ticket_id: TicketId,
-    ) -> BoxFuture<'_, Result<Vec<SessionHandle>, unicron_core::StorageError>> {
-        Box::pin(unicron_core::SessionStore::list_for_ticket(self, ticket_id))
-    }
-}
-
-/// Mirrored transcripts (mirrors [`unicron_core::TranscriptStore`]).
-pub trait TranscriptRecords: Send + Sync {
-    fn replace<'a>(
-        &'a self,
-        session_id: &'a str,
-        expected: &'a [TranscriptEntry],
-        entries: &'a [TranscriptEntry],
-    ) -> BoxFuture<'a, Result<bool, unicron_core::StorageError>>;
-    fn read<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<TranscriptEntry>, unicron_core::StorageError>>;
-}
-
-impl<T: unicron_core::TranscriptStore> TranscriptRecords for T {
-    fn replace<'a>(
-        &'a self,
-        session_id: &'a str,
-        expected: &'a [TranscriptEntry],
-        entries: &'a [TranscriptEntry],
-    ) -> BoxFuture<'a, Result<bool, unicron_core::StorageError>> {
-        Box::pin(unicron_core::TranscriptStore::replace(
-            self, session_id, expected, entries,
-        ))
-    }
-
-    fn read<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<TranscriptEntry>, unicron_core::StorageError>> {
-        Box::pin(unicron_core::TranscriptStore::read(self, session_id))
-    }
-}
-
-/// Escalation history (mirrors [`unicron_core::EscalationStore`]).
-pub trait EscalationRecords: Send + Sync {
-    fn record<'a>(
-        &'a self,
-        ticket_id: TicketId,
-        escalation: &'a Escalation,
-    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
-}
-
-impl<E: unicron_core::EscalationStore> EscalationRecords for E {
-    fn record<'a>(
-        &'a self,
-        ticket_id: TicketId,
-        escalation: &'a Escalation,
-    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
-        Box::pin(unicron_core::EscalationStore::record(
-            self, ticket_id, escalation,
-        ))
-    }
-}
-
-/// Work-trigger publisher: the seam between status changes and the
-/// orchestrator's queue. The in-memory stack has no lane (`None`); the real
-/// stack publishes into NATS JetStream. Fire-and-forget by design: triggers
-/// are re-derivable from ticket status (design D8), so a lost trigger costs
-/// latency, never correctness.
-pub trait TriggerSink: Send + Sync {
-    fn publish_trigger(&self, trigger: WorkTrigger);
-}
+/// Reconnect backoff for the OpenCode relay.
+pub const RELAY_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Everything the board needs, behind ports. Cloned freely.
 #[derive(Clone)]
@@ -256,7 +96,7 @@ impl AppServices {
             session_store: Arc::new(InMemorySessionStore::new()),
             transcripts: Arc::new(InMemoryTranscriptStore::new()),
             escalations: Arc::new(InMemoryEscalationStore::new()),
-            fanout: InMemoryFanout::shared(256),
+            fanout: InMemoryFanout::shared(FANOUT_CAPACITY),
             client: Arc::new(apply_opencode_auth(client, opencode_password)),
             registry: SessionRegistry::new(),
             project_path: config.project_path(),
@@ -337,7 +177,7 @@ impl AppServices {
         let (proposal, supplemental_docs) = match &change_id {
             Some(change_id) => {
                 let dir = self.change_dir(change_id);
-                let proposal = match self.read_change_doc(&dir, "proposal.md") {
+                let proposal = match self.read_change_doc(&dir, "proposal.md").await {
                     Some(doc) => Some(doc),
                     None => ticket.openspec.as_ref().and_then(|o| {
                         o.proposal.as_ref().map(|text| Doc {
@@ -346,14 +186,14 @@ impl AppServices {
                         })
                     }),
                 };
-                let docs = match &ticket.openspec {
-                    Some(link) => link
-                        .supplemental_docs
-                        .iter()
-                        .filter_map(|name| self.read_change_doc(&dir, name))
-                        .collect(),
-                    None => Vec::new(),
-                };
+                let mut docs = Vec::new();
+                if let Some(link) = &ticket.openspec {
+                    for name in &link.supplemental_docs {
+                        if let Some(doc) = self.read_change_doc(&dir, name).await {
+                            docs.push(doc);
+                        }
+                    }
+                }
                 (proposal, docs)
             }
             None => {
@@ -436,7 +276,7 @@ impl AppServices {
                         session_id: session_id.to_string(),
                         messages: entries
                             .iter()
-                            .map(|entry| TranscriptMessage {
+                            .map(|entry| crate::dto::TranscriptMessage {
                                 id: None,
                                 role: entry.speaker.clone(),
                                 text: entry.content.clone(),
@@ -493,13 +333,13 @@ impl AppServices {
         let mut ticket = match &change_id {
             Some(change_id) => {
                 let dir = self.change_dir(change_id);
-                match std::fs::read_to_string(dir.join("proposal.md")) {
+                match tokio::fs::read_to_string(dir.join("proposal.md")).await {
                     Ok(proposal) => {
                         let mut ticket = Ticket::for_openspec_change(title, change_id, proposal);
                         ticket.openspec = Some(unicron_core::OpenSpecLink {
                             change_id: change_id.clone(),
                             proposal: ticket.openspec.as_ref().and_then(|o| o.proposal.clone()),
-                            supplemental_docs: supplemental_doc_names(&dir),
+                            supplemental_docs: supplemental_doc_names(&dir).await,
                         });
                         ticket
                     }
@@ -526,7 +366,7 @@ impl AppServices {
             .as_ref()
             .is_some_and(|o| o.proposal.is_some())
         {
-            self.derive_ready_inputs(&mut ticket);
+            self.derive_ready_inputs(&mut ticket).await;
         }
 
         self.tickets
@@ -550,7 +390,7 @@ impl AppServices {
         match advance(
             &mut ticket,
             to,
-            Actor::human("dashboard"),
+            Actor::human(DASHBOARD_ACTOR),
             &RuleBasedGateDecider,
         ) {
             Ok(_) => {}
@@ -594,7 +434,11 @@ impl AppServices {
         escalation: Escalation,
     ) -> Result<TicketSummary, MutationError> {
         let mut ticket = self.ticket(id).await?;
-        match escalate(&mut ticket, escalation.clone(), Actor::human("dashboard")) {
+        match escalate(
+            &mut ticket,
+            escalation.clone(),
+            Actor::human(DASHBOARD_ACTOR),
+        ) {
             Ok(_) => {}
             Err(unicron_core::TransitionError::InvalidState(message)) => {
                 return Err(MutationError::new("invalid_state", message));
@@ -612,7 +456,7 @@ impl AppServices {
     /// Resume a blocked ticket back to its prior pipeline status.
     pub async fn resume(&self, id: TicketId) -> Result<TicketSummary, MutationError> {
         let mut ticket = self.ticket(id).await?;
-        match resume(&mut ticket, Actor::human("dashboard")) {
+        match resume(&mut ticket, Actor::human(DASHBOARD_ACTOR)) {
             Ok(_) => {}
             Err(unicron_core::TransitionError::InvalidState(message)) => {
                 return Err(MutationError::new("invalid_state", message));
@@ -659,7 +503,6 @@ impl AppServices {
                 ticket_id: id,
                 role,
                 model,
-                instructions: None,
             })
             .await
             .map_err(|e| MutationError::new("gateway", e.to_string()))?;
@@ -841,12 +684,12 @@ impl AppServices {
     /// and the current-state doc is seeded from `design.md`. A change
     /// without those docs skips the input; the gate then reports it as an
     /// unmet criterion instead of guessing.
-    fn derive_ready_inputs(&self, ticket: &mut Ticket) {
+    async fn derive_ready_inputs(&self, ticket: &mut Ticket) {
         let Some(change_id) = ticket.openspec.as_ref().map(|link| link.change_id.clone()) else {
             return;
         };
         let dir = self.change_dir(&change_id);
-        if let Some(checklist) = self.read_change_doc(&dir, "checklist.md") {
+        if let Some(checklist) = self.read_change_doc(&dir, "checklist.md").await {
             let lines = checklist.content.lines().count();
             ticket.record_atomicity(
                 true,
@@ -854,13 +697,13 @@ impl AppServices {
                 Actor::system(),
             );
         }
-        if let Some(design) = self.read_change_doc(&dir, "design.md") {
+        if let Some(design) = self.read_change_doc(&dir, "design.md").await {
             ticket.write_current_state_doc(design.content);
         }
     }
 
-    fn read_change_doc(&self, dir: &Path, name: &str) -> Option<Doc> {
-        let content = std::fs::read_to_string(dir.join(name)).ok()?;
+    async fn read_change_doc(&self, dir: &Path, name: &str) -> Option<Doc> {
+        let content = tokio::fs::read_to_string(dir.join(name)).await.ok()?;
         Some(Doc {
             name: name.to_string(),
             content,
@@ -868,126 +711,17 @@ impl AppServices {
     }
 }
 
-/// One linked session's live state (the in-memory session store cannot carry
-/// the generating flag or list closed sessions, so the server keeps this).
-#[derive(Debug, Clone)]
-pub struct SessionEntry {
-    pub session_id: String,
-    pub ticket_id: TicketId,
-    pub role: ActorRole,
-    pub model: Option<String>,
-    pub opened_at: chrono::DateTime<chrono::Utc>,
-    /// The session is currently generating (OpenCode reported activity).
-    pub active: bool,
-    /// Closed by a human stop action.
-    pub closed: bool,
-}
-
-/// Live session registry (shared mutable state, mutex-guarded).
-#[derive(Debug, Default, Clone)]
-pub struct SessionRegistry {
-    entries: Arc<std::sync::Mutex<Vec<SessionEntry>>>,
-}
-
-impl SessionRegistry {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn insert(&self, handle: SessionHandle) {
-        let mut entries = self.entries.lock().expect("session registry poisoned");
-        if entries
-            .iter()
-            .any(|entry| entry.session_id == handle.session_id)
-        {
-            return;
-        }
-        entries.push(SessionEntry {
-            session_id: handle.session_id,
-            ticket_id: handle.ticket_id,
-            role: handle.role,
-            model: handle.model,
-            opened_at: handle.opened_at,
-            active: false,
-            closed: false,
-        });
-    }
-
-    /// Update the generating flag; returns whether the state changed (so the
-    /// relay only announces real transitions).
-    pub fn set_generating(&self, session_id: &str, active: bool) -> bool {
-        let mut entries = self.entries.lock().expect("session registry poisoned");
-        let Some(entry) = entries.iter_mut().find(|e| e.session_id == session_id) else {
-            return false;
-        };
-        if entry.active == active {
-            return false;
-        }
-        entry.active = active;
-        true
-    }
-
-    pub fn is_generating(&self, session_id: &str) -> bool {
-        self.entries
-            .lock()
-            .expect("session registry poisoned")
-            .iter()
-            .any(|e| e.session_id == session_id && e.active && !e.closed)
-    }
-
-    pub fn mark_closed(&self, session_id: &str) {
-        if let Some(entry) = self
-            .entries
-            .lock()
-            .expect("session registry poisoned")
-            .iter_mut()
-            .find(|e| e.session_id == session_id)
-        {
-            entry.closed = true;
-            entry.active = false;
-        }
-    }
-
-    pub fn ticket_of(&self, session_id: &str) -> Option<TicketId> {
-        self.entries
-            .lock()
-            .expect("session registry poisoned")
-            .iter()
-            .find(|e| e.session_id == session_id)
-            .map(|e| e.ticket_id)
-    }
-
-    pub fn list_for_ticket(&self, ticket_id: &TicketId) -> Vec<SessionEntry> {
-        let entries = self.entries.lock().expect("session registry poisoned");
-        let mut list: Vec<SessionEntry> = entries
-            .iter()
-            .filter(|e| &e.ticket_id == ticket_id)
-            .cloned()
-            .collect();
-        list.sort_by_key(|entry| entry.opened_at);
-        list
-    }
-
-    pub fn open_for_ticket(&self, ticket_id: &TicketId) -> Vec<SessionEntry> {
-        self.list_for_ticket(ticket_id)
-            .into_iter()
-            .filter(|e| !e.closed)
-            .collect()
-    }
-}
-
 // --- OpenCode auth ----------------------------------------------------------
 
-/// Basic-auth username and password environment variables for an
-/// already-running OpenCode server. OpenCode v2 always answers behind basic
-/// auth: the username is `opencode` unless `OPENCODE_USERNAME` says
-/// otherwise, and the password comes from `OPENCODE_PASSWORD` (or its legacy
-/// alias) unless the caller hands one over — a spawned instance's generated
-/// password, which no environment ever carries.
-pub const ENV_OPENCODE_USERNAME: &str = "OPENCODE_USERNAME";
-pub const ENV_OPENCODE_PASSWORD: &str = "OPENCODE_PASSWORD";
-pub const ENV_OPENCODE_SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
-
+/// Basic-auth username and password for an already-running OpenCode server.
+/// OpenCode v2 always answers behind basic auth: the username is
+/// `DEFAULT_OPENCODE_USERNAME` unless `ENV_OPENCODE_USERNAME` says
+/// otherwise, and the password comes from `ENV_OPENCODE_PASSWORD` (or its
+/// legacy alias) unless the caller hands one over — a spawned instance's
+/// generated password, which no environment ever carries. The variable
+/// names and the default username live in `unicron-config`, the single
+/// source of env names (`serve.rs` reads the same consts).
+///
 /// Attaches basic auth to the client: the caller's password when it has one
 /// (a spawned instance's), the environment's otherwise. Without either, the
 /// client stays unauthenticated — right for passwordless servers (the stub),
@@ -1000,214 +734,12 @@ pub fn apply_opencode_auth(client: OpenCodeClient, password: Option<&str>) -> Op
         .filter(|value| !value.is_empty());
     match resolved {
         Some(password) => {
-            let username =
-                std::env::var(ENV_OPENCODE_USERNAME).unwrap_or_else(|_| "opencode".into());
+            let username = std::env::var(ENV_OPENCODE_USERNAME)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| DEFAULT_OPENCODE_USERNAME.to_string());
             client.with_basic_auth(username, password)
         }
         None => client,
     }
 }
-
-// --- mapping helpers --------------------------------------------------------
-
-fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
-    BlockedInfo {
-        case: case_slug(blocked.case).to_string(),
-        case_label: blocked.case.label().to_string(),
-        reason: blocked.reason.clone(),
-        evidence: blocked.evidence.clone(),
-        prior_status: blocked.prior_status.to_string(),
-        blocked_at: blocked.blocked_at.to_rfc3339(),
-    }
-}
-
-/// Slug of an escalation case (serde's snake_case names, mirrored here so the
-/// wire format does not depend on serde round-trips).
-pub fn case_slug(case: EscalationCase) -> &'static str {
-    match case {
-        EscalationCase::ProposalApproval => "proposal_approval",
-        EscalationCase::InitialArchitecture => "initial_architecture",
-        EscalationCase::HighRiskArchitectureChange => "high_risk_architecture_change",
-        EscalationCase::RepeatedlyFailingLoop => "repeatedly_failing_loop",
-        EscalationCase::FailingTests => "failing_tests",
-        EscalationCase::ContradictoryRequirements => "contradictory_requirements",
-        EscalationCase::HighRiskPullRequest => "high_risk_pull_request",
-        EscalationCase::HighRiskDeployment => "high_risk_deployment",
-    }
-}
-
-/// Parse an escalation case slug (inverse of [`case_slug`]).
-pub fn parse_case(slug: &str) -> Option<EscalationCase> {
-    EscalationCase::ALL
-        .into_iter()
-        .find(|c| case_slug(*c) == slug)
-}
-
-/// Slug of an agent role (serde's snake_case names).
-pub fn role_slug(role: ActorRole) -> &'static str {
-    match role {
-        ActorRole::Planner => "planner",
-        ActorRole::Implementer => "implementer",
-        ActorRole::Verifier => "verifier",
-        ActorRole::Gatekeeper => "gatekeeper",
-        ActorRole::Human => "human",
-        ActorRole::System => "system",
-    }
-}
-
-/// Parse a role slug (inverse of [`role_slug`]).
-pub fn parse_role(slug: &str) -> Option<ActorRole> {
-    let role = match slug {
-        "planner" => ActorRole::Planner,
-        "implementer" => ActorRole::Implementer,
-        "verifier" => ActorRole::Verifier,
-        "gatekeeper" => ActorRole::Gatekeeper,
-        "human" => ActorRole::Human,
-        "system" => ActorRole::System,
-        _ => return None,
-    };
-    Some(role)
-}
-
-/// Parse a status slug (`proposed`, `ready`, …) into a pipeline status.
-pub fn parse_status_slug(slug: &str) -> Option<Status> {
-    serde_json::from_value(serde_json::Value::String(slug.to_string())).ok()
-}
-
-/// Slug of a gate kind (serde's snake_case names).
-pub fn gate_slug(gate: GateKind) -> &'static str {
-    match gate {
-        GateKind::Proposal => "proposal",
-        GateKind::DefinitionOfReady => "definition_of_ready",
-        GateKind::DefinitionOfDone => "definition_of_done",
-    }
-}
-
-/// Reject change ids that could escape the changes directory.
-fn valid_change_id(id: &str) -> Result<String, MutationError> {
-    if id.is_empty()
-        || id.contains('/')
-        || id.contains('\\')
-        || id.contains("..")
-        || id.starts_with('.')
-    {
-        return Err(MutationError::new(
-            "invalid_input",
-            format!("invalid OpenSpec change id `{id}`"),
-        ));
-    }
-    Ok(id.to_string())
-}
-
-/// Supplemental docs of an OpenSpec change: the markdown files next to the
-/// proposal, other than the proposal itself.
-fn supplemental_doc_names(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().to_string();
-            (name.ends_with(".md") && name != "proposal.md").then_some(name)
-        })
-        .collect();
-    names.sort();
-    names
-}
-
-/// Map one OpenCode message into a transcript entry.
-fn transcript_message(message: &SessionMessage) -> TranscriptMessage {
-    match message {
-        SessionMessage::Known(KnownMessage::User(user)) => TranscriptMessage {
-            id: Some(user.id.clone()),
-            role: "user".to_string(),
-            text: user.text.clone(),
-            at: Some(epoch_to_rfc3339(user.time.created)),
-        },
-        SessionMessage::Known(KnownMessage::Assistant(assistant)) => {
-            let mut text = String::new();
-            for part in &assistant.content {
-                let AssistantContent::Known(KnownContent::Text(text_part)) = part else {
-                    continue;
-                };
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&text_part.text);
-            }
-            for part in &assistant.content {
-                let AssistantContent::Known(KnownContent::Tool(tool)) = part else {
-                    continue;
-                };
-                text.push_str(&format!(
-                    "\n[tool {} — {}]",
-                    tool.name,
-                    tool_state_label(&tool.state)
-                ));
-            }
-            TranscriptMessage {
-                id: Some(assistant.id.clone()),
-                role: "assistant".to_string(),
-                text,
-                at: Some(epoch_to_rfc3339(assistant.time.created)),
-            }
-        }
-        other => TranscriptMessage {
-            id: other.id().map(str::to_string),
-            role: other.kind().to_string(),
-            text: String::new(),
-            at: None,
-        },
-    }
-}
-
-fn tool_state_label(state: &ToolState) -> &'static str {
-    match state {
-        ToolState::Streaming { .. } => "streaming",
-        ToolState::Running { .. } => "running",
-        ToolState::Completed { .. } => "completed",
-        ToolState::Error { .. } => "error",
-    }
-}
-
-fn epoch_to_rfc3339(epoch_ms: f64) -> String {
-    chrono::DateTime::from_timestamp_millis(epoch_ms as i64)
-        .unwrap_or_default()
-        .to_rfc3339()
-}
-
-/// Best-effort transcript mirror entry for the store (user/assistant text
-/// only; the full history lives in OpenCode). The caller owns the session id
-/// the entry is keyed under — a message's own id is a message id, not a
-/// session id.
-fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
-    let (speaker, content) = match message {
-        SessionMessage::Known(KnownMessage::User(user)) => ("user", user.text.clone()),
-        SessionMessage::Known(KnownMessage::Assistant(assistant)) => {
-            let text = assistant
-                .content
-                .iter()
-                .filter_map(|part| match part {
-                    AssistantContent::Known(KnownContent::Text(text_part)) => {
-                        Some(text_part.text.clone())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if text.is_empty() {
-                return None;
-            }
-            ("assistant", text)
-        }
-        _ => return None,
-    };
-    Some(TranscriptEntry {
-        speaker: speaker.to_string(),
-        content,
-        at: unicron_core::time::now(),
-    })
-}
-
-/// Reconnect backoff for the OpenCode relay.
-pub const RELAY_BACKOFF: Duration = Duration::from_secs(5);

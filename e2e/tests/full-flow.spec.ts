@@ -21,36 +21,14 @@
  */
 
 import { expect, test } from "@playwright/test";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const e2eDir = path.resolve(here, "..");
+import { cardInColumn, makeApi, state } from "./helpers";
 
-interface ComposeState {
-  serverPort: number;
-  stubPort: number;
-}
+const stateFile = ".compose-state.json";
 
-function state(): ComposeState {
-  return JSON.parse(fs.readFileSync(path.join(e2eDir, ".compose-state.json"), "utf8"));
-}
+const boardUrl = () => `http://127.0.0.1:${state(stateFile).serverPort}`;
 
-const boardUrl = () => `http://127.0.0.1:${state().serverPort}`;
-
-async function api(
-  method: "GET" | "POST",
-  pathName: string,
-  body?: unknown,
-): Promise<{ status: number; json: () => Promise<any> }> {
-  const response = await fetch(`${boardUrl()}${pathName}`, {
-    method,
-    headers: body === undefined ? undefined : { "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  return { status: response.status, json: () => response.json() };
-}
+const api = makeApi(stateFile);
 
 interface TicketDetail {
   id: string;
@@ -76,11 +54,21 @@ async function waitForStatus(id: string, status: string, timeout = 45_000): Prom
   return detail;
 }
 
-const cardInColumn = (
-  page: import("@playwright/test").Page,
-  id: string,
-  column: string,
-) => page.locator(`.column[data-column="${column}"] .card[data-ticket-id="${id}"]`);
+/** Poll the drill-down until a session with `role` exists on the ticket. */
+async function waitForSession(id: string, role: string, timeout = 30_000): Promise<TicketDetail> {
+  let detail!: TicketDetail;
+  await expect
+    .poll(
+      async () => {
+        const response = await api("GET", `/api/tickets/${id}`);
+        detail = (await response.json()) as TicketDetail;
+        return detail.sessions.some((session) => session.role === role);
+      },
+      { timeout, intervals: [250, 500] },
+    )
+    .toBe(true);
+  return detail;
+}
 
 test.describe("8.1 — the full factory flow on the Compose stack", () => {
   test("change → blocked (approval) → unblock → blocked (failures) → unblock → verifying", async ({
@@ -156,7 +144,10 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     // verifying).
     await detailPane.getByRole("button", { name: "Resume" }).click();
     await waitForStatus(ticket.id, "verifying", 60_000);
-    const finalDetail = (await (await api("GET", `/api/tickets/${ticket.id}`)).json()) as TicketDetail;
+    // The delegated verifier trigger publishes after the step's persist, so
+    // the verifier session lands a beat after the status flip — poll for it
+    // instead of fetching once.
+    const finalDetail = await waitForSession(ticket.id, "verifier");
     expect(finalDetail.blocked).toBeNull();
     const roles = finalDetail.sessions.map((session) => session.role);
     expect(roles).toContain("gatekeeper");
@@ -166,12 +157,19 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     expect(roles.filter((role) => role === "implementer").length).toBeGreaterThanOrEqual(4);
 
     // The board agrees, and the ticket stays in verifying: nothing (no
-    // recorded test results, no agent) moves it past the DoD gate.
+    // recorded test results, no agent) moves it past the DoD gate. Poll the
+    // Sample the API throughout a bounded window so a later wrong move is
+    // caught, not just a single successful response.
     await page.goto(boardUrl());
     await expect(cardInColumn(page, ticket.id, "verifying")).toBeVisible();
-    await page.waitForTimeout(4_000);
-    const settled = (await (await api("GET", `/api/tickets/${ticket.id}`)).json()) as TicketDetail;
-    expect(settled.status).toBe("verifying");
+    let settled!: TicketDetail;
+    const observationDeadline = Date.now() + 5_000;
+    while (Date.now() < observationDeadline) {
+      const response = await api("GET", `/api/tickets/${ticket.id}`);
+      settled = (await response.json()) as TicketDetail;
+      expect(settled.status).toBe("verifying");
+      await page.waitForTimeout(250);
+    }
     expect(settled.blocked).toBeNull();
   });
 });

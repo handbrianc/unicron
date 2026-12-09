@@ -9,9 +9,12 @@ use sqlx::PgPool;
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::pg::{role_from_str, role_name, storage_error};
+use crate::pg::{
+    SESSION_STATE_CLOSED, SESSION_STATE_OPEN, role_from_str, role_name, storage_error,
+};
 use crate::ports::{SessionHandle, SessionStore, StorageError};
 use crate::ticket::TicketId;
+use crate::time::now;
 
 #[derive(Debug, Clone)]
 pub struct PgSessionStore {
@@ -31,10 +34,11 @@ impl PgSessionStore {
     ) -> Result<Vec<SessionHandle>, StorageError> {
         let rows = sqlx::query(
             "SELECT id, ticket_id, role, model, opened_at
-             FROM sessions WHERE ticket_id = $1 AND state = 'open'
+             FROM sessions WHERE ticket_id = $1 AND state = $2
              ORDER BY opened_at, id",
         )
         .bind(ticket_id)
+        .bind(SESSION_STATE_OPEN)
         .fetch_all(&self.pool)
         .await
         .map_err(storage_error)?;
@@ -58,13 +62,14 @@ impl SessionStore for PgSessionStore {
     async fn record_opened(&self, handle: &SessionHandle) -> Result<(), StorageError> {
         let result = sqlx::query(
             "INSERT INTO sessions (id, ticket_id, role, model, state, opened_at)
-             VALUES ($1, $2, $3, $4, 'open', $5)
+             VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(&handle.session_id)
         .bind(handle.ticket_id)
         .bind(role_name(handle.role))
         .bind(&handle.model)
+        .bind(SESSION_STATE_OPEN)
         .bind(handle.opened_at)
         .execute(&self.pool)
         .await
@@ -106,9 +111,10 @@ impl SessionStore for PgSessionStore {
 
     async fn record_closed(&self, session_id: &str) -> Result<(), StorageError> {
         let result = sqlx::query!(
-            "UPDATE sessions SET state = 'closed', closed_at = $2 WHERE id = $1",
+            "UPDATE sessions SET state = $1, closed_at = $2 WHERE id = $3",
+            SESSION_STATE_CLOSED,
+            now(),
             session_id,
-            Utc::now(),
         )
         .execute(&self.pool)
         .await

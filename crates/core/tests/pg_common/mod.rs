@@ -6,7 +6,7 @@
 //! database, runs the embedded migrations in it, and drops it afterwards.
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{PgPool, Row};
+use sqlx::{ConnectOptions, PgPool, Row};
 
 /// The test server: DATABASE_URL (default: the Compose Postgres). Only the
 /// server endpoint is used; scratch databases carry all test data.
@@ -14,6 +14,21 @@ pub fn server_options() -> PgConnectOptions {
     server_url()
         .parse()
         .expect("DATABASE_URL is a valid Postgres URL")
+}
+
+fn scratch_url(options: PgConnectOptions, database: &str) -> String {
+    let options = options.database(database);
+    let mut url = options.to_url_lossy();
+    {
+        let mut query = url.query_pairs_mut();
+        if let Some(application_name) = options.get_application_name() {
+            query.append_pair("application_name", application_name);
+        }
+        if let Some(options) = options.get_options() {
+            query.append_pair("options", options);
+        }
+    }
+    url.to_string()
 }
 
 /// DATABASE_URL as a plain string, for the skip message.
@@ -77,6 +92,15 @@ impl ScratchDb {
         .expect("drop the scratch database");
         admin.close().await;
     }
+
+    /// The scratch database's connection URL (DATABASE_URL with the scratch
+    /// database as the path), for tests that open their own pool. Shared
+    /// module, so this compiles into every pg test binary; only the pool
+    /// passthrough test currently opens a pool of its own.
+    #[allow(dead_code)]
+    pub fn url(&self) -> String {
+        scratch_url(server_options(), &self.name)
+    }
 }
 
 /// Connect to the admin database, `None` when Postgres is unreachable. The
@@ -118,4 +142,34 @@ pub async fn columns(pool: &PgPool, table: &str) -> Vec<String> {
     .into_iter()
     .map(|row| row.get::<String, _>("column_name"))
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_url_preserves_connection_options() {
+        let options: PgConnectOptions =
+            "postgres://db.example:5432?sslmode=require&statement-cache-capacity=37&application_name=unicron_test&options=-c%20search_path%3Dcustom"
+                .parse()
+                .expect("parse connection options");
+        let url = scratch_url(
+            options.username("testuser").password("testpass"),
+            "unicron_test_scratch",
+        );
+        let parsed: PgConnectOptions = url.parse().expect("parse scratch URL");
+
+        assert!(url.contains("testuser:testpass@"), "{url}");
+        assert_eq!(parsed.get_username(), "testuser");
+        assert_eq!(parsed.get_host(), "db.example");
+        assert_eq!(parsed.get_port(), 5432);
+        assert_eq!(parsed.get_database(), Some("unicron_test_scratch"));
+        assert!(matches!(
+            parsed.get_ssl_mode(),
+            sqlx::postgres::PgSslMode::Require
+        ));
+        assert_eq!(parsed.get_application_name(), Some("unicron_test"));
+        assert_eq!(parsed.get_options(), Some("-c search_path=custom"));
+    }
 }

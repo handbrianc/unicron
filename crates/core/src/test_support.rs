@@ -1,4 +1,5 @@
-//! Shared test builders (only compiled for tests).
+//! Shared test fixtures (doc-hidden public: the crate's integration tests
+//! import these too — see `lib.rs`).
 
 use crate::event::{Actor, ActorRole};
 use crate::gate::RuleBasedGateDecider;

@@ -31,8 +31,4 @@ pub enum OrchestrationError {
     /// Configuration (per-role models, thresholds) is missing or invalid.
     #[error("configuration failure: {0}")]
     Config(#[from] ConfigError),
-
-    /// A NATS-level failure outside the queue port (fan-out connection).
-    #[error("message broker failure: {0}")]
-    Nats(String),
 }
