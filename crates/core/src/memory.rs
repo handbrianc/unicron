@@ -302,6 +302,20 @@ impl crate::ports::TranscriptStore for InMemoryTranscriptStore {
         Ok(())
     }
 
+    async fn replace(
+        &self,
+        session_id: &str,
+        expected: &[TranscriptEntry],
+        entries: &[TranscriptEntry],
+    ) -> Result<bool, StorageError> {
+        let mut transcripts = self.transcripts.lock().expect("transcript store poisoned");
+        if transcripts.get(session_id).map_or(&[][..], Vec::as_slice) != expected {
+            return Ok(false);
+        }
+        transcripts.insert(session_id.to_string(), entries.to_vec());
+        Ok(true)
+    }
+
     async fn read(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, StorageError> {
         Ok(lock(&self.transcripts)
             .get(session_id)
@@ -944,6 +958,14 @@ mod tests {
         assert_eq!(transcript[0].content, "first");
         assert_eq!(transcript[1].speaker, "assistant");
         assert!(store.read("absent").await.unwrap().is_empty());
+
+        let snapshot = vec![entry("user", "prompt"), entry("assistant", "reply")];
+        assert!(store.replace("s-1", &transcript, &snapshot).await.unwrap());
+        assert!(!store.replace("s-1", &transcript, &[]).await.unwrap());
+        assert_eq!(store.read("s-1").await.unwrap(), snapshot);
+        assert_eq!(store.read("s-2").await.unwrap().len(), 1);
+        assert!(store.replace("s-1", &snapshot, &[]).await.unwrap());
+        assert!(store.read("s-1").await.unwrap().is_empty());
     }
 
     #[tokio::test]

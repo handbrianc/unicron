@@ -35,7 +35,7 @@ use unicron_core::{
     Actor, ActorRole, Escalation, RuleBasedGateDecider, SessionRequest, Status, Ticket, TicketId,
     WorkTrigger, advance, escalate, resume,
 };
-use unicron_opencode_client::OpenCodeClient;
+use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
 use crate::dto::{
     BoardData, BoardEvent, Doc, MutationError, SessionInfo, TicketDetail, TicketSummary,
@@ -533,22 +533,8 @@ impl AppServices {
         let mut closed = 0u32;
         for entry in open {
             // Snapshot first: closing a real OpenCode session discards it.
-            if let Ok(response) = self
-                .client
-                .list_messages(&entry.session_id, &Default::default())
-                .await
-            {
-                for message in &response.data {
-                    if let Some(transcript) = store_entry(message) {
-                        // Keyed by the registry's session id: the message's
-                        // own id is a message id, not a session id — the
-                        // snapshot must land on the session's transcript.
-                        let _ = self
-                            .transcripts
-                            .append(&entry.session_id, &transcript)
-                            .await;
-                    }
-                }
+            if let Err(e) = self.snapshot_transcript(&entry.session_id).await {
+                tracing::warn!(session = %entry.session_id, "saving transcript snapshot failed: {e}");
             }
             if let Err(e) = self.sessions.close(&entry.session_id).await {
                 tracing::warn!(session = %entry.session_id, "closing session failed: {e}");
@@ -572,6 +558,47 @@ impl AppServices {
             });
         }
         Ok(closed)
+    }
+
+    async fn snapshot_transcript(&self, session_id: &str) -> Result<(), String> {
+        for _ in 0..3 {
+            let expected = self
+                .transcripts
+                .read(session_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut query = MessageListQuery::default();
+            let mut snapshot = Vec::new();
+            for page in 0..50 {
+                match self.client.list_messages(session_id, &query).await {
+                    Ok(response) => {
+                        snapshot.extend(response.data.iter().filter_map(store_entry));
+                        match response.cursor.next {
+                            Some(cursor) if page < 49 => query.cursor = Some(cursor),
+                            Some(_) => {
+                                return Err("transcript snapshot truncated at the pagination cap"
+                                    .to_string());
+                            }
+                            None => {
+                                if self
+                                    .transcripts
+                                    .replace(session_id, &expected, &snapshot)
+                                    .await
+                                    .map_err(|e| e.to_string())?
+                                {
+                                    return Ok(());
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        return Err(e.to_string());
+                    }
+                }
+            }
+        }
+        Err("transcript changed during snapshot".to_string())
     }
 
     // --- helpers ------------------------------------------------------------

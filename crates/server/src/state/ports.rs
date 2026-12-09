@@ -135,6 +135,12 @@ pub trait TranscriptRecords: Send + Sync {
         session_id: &'a str,
         entry: &'a TranscriptEntry,
     ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
+    fn replace<'a>(
+        &'a self,
+        session_id: &'a str,
+        expected: &'a [TranscriptEntry],
+        entries: &'a [TranscriptEntry],
+    ) -> BoxFuture<'a, Result<bool, unicron_core::StorageError>>;
     fn read<'a>(
         &'a self,
         session_id: &'a str,
@@ -149,6 +155,17 @@ impl<T: unicron_core::TranscriptStore> TranscriptRecords for T {
     ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
         Box::pin(unicron_core::TranscriptStore::append(
             self, session_id, entry,
+        ))
+    }
+
+    fn replace<'a>(
+        &'a self,
+        session_id: &'a str,
+        expected: &'a [TranscriptEntry],
+        entries: &'a [TranscriptEntry],
+    ) -> BoxFuture<'a, Result<bool, unicron_core::StorageError>> {
+        Box::pin(unicron_core::TranscriptStore::replace(
+            self, session_id, expected, entries,
         ))
     }
 

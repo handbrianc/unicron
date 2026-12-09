@@ -24,9 +24,9 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use unicron_config::Role;
 use unicron_core::{
-    ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, RuleBasedGateDecider,
-    SessionGateway, SessionRequest, Status, StorageError, Ticket, TicketRepository,
-    TranscriptEntry, TransitionError, WorkQueue, WorkTrigger, escalate, machine,
+    ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, EventKind,
+    RuleBasedGateDecider, SessionGateway, SessionRequest, Status, StorageError, Ticket,
+    TicketRepository, TranscriptEntry, TransitionError, WorkQueue, WorkTrigger, escalate, machine,
     proposal_awaiting_approval,
 };
 
@@ -115,9 +115,8 @@ fn step_action(role: ActorRole) -> &'static str {
     }
 }
 
-/// Bounded conflict re-applies per save point (design D2): a trigger that
-/// keeps losing the compare-and-swap race fails into the normal escalation
-/// path instead of spinning.
+/// Conflict re-applies before an agent outcome becomes a persistence failure.
+/// Gate decisions instead keep retrying with backoff without invoking an agent.
 const STEP_REAPPLIES: u32 = 2;
 
 /// Default cadence between queue polls when the queue is empty: the
@@ -130,6 +129,7 @@ pub const DEFAULT_RUNNER_POLL_MS: Duration = Duration::from_millis(250);
 /// D2's re-apply surface). On a save conflict they re-run on the fresh
 /// aggregate — the domain operations are deterministic and regenerate their
 /// events at the fresh sequence numbers.
+#[derive(Clone, Copy)]
 enum Step<'a> {
     /// The definition-of-ready entry advance (re-run when the fresh ticket
     /// is still at the trigger's status).
@@ -163,7 +163,13 @@ enum Persisted {
     /// The save point is persisted (possibly re-applied onto a fresh
     /// aggregate): the trigger's flow continues. The bool is whether the
     /// step delegated to a next role.
-    Applied(bool),
+    Applied {
+        delegated: bool,
+        events: Vec<DomainEvent>,
+    },
+    /// The gate refusal was persisted; its events still need publishing, but
+    /// the agent step must not run.
+    Refused(Vec<DomainEvent>),
     /// The trigger is stale — the ticket moved on or vanished before the
     /// decisions could apply. Its flow stops; nothing was recorded, or only
     /// the step's audit events (design D2).
@@ -436,7 +442,11 @@ where
                         .persist(&mut ticket, &trigger, &events, Step::Gate, false)
                         .await?
                     {
-                        Persisted::Applied(_) => self.publish_events(&events).await,
+                        Persisted::Applied { events, .. } => self.publish_events(&events).await,
+                        Persisted::Refused(events) => {
+                            self.publish_events(&events).await;
+                            return Ok(());
+                        }
                         Persisted::Stale => return Ok(()),
                     }
                 }
@@ -448,9 +458,19 @@ where
                     // (the reconcile loop skips them until human input).
                     self.record_gate_refusal(&mut ticket);
                     let events = ticket.events[gate_events..].to_vec();
-                    self.persist(&mut ticket, &trigger, &events, Step::GateRefusal, false)
-                        .await?;
-                    return Ok(());
+                    match self
+                        .persist(&mut ticket, &trigger, &events, Step::GateRefusal, false)
+                        .await?
+                    {
+                        Persisted::Applied { events, .. } => {
+                            self.publish_events(&events).await;
+                        }
+                        Persisted::Refused(events) => {
+                            self.publish_events(&events).await;
+                            return Ok(());
+                        }
+                        Persisted::Stale => return Ok(()),
+                    }
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -485,7 +505,10 @@ where
             )
             .await?
         {
-            Persisted::Applied(delegated) => {
+            Persisted::Applied { delegated, events } => {
+                // Board fan-out records the exact event batch from the
+                // successful save, regardless of a later queue failure.
+                self.publish_events(&events).await;
                 // On a completed step, delegate: the new status's role is
                 // invoked via a fresh work trigger ("agents delegate to each
                 // other").
@@ -494,9 +517,8 @@ where
                     info!(ticket = %ticket.id, to = %ticket.status, "delegating to the next role");
                     self.queue.publish(trigger).await?;
                 }
-                // Board fan-out: every event this step appended, verbatim.
-                self.publish_events(&step_events).await;
             }
+            Persisted::Refused(events) => self.publish_events(&events).await,
             Persisted::Stale => {
                 // The ticket moved on mid-step (e.g. a human blocked it): no
                 // transition was applied — the human's decision survives
@@ -519,11 +541,11 @@ where
     ///   audit events append, renumbered at the fresh `next_sequence`, and
     ///   nothing else is written — the moved state is not touched.
     ///
-    /// Bounded to [`STEP_REAPPLIES`] re-applies; a trigger that keeps losing
-    /// the race fails into the normal escalation path (the reconcile loop
-    /// re-derives the work). Returns [`Persisted::Stale`] when the ticket
-    /// moved on before the decisions could apply at all — the caller stops
-    /// the trigger.
+    /// After [`STEP_REAPPLIES`] re-applies, agent outcomes become failed-step
+    /// persistence; gate decisions keep re-evaluating fresh inputs with
+    /// backoff. Shutdown cancels either retry through `run_loop`.
+    /// Returns [`Persisted::Stale`] when the ticket moved on before the gate
+    /// decisions could apply — the caller stops the trigger.
     async fn persist(
         &self,
         ticket: &mut Ticket,
@@ -533,27 +555,40 @@ where
         delegated: bool,
     ) -> Result<Persisted, OrchestrationError> {
         let mut delegated = delegated;
-        // Set when the re-applied gate refuses on the fresh inputs: the
-        // refusal is saved, but the trigger must not continue (the step
-        // must not run against moved-on gate inputs).
-        let mut stop_after_save = false;
-        for attempt in 0..=STEP_REAPPLIES {
+        let mut persisted_events = pending_events.to_vec();
+        let mut attempt = 0;
+        loop {
             match self.repo.save(ticket).await {
                 Ok(()) => {
-                    return Ok(if stop_after_save {
-                        Persisted::Stale
-                    } else {
-                        Persisted::Applied(delegated)
-                    });
+                    return Ok(
+                        if matches!(&step, Step::Gate | Step::GateRefusal)
+                            && ticket.status != Status::Implementing
+                        {
+                            Persisted::Refused(persisted_events)
+                        } else {
+                            Persisted::Applied {
+                                delegated,
+                                events: persisted_events,
+                            }
+                        },
+                    );
                 }
                 Err(error @ StorageError::Conflict(_)) => {
-                    if attempt == STEP_REAPPLIES {
-                        warn!(
-                            ticket = %trigger.ticket_id,
-                            "the trigger's results kept conflicting with concurrent saves; failing the step: {error}"
-                        );
-                        return Err(OrchestrationError::Contention(error.to_string()));
+                    if attempt >= STEP_REAPPLIES && matches!(step, Step::Outcome { .. }) {
+                        return self
+                            .persist_contention_failure(
+                                ticket,
+                                trigger,
+                                step,
+                                pending_events,
+                                error.to_string(),
+                            )
+                            .await;
                     }
+                    if attempt >= STEP_REAPPLIES {
+                        tokio::time::sleep(self.poll_interval.max(Duration::from_millis(10))).await;
+                    }
+                    attempt = attempt.saturating_add(1);
                     let Some(fresh) = self.repo.get(trigger.ticket_id).await? else {
                         warn!(
                             ticket = %trigger.ticket_id,
@@ -584,7 +619,16 @@ where
                                     "the ticket moved on during the step; recording its events without the transitions"
                                 );
                                 *ticket = fresh;
-                                ticket.append_replayed(pending_events.to_vec());
+                                let audit_events: Vec<_> = pending_events
+                                    .iter()
+                                    .filter(|event| {
+                                        matches!(event.kind, EventKind::AgentAction { .. })
+                                    })
+                                    .cloned()
+                                    .collect();
+                                let event_start = ticket.events.len();
+                                ticket.append_replayed(audit_events);
+                                persisted_events = ticket.events[event_start..].to_vec();
                                 delegated = false;
                                 continue;
                             }
@@ -594,36 +638,99 @@ where
                     // re-run them on it (they regenerate the events at the
                     // fresh sequence numbers).
                     *ticket = fresh;
+                    let event_start = ticket.events.len();
                     delegated = false;
                     match step {
-                        Step::Gate => {
-                            match machine::advance(
-                                ticket,
-                                Status::Implementing,
-                                Actor::system(),
-                                &RuleBasedGateDecider,
-                            ) {
-                                Ok(_) => {}
-                                Err(TransitionError::GateRefused { .. }) => {
-                                    // The gate refuses on the fresh inputs:
-                                    // record the refusal the same way and
-                                    // stop — the step must not run.
-                                    self.record_gate_refusal(ticket);
-                                    stop_after_save = true;
-                                }
-                                Err(error) => return Err(error.into()),
+                        Step::Gate | Step::GateRefusal => match machine::advance(
+                            ticket,
+                            Status::Implementing,
+                            Actor::system(),
+                            &RuleBasedGateDecider,
+                        ) {
+                            Ok(_) => {}
+                            Err(TransitionError::GateRefused { .. }) => {
+                                self.record_gate_refusal(ticket);
                             }
-                        }
-                        Step::GateRefusal => self.record_gate_refusal(ticket),
+                            Err(error) => return Err(error.into()),
+                        },
                         Step::Outcome { role, outcome, .. } => {
                             delegated = self.apply_step_outcome(ticket, role, outcome);
                         }
                     }
+                    persisted_events = ticket.events[event_start..].to_vec();
                 }
                 Err(error) => return Err(error.into()),
             }
         }
-        unreachable!("the loop returns on every path")
+    }
+
+    /// Turn exhausted persistence retries into a durable failed-step result.
+    /// Retry this small failure record with backoff until it saves or becomes
+    /// stale, rather than releasing the trigger to run the agent again.
+    /// `run_loop` cancels the operation when shutdown is requested.
+    async fn persist_contention_failure(
+        &self,
+        ticket: &mut Ticket,
+        trigger: &WorkTrigger,
+        step: Step<'_>,
+        pending_events: &[DomainEvent],
+        contention: String,
+    ) -> Result<Persisted, OrchestrationError> {
+        let Step::Outcome { role, outcome, .. } = step else {
+            unreachable!("only an agent outcome becomes a contention failure");
+        };
+        let failure = RoleOutcome::failed(
+            outcome.session_id.clone(),
+            format!("step result could not be persisted after concurrent changes: {contention}"),
+            vec!["persistence-contention".to_string()],
+        );
+        let Some(fresh) = self.repo.get(trigger.ticket_id).await? else {
+            return Ok(Persisted::Stale);
+        };
+        *ticket = fresh;
+        loop {
+            let event_start = ticket.events.len();
+            let stale = ticket.status != step.start_status(trigger.status);
+            if !stale {
+                self.apply_step_outcome(ticket, role, &failure);
+            } else {
+                let audit_events: Vec<_> = pending_events
+                    .iter()
+                    .filter(|event| matches!(&event.kind, EventKind::AgentAction { .. }))
+                    .cloned()
+                    .collect();
+                ticket.append_replayed(audit_events);
+            }
+            let events = ticket.events[event_start..].to_vec();
+            match self.repo.save(ticket).await {
+                Ok(()) => {
+                    if !stale {
+                        warn!(
+                            ticket = %trigger.ticket_id,
+                            "persisted a failed step after retry exhaustion"
+                        );
+                    }
+                    return Ok(Persisted::Applied {
+                        delegated: false,
+                        events,
+                    });
+                }
+                Err(StorageError::Conflict(_)) => {
+                    tokio::time::sleep(self.poll_interval.max(Duration::from_millis(10))).await;
+                    let Some(fresh) = self.repo.get(trigger.ticket_id).await? else {
+                        return Ok(Persisted::Stale);
+                    };
+                    *ticket = fresh;
+                }
+                Err(error) => {
+                    warn!(
+                        ticket = %trigger.ticket_id,
+                        "could not durably record retry-exhaustion failure: {error}"
+                    );
+                    return Err(error.into());
+                }
+            }
+        }
     }
 
     /// The definition-of-ready refusal handling (spec: a proposal awaiting
@@ -1012,6 +1119,327 @@ mod tests {
                 ..
             }
         )));
+        assert!(
+            runner.fanout().events().iter().any(|event| matches!(
+                event.kind,
+                EventKind::Escalated {
+                    case: EscalationCase::ProposalApproval,
+                    ..
+                }
+            )),
+            "committed refusal events are published"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gate_refusal_is_rechecked_after_a_conflict_and_can_continue() {
+        struct ApprovingRepo {
+            inner: InMemoryTicketRepository,
+            approve_before_next_save: Mutex<bool>,
+        }
+
+        impl TicketRepository for ApprovingRepo {
+            async fn save(&self, ticket: &mut Ticket) -> Result<(), StorageError> {
+                let approve = {
+                    let mut armed = self
+                        .approve_before_next_save
+                        .lock()
+                        .expect("approving repo poisoned");
+                    std::mem::take(&mut *armed)
+                };
+                if approve {
+                    let mut approved = self.inner.get(ticket.id).await?.expect("the ticket exists");
+                    approved.approve_proposal("alice");
+                    self.inner.save(&mut approved).await?;
+                }
+                self.inner.save(ticket).await
+            }
+
+            async fn get(&self, id: TicketId) -> Result<Option<Ticket>, StorageError> {
+                self.inner.get(id).await
+            }
+
+            async fn list(&self) -> Result<Vec<Ticket>, StorageError> {
+                self.inner.list().await
+            }
+        }
+
+        let repo = ApprovingRepo {
+            inner: InMemoryTicketRepository::new(),
+            approve_before_next_save: Mutex::new(false),
+        };
+        let runner: RoleRunner<
+            InMemoryWorkQueue,
+            StubSessionGateway,
+            ApprovingRepo,
+            CollectorFanout,
+        > = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            repo,
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions::default(),
+        );
+        let mut ticket = Ticket::for_openspec_change(
+            "Ship login",
+            "add-login",
+            "INVEST: add cookie-based login as one deliverable",
+        );
+        ticket.record_atomicity(
+            true,
+            "one independently deliverable outcome",
+            Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
+        );
+        ticket.write_current_state_doc("current state: auth is ad hoc");
+        advance(
+            &mut ticket,
+            Status::Ready,
+            Actor::system(),
+            &RuleBasedGateDecider,
+        )
+        .expect("ticket can enter Ready before approval");
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        *runner
+            .repo()
+            .approve_before_next_save
+            .lock()
+            .expect("approving repo poisoned") = true;
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Ready))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Verifying);
+        assert!(
+            runner
+                .gateway()
+                .requests()
+                .iter()
+                .any(|request| request.role == ActorRole::Implementer),
+            "the implementer continues after the fresh gate passes"
+        );
+        let published: Vec<_> = runner
+            .fanout()
+            .events()
+            .iter()
+            .map(|event| event.kind.name())
+            .collect();
+        assert!(published.contains(&"gate_approved"), "{published:?}");
+        assert!(!published.contains(&"gate_failed"), "{published:?}");
+    }
+
+    #[tokio::test]
+    async fn reapplying_a_gate_refusal_preserves_unmet_criteria_and_publishes_fresh_events() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Ready);
+        ticket.approval = None;
+        ticket.current_state_doc = None;
+        runner.repo().save(&mut ticket).await.unwrap();
+        let mut fresh = ticket.clone();
+        let before = ticket.events.len();
+        assert!(matches!(
+            machine::advance(
+                &mut ticket,
+                Status::Implementing,
+                Actor::system(),
+                &RuleBasedGateDecider,
+            ),
+            Err(TransitionError::GateRefused { .. })
+        ));
+        runner.record_gate_refusal(&mut ticket);
+        let pending = ticket.events[before..].to_vec();
+        fresh.approve_proposal("alice");
+        runner.repo().save(&mut fresh).await.unwrap();
+        let fresh_start = fresh.events.len();
+        let trigger = WorkTrigger::for_status(ticket.id, Status::Ready);
+
+        let result = runner
+            .persist(&mut ticket, &trigger, &pending, Step::GateRefusal, false)
+            .await
+            .unwrap();
+        let Persisted::Refused(events) = result else {
+            panic!("remaining unmet criteria must stop the agent");
+        };
+        assert_eq!(ticket.status, Status::Ready);
+        assert!(
+            !ticket
+                .latest_gate_result(GateKind::DefinitionOfReady)
+                .unwrap()
+                .approved
+        );
+        assert_eq!(events, ticket.events[fresh_start..]);
+        assert!(matches!(events[0].kind, EventKind::GateFailed { .. }));
+    }
+
+    #[tokio::test]
+    async fn prolonged_gate_contention_rechecks_gate_without_manufacturing_agent_failures() {
+        struct GateContendingRepo {
+            inner: InMemoryTicketRepository,
+            conflicts: Mutex<u32>,
+        }
+
+        impl TicketRepository for GateContendingRepo {
+            async fn save(&self, ticket: &mut Ticket) -> Result<(), StorageError> {
+                let conflict = {
+                    let mut remaining = self.conflicts.lock().unwrap();
+                    let conflict = *remaining > 0;
+                    *remaining = remaining.saturating_sub(1);
+                    conflict
+                };
+                if conflict {
+                    Err(StorageError::Conflict("gate contention".into()))
+                } else {
+                    self.inner.save(ticket).await
+                }
+            }
+
+            async fn get(&self, id: TicketId) -> Result<Option<Ticket>, StorageError> {
+                self.inner.get(id).await
+            }
+
+            async fn list(&self) -> Result<Vec<Ticket>, StorageError> {
+                self.inner.list().await
+            }
+        }
+
+        for approved in [false, true] {
+            let mut ticket = ticket_in(Status::Ready);
+            if !approved {
+                ticket.approval = None;
+            }
+            let inner = InMemoryTicketRepository::new();
+            inner.save(&mut ticket).await.unwrap();
+            let runner = RoleRunner::new(
+                InMemoryWorkQueue::new(),
+                GateContendingRepo {
+                    inner,
+                    conflicts: Mutex::new(STEP_REAPPLIES + 3),
+                },
+                StubSessionGateway::new(),
+                CollectorFanout::new(),
+                RoleModels::from_config(&config()).unwrap(),
+                RunnerOptions {
+                    poll_interval: Duration::from_millis(10),
+                    ..RunnerOptions::default()
+                },
+            );
+            let trigger = WorkTrigger::for_status(ticket.id, Status::Ready);
+            let before = ticket.events.len();
+            let step = match machine::advance(
+                &mut ticket,
+                Status::Implementing,
+                Actor::system(),
+                &RuleBasedGateDecider,
+            ) {
+                Ok(_) => Step::Gate,
+                Err(TransitionError::GateRefused { .. }) => {
+                    runner.record_gate_refusal(&mut ticket);
+                    Step::GateRefusal
+                }
+                Err(error) => panic!("{error}"),
+            };
+            let pending = ticket.events[before..].to_vec();
+            let persisted = tokio::time::timeout(
+                Duration::from_secs(2),
+                runner.persist(&mut ticket, &trigger, &pending, step, false),
+            )
+            .await
+            .expect("gate retries eventually succeed")
+            .unwrap();
+            let events = match persisted {
+                Persisted::Applied { events, .. } if approved => events,
+                Persisted::Refused(events) if !approved => events,
+                _ => panic!("gate continuation must match the fresh readiness inputs"),
+            };
+            assert_eq!(
+                ticket.status,
+                if approved {
+                    Status::Implementing
+                } else {
+                    Status::Blocked
+                }
+            );
+            assert_eq!(ticket.consecutive_failures, 0);
+            assert!(ticket.agent_activity().next().is_none());
+            assert!(runner.gateway().requests().is_empty());
+            assert!(!events.iter().any(|event| matches!(
+                event.kind,
+                EventKind::AgentAction { .. } | EventKind::FailureRecorded { .. }
+            )));
+            let saved = runner.repo().get(ticket.id).await.unwrap().unwrap();
+            assert_eq!(events, saved.events[before..]);
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_verification_results_publish_only_the_reapplied_decisions() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Verifying);
+        ticket.attach_test_results(TestResults {
+            unit: Some(SuiteResult {
+                passed: true,
+                summary: "passed".into(),
+                output_ref: None,
+            }),
+            integration: Some(SuiteResult {
+                passed: true,
+                summary: "passed".into(),
+                output_ref: None,
+            }),
+            e2e: None,
+        });
+        runner.repo().save(&mut ticket).await.unwrap();
+        let mut fresh = ticket.clone();
+        let before = ticket.events.len();
+        let outcome = RoleOutcome::completed("verifier-session");
+        let delegated = runner.apply_step_outcome(&mut ticket, ActorRole::Verifier, &outcome);
+        let pending = ticket.events[before..].to_vec();
+        fresh.attach_test_results(TestResults {
+            unit: Some(SuiteResult {
+                passed: false,
+                summary: "concurrent failure".into(),
+                output_ref: Some("run://42".into()),
+            }),
+            integration: None,
+            e2e: None,
+        });
+        runner.repo().save(&mut fresh).await.unwrap();
+        let fresh_start = fresh.events.len();
+        let trigger = WorkTrigger::for_status(ticket.id, Status::Verifying);
+
+        let result = runner
+            .persist(
+                &mut ticket,
+                &trigger,
+                &pending,
+                Step::Outcome {
+                    role: ActorRole::Verifier,
+                    outcome: &outcome,
+                    step_start_status: Status::Verifying,
+                },
+                delegated,
+            )
+            .await
+            .unwrap();
+        let Persisted::Applied { delegated, events } = result else {
+            panic!("the fresh verification outcome must persist");
+        };
+        assert_eq!(ticket.status, Status::Blocked);
+        assert!(!delegated);
+        assert_eq!(events, ticket.events[fresh_start..]);
+        assert!(!events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::StatusChanged {
+                to: Status::Done,
+                ..
+            }
+        )));
     }
 
     #[tokio::test]
@@ -1372,27 +1800,36 @@ mod tests {
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         assert_eq!(saved.status, Status::Blocked, "the human block survives");
         assert!(saved.blocked.is_some());
+        assert_eq!(
+            saved.consecutive_failures, 0,
+            "a moved-on ticket is not failed due to stale persistence"
+        );
         // The step is auditable on the moved ticket (visible, not
         // destructive — design D2), but nothing delegated or advanced.
         let activity: Vec<_> = saved.agent_activity().collect();
         assert_eq!(activity.len(), 1, "the step's audit event is recorded");
+        let published = runner.fanout().events();
+        assert_eq!(published.len(), 1);
+        assert!(matches!(published[0].kind, EventKind::AgentAction { .. }));
+        assert_eq!(published[0], *saved.events.last().expect("audit was saved"));
         assert!(
             runner.queue().receive().await.unwrap().is_none(),
             "a blocked ticket delegates nothing"
         );
     }
 
-    /// A step that keeps losing the compare-and-swap race fails after the
-    /// bounded re-applies (design D2) instead of spinning — and the step
-    /// itself is never re-run.
+    /// Retry exhaustion keeps the failure write in flight with backoff,
+    /// without re-running the agent, and shutdown can cancel it.
     #[tokio::test]
-    async fn a_step_that_keeps_losing_the_race_fails() {
+    async fn permanent_contention_backs_off_and_shutdown_cancels_failure_persistence() {
         struct AlwaysConflictingRepo {
             inner: InMemoryTicketRepository,
+            saves: Mutex<u32>,
         }
 
         impl TicketRepository for AlwaysConflictingRepo {
             async fn save(&self, _ticket: &mut Ticket) -> Result<(), StorageError> {
+                *self.saves.lock().expect("contending repo poisoned") += 1;
                 Err(StorageError::Conflict("always stale".to_string()))
             }
 
@@ -1417,7 +1854,10 @@ mod tests {
             CollectorFanout,
         > = RoleRunner::new(
             InMemoryWorkQueue::new(),
-            AlwaysConflictingRepo { inner: seed_repo },
+            AlwaysConflictingRepo {
+                inner: seed_repo,
+                saves: Mutex::new(0),
+            },
             StubSessionGateway::new(),
             CollectorFanout::new(),
             RoleModels::from_config(&config()).expect("models resolve"),
@@ -1429,19 +1869,195 @@ mod tests {
             .await
             .unwrap();
 
-        let error = runner
-            .run_until_idle(4)
+        let (shutdown, receiver) = watch::channel(false);
+        let signal = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            shutdown.send(true).expect("send shutdown");
+        });
+        tokio::time::timeout(Duration::from_secs(2), runner.run_loop(receiver))
             .await
-            .expect_err("the step fails into the escalation path");
-        assert!(
-            matches!(error, OrchestrationError::Contention(_)),
-            "{error:?}"
-        );
+            .expect("shutdown cancels the in-flight failure persistence");
+        signal.await.unwrap();
         assert_eq!(
             runner.gateway().requests().len(),
             1,
             "the step ran exactly once; only its persistence retried"
         );
+        assert!(runner.fanout().events().is_empty());
+        assert_eq!(
+            *runner
+                .repo()
+                .saves
+                .lock()
+                .expect("contending repo poisoned"),
+            STEP_REAPPLIES + 2,
+            "after the bounded step retries, failure persistence backs off"
+        );
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(
+            saved.consecutive_failures, 0,
+            "failed failure-persistence must not claim a durable failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_step_contention_is_persisted_as_a_failure() {
+        struct ConflictsThenSavesRepo {
+            inner: InMemoryTicketRepository,
+            remaining_conflicts: Mutex<u32>,
+        }
+
+        impl TicketRepository for ConflictsThenSavesRepo {
+            async fn save(&self, ticket: &mut Ticket) -> Result<(), StorageError> {
+                let conflict = {
+                    let mut remaining = self
+                        .remaining_conflicts
+                        .lock()
+                        .expect("contending repo poisoned");
+                    if *remaining == 0 {
+                        false
+                    } else {
+                        *remaining -= 1;
+                        true
+                    }
+                };
+                if conflict {
+                    Err(StorageError::Conflict("transient contention".to_string()))
+                } else {
+                    self.inner.save(ticket).await
+                }
+            }
+
+            async fn get(&self, id: TicketId) -> Result<Option<Ticket>, StorageError> {
+                self.inner.get(id).await
+            }
+
+            async fn list(&self) -> Result<Vec<Ticket>, StorageError> {
+                self.inner.list().await
+            }
+        }
+
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        let inner = InMemoryTicketRepository::new();
+        inner.save(&mut ticket).await.unwrap();
+        let runner: RoleRunner<
+            InMemoryWorkQueue,
+            StubSessionGateway,
+            ConflictsThenSavesRepo,
+            CollectorFanout,
+        > = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            ConflictsThenSavesRepo {
+                inner,
+                remaining_conflicts: Mutex::new(STEP_REAPPLIES + 1),
+            },
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                failure_threshold: 1,
+                poll_interval: Duration::from_millis(10),
+                ..RunnerOptions::default()
+            },
+        );
+        for _ in 0..2 {
+            *runner
+                .repo()
+                .remaining_conflicts
+                .lock()
+                .expect("contending repo poisoned") = 2 * (STEP_REAPPLIES + 1);
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+                .await
+                .unwrap();
+            runner.run_until_idle(4).await.unwrap();
+        }
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.consecutive_failures, 2);
+        assert_eq!(saved.status, Status::Blocked);
+        assert_eq!(
+            saved
+                .blocked
+                .as_ref()
+                .expect("failure-loop escalation")
+                .case,
+            EscalationCase::RepeatedlyFailingLoop
+        );
+        assert!(saved.events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::FailureRecorded {
+                consecutive_failures: 1,
+                ..
+            }
+        )));
+        assert!(
+            runner
+                .fanout()
+                .events()
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::FailureRecorded { .. })),
+            "durable contention failure is published"
+        );
+        assert_eq!(
+            runner.gateway().requests().len(),
+            2,
+            "contention does not rerun the agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn contention_exhaustion_on_a_moved_ticket_preserves_only_the_observed_audit() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Implementing);
+        runner.repo().save(&mut ticket).await.unwrap();
+        let mut fresh = ticket.clone();
+        let before = ticket.events.len();
+        let outcome = RoleOutcome::completed("implementer-session");
+        runner.apply_step_outcome(&mut ticket, ActorRole::Implementer, &outcome);
+        let pending = ticket.events[before..].to_vec();
+        escalate(
+            &mut fresh,
+            Escalation::new(EscalationCase::FailingTests, "human blocked the ticket"),
+            Actor::human("carol"),
+        )
+        .unwrap();
+        runner.repo().save(&mut fresh).await.unwrap();
+        let fresh_start = fresh.events.len();
+        let trigger = WorkTrigger::for_status(ticket.id, Status::Implementing);
+
+        let result = runner
+            .persist_contention_failure(
+                &mut ticket,
+                &trigger,
+                Step::Outcome {
+                    role: ActorRole::Implementer,
+                    outcome: &outcome,
+                    step_start_status: Status::Implementing,
+                },
+                &pending,
+                "last retry lost to the human block".into(),
+            )
+            .await
+            .unwrap();
+        let Persisted::Applied { delegated, events } = result else {
+            panic!("the observed audit should be saved");
+        };
+        assert!(!delegated);
+        assert_eq!(ticket.status, Status::Blocked);
+        assert_eq!(ticket.blocked, fresh.blocked);
+        assert_eq!(ticket.consecutive_failures, 0);
+        assert_eq!(events, ticket.events[fresh_start..]);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0].kind,
+            EventKind::AgentAction {
+                outcome: ActionOutcome::Succeeded,
+                ..
+            }
+        ));
     }
 
     #[test]
