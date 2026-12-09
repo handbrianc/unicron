@@ -457,17 +457,13 @@ fn detail_view(
     } else {
         "OpenCode"
     };
-    // A browser opens these on the dashboard viewer's machine: the
-    // unspecified address (`0.0.0.0`, `::`) is a bind wildcard — how a
-    // container listens on every interface — not a destination a browser
-    // can dial. Loopback is where deployments publish the port. The config
-    // normalizes ports at load, so only the ported forms appear here.
-    let deep_link_base = data.openchamber.clone().unwrap_or_else(|| {
-        data.opencode_base
-            .replace("://0.0.0.0:", "://127.0.0.1:")
-            .replace("://[::]:", "://[::1]:")
-    });
-    let factory_rule = format!("file://{}/openspec/config.yaml", data.project);
+    // Same-origin deep links: without OpenChamber, the OpenCode session page
+    // is reached through this dashboard's own reverse proxy — `/session/{id}`
+    // on the board's origin, from any browser that can reach the board, with
+    // no published OpenCode port and no basic-auth prompt (the proxy carries
+    // the credentials). OpenChamber keeps its absolute URL: it is an
+    // operator-run service with its own deployment, not proxied here.
+    let deep_link_base = data.openchamber.clone().unwrap_or_default();
 
     view! {
         <div class="detail">
@@ -578,9 +574,20 @@ fn detail_view(
                                     "No proposal exists yet. The factory requires an approved \
                                      OpenSpec proposal before code is written."
                                 </p>
-                                // Browsers refuse to navigate to `file://` links from an
-                                // http page, so the path is text to copy instead of a link.
-                                <p class="muted">"Factory rule — "{factory_rule}</p>
+                                // The factory rule is served by the dashboard
+                                // (`/api/files/openspec/{*path}`): a working link,
+                                // not a file:// path browsers refuse to follow.
+                                <p class="muted">
+                                    "Factory rule — "
+                                    <a
+                                        class="link"
+                                        href="/api/files/openspec/config.yaml"
+                                        target="_blank"
+                                        rel="noopener"
+                                    >
+                                        "openspec/config.yaml"
+                                    </a>
+                                </p>
                             </div>
                         }
                             .into_any()

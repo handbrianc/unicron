@@ -99,6 +99,10 @@ pub fn build_router(services: AppServices) -> Router {
             "/api/tickets/{id}/sessions/{session_id}/transcript",
             get(crate::api::transcript),
         )
+        .route(
+            "/api/files/openspec/{*path}",
+            get(crate::files::openspec_file),
+        )
         .route(crate::EVENTS_PATH, get(crate::sse::events))
         .leptos_routes_with_context(
             &state,
@@ -123,7 +127,20 @@ pub fn build_router(services: AppServices) -> Router {
                 move || shell(options.clone())
             },
         )
-        .fallback(leptos_axum::file_and_error_handler::<AppState, _>(shell));
+        // The fallback chain: static files first (the trunk bundle under
+        // `dist/`, the same site-root serving the leptos file handler did),
+        // then the OpenCode reverse proxy — every path the dashboard does
+        // not claim reaches OpenCode with its path preserved, so the board's
+        // deep links are same-origin URLs on this server (spec:
+        // service-proxy).
+        .fallback_service(
+            leptos_axum::site_pkg_dir_service(&state.leptos_options)
+                // POSTs and other non-GET requests must reach the proxy too
+                // (the OpenCode UI posts prompts); without this ServeDir
+                // answers 405 before the fallback runs.
+                .call_fallback_on_method_not_allowed(true)
+                .fallback(crate::proxy::OpenCodeProxy::new(services.clone())),
+        );
     app.with_state(state)
 }
 

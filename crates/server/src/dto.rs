@@ -113,14 +113,15 @@ pub struct TicketDetail {
     /// Whether a human approval of the proposal is recorded (the Definition
     /// of Ready's approval criterion).
     pub approved: bool,
-    /// The factory project directory (the `file://` link target for the
-    /// factory rule lives under `<project>/openspec/`).
+    /// The factory project directory (informational; its `openspec/` docs
+    /// are served by the dashboard at `/api/files/openspec/{path}`).
     pub project: String,
     pub sessions: Vec<SessionInfo>,
-    /// OpenChamber base URL when configured; deep links fall back to
-    /// OpenCode (`opencode_base`) otherwise, with a "not connected" note.
+    /// OpenChamber base URL when configured; deep links fall back to the
+    /// dashboard's own OpenCode proxy otherwise, with a "not connected" note.
     pub openchamber: Option<String>,
-    /// OpenCode base URL, used for deep links when OpenChamber is unset.
+    /// OpenCode base URL — where the dashboard's OpenCode proxy forwards.
+    /// Informational: deep links are same-origin (`/session/{id}`).
     pub opencode_base: String,
 }
 

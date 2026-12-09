@@ -1,0 +1,408 @@
+//! Integration tests for the OpenCode reverse proxy (spec: service-proxy).
+//!
+//! The suite builds the real router (same wiring as `serve`) against a stub
+//! upstream bound on an ephemeral port: every request the dashboard does not
+//! claim is forwarded to the stub, which records what it received. The
+//! board's own routes must keep answering for themselves.
+
+#![cfg(feature = "ssr")]
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Json;
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
+use axum::response::Response;
+use http_body_util::BodyExt;
+use serde::{Deserialize, Serialize};
+use tower::ServiceExt;
+use unicron_core::memory::{
+    InMemoryEscalationStore, InMemorySessionGateway, InMemorySessionStore,
+    InMemoryTicketRepository, InMemoryTranscriptStore,
+};
+use unicron_opencode_client::OpenCodeClient;
+
+use unicron_server::state::{AppServices, SessionRegistry};
+use unicron_server::{events::InMemoryFanout, serve::build_router};
+
+/// What the stub upstream saw: enough of the forwarded request to assert
+/// method, path, query, credentials, and body round-trips.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Seen {
+    method: String,
+    path: String,
+    query: String,
+    authorization: Option<String>,
+    content_type: Option<String>,
+    body: String,
+}
+
+type SeenLog = Arc<Mutex<Vec<Seen>>>;
+
+fn seen_log() -> (SeenLog, impl Fn() -> Seen) {
+    let log: SeenLog = Arc::new(Mutex::new(Vec::new()));
+    let reader = {
+        let log = log.clone();
+        move || {
+            log.lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("a request was forwarded")
+        }
+    };
+    (log, reader)
+}
+
+/// The stub OpenCode upstream: a catch-all that records every request and
+/// answers with what it saw, plus `/stream`, a two-chunk body whose second
+/// chunk is delayed — the streaming assertion reads the first chunk before
+/// the delay ends.
+async fn spawn_upstream() -> (SocketAddr, SeenLog) {
+    let (log, _) = seen_log();
+    let stream_log = log.clone();
+    let app = Router::new()
+        .route(
+            "/stream",
+            axum::routing::get(move || {
+                let log = stream_log.clone();
+                async move {
+                    log.lock().unwrap().push(Seen {
+                        method: "GET".into(),
+                        path: "/stream".into(),
+                        query: String::new(),
+                        authorization: None,
+                        content_type: None,
+                        body: String::new(),
+                    });
+                    stream_two_chunks()
+                }
+            }),
+        )
+        .fallback(record)
+        .with_state(log.clone())
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, log)
+}
+
+/// The body the streaming assertion reads chunk-by-chunk: chunk "one"
+/// immediately, chunk "two" after a delay the test can observe.
+fn stream_two_chunks() -> Response {
+    use futures_util::stream;
+    let body = stream::unfold(0u8, |state| async move {
+        match state {
+            0 => Some((Ok::<_, std::convert::Infallible>("one"), 1u8)),
+            1 => {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                Some((Ok("two"), 2u8))
+            }
+            _ => None,
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(body))
+        .unwrap()
+}
+
+async fn record(
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    State(log): State<SeenLog>,
+    body: Bytes,
+) -> Json<Seen> {
+    let seen = Seen {
+        method: method.to_string(),
+        path: uri.path().to_string(),
+        query: uri.query().unwrap_or_default().to_string(),
+        authorization: headers
+            .get("authorization")
+            .map(|v| v.to_str().unwrap().to_string()),
+        content_type: headers
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_string()),
+        body: String::from_utf8_lossy(&body).into_owned(),
+    };
+    log.lock().unwrap().push(seen.clone());
+    Json(seen)
+}
+
+/// The dashboard router pointed at `base_url`, with OpenCode basic-auth
+/// credentials when `password` says so.
+fn app_with_client(base_url: &str, password: Option<&str>) -> axum::Router {
+    let client = OpenCodeClient::new(base_url).expect("client with a usable base URL");
+    let client = match password {
+        Some(password) => client.with_basic_auth("opencode", password),
+        None => client,
+    };
+    let services = AppServices {
+        tickets: Arc::new(InMemoryTicketRepository::new()),
+        sessions: Arc::new(InMemorySessionGateway::new()),
+        session_store: Arc::new(InMemorySessionStore::new()),
+        transcripts: Arc::new(InMemoryTranscriptStore::new()),
+        escalations: Arc::new(InMemoryEscalationStore::new()),
+        fanout: InMemoryFanout::shared(64),
+        client: Arc::new(client),
+        registry: SessionRegistry::new(),
+        project_path: PathBuf::from("/nonexistent-project"),
+        openchamber: None,
+        triggers: None,
+    };
+    build_router(services)
+}
+
+async fn send(router: &axum::Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    (status, body)
+}
+
+async fn get(router: &axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
+    send(
+        router,
+        Request::builder().uri(uri).body(Body::empty()).unwrap(),
+    )
+    .await
+}
+
+/// The trunk build output, found by walking up from the test's working
+/// directory (the same rule `serve` uses for `dist/`).
+fn dist_pkg_file() -> Option<PathBuf> {
+    let mut dir = std::env::current_dir().ok()?;
+    loop {
+        let candidate = dir.join("dist/pkg/board_hydrate.js");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = dir.parent()?.to_owned();
+    }
+}
+
+#[tokio::test]
+async fn unclaimed_paths_are_forwarded_with_path_and_query() {
+    let (addr, _seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), None);
+
+    let (status, body) = get(&router, "/session/abc123?view=full").await;
+
+    assert_eq!(status, StatusCode::OK);
+    let seen: Seen = serde_json::from_slice(&body).unwrap();
+    assert_eq!(seen.path, "/session/abc123");
+    assert_eq!(seen.query, "view=full");
+    assert_eq!(seen.method, "GET");
+}
+
+#[tokio::test]
+async fn post_bodies_are_forwarded() {
+    let (addr, _seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), None);
+
+    let (status, body) = send(
+        &router,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/session")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"title":"unicron planner for ticket t1"}"#))
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let seen: Seen = serde_json::from_slice(&body).unwrap();
+    assert_eq!(seen.method, "POST");
+    assert_eq!(seen.path, "/api/session");
+    assert_eq!(
+        seen.content_type.as_deref(),
+        Some("application/json"),
+        "end-to-end headers are forwarded"
+    );
+    assert!(seen.body.contains("unicron planner"));
+}
+
+#[tokio::test]
+async fn board_routes_answer_for_themselves() {
+    let (addr, seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), None);
+
+    let (status, body) = get(&router, "/api/health").await;
+
+    assert_eq!(status, StatusCode::OK);
+    // The dashboard's own health payload (plain "ok"), not the stub's echo.
+    assert_eq!(body, b"ok");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "a claimed route must not reach the upstream"
+    );
+}
+
+#[tokio::test]
+async fn event_feeds_stream_through_the_proxy() {
+    let (addr, _seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), None);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+
+    let started = std::time::Instant::now();
+    let first = tokio::time::timeout(Duration::from_millis(250), body.frame())
+        .await
+        .expect("the first chunk arrives before the upstream's 400 ms delay")
+        .expect("the stream is still open")
+        .expect("the frame is not an error")
+        .into_data()
+        .expect("the frame is data");
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "the first chunk must not wait for the stream to end"
+    );
+    assert_eq!(&first[..], b"one");
+
+    let second = tokio::time::timeout(Duration::from_secs(2), body.frame())
+        .await
+        .expect("the second chunk arrives after the delay")
+        .expect("the stream is still open")
+        .expect("the frame is not an error")
+        .into_data()
+        .expect("the frame is data");
+    assert!(started.elapsed() >= Duration::from_millis(350));
+    assert_eq!(&second[..], b"two");
+}
+
+#[tokio::test]
+async fn held_credentials_are_injected() {
+    let (addr, _seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), Some("pw"));
+
+    let (status, body) = get(&router, "/api/session").await;
+
+    assert_eq!(status, StatusCode::OK);
+    let seen: Seen = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        seen.authorization.as_deref(),
+        // base64("opencode:pw") — the client's username/password pair.
+        Some("Basic b3BlbmNvZGU6cHc="),
+        "the proxy authenticates with the credentials the dashboard holds"
+    );
+}
+
+#[tokio::test]
+async fn the_browsers_own_credentials_win() {
+    let (addr, _seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), Some("pw"));
+
+    let (status, body) = send(
+        &router,
+        Request::builder()
+            .uri("/api/session")
+            .header("authorization", "Basic dXNlcjpwYXNz")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let seen: Seen = serde_json::from_slice(&body).unwrap();
+    assert_eq!(seen.authorization.as_deref(), Some("Basic dXNlcjpwYXNz"));
+}
+
+#[tokio::test]
+async fn without_credentials_requests_pass_through() {
+    let (addr, _seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), None);
+
+    let (_status, body) = get(&router, "/api/session").await;
+    let seen: Seen = serde_json::from_slice(&body).unwrap();
+    assert!(
+        seen.authorization.is_none(),
+        "no credentials held means no header injected"
+    );
+}
+
+#[tokio::test]
+async fn unreachable_upstream_is_a_502_naming_the_endpoint() {
+    // Port 1 on loopback: nothing listens there.
+    let router = app_with_client("http://127.0.0.1:1", None);
+
+    let (status, body) = get(&router, "/session/abc").await;
+
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let message = String::from_utf8_lossy(&body).into_owned();
+    assert!(
+        message.contains("http://127.0.0.1:1"),
+        "names the upstream: {message}"
+    );
+    assert!(message.contains("unreachable"), "{message}");
+}
+
+#[tokio::test]
+async fn websocket_upgrades_are_refused_not_forwarded() {
+    let (addr, seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), None);
+
+    let (status, body) = send(
+        &router,
+        Request::builder()
+            .uri("/pty/abc")
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let message = String::from_utf8_lossy(&body).into_owned();
+    assert!(message.contains("WebSocket"), "{message}");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "an upgrade the proxy cannot carry must not reach the upstream"
+    );
+}
+
+#[tokio::test]
+async fn static_files_still_serve_from_the_fallback_chain() {
+    let Some(bundle) = dist_pkg_file() else {
+        eprintln!("skipping: no trunk build output (dist/pkg) found");
+        return;
+    };
+    let (addr, seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), None);
+
+    let (status, body) = get(&router, "/pkg/board_hydrate.js").await;
+
+    assert_eq!(status, StatusCode::OK);
+    let on_disk = std::fs::read(&bundle).unwrap();
+    assert_eq!(
+        body, on_disk,
+        "the trunk bundle is served from dist/, not proxied"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}

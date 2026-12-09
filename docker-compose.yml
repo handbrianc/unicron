@@ -56,9 +56,10 @@ services:
     volumes:
       - "${PWD}:${PWD}"
     ports:
-      # The board's OpenCode deep links (no OpenChamber configured) point at
-      # this port from the operator's browser — publish it loopback-only.
-      - "127.0.0.1:4096:4096"
+      # The board's OpenCode deep links are same-origin: the dashboard
+      # reverse-proxies its OpenCode server, so only the dashboard's port is
+      # published. To reach OpenCode directly from the host, re-add
+      # `127.0.0.1:4096:4096`.
       - "8080:8080"
     depends_on:
       postgres:

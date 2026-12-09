@@ -125,6 +125,90 @@ fn tmp_project() -> (tempfile::TempDir, PathBuf) {
     (dir, path)
 }
 
+/// A raw GET for non-JSON endpoints (the served OpenSpec files): status,
+/// content type, and body bytes.
+async fn get_raw(app: &TestApp, uri: &str) -> (StatusCode, Option<String>, Vec<u8>) {
+    let response = app
+        .router
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .map(|v| v.to_str().unwrap().to_string());
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, content_type, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn the_factory_rule_document_is_served_over_http() {
+    let (_dir, project) = tmp_project();
+    std::fs::write(
+        project.join("openspec/config.yaml"),
+        "context: |\n  The factory requires an approved proposal.\n",
+    )
+    .unwrap();
+    let app = test_app(&project);
+
+    let (status, content_type, body) = get_raw(&app, "/api/files/openspec/config.yaml").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(content_type.as_deref(), Some("application/yaml"));
+    assert!(String::from_utf8_lossy(&body).contains("approved proposal"));
+}
+
+#[tokio::test]
+async fn nested_openspec_documents_are_served() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+
+    let (status, content_type, body) = get_raw(
+        &app,
+        "/api/files/openspec/changes/add-dashboard/proposal.md",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        content_type.as_deref(),
+        Some("text/markdown; charset=utf-8")
+    );
+    assert!(String::from_utf8_lossy(&body).contains("INVEST-format"));
+}
+
+#[tokio::test]
+async fn paths_outside_openspec_are_refused() {
+    let (_dir, project) = tmp_project();
+    std::fs::write(project.join("secret.txt"), "not for the board").unwrap();
+    let app = test_app(&project);
+
+    for uri in [
+        // Raw traversal segments…
+        "/api/files/openspec/../secret.txt",
+        // …percent-encoded traversal…
+        "/api/files/openspec/%2e%2e/secret.txt",
+        // …and a path that only looks like it stays inside.
+        "/api/files/openspec/changes/../config.yaml",
+    ] {
+        let (status, _content_type, body) = get_raw(&app, uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        assert!(
+            !String::from_utf8_lossy(&body).contains("not for the board"),
+            "{uri} must not leak file content"
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_openspec_files_are_404() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+
+    let (status, _content_type, _body) = get_raw(&app, "/api/files/openspec/nope.yaml").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn health_and_empty_board() {
     let (_dir, project) = tmp_project();

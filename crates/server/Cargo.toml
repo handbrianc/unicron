@@ -27,6 +27,14 @@ uuid = { workspace = true, optional = true }
 unicron-core = { path = "../core", optional = true }
 unicron-config = { path = "../config", optional = true }
 unicron-opencode-client = { path = "../opencode-client", optional = true }
+# The OpenCode reverse proxy: forwards upstream bodies (SSE feeds included)
+# through `bytes_stream` — hence the `stream` feature. rustls matches the
+# opencode-client's TLS backend (no openssl in the build graph).
+reqwest = { version = "0.12", optional = true, default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-tls",
+] }
 
 # --- real stack (ssr only): the NATS orchestrator lane (task 8.1) ---
 async-nats = { version = "0.53", optional = true }
@@ -54,6 +62,7 @@ ssr = [
     "dep:unicron-core",
     "dep:unicron-config",
     "dep:unicron-opencode-client",
+    "dep:reqwest",
     # The persisted stack: Postgres ports + NATS orchestrator.
     "unicron-core/postgres",
     "dep:unicron-orchestrator",
@@ -62,7 +71,13 @@ ssr = [
 hydrate = ["leptos/hydrate", "dep:web-sys", "dep:wasm-bindgen"]
 
 [dev-dependencies]
-reqwest = { version = "0.12", features = ["json"] }
+# The proxy tests need an HTTP client to read streamed SSE bodies back
+# (same feature set as the lib's reqwest — features unify in one build).
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-tls",
+] }
 tempfile = "3"
 
 # The stub OpenCode server the Playwright suite points unicron at. It lives in

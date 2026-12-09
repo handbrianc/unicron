@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::extract::{Path, State};
+use axum::response::Html;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_util::Stream;
 use serde::Deserialize;
@@ -126,6 +127,10 @@ async fn async_main() {
             "/api/session/{session_id}/message",
             axum::routing::get(messages),
         )
+        // A minimal session page: the board's deep links open
+        // `/session/{id}` through the dashboard's proxy, and the E2E follows
+        // one end-to-end. The real OpenCode web UI renders its own.
+        .route("/session/{session_id}", axum::routing::get(session_page))
         .route("/stub/emit", axum::routing::post(emit))
         .with_state(state);
 
@@ -283,6 +288,15 @@ async fn messages(State(state): State<StubState>, Path(session_id): Path<String>
         .cloned()
         .unwrap_or_default();
     Json(json!({ "data": messages }))
+}
+
+/// A minimal session page: the board's deep links open `/session/{id}`
+/// through the dashboard's proxy, and the E2E follows one end-to-end. The
+/// real OpenCode web UI renders its own.
+async fn session_page(Path(session_id): Path<String>) -> Html<String> {
+    Html(format!(
+        "<!doctype html><html><body><h1 id=\"stub-session-page\">session {session_id}</h1></body></html>"
+    ))
 }
 
 async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) -> Json<Value> {

@@ -160,9 +160,19 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
     await expect(sessionRow).toHaveCount(1);
     await expect(sessionRow).toContainText("gatekeeper");
     const link = sessionRow.locator("a.link");
-    await expect(link).toHaveAttribute("href", new RegExp(`/session/`));
+    // Same-origin deep link: the session opens through the dashboard's own
+    // OpenCode proxy, not at the stub's published address (service-proxy).
+    await expect(link).toHaveAttribute("href", /^\/session\//);
     const href = await link.getAttribute("href");
-    expect(href!.startsWith(stubUrl())).toBe(true);
+    // The link opens a new tab (target="_blank") on the board's origin; the
+    // proxied stub upstream renders the session page.
+    const [sessionPage] = await Promise.all([
+      page.context().waitForEvent("page"),
+      link.click(),
+    ]);
+    await expect(sessionPage.locator("#stub-session-page")).toContainText(
+      sessionIdFrom(href!),
+    );
 
     // The transcript pane opens (passive read; empty at first).
     await sessionRow.getByRole("button", { name: "Transcript" }).click();
@@ -195,11 +205,14 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
     await expect(detail.locator(".missing-proposal")).toContainText(
       "requires an approved OpenSpec proposal",
     );
-    // Browsers refuse file:// navigation from an http page, so the factory
-    // rule's path is text to copy, not a link (board.rs).
+    // The factory rule is a working link served by the dashboard — never a
+    // file:// path (browsers refuse file:// navigation from an http page).
     await expect(detail.locator(".missing-proposal")).toContainText(
       "openspec/config.yaml",
     );
+    await expect(
+      detail.locator(".missing-proposal a.link"),
+    ).toHaveAttribute("href", "/api/files/openspec/config.yaml");
   });
 });
 
