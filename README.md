@@ -80,7 +80,9 @@ OpenCode's interactive terminal (a WebSocket) does not tunnel through the
 proxy — the proxy refuses it with an explicit 501. The factory project's
 OpenSpec documents are served too, read-only and confined to `openspec/`,
 at `/api/files/openspec/{path}` — where the board's factory-rule links
-point.
+point. `unicron init` and `unicron status` report OpenCode the same way:
+when its direct URL is not published on this machine, they check it
+through the dashboard's proxy instead.
 
 `unicron init` writes `unicron.toml` (project binding, per-role models,
 endpoints) and the role agent definitions into the project's

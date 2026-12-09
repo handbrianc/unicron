@@ -109,7 +109,9 @@ context: |
     501, unreachable upstream 502). Deep links are same-origin
     (`/session/{id}`) unless OpenChamber is configured. The factory project's
     OpenSpec documents are served read-only at `/api/files/openspec/{path}`
-    (traversal-proof).
+    (traversal-proof). The CLI's OpenCode health check (`init`, `status`)
+    falls back to probing through the dashboard's proxy when the direct URL
+    is not published on the machine it runs on.
   - Integration tests skip (with a notice) when Postgres/NATS are not
     reachable, so `cargo test --workspace` passes on fresh clones.
 
