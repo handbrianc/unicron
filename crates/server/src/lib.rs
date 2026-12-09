@@ -13,7 +13,26 @@
 //! Feature gates follow the Leptos conventions: `ssr` (default) builds the
 //! server, `hydrate` builds the WASM islands entry (`bin/board_hydrate.rs`).
 
+// The two configurations are mutually exclusive (Leptos compiles both
+// together without complaint, and the client runtime then panics in SSR
+// paths — `spawn_local` outside a `LocalSet`). Trunk.toml builds the WASM
+// side with `--no-default-features --features hydrate`; everything else
+// (build, test, clippy) runs on default features (`ssr`).
+#[cfg(all(feature = "ssr", feature = "hydrate"))]
+compile_error!(
+    "unicron-server's `ssr` and `hydrate` features are mutually exclusive: \
+     default features build the Axum server (`ssr`); the WASM islands build \
+     is `cargo clippy/build -p unicron-server --no-default-features \
+     --features hydrate --lib` (what Trunk.toml drives). \
+     Run tests and clippy with default features."
+);
+
 pub mod dto;
+
+/// The SSE endpoint: the route the server registers ([`crate::serve`]) and
+/// the board island subscribes to ([`crate::app::board`]) — one spelling for
+/// both sides of the wire.
+pub const EVENTS_PATH: &str = "/api/events";
 
 /// The Leptos app (shell, islands, server functions). Compiled on both sides:
 /// the `ssr` build server-renders the page, the `hydrate` build links the

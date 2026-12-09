@@ -103,6 +103,14 @@ cargo fmt
 cargo clippy
 ```
 
+The server crate's two render configurations are mutually exclusive:
+default features build the Axum server (`ssr`), and the WASM islands
+build is `cargo clippy -p unicron-server --no-default-features --features
+hydrate --lib` (what `Trunk.toml` drives for the browser bundle). Don't
+combine them — `--all-features` fails to compile by design (the Leptos
+client runtime panics in SSR paths when `hydrate` is compiled into the
+server).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

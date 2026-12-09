@@ -4,12 +4,16 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::reachability::{SidecarRef, classify_sidecar};
+use crate::reachability::{ChildWait, SidecarRef, classify_sidecar, wait_with_deadline};
 use crate::role::{ROLES, Role};
 
 const CLONE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The sidecar file carrying the role foundations, relative to the sidecar
+/// root (`AGENTS.md` sits next to it at the root).
+const SIDECAR_FOUNDATIONS_PATH: &str = "src/vol-22-role-foundations.md";
 
 /// Loads the sidecar's repository guidance and role foundations for every
 /// factory role. Remote references are checked out temporarily for the read.
@@ -32,7 +36,7 @@ pub fn load_sidecar_instructions(source: &str) -> Result<HashMap<Role, String>, 
     };
 
     let guidance = read_required(&root, "AGENTS.md")?;
-    let foundations = read_required(&root, "src/vol-22-role-foundations.md")?;
+    let foundations = read_required(&root, SIDECAR_FOUNDATIONS_PATH)?;
     let shared = format!("{guidance}\n\n{foundations}");
 
     Ok(ROLES
@@ -80,7 +84,7 @@ impl Drop for TemporaryCheckout {
 }
 
 fn clone_sidecar(url: &str, destination: &Path) -> Result<(), String> {
-    let mut child = Command::new("git")
+    let child = Command::new("git")
         .args([
             "clone",
             "--depth=1",
@@ -99,31 +103,17 @@ fn clone_sidecar(url: &str, destination: &Path) -> Result<(), String> {
         .spawn()
         .map_err(|error| format!("starting bestpractices sidecar clone: {error}"))?;
 
-    let deadline = Instant::now() + CLONE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                child
-                    .wait_with_output()
-                    .map_err(|error| format!("reading bestpractices sidecar clone: {error}"))?;
-                if status.success() {
-                    return Ok(());
-                }
-                return Err(format!(
-                    "cloning configured bestpractices sidecar failed with {status}"
-                ));
-            }
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "cloning configured bestpractices sidecar timed out after {}s",
-                    CLONE_TIMEOUT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => return Err(format!("checking bestpractices sidecar clone: {error}")),
-        }
+    match wait_with_deadline(child, CLONE_TIMEOUT) {
+        ChildWait::Done(output) if output.status.success() => Ok(()),
+        ChildWait::Done(output) => Err(format!(
+            "cloning configured bestpractices sidecar failed with {}",
+            output.status
+        )),
+        ChildWait::TimedOut => Err(format!(
+            "cloning configured bestpractices sidecar timed out after {}s",
+            CLONE_TIMEOUT.as_secs()
+        )),
+        ChildWait::Failed(error) => Err(format!("reading bestpractices sidecar clone: {error}")),
     }
 }
 

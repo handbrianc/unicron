@@ -39,6 +39,11 @@ use crate::models::{RoleModels, config_role};
 /// message with (see the module docs for the grammar).
 pub const VERDICT_PREFIX: &str = "unicron-verdict:";
 
+/// The actor name recorded in the audit trail when a step's outcome carries
+/// no session id (the gateway never opened one): one spelling for every
+/// fallback site.
+pub const NO_SESSION_ACTOR: &str = "no-session";
+
 /// The verdict an agent reported for its step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -662,7 +667,7 @@ where
             outcome
                 .session_id
                 .clone()
-                .unwrap_or_else(|| "no-session".to_string()),
+                .unwrap_or_else(|| NO_SESSION_ACTOR.to_string()),
         );
         ticket.record_agent_action(
             actor.clone(),
@@ -735,7 +740,6 @@ where
             ticket_id: ticket.id,
             role,
             model: Some(model),
-            instructions: instructions.map(str::to_string),
         };
         let handle = match self.gateway.open(request).await {
             Ok(handle) => handle,

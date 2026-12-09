@@ -13,6 +13,17 @@ use crate::gate::GateKind;
 use crate::status::Status;
 use crate::ticket::TicketId;
 
+/// The subject prefix every factory subject shares (design D2): domain
+/// events publish on `factory.ticket.<ticket_id>.<event>`, work triggers on
+/// `factory.ticket.<ticket_id>.trigger.<role>`. One spelling for every
+/// builder — [`DomainEvent::subject`], the queue's subject constructors, and
+/// the server's subscription all concatenate from it.
+pub const NATS_SUBJECT_PREFIX: &str = "factory.ticket.";
+
+/// The display name of the factory's own system actor ([`Actor::system`]):
+/// the audit trail's actor for events no agent or human drove.
+pub const SYSTEM_ACTOR_NAME: &str = "unicron";
+
 /// The role an actor plays in the factory (design D6 roles, plus humans).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,17 +36,50 @@ pub enum ActorRole {
     System,
 }
 
-impl std::fmt::Display for ActorRole {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
+impl ActorRole {
+    /// Every role, in definition order.
+    pub const ALL: [ActorRole; 6] = [
+        ActorRole::Planner,
+        ActorRole::Implementer,
+        ActorRole::Verifier,
+        ActorRole::Gatekeeper,
+        ActorRole::Human,
+        ActorRole::System,
+    ];
+
+    /// The role's serde (snake_case) spelling: the NATS subject segment, the
+    /// OpenCode agent name, and the board's role slugs.
+    pub fn as_str(&self) -> &'static str {
+        match self {
             ActorRole::Planner => "planner",
             ActorRole::Implementer => "implementer",
             ActorRole::Verifier => "verifier",
             ActorRole::Gatekeeper => "gatekeeper",
             ActorRole::Human => "human",
             ActorRole::System => "system",
-        };
-        f.write_str(name)
+        }
+    }
+}
+
+impl std::fmt::Display for ActorRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error parsing an [`ActorRole`] from an unknown spelling.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown actor role: `{0}`")]
+pub struct ParseActorRoleError(String);
+
+impl std::str::FromStr for ActorRole {
+    type Err = ParseActorRoleError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        ActorRole::ALL
+            .into_iter()
+            .find(|role| role.as_str() == s)
+            .ok_or_else(|| ParseActorRoleError(s.to_string()))
     }
 }
 
@@ -51,7 +95,7 @@ impl Actor {
     pub fn system() -> Self {
         Self {
             role: ActorRole::System,
-            name: "unicron".to_string(),
+            name: SYSTEM_ACTOR_NAME.to_string(),
         }
     }
 
@@ -164,7 +208,11 @@ impl DomainEvent {
     /// The NATS subject this event maps to (design D2):
     /// `factory.ticket.<ticket_id>.<event>`.
     pub fn subject(&self) -> String {
-        format!("factory.ticket.{}.{}", self.ticket_id, self.kind.name())
+        format!(
+            "{NATS_SUBJECT_PREFIX}{}.{}",
+            self.ticket_id,
+            self.kind.name()
+        )
     }
 }
 

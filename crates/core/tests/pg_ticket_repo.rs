@@ -11,14 +11,12 @@ use sqlx::Row;
 use unicron_core::gate::RuleBasedGateDecider;
 use unicron_core::pg::PgTicketRepository;
 use unicron_core::ports::TicketRepository;
+use unicron_core::test_support::{CHANGE_ID, PROPOSAL_TEXT};
 use unicron_core::ticket::{SuiteResult, TestResults};
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, DomainEvent, Escalation, EscalationCase, GateKind, Status,
     Ticket, TicketId, advance, escalate, record_failure, resume,
 };
-
-const CHANGE_ID: &str = "add-login";
-const PROPOSAL: &str = "INVEST: add cookie-based login as one deliverable";
 
 /// Postgres TIMESTAMPTZ keeps microseconds; normalize the fixture so a
 /// loaded aggregate can be compared for equality with the in-memory one.
@@ -46,7 +44,7 @@ fn microsecond_precision(ticket: &mut Ticket) {
 }
 
 fn proposal_ticket(title: &str) -> Ticket {
-    let mut ticket = Ticket::for_openspec_change(title, CHANGE_ID, PROPOSAL);
+    let mut ticket = Ticket::for_openspec_change(title, CHANGE_ID, PROPOSAL_TEXT);
     if let Some(link) = ticket.openspec.as_mut() {
         link.supplemental_docs = vec!["notes.md".to_string()];
     }
@@ -235,7 +233,7 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
     };
 
     let mut ticket = Ticket::new("Ship cookie login");
-    ticket.attach_openspec(CHANGE_ID, PROPOSAL, Vec::new());
+    ticket.attach_openspec(CHANGE_ID, PROPOSAL_TEXT, Vec::new());
     microsecond_precision(&mut ticket);
     repo.save(&mut ticket).await.unwrap();
 

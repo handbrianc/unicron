@@ -13,7 +13,7 @@ use unicron_core::{Escalation, Status, TicketId};
 use crate::dto::{
     BoardData, MutationError, SessionInfo, TicketDetail, TicketSummary, TranscriptData,
 };
-use crate::state::{self, AppServices};
+use crate::state::{self, AppServices, DASHBOARD_ACTOR};
 
 /// An API error: HTTP status + the structured payload. The refusal payloads
 /// (`gate_refused`, `illegal_transition`) are part of the API contract.
@@ -156,7 +156,7 @@ pub async fn approve(
     let approved_by = body
         .and_then(|Json(body)| body.approved_by)
         .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| "dashboard".to_string());
+        .unwrap_or_else(|| DASHBOARD_ACTOR.to_string());
     Ok(Json(
         services
             .approve(id, &approved_by)

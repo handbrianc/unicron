@@ -50,6 +50,15 @@ struct StubState {
     tx: broadcast::Sender<Value>,
 }
 
+/// Locks a stub mutex, recovering the map after a poison (design D2):
+/// poisoning only happens after another panic already unwound through the
+/// lock, and recovering beats killing a handler task.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[derive(Debug, Deserialize)]
 struct EmitRequest {
     session_id: String,
@@ -159,11 +168,7 @@ async fn create_session(
         .as_deref()
         .and_then(parse_session_title)
         .unwrap_or_default();
-    state
-        .sessions
-        .lock()
-        .expect("stub sessions poisoned")
-        .insert(id.clone(), binding);
+    lock(&state.sessions).insert(id.clone(), binding);
 
     let info = json!({
         "id": id,
@@ -200,10 +205,7 @@ async fn prompt(
     Path(session_id): Path<String>,
     Json(body): Json<PromptBody>,
 ) -> Json<Value> {
-    let binding = state
-        .sessions
-        .lock()
-        .expect("stub sessions poisoned")
+    let binding = lock(&state.sessions)
         .get(&session_id)
         .cloned()
         .unwrap_or_default();
@@ -212,7 +214,7 @@ async fn prompt(
 
     let user_id = format!("msg_u_{}", nanos());
     let assistant_id = format!("msg_a_{}", nanos());
-    let mut messages = state.messages.lock().expect("stub messages poisoned");
+    let mut messages = lock(&state.messages);
     let transcript = messages.entry(session_id.clone()).or_default();
     transcript.push(json!({
         "id": user_id,
@@ -265,16 +267,8 @@ async fn close_session(
     State(state): State<StubState>,
     Path(session_id): Path<String>,
 ) -> Json<Value> {
-    state
-        .sessions
-        .lock()
-        .expect("stub sessions poisoned")
-        .remove(&session_id);
-    state
-        .messages
-        .lock()
-        .expect("stub messages poisoned")
-        .remove(&session_id);
+    lock(&state.sessions).remove(&session_id);
+    lock(&state.messages).remove(&session_id);
     let _ = state.tx.send(json!({
         "id": format!("evt_{}", nanos()),
         "type": "session.deleted",
@@ -284,10 +278,7 @@ async fn close_session(
 }
 
 async fn messages(State(state): State<StubState>, Path(session_id): Path<String>) -> Json<Value> {
-    let messages = state
-        .messages
-        .lock()
-        .expect("stub messages poisoned")
+    let messages = lock(&state.messages)
         .get(&session_id)
         .cloned()
         .unwrap_or_default();
@@ -304,10 +295,7 @@ async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) 
             "model": { "id": "stub-model", "providerID": "stub" },
             "content": [{ "type": "text", "text": text }],
         });
-        state
-            .messages
-            .lock()
-            .expect("stub messages poisoned")
+        lock(&state.messages)
             .entry(request.session_id.clone())
             .or_default()
             .push(message);
@@ -372,7 +360,7 @@ async fn verdict_for(state: &StubState, (ticket, role): &(String, String)) -> St
     // The lock guard must drop before the `ok_delay` await so the handler
     // future stays Send.
     let (attempt, succeeded) = {
-        let mut attempts = state.attempts.lock().expect("stub attempts poisoned");
+        let mut attempts = lock(&state.attempts);
         let counter = attempts.entry((ticket.clone(), role.clone())).or_insert(0);
         *counter += 1;
         (*counter, *counter > failures)

@@ -2,6 +2,8 @@
 //! state, failure counters, and the per-ticket audit trail of domain events.
 
 use chrono::{DateTime, Utc};
+
+use crate::time::now;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -116,13 +118,13 @@ impl Ticket {
     /// Create a ticket from a raw idea: it enters the idea column and cannot
     /// advance until a proposal exists.
     pub fn new(title: impl Into<String>) -> Self {
-        let now = Utc::now();
+        let created = now();
         let mut ticket = Self {
             id: Uuid::now_v7(),
             title: title.into(),
             status: Status::Idea,
-            created_at: now,
-            updated_at: now,
+            created_at: created,
+            updated_at: created,
             openspec: None,
             approval: None,
             atomicity: None,
@@ -183,7 +185,7 @@ impl Ticket {
             proposal: Some(proposal.into()),
             supplemental_docs,
         });
-        self.updated_at = Utc::now();
+        self.updated_at = now();
     }
 
     /// Record a human approval of the proposal (DoR criterion 1).
@@ -191,7 +193,7 @@ impl Ticket {
         let approved_by = approved_by.into();
         self.approval = Some(HumanApproval {
             approved_by: approved_by.clone(),
-            approved_at: Utc::now(),
+            approved_at: now(),
         });
         self.emit(
             Actor::human(approved_by.clone()),
@@ -210,21 +212,21 @@ impl Ticket {
             atomic,
             rationale: rationale.into(),
             decided_by: decided_by.clone(),
-            decided_at: Utc::now(),
+            decided_at: now(),
         });
-        self.updated_at = Utc::now();
+        self.updated_at = now();
     }
 
     /// Write the current-state documentation (DoR criterion 3).
     pub fn write_current_state_doc(&mut self, content: impl Into<String>) {
         self.current_state_doc = Some(content.into());
-        self.updated_at = Utc::now();
+        self.updated_at = now();
     }
 
     /// Attach test results (DoD gate inputs).
     pub fn attach_test_results(&mut self, results: TestResults) {
         self.test_results = Some(results);
-        self.updated_at = Utc::now();
+        self.updated_at = now();
     }
 
     /// Record an automated (or human) action for the audit trail: which role
@@ -251,7 +253,7 @@ impl Ticket {
         let event = DomainEvent {
             sequence: self.next_sequence,
             ticket_id: self.id,
-            at: Utc::now(),
+            at: now(),
             actor,
             kind,
         };

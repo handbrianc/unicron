@@ -12,10 +12,18 @@
 //! missed event costs one refresh, never correctness.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_nats::Client;
 use unicron_core::{DomainEvent, QueueError};
+
+/// Locks a std mutex, recovering the guarded data after a poison (design
+/// D2): poisoning only happens after another panic already unwound through
+/// the lock, and the collected event list is small — recovering beats
+/// panicking the publisher.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Publishes domain events for observers (the board's SSE broadcaster).
 pub trait EventFanout: Send + Sync {
@@ -84,14 +92,11 @@ impl CollectorFanout {
 
     /// The events published so far, in order.
     pub fn events(&self) -> Vec<DomainEvent> {
-        self.events
-            .lock()
-            .expect("event collector poisoned")
-            .clone()
+        lock(&self.events).clone()
     }
 
     pub fn len(&self) -> usize {
-        self.events.lock().expect("event collector poisoned").len()
+        lock(&self.events).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -101,10 +106,7 @@ impl CollectorFanout {
 
 impl EventFanout for CollectorFanout {
     async fn publish(&self, event: &DomainEvent) -> Result<(), QueueError> {
-        self.events
-            .lock()
-            .expect("event collector poisoned")
-            .push(event.clone());
+        lock(&self.events).push(event.clone());
         Ok(())
     }
 }

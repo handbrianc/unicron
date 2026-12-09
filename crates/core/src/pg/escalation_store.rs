@@ -5,7 +5,7 @@
 //! append-only history of every escalation raised per ticket, including
 //! resumed ones (design D9: all eight human-in-the-loop cases).
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -14,6 +14,7 @@ use crate::escalation::Escalation;
 use crate::pg::{case_from_str, case_name, storage_error};
 use crate::ports::{EscalationRecord, EscalationStore, StorageError};
 use crate::ticket::TicketId;
+use crate::time;
 
 #[derive(Debug, Clone)]
 pub struct PgEscalationStore {
@@ -41,7 +42,7 @@ impl EscalationStore for PgEscalationStore {
             case_name(escalation.case),
             escalation.reason,
             links,
-            Utc::now(),
+            time::now(),
         )
         .execute(&self.pool)
         .await
@@ -83,5 +84,5 @@ struct EscalationRow {
     escalation_case: String,
     reason: String,
     links: Value,
-    ts: chrono::DateTime<Utc>,
+    ts: DateTime<Utc>,
 }

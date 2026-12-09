@@ -16,6 +16,8 @@ pub mod session_store;
 pub mod ticket_repo;
 pub mod transcript_store;
 
+use std::str::FromStr;
+
 use crate::escalation::EscalationCase;
 use crate::event::{ActionOutcome, ActorRole};
 use crate::ports::StorageError;
@@ -50,6 +52,28 @@ pub(crate) fn storage_error(error: impl std::fmt::Display) -> StorageError {
     StorageError::Backend(error.to_string())
 }
 
+/// Serialize a domain value into a JSONB column payload.
+pub(crate) fn to_json<T: serde::Serialize + ?Sized>(
+    value: &T,
+    field: &'static str,
+) -> Result<serde_json::Value, StorageError> {
+    serde_json::to_value(value).map_err(|error| StorageError::Serde(format!("{field}: {error}")))
+}
+
+/// Deserialize a JSONB column payload into a domain value.
+pub(crate) fn from_json<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+    field: &'static str,
+) -> Result<T, StorageError> {
+    serde_json::from_value(value).map_err(|error| StorageError::Serde(format!("{field}: {error}")))
+}
+
+/// The `sessions.state` value of an open session row.
+pub(crate) const SESSION_STATE_OPEN: &str = "open";
+
+/// The `sessions.state` value of a closed session row.
+pub(crate) const SESSION_STATE_CLOSED: &str = "closed";
+
 /// The column spelling of a [`Status`] (serde snake_case).
 pub(crate) fn status_name(status: Status) -> &'static str {
     match status {
@@ -78,26 +102,11 @@ pub(crate) fn status_from_str(raw: &str) -> Result<Status, StorageError> {
 
 /// The column spelling of an [`ActorRole`] (serde snake_case).
 pub(crate) fn role_name(role: ActorRole) -> &'static str {
-    match role {
-        ActorRole::Planner => "planner",
-        ActorRole::Implementer => "implementer",
-        ActorRole::Verifier => "verifier",
-        ActorRole::Gatekeeper => "gatekeeper",
-        ActorRole::Human => "human",
-        ActorRole::System => "system",
-    }
+    role.as_str()
 }
 
 pub(crate) fn role_from_str(raw: &str) -> Result<ActorRole, StorageError> {
-    match raw {
-        "planner" => Ok(ActorRole::Planner),
-        "implementer" => Ok(ActorRole::Implementer),
-        "verifier" => Ok(ActorRole::Verifier),
-        "gatekeeper" => Ok(ActorRole::Gatekeeper),
-        "human" => Ok(ActorRole::Human),
-        "system" => Ok(ActorRole::System),
-        other => Err(StorageError::Serde(format!("unknown actor role: {other}"))),
-    }
+    ActorRole::from_str(raw).map_err(|_| StorageError::Serde(format!("unknown actor role: {raw}")))
 }
 
 /// The column spelling of an [`EscalationCase`] (serde snake_case).
