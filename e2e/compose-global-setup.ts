@@ -32,6 +32,7 @@ export async function globalSetup() {
     `[compose-e2e] app port ${APP_PORT}, stub port ${STUB_PORT}, database ${e2eDatabase}`,
   );
 
+  let healthy = false;
   let ready = false;
   try {
     // 1. Fresh e2e services (idempotent across runs). One image build covers
@@ -61,7 +62,7 @@ export async function globalSetup() {
       try {
         const response = await fetch(`http://127.0.0.1:${APP_PORT}/api/health`);
         if (response.ok) {
-          ready = true;
+          healthy = true;
           break;
         }
         lastError = new Error(`health returned ${response.status}`);
@@ -70,7 +71,7 @@ export async function globalSetup() {
       }
       await new Promise((resolve) => setTimeout(resolve, 1_000));
     }
-    if (!ready) {
+    if (!healthy) {
       throw new Error(`the compose stack did not become healthy: ${lastError}`);
     }
 
@@ -78,6 +79,7 @@ export async function globalSetup() {
       stateFile,
       JSON.stringify({ serverPort: APP_PORT, e2eDatabase }, null, 2),
     );
+    ready = true;
   } finally {
     if (!ready) {
       // A failed step must not leave the e2e services behind: the teardown
