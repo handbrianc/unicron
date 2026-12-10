@@ -29,8 +29,8 @@ use crate::pg::{
 };
 use crate::ports::{StorageError, TicketRepository};
 use crate::ticket::{
-    AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, OpenSpecLink, TestResults, Ticket,
-    TicketId, check_event_sequences,
+    AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, Intake, OpenSpecLink, TestResults,
+    Ticket, TicketId, check_event_sequences,
 };
 
 /// The ticket aggregate repository over `tickets` + `ticket_events`.
@@ -75,6 +75,7 @@ impl TicketRepository for PgTicketRepository {
         let openspec_change = ticket.openspec.as_ref().map(|link| link.change_id.clone());
         let approval = optional_json(ticket.approval.as_ref(), "approval")?;
         let atomicity = optional_json(ticket.atomicity.as_ref(), "atomicity")?;
+        let intake = optional_json(ticket.intake.as_ref(), "intake")?;
         let test_results = optional_json(ticket.test_results.as_ref(), "test_results")?;
         let (blocked, blocked_case, blocked_reason) = match &ticket.blocked {
             Some(info) => (
@@ -94,15 +95,19 @@ impl TicketRepository for PgTicketRepository {
         // writer read; on success the row's version moves past it. A row
         // that is gone (no delete path exists today) would be recreated —
         // the write itself carries the full aggregate.
+        //
+        // The binds follow the column list: $6 is the expected version (the
+        // WHERE clause) and $21 the bumped version (the VALUES list) — they
+        // sit out of line so every other bind matches its column position.
         let result = sqlx::query!(
             r#"
             INSERT INTO tickets (
                 id, title, status, created_at, updated_at, version,
                 openspec, openspec_change, approval, atomicity,
-                current_state_doc, dashboard_facing, test_results,
+                current_state_doc, intake, dashboard_facing, test_results,
                 blocked, blocked_case, blocked_reason, consecutive_failures,
                 failure_history, gate_results
-            ) VALUES ($1, $2, $3, $4, $5, $20, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+            ) VALUES ($1, $2, $3, $4, $5, $21, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 status = EXCLUDED.status,
@@ -112,6 +117,7 @@ impl TicketRepository for PgTicketRepository {
                 approval = EXCLUDED.approval,
                 atomicity = EXCLUDED.atomicity,
                 current_state_doc = EXCLUDED.current_state_doc,
+                intake = EXCLUDED.intake,
                 dashboard_facing = EXCLUDED.dashboard_facing,
                 test_results = EXCLUDED.test_results,
                 blocked = EXCLUDED.blocked,
@@ -134,6 +140,7 @@ impl TicketRepository for PgTicketRepository {
             approval,
             atomicity,
             ticket.current_state_doc,
+            intake,
             ticket.dashboard_facing,
             test_results,
             blocked,
@@ -241,7 +248,7 @@ impl TicketRepository for PgTicketRepository {
             r#"
             SELECT id, title, status, created_at, updated_at, version,
                    openspec, openspec_change, approval, atomicity,
-                   current_state_doc, dashboard_facing, test_results,
+                   current_state_doc, intake, dashboard_facing, test_results,
                    blocked, blocked_case, blocked_reason, consecutive_failures,
                    failure_history, gate_results
             FROM tickets WHERE id = $1
@@ -265,7 +272,7 @@ impl TicketRepository for PgTicketRepository {
             r#"
             SELECT id, title, status, created_at, updated_at, version,
                    openspec, openspec_change, approval, atomicity,
-                   current_state_doc, dashboard_facing, test_results,
+                   current_state_doc, intake, dashboard_facing, test_results,
                    blocked, blocked_case, blocked_reason, consecutive_failures,
                    failure_history, gate_results
             FROM tickets ORDER BY id
@@ -335,6 +342,7 @@ struct TicketRow {
     approval: Option<Value>,
     atomicity: Option<Value>,
     current_state_doc: Option<String>,
+    intake: Option<Value>,
     dashboard_facing: bool,
     test_results: Option<Value>,
     blocked: Option<Value>,
@@ -360,6 +368,7 @@ impl TicketRow {
         )?;
         let approval: Option<HumanApproval> = from_optional_json(self.approval, "approval")?;
         let atomicity: Option<AtomicityVerdict> = from_optional_json(self.atomicity, "atomicity")?;
+        let intake: Option<Intake> = from_optional_json(self.intake, "intake")?;
         let test_results: Option<TestResults> =
             from_optional_json(self.test_results, "test_results")?;
         let blocked: Option<BlockInfo> = from_optional_json(self.blocked, "blocked")?;
@@ -394,6 +403,7 @@ impl TicketRow {
             approval,
             atomicity,
             self.current_state_doc,
+            intake,
             self.dashboard_facing,
             test_results,
             blocked,

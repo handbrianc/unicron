@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO tickets (\n                id, title, status, created_at, updated_at, version,\n                openspec, openspec_change, approval, atomicity,\n                current_state_doc, intake, dashboard_facing, test_results,\n                blocked, blocked_case, blocked_reason, consecutive_failures,\n                failure_history, gate_results\n            ) VALUES ($1, $2, $3, $4, $5, $21, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)\n            ON CONFLICT (id) DO UPDATE SET\n                title = EXCLUDED.title,\n                status = EXCLUDED.status,\n                updated_at = EXCLUDED.updated_at,\n                openspec = EXCLUDED.openspec,\n                openspec_change = EXCLUDED.openspec_change,\n                approval = EXCLUDED.approval,\n                atomicity = EXCLUDED.atomicity,\n                current_state_doc = EXCLUDED.current_state_doc,\n                intake = EXCLUDED.intake,\n                dashboard_facing = EXCLUDED.dashboard_facing,\n                test_results = EXCLUDED.test_results,\n                blocked = EXCLUDED.blocked,\n                blocked_case = EXCLUDED.blocked_case,\n                blocked_reason = EXCLUDED.blocked_reason,\n                consecutive_failures = EXCLUDED.consecutive_failures,\n                failure_history = EXCLUDED.failure_history,\n                gate_results = EXCLUDED.gate_results,\n                version = tickets.version + 1\n            WHERE tickets.version = $6\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Timestamptz",
+        "Int8",
+        "Jsonb",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Text",
+        "Jsonb",
+        "Bool",
+        "Jsonb",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Int4",
+        "Jsonb",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dba795566b1037d5706a0cf4b3b2e8fd73fab4ea64a23e80c2975c4460b961bf"
+}
