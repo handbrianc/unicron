@@ -1,5 +1,6 @@
 /**
- * Playwright suite for the factory board (tasks 7.2-7.5).
+ * Playwright suite for the factory board (tasks 7.2-7.5, plus guided intake
+ * on the create form and drill-down — draft-proposal-on-create 3.1/6.1).
  *
  * The stack is owned by global-setup: a stub OpenCode server (SSE feed +
  * transcripts) and the unicron dashboard with an ephemeral port, seeded only
@@ -114,6 +115,65 @@ test.describe("7.3 — live updates over SSE", () => {
     // And back to idle: the indicator goes away again.
     await emitStub({ session_id: sessionId, status: "idle" });
     await expect(card(page, id).locator(".dot.active")).toHaveCount(0);
+  });
+});
+
+test.describe("3.1/6.1 — guided intake on create", () => {
+  test("a ticket created with intake lands in idea and its drill-down shows the intake", async ({
+    page,
+  }) => {
+    await page.goto(boardUrl());
+
+    // The intake fields ride along with the existing create flow; no change
+    // id is given, so the server derives and reserves one.
+    await page.getByTestId("create-title").fill("guided work");
+    await page.getByTestId("create-goal").fill("Ship a faster search");
+    await page
+      .getByTestId("create-constraints")
+      .fill("No new dependencies\nKeep the v0 look");
+    await page
+      .getByTestId("create-acceptance")
+      .fill("Search under 100 ms\nBoard still renders without JS");
+    await page.getByRole("button", { name: "Create ticket" }).click();
+
+    const ideaCard = page.locator('.column[data-column="idea"] .card', {
+      hasText: "guided work",
+    });
+    await expect(ideaCard).toBeVisible();
+
+    // The drill-down shows the goal and both one-per-line lists.
+    await ideaCard.locator(".card-title").click();
+    const detail = page.locator(".detail");
+    await expect(detail).toBeVisible();
+    const intake = detail.locator("section.intake");
+    await expect(intake.locator(".intake-goal")).toHaveText("Ship a faster search");
+    await expect(
+      intake.locator(".intake-group", { hasText: "Constraints" }).locator("li"),
+    ).toHaveText(["No new dependencies", "Keep the v0 look"]);
+    await expect(
+      intake.locator(".intake-group", { hasText: "Acceptance criteria" }).locator("li"),
+    ).toHaveText(["Search under 100 ms", "Board still renders without JS"]);
+  });
+
+  test("a create without intake still works and shows no intake section", async ({
+    page,
+  }) => {
+    await page.goto(boardUrl());
+
+    // No change id, no intake: the existing flow is unchanged.
+    await page.getByTestId("create-title").fill("plain work");
+    await page.getByRole("button", { name: "Create ticket" }).click();
+
+    const ideaCard = page.locator('.column[data-column="idea"] .card', {
+      hasText: "plain work",
+    });
+    await expect(ideaCard).toBeVisible();
+
+    await ideaCard.locator(".card-title").click();
+    const detail = page.locator(".detail");
+    await expect(detail).toBeVisible();
+    // All-empty intake stores as no intake: nothing new in the drill-down.
+    await expect(detail.locator("section.intake")).toHaveCount(0);
   });
 });
 

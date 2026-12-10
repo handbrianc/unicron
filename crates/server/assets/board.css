@@ -106,6 +106,17 @@ body {
   color: var(--muted);
 }
 
+/* Guided-intake row (design D1): the optional creation details, a second
+   toolbar row under the title/change-id controls. Each control keeps its
+   natural height instead of stretching to the row. */
+.create-intake {
+  align-items: flex-start;
+}
+
+.create-intake textarea {
+  resize: vertical;
+}
+
 .error-line {
   color: var(--blocked);
   background: var(--blocked-bg);
@@ -313,6 +324,22 @@ body {
   background: var(--blocked-bg);
   border-radius: var(--radius);
   padding: var(--space-3);
+}
+
+/* Intake (design D1): the creator's guided details in the drill-down. */
+.intake-goal {
+  margin: 0 0 var(--space-2);
+}
+
+.intake-label {
+  margin: 0 0 var(--space-1);
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.intake-list {
+  margin: 0 0 var(--space-2);
+  padding-left: var(--space-4);
 }
 
 .escalation {
