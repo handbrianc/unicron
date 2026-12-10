@@ -1,5 +1,7 @@
 //! Integration tests for the JSON API: endpoint inventory, refusal payloads,
-//! drill-down docs, session lifecycle, and the SSE stream (task 7.1).
+//! drill-down docs, session lifecycle, and the SSE stream (task 7.1), plus
+//! the creation flow's guided intake and derived change ids (tasks 2.1-2.3),
+//! including the create server function's form-urlencoded path.
 //!
 //! The suite builds the router against the in-memory ports directly (the same
 //! wiring `serve` uses), with a temp directory as the factory project.
@@ -341,6 +343,200 @@ async fn create_from_openspec_change_with_docs() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
     assert_eq!(refusal["code"], "invalid_input");
+}
+
+/// The JSON API takes the guided intake as arrays (the form path sends raw
+/// text and the server splits it); normalization — trim, empty-drop,
+/// all-empty ⇒ no intake — happens server-side (design D1). The drill-down
+/// exposes the intake (task 2.3).
+#[tokio::test]
+async fn create_with_intake_persists_it_and_the_detail_exposes_it() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+
+    let (status, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({
+            "title": "guided idea",
+            "intake": {
+                "goal": "  ship the cookie login  ",
+                "constraints": ["keep the old URL working", "   "],
+                "acceptance": ["login survives a restart"]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    // No change id given: the server derives and reserves one from the title.
+    assert_eq!(ticket["change_id"], "guided-idea", "{ticket}");
+    assert_eq!(ticket["status"], "idea");
+    let id = ticket["id"].as_str().unwrap().to_string();
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["intake"]["goal"], "ship the cookie login");
+    assert_eq!(
+        detail["intake"]["constraints"],
+        json!(["keep the old URL working"]),
+        "entries are trimmed and empties dropped"
+    );
+    assert_eq!(
+        detail["intake"]["acceptance"],
+        json!(["login survives a restart"])
+    );
+}
+
+/// No change id: the title slugifies into a reserved change — the ticket
+/// stays in `idea` with the link present and no proposal anywhere (design
+/// D2), and the id de-collides with `-2` suffixes against the changes
+/// directory and the ids other tickets already link.
+#[tokio::test]
+async fn empty_change_id_derives_a_reserved_change_link() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+
+    let (status, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "  Ship the Cookie Login! "}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    assert_eq!(ticket["status"], "idea");
+    assert_eq!(ticket["change_id"], "ship-the-cookie-login");
+    assert_eq!(ticket["has_proposal"], false);
+    let id = ticket["id"].as_str().unwrap().to_string();
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["change_id"], "ship-the-cookie-login");
+    assert_eq!(detail["proposal_missing"], true, "{detail}");
+    assert!(detail["proposal"].is_null(), "{detail}");
+
+    // Directory collision: the fixture's `add-dashboard` change exists on
+    // disk, so the derived id moves aside instead of adopting its proposal.
+    let (status, ticket) = post(&app, "/api/tickets", json!({"title": "Add Dashboard"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    assert_eq!(ticket["change_id"], "add-dashboard-2", "{ticket}");
+    assert_eq!(
+        ticket["status"], "idea",
+        "the reserved link carries no proposal"
+    );
+
+    // Linked-ticket collision: the first ticket links ship-the-cookie-login.
+    let (status, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "ship the cookie login"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    assert_eq!(ticket["change_id"], "ship-the-cookie-login-2", "{ticket}");
+
+    // No intake given: the detail carries none.
+    let id = ticket["id"].as_str().unwrap();
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(detail["intake"].is_null(), "{detail}");
+}
+
+/// An explicit change id skips derivation entirely and keeps today's
+/// behavior byte-for-byte: no de-collision, unchanged validation, and the
+/// proposal-on-disk → `proposed` path.
+#[tokio::test]
+async fn explicit_change_ids_skip_derivation() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+
+    // The title would derive `add-dashboard-2` (the directory is taken); the
+    // explicit id wins and is kept verbatim.
+    let (status, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "add dashboard", "change_id": "explicit-id"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    assert_eq!(ticket["change_id"], "explicit-id", "{ticket}");
+    assert_eq!(
+        ticket["status"], "idea",
+        "no directory: reserved link, no proposal"
+    );
+
+    // An explicit id whose change has its proposal on disk still starts
+    // `proposed` — no de-collision, no derivation.
+    let (status, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "add dashboard", "change_id": "add-dashboard"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    assert_eq!(ticket["change_id"], "add-dashboard");
+    assert_eq!(ticket["status"], "proposed");
+
+    // Explicit ids are still validated.
+    let (status, refusal) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "evil", "change_id": "../evil"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+    assert_eq!(refusal["code"], "invalid_input");
+}
+
+/// The dashboard island posts the create server function's args
+/// form-urlencoded (leptos' `PostUrl` default): the intake textareas arrive
+/// as raw multi-line text and the server splits them one entry per line.
+///
+/// The leptos route handler runs on tokio's multi-threaded runtime (the
+/// shell's context closure `block_in_place`s — serve.rs); the test mirrors
+/// that flavor so the server-function path can be exercised in-process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn the_create_server_function_parses_the_form_path_with_intake() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+
+    // serde_qs (the server-function form codec) percent-decodes; no
+    // `+`-as-space shortcuts.
+    let body = "title=Form%20Idea&goal=ship%20the%20cookie%20login\
+                &constraints=keep%20the%20old%20URL%20working%0A%0Aone%20deliverable%0A\
+                &acceptance=login%20survives%20a%20restart";
+    let response = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/fn/create_ticket")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let summary: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    // No change id field: the id derives from the title.
+    assert_eq!(summary["change_id"], "form-idea", "{summary}");
+    assert_eq!(summary["status"], "idea", "{summary}");
+
+    // The raw text was split on newlines server-side; empty lines dropped.
+    let id = summary["id"].as_str().unwrap();
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["intake"]["goal"], "ship the cookie login");
+    assert_eq!(
+        detail["intake"]["constraints"],
+        json!(["keep the old URL working", "one deliverable"]),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["intake"]["acceptance"],
+        json!(["login survives a restart"])
+    );
 }
 
 #[tokio::test]

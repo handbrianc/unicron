@@ -43,15 +43,35 @@ pub async fn get_ticket_detail(id: String) -> Result<TicketDetail, MutationError
     services()?.ticket_detail(id).await
 }
 
-/// Create a ticket from a raw idea or an OpenSpec change.
+/// Create a ticket from a raw idea or an OpenSpec change. The change id is
+/// optional: when absent the server derives and reserves one from the title
+/// (design D2). The intake textareas arrive as raw multi-line text — the
+/// browser sends the blob, the server splits it one entry per line and
+/// normalizes (`Intake::from_parts` trims and drops empties).
 #[server(prefix = "/fn", endpoint = "create_ticket")]
 pub async fn create_ticket(
     title: String,
     change_id: Option<String>,
+    goal: Option<String>,
+    constraints: String,
+    acceptance: String,
 ) -> Result<TicketSummary, MutationError> {
     services()?
-        .create_ticket(&title, change_id.as_deref())
+        .create_ticket(
+            &title,
+            change_id.as_deref(),
+            goal,
+            intake_lines(&constraints),
+            intake_lines(&acceptance),
+        )
         .await
+}
+
+/// Split a raw textarea into one entry per line (the form path's list
+/// spelling); empty lines are dropped later, by the intake normalization.
+#[cfg(feature = "ssr")]
+fn intake_lines(text: &str) -> Vec<String> {
+    text.lines().map(str::to_string).collect()
 }
 
 /// Advance a ticket to the next pipeline column (gate refusals come back as

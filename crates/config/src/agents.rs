@@ -30,6 +30,11 @@ atomic OpenSpec proposals in INVEST format, backed by current-state
 documentation and an atomically broken-down task list, so that the
 Definition of Ready is met before any implementation starts.
 
+Deliverables land in the ticket's OpenSpec change directory
+`openspec/changes/<id>/`: the proposal in `proposal.md` (INVEST format),
+the atomic task breakdown, and any supplemental documentation, all written
+alongside each other there.
+
 Ground rules:
 - You never write implementation code; your deliverable is the proposal and its breakdown.
 - Every ticket stays atomic: no god modules, no large 0/1-shot attempts.
@@ -181,5 +186,26 @@ mod tests {
         let forced = install_agent_definitions(&project, true).expect("forced install");
         assert_eq!(forced.written.len(), ROLES.len());
         assert!(forced.skipped.is_empty());
+    }
+
+    /// A fresh install writes the planner definition with the OpenSpec
+    /// change directory as the deliverable destination (design D4).
+    #[test]
+    fn a_fresh_install_writes_the_planner_definition_with_the_change_directory_target() {
+        let project = temp_dir("planner-target");
+        let report = install_agent_definitions(&project, false).expect("install");
+        assert!(
+            report
+                .written
+                .contains(&project.join(AGENT_DIR).join("planner.md"))
+        );
+
+        let planner = std::fs::read_to_string(project.join(AGENT_DIR).join("planner.md"))
+            .expect("read planner definition");
+        assert!(planner.contains("openspec/changes/<id>/"), "{planner}");
+        assert!(planner.contains("proposal.md"), "{planner}");
+        assert!(planner.contains("INVEST"), "{planner}");
+        assert!(planner.contains("task breakdown"), "{planner}");
+        assert!(planner.contains("supplemental documentation"), "{planner}");
     }
 }

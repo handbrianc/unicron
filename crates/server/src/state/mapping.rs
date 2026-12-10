@@ -1,16 +1,17 @@
 //! Slug and DTO mapping helpers: the spellings between the domain enums and
 //! the wire/board (serde snake_case slugs, transcript rendering).
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use unicron_core::{
-    ActorRole, BlockInfo, EscalationCase, GateKind, Status, TranscriptEntry, USER_SPEAKER,
+    ActorRole, BlockInfo, EscalationCase, GateKind, Intake, Status, TranscriptEntry, USER_SPEAKER,
 };
 use unicron_opencode_client::types::message::{
     AssistantContent, KnownContent, KnownMessage, SessionMessage, ToolState,
 };
 
-use crate::dto::{BlockedInfo, MutationError, TranscriptMessage};
+use crate::dto::{BlockedInfo, IntakeInfo, MutationError, TranscriptMessage};
 
 pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
     BlockedInfo {
@@ -20,6 +21,15 @@ pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
         evidence: blocked.evidence.clone(),
         prior_status: blocked.prior_status.to_string(),
         blocked_at: blocked.blocked_at.to_rfc3339(),
+    }
+}
+
+/// The drill-down's view of a ticket's guided intake (design D1).
+pub(super) fn intake_info(intake: &Intake) -> IntakeInfo {
+    IntakeInfo {
+        goal: intake.goal.clone(),
+        constraints: intake.constraints.clone(),
+        acceptance: intake.acceptance.clone(),
     }
 }
 
@@ -91,6 +101,70 @@ pub(super) fn valid_change_id(id: &str) -> Result<String, MutationError> {
         ));
     }
     Ok(id.to_string())
+}
+
+/// Cap on a derived change id (design D2): long enough to stay recognizable,
+/// short enough to stay a sane directory name (typical OpenSpec change ids
+/// are kebab-case phrases far below this).
+const DERIVED_CHANGE_ID_MAX_LEN: usize = 50;
+
+/// Fallback slug for a title with nothing alphanumeric in it (`!!!`, `___`):
+/// a derived id must always resolve to something linkable.
+const DERIVED_CHANGE_ID_FALLBACK: &str = "ticket";
+
+/// Slugify a title into a change-id candidate (design D2): lowercase, runs of
+/// non-alphanumeric characters collapsed to one `-`, leading and trailing
+/// dashes trimmed, the result capped at [`DERIVED_CHANGE_ID_MAX_LEN`]. A
+/// title with nothing alphanumeric in it falls back to
+/// [`DERIVED_CHANGE_ID_FALLBACK`]. The output always passes
+/// [`valid_change_id`]: it holds only ASCII alphanumerics and inner dashes.
+pub(super) fn slugify_title(title: &str) -> String {
+    let mut slug = String::new();
+    // Separator runs collapse: a dash is only ever pushed right before the
+    // next alphanumeric character, so leading and trailing runs never make
+    // it into the slug.
+    let mut separator_pending = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if separator_pending {
+                slug.push('-');
+                separator_pending = false;
+            }
+            slug.extend(ch.to_lowercase());
+        } else if !slug.is_empty() {
+            separator_pending = true;
+        }
+    }
+    // The slug is pure ASCII, so byte length is character count.
+    if slug.len() > DERIVED_CHANGE_ID_MAX_LEN {
+        slug.truncate(DERIVED_CHANGE_ID_MAX_LEN);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
+    if slug.is_empty() {
+        return DERIVED_CHANGE_ID_FALLBACK.to_string();
+    }
+    slug
+}
+
+/// The first change id derived from `base` that nothing else holds (design
+/// D2): `base` itself when free, else `base-2`, `base-3`, … `taken` holds
+/// every id a derived one must not reuse — the directories under
+/// `openspec/changes/` plus the change ids tickets already link.
+pub(super) fn next_free_change_id(base: &str, taken: &HashSet<String>) -> String {
+    let mut n = 1;
+    loop {
+        let candidate = if n == 1 {
+            base.to_string()
+        } else {
+            format!("{base}-{n}")
+        };
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 /// Supplemental docs of an OpenSpec change: the markdown files next to the
@@ -202,4 +276,77 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
         content,
         at: unicron_core::time::now(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugify_lowercases_and_collapses_separator_runs() {
+        assert_eq!(slugify_title("Add Cookie Login"), "add-cookie-login");
+        assert_eq!(
+            slugify_title("  Add   Cookie -- Login!!  "),
+            "add-cookie-login",
+            "runs of separators collapse to one dash, edges trimmed"
+        );
+        assert_eq!(slugify_title("already-kebab"), "already-kebab");
+        assert_eq!(slugify_title("v2: reload & retry"), "v2-reload-retry");
+        // Non-ASCII is separator material: the slug keeps the ASCII skeleton.
+        assert_eq!(slugify_title("Übercoole Idee"), "bercoole-idee");
+    }
+
+    #[test]
+    fn slugify_caps_the_length_and_never_ends_with_a_dash() {
+        assert_eq!(
+            slugify_title(&"b".repeat(80)),
+            "b".repeat(DERIVED_CHANGE_ID_MAX_LEN),
+        );
+        // A separator run caught by the cap is trimmed away, not left dangling.
+        assert_eq!(
+            slugify_title(&format!(
+                "{} tail",
+                "b".repeat(DERIVED_CHANGE_ID_MAX_LEN - 1)
+            )),
+            "b".repeat(DERIVED_CHANGE_ID_MAX_LEN - 1),
+        );
+    }
+
+    #[test]
+    fn slugify_falls_back_when_nothing_alphanumeric_survives() {
+        for title in ["!!!", "___", "🙂", ""] {
+            assert_eq!(slugify_title(title), DERIVED_CHANGE_ID_FALLBACK, "{title}");
+        }
+    }
+
+    #[test]
+    fn slugs_always_pass_valid_change_id() {
+        for title in [
+            "!!!",
+            "Add Cookie Login",
+            "Übercoole Idee",
+            "a/b/c",
+            "..dot-dot",
+            ".hidden",
+            "back\\slash",
+            &"x".repeat(200),
+        ] {
+            let slug = slugify_title(title);
+            assert!(
+                valid_change_id(&slug).is_ok(),
+                "`{title}` slugified to `{slug}`"
+            );
+        }
+    }
+
+    #[test]
+    fn next_free_change_id_suffixes_on_collision() {
+        let mut taken = HashSet::new();
+        assert_eq!(next_free_change_id("idea", &taken), "idea");
+        taken.insert("idea".to_string());
+        assert_eq!(next_free_change_id("idea", &taken), "idea-2");
+        taken.insert("idea-2".to_string());
+        taken.insert("idea-3".to_string());
+        assert_eq!(next_free_change_id("idea", &taken), "idea-4");
+    }
 }

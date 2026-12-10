@@ -9,7 +9,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::future::Future;
 
-use crate::dto::{BoardData, COLUMNS, TicketDetail, TicketSummary, TranscriptData};
+use crate::dto::{BoardData, COLUMNS, IntakeInfo, TicketDetail, TicketSummary, TranscriptData};
 
 /// The board: columns left to right, one card per ticket.
 #[island]
@@ -21,6 +21,9 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let message = RwSignal::new(None::<String>);
     let new_title = RwSignal::new(String::new());
     let new_change = RwSignal::new(String::new());
+    let new_goal = RwSignal::new(String::new());
+    let new_constraints = RwSignal::new(String::new());
+    let new_acceptance = RwSignal::new(String::new());
 
     // --- live updates (client only; a no-op while rendering on the server) ---
     connect_events(board, transcript_session, transcript);
@@ -44,9 +47,39 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                 <button class="button primary" on:click=move |_| create_ticket_action(
                     new_title,
                     new_change,
+                    new_goal,
+                    new_constraints,
+                    new_acceptance,
                     board,
                     message,
                 )>"Create ticket"</button>
+            </div>
+
+            // Guided intake (design D1): the optional creation details, a
+            // second row under the title/change-id controls. The goal is
+            // free text; the textareas go through as raw multi-line text and
+            // the server splits them one entry per line.
+            <div class="board-toolbar create-intake">
+                <input
+                    class="input"
+                    placeholder="Goal (optional)"
+                    data-testid="create-goal"
+                    bind:value=new_goal
+                />
+                <textarea
+                    class="input"
+                    rows=3
+                    placeholder="Constraints (one per line)"
+                    data-testid="create-constraints"
+                    bind:value=new_constraints
+                />
+                <textarea
+                    class="input"
+                    rows=3
+                    placeholder="Acceptance criteria (one per line)"
+                    data-testid="create-acceptance"
+                    bind:value=new_acceptance
+                />
             </div>
 
             {move || {
@@ -143,6 +176,9 @@ fn run_action<T>(
 fn create_ticket_action(
     new_title: RwSignal<String>,
     new_change: RwSignal<String>,
+    new_goal: RwSignal<String>,
+    new_constraints: RwSignal<String>,
+    new_acceptance: RwSignal<String>,
     board: RwSignal<BoardData>,
     message: RwSignal<Option<String>>,
 ) {
@@ -154,10 +190,26 @@ fn create_ticket_action(
         } else {
             Some(change)
         };
-        match crate::app::fns::create_ticket(title, change_id).await {
+        // Guided intake (design D1): the goal is optional free text (blank ⇒
+        // None); the textareas go through as raw multi-line text — the server
+        // splits one entry per line and normalizes, so all-empty intake
+        // stores as no intake at all.
+        let goal = new_goal.get_untracked();
+        let goal = if goal.trim().is_empty() {
+            None
+        } else {
+            Some(goal)
+        };
+        let constraints = new_constraints.get_untracked();
+        let acceptance = new_acceptance.get_untracked();
+        match crate::app::fns::create_ticket(title, change_id, goal, constraints, acceptance).await
+        {
             Ok(_) => {
                 new_title.set(String::new());
                 new_change.set(String::new());
+                new_goal.set(String::new());
+                new_constraints.set(String::new());
+                new_acceptance.set(String::new());
                 message.set(None);
                 refetch_board(board);
             }
@@ -538,6 +590,46 @@ fn detail_view(
                             </button>
                         </div>
                     </div>
+                }
+            })}
+
+            {data.intake.clone().map(|intake| {
+                // Guided intake (design D1): what the creator supplied at
+                // creation — the free-text goal plus the one-per-line lists
+                // the planner is prompted with. Absent when they supplied
+                // nothing.
+                let IntakeInfo { goal, constraints, acceptance } = intake;
+                view! {
+                    <section class="detail-section intake">
+                        <h3>"Intake"</h3>
+                        {goal.map(|goal| view! { <p class="intake-goal">{goal}</p> })}
+                        {(!constraints.is_empty()).then(|| {
+                            view! {
+                                <div class="intake-group">
+                                    <p class="intake-label">"Constraints"</p>
+                                    <ul class="intake-list">
+                                        {constraints
+                                            .iter()
+                                            .map(|item| view! { <li>{item.clone()}</li> })
+                                            .collect::<Vec<_>>()}
+                                    </ul>
+                                </div>
+                            }
+                        })}
+                        {(!acceptance.is_empty()).then(|| {
+                            view! {
+                                <div class="intake-group">
+                                    <p class="intake-label">"Acceptance criteria"</p>
+                                    <ul class="intake-list">
+                                        {acceptance
+                                            .iter()
+                                            .map(|item| view! { <li>{item.clone()}</li> })
+                                            .collect::<Vec<_>>()}
+                                    </ul>
+                                </div>
+                            }
+                        })}
+                    </section>
                 }
             })}
 

@@ -1,0 +1,447 @@
+//! Integration tests for the drafted-proposal link-back (design D3):
+//! `AppServices::attach_drafted_proposal` (task 5.1) and the reconcile hook
+//! that runs it (task 5.2) — over the in-memory harness and a real
+//! [`RoleRunner`] on an in-memory work queue, no NATS or Postgres.
+//!
+//! The runner has no filesystem access by design, so the tests stand in for
+//! the agent: they write `proposal.md` into the temp project's change
+//! directory the way the planner would, then drive the attach / reconcile.
+
+#![cfg(feature = "ssr")]
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use futures_util::FutureExt;
+use unicron_config::{Config, DefaultsConfig, ProjectConfig, RolesConfig};
+use unicron_core::memory::{
+    InMemoryEscalationStore, InMemorySessionGateway, InMemorySessionStore,
+    InMemoryTicketRepository, InMemoryTranscriptStore, InMemoryWorkQueue,
+};
+use unicron_core::{
+    ActorRole, GateKind, QueueError, Status, StorageError, Ticket, TicketId, TicketRepository,
+    TranscriptEntry, WorkQueue, WorkTrigger,
+};
+use unicron_opencode_client::OpenCodeClient;
+use unicron_orchestrator::{
+    CollectorFanout, RoleModels, RoleRunner, RunnerOptions, StubSessionGateway,
+};
+use unicron_server::events::InMemoryFanout;
+use unicron_server::real::reconcile_once;
+use unicron_server::state::{AppServices, SessionRegistry, TriggerSink};
+
+/// The proposal the "planner" drafts (the gate only checks presence).
+const DRAFTED_PROPOSAL: &str = "# Proposal\n\nINVEST: add cookie-based login as one deliverable\n";
+
+// --- shared in-memory ports -------------------------------------------------
+
+/// `RoleRunner` takes its queue by value (`Q: WorkQueue`) and core ships no
+/// `Arc` blanket, so this thin delegating wrapper lets the runner, the
+/// board's trigger sink, and the test's assertions drive ONE
+/// [`InMemoryWorkQueue`] — the sharing the NATS wiring gets for free.
+#[derive(Clone)]
+struct SharedQueue(Arc<InMemoryWorkQueue>);
+
+impl WorkQueue for SharedQueue {
+    async fn publish(&self, trigger: WorkTrigger) -> Result<(), QueueError> {
+        self.0.publish(trigger).await
+    }
+
+    async fn receive(&self) -> Result<Option<WorkTrigger>, QueueError> {
+        self.0.receive().await
+    }
+}
+
+/// The board's trigger sink for the full-loop test: forwards every trigger
+/// into the runner's queue — what `NatsTriggerSink` does over JetStream in
+/// the real stack. The sink port is sync while the queue's `publish` is
+/// async; the in-memory publish never yields, so one synchronous poll
+/// completes it (guarded loudly below, should that ever stop holding).
+struct QueueBridge(Arc<InMemoryWorkQueue>);
+
+impl TriggerSink for QueueBridge {
+    fn publish_trigger(&self, trigger: WorkTrigger) {
+        self.0
+            .publish(trigger)
+            .now_or_never()
+            .expect("the in-memory queue's publish completes in one poll")
+            .expect("the in-memory queue accepts every trigger");
+    }
+}
+
+/// A trigger-sink collector (the in-memory harness has no lane): records
+/// every published trigger so a test can assert what a status change
+/// delegated to.
+#[derive(Default)]
+struct RecordingSink(Mutex<Vec<WorkTrigger>>);
+
+impl RecordingSink {
+    fn triggers(&self) -> Vec<WorkTrigger> {
+        self.0.lock().expect("sink lock").clone()
+    }
+}
+
+impl TriggerSink for RecordingSink {
+    fn publish_trigger(&self, trigger: WorkTrigger) {
+        self.0.lock().expect("sink lock").push(trigger);
+    }
+}
+
+/// Same seam as the queue: `RoleRunner` takes its repository by value
+/// (`R: TicketRepository`), so a delegating wrapper shares ONE
+/// [`InMemoryTicketRepository`] between the runner and the board's ports
+/// (the server's own port mirrors delegate the same way).
+#[derive(Clone)]
+struct SharedRepo(Arc<InMemoryTicketRepository>);
+
+impl TicketRepository for SharedRepo {
+    async fn save(&self, ticket: &mut Ticket) -> Result<(), StorageError> {
+        self.0.save(ticket).await
+    }
+
+    async fn get(&self, id: TicketId) -> Result<Option<Ticket>, StorageError> {
+        self.0.get(id).await
+    }
+
+    async fn list(&self) -> Result<Vec<Ticket>, StorageError> {
+        self.0.list().await
+    }
+}
+
+// --- harness ----------------------------------------------------------------
+
+/// The in-memory `AppServices` (the `in_memory` harness's ports) with the
+/// project rooted at `project` and a caller-chosen trigger sink.
+fn services_with(
+    project: &Path,
+    repo: SharedRepo,
+    triggers: Option<Arc<dyn TriggerSink>>,
+) -> AppServices {
+    AppServices {
+        tickets: Arc::new(repo),
+        sessions: Arc::new(InMemorySessionGateway::new()),
+        session_store: Arc::new(InMemorySessionStore::new()),
+        transcripts: Arc::new(InMemoryTranscriptStore::new()),
+        escalations: Arc::new(InMemoryEscalationStore::new()),
+        fanout: InMemoryFanout::shared(64),
+        client: Arc::new(
+            OpenCodeClient::new("http://127.0.0.1:1").expect("client with unreachable endpoint"),
+        ),
+        registry: SessionRegistry::new(),
+        project_path: project.to_path_buf(),
+        openchamber: None,
+        triggers,
+    }
+}
+
+/// A minimal orchestrator config: the default model so every role resolves
+/// (the runner refuses a step whose role has no model).
+fn runner_models() -> RoleModels {
+    let config = Config {
+        project: ProjectConfig::default(),
+        defaults: DefaultsConfig {
+            model: Some("test-provider/test-model".to_string()),
+        },
+        roles: RolesConfig::default(),
+        ..Config::default()
+    };
+    RoleModels::from_config(&config).expect("models resolve")
+}
+
+/// The stub planner transcript: the step completed (the verdict line the
+/// runner parses at the end of the last assistant message).
+fn planner_transcript() -> Vec<TranscriptEntry> {
+    vec![TranscriptEntry {
+        speaker: "assistant".to_string(),
+        content: "Drafted the proposal.\n\nunicron-verdict: ok".to_string(),
+        at: unicron_core::time::now(),
+    }]
+}
+
+// --- 5.1: AppServices::attach_drafted_proposal ------------------------------
+
+/// The link-back happy path: a raw idea whose change was reserved at
+/// creation (no proposal.md yet) picks up the planner's draft from disk,
+/// advances to proposed, and publishes the gatekeeper trigger.
+#[tokio::test]
+async fn attach_drafted_proposal_links_the_draft_and_advances_to_proposed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let change_dir = dir.path().join("openspec/changes/draft-me");
+    std::fs::create_dir_all(&change_dir).expect("change dir");
+
+    let sink = Arc::new(RecordingSink::default());
+    let services = services_with(
+        dir.path(),
+        SharedRepo(Arc::new(InMemoryTicketRepository::new())),
+        Some(sink.clone()),
+    );
+
+    // Creation: the change id is reserved without a proposal — the ticket
+    // starts in idea with the missing-proposal link.
+    let summary = services
+        .create_ticket("draft me", Some("draft-me"), None, Vec::new(), Vec::new())
+        .await
+        .expect("create");
+    assert_eq!(summary.status, "idea");
+    assert_eq!(summary.change_id.as_deref(), Some("draft-me"));
+    assert!(!summary.has_proposal);
+    let id: TicketId = summary.id.parse().expect("uuid id");
+    let stored = services
+        .tickets
+        .get(id)
+        .await
+        .expect("get")
+        .expect("stored");
+    let link = stored.openspec.as_ref().expect("change linked at creation");
+    assert_eq!(link.change_id, "draft-me");
+    assert!(link.proposal.is_none());
+
+    // The planner drafts the proposal (and supplemental docs) into the
+    // change directory — the file write nothing links back on its own.
+    std::fs::write(change_dir.join("proposal.md"), DRAFTED_PROPOSAL).expect("draft");
+    std::fs::write(change_dir.join("design.md"), "## Design\n\nthe design\n").expect("design");
+    std::fs::write(change_dir.join("notes.md"), "notes\n").expect("notes");
+
+    assert!(
+        services.attach_drafted_proposal(id).await.expect("attach"),
+        "the draft on disk must attach"
+    );
+
+    let stored = services
+        .tickets
+        .get(id)
+        .await
+        .expect("get")
+        .expect("stored");
+    assert_eq!(stored.status, Status::Proposed);
+    let link = stored.openspec.expect("link");
+    assert_eq!(link.proposal.as_deref(), Some(DRAFTED_PROPOSAL));
+    assert_eq!(
+        link.supplemental_docs,
+        vec!["design.md".to_string(), "notes.md".to_string()]
+    );
+    // The drafted change provides the DoR inputs: the design doc seeds the
+    // current-state documentation.
+    assert_eq!(
+        stored.current_state_doc.as_deref(),
+        Some("## Design\n\nthe design\n")
+    );
+    // The status change delegated to the gatekeeper.
+    assert!(
+        sink.triggers()
+            .iter()
+            .any(|trigger| trigger.ticket_id == id && trigger.status == Status::Proposed),
+        "{:?}",
+        sink.triggers()
+    );
+}
+
+/// Nothing to do: no draft on disk, no linked change, or the proposal text
+/// already present — the ticket keeps its status and publishes nothing new.
+#[tokio::test]
+async fn attach_drafted_proposal_reports_nothing_to_do_without_a_draft() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("openspec/changes/no-draft")).expect("change dir");
+    // A prepared change (proposal on disk) — its ticket starts proposed.
+    let prepared = dir.path().join("openspec/changes/already-there");
+    std::fs::create_dir_all(&prepared).expect("change dir");
+    std::fs::write(prepared.join("proposal.md"), "# Proposal\n\nready-made\n").expect("proposal");
+
+    let sink = Arc::new(RecordingSink::default());
+    let services = services_with(
+        dir.path(),
+        SharedRepo(Arc::new(InMemoryTicketRepository::new())),
+        Some(sink.clone()),
+    );
+
+    let no_draft = services
+        .create_ticket("no draft", Some("no-draft"), None, Vec::new(), Vec::new())
+        .await
+        .expect("create");
+    let raw_idea = services
+        .create_ticket("raw idea", None, None, Vec::new(), Vec::new())
+        .await
+        .expect("create");
+    let proposed = services
+        .create_ticket(
+            "already there",
+            Some("already-there"),
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+        .expect("create");
+    let no_draft_id: TicketId = no_draft.id.parse().expect("uuid");
+    let raw_id: TicketId = raw_idea.id.parse().expect("uuid");
+    let proposed_id: TicketId = proposed.id.parse().expect("uuid");
+    assert_eq!(proposed.status, "proposed");
+
+    let triggers_before = sink.triggers().len();
+
+    // The linked idea ticket without a draft on disk.
+    assert!(
+        !services
+            .attach_drafted_proposal(no_draft_id)
+            .await
+            .expect("attach"),
+        "no proposal.md on disk: nothing to do"
+    );
+    // The raw idea's reserved change (`raw-idea`, derived from the title at
+    // creation) has no draft on disk either — the link-back finds nothing.
+    assert!(
+        !services
+            .attach_drafted_proposal(raw_id)
+            .await
+            .expect("attach"),
+        "no draft on disk: nothing to do"
+    );
+    // The proposed ticket already carries the proposal text (and is not in
+    // idea).
+    assert!(
+        !services
+            .attach_drafted_proposal(proposed_id)
+            .await
+            .expect("attach"),
+        "proposal already present: nothing to do"
+    );
+    // An unknown ticket is an error, not "nothing to do".
+    assert!(
+        services
+            .attach_drafted_proposal(TicketId::now_v7())
+            .await
+            .is_err()
+    );
+
+    // No status change anywhere: no new trigger was published.
+    assert_eq!(
+        sink.triggers().len(),
+        triggers_before,
+        "no delegation without a draft: {:?}",
+        sink.triggers()
+    );
+    let stored = services
+        .tickets
+        .get(no_draft_id)
+        .await
+        .expect("get")
+        .expect("stored");
+    assert_eq!(stored.status, Status::Idea);
+    assert!(stored.openspec.as_ref().expect("link").proposal.is_none());
+}
+
+// --- 5.2: the reconcile hook ------------------------------------------------
+
+/// The full loop without NATS/Postgres: creation publishes the planner
+/// triggers through the sink bridge, the runner's steps complete and record
+/// the proposal-gate refusals, the agent's draft lands on disk, and one
+/// reconcile tick attaches it and delegates to the gatekeeper — while the
+/// no-draft control stays in idea with no planner re-trigger.
+#[tokio::test]
+async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_the_gatekeeper() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("openspec/changes/draft-me")).expect("change dir");
+    std::fs::create_dir_all(dir.path().join("openspec/changes/no-draft")).expect("change dir");
+
+    let repo = SharedRepo(Arc::new(InMemoryTicketRepository::new()));
+    let queue = Arc::new(InMemoryWorkQueue::new());
+    let services = services_with(
+        dir.path(),
+        repo.clone(),
+        Some(Arc::new(QueueBridge(queue.clone()))),
+    );
+
+    let gateway = StubSessionGateway::new();
+    gateway.set_transcript(planner_transcript());
+    let runner = RoleRunner::new(
+        SharedQueue(queue.clone()),
+        repo.clone(),
+        gateway,
+        CollectorFanout::new(),
+        runner_models(),
+        RunnerOptions::default(),
+    );
+
+    // Two linked idea tickets; creation publishes one idea (planner) trigger
+    // per ticket through the sink bridge.
+    let drafted = services
+        .create_ticket("draft me", Some("draft-me"), None, Vec::new(), Vec::new())
+        .await
+        .expect("create");
+    let control = services
+        .create_ticket("control", Some("no-draft"), None, Vec::new(), Vec::new())
+        .await
+        .expect("create");
+    let drafted_id: TicketId = drafted.id.parse().expect("uuid");
+    let control_id: TicketId = control.id.parse().expect("uuid");
+    assert_eq!(queue.len(), 2, "one planner trigger per created ticket");
+
+    // The planner runs for both: each step completes, the advance attempt
+    // hits the proposal gate (no proposal yet) and records the refusal —
+    // the tickets stay idea.
+    assert!(runner.run_once().await.expect("run"));
+    assert!(runner.run_once().await.expect("run"));
+    assert!(queue.is_empty(), "the planner triggers were consumed");
+    for id in [drafted_id, control_id] {
+        let stored = services
+            .tickets
+            .get(id)
+            .await
+            .expect("get")
+            .expect("stored");
+        assert_eq!(
+            stored.status,
+            Status::Idea,
+            "the recorded refusal kept the ticket in idea"
+        );
+        let refusal = stored
+            .latest_gate_result(GateKind::Proposal)
+            .expect("the advance attempt evaluated the proposal gate");
+        assert!(!refusal.approved);
+    }
+
+    // The agent "writes" the draft for the drafted ticket's change — the
+    // file lands on disk unnoticed by the runner.
+    std::fs::write(
+        dir.path().join("openspec/changes/draft-me/proposal.md"),
+        DRAFTED_PROPOSAL,
+    )
+    .expect("draft");
+
+    // One reconcile tick: the drafted ticket links back and advances; the
+    // control keeps waiting for human input (design D6).
+    reconcile_once(&services, std::time::Duration::from_secs(2))
+        .await
+        .expect("reconcile");
+
+    let drafted = services
+        .tickets
+        .get(drafted_id)
+        .await
+        .expect("get")
+        .expect("stored");
+    assert_eq!(drafted.status, Status::Proposed);
+    assert_eq!(
+        drafted.openspec.expect("link").proposal.as_deref(),
+        Some(DRAFTED_PROPOSAL)
+    );
+    let control = services
+        .tickets
+        .get(control_id)
+        .await
+        .expect("get")
+        .expect("stored");
+    assert_eq!(control.status, Status::Idea, "no draft: the control waits");
+
+    // The queue holds exactly the gatekeeper trigger — no planner re-trigger
+    // for the control (its refusal keeps it skipped).
+    let trigger = queue
+        .receive()
+        .await
+        .expect("queue receive")
+        .expect("the gatekeeper trigger was published");
+    assert_eq!(trigger.ticket_id, drafted_id);
+    assert_eq!(trigger.status, Status::Proposed);
+    assert_eq!(trigger.role, Some(ActorRole::Gatekeeper));
+    assert!(queue.is_empty(), "no planner re-trigger for the control");
+}

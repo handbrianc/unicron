@@ -83,22 +83,51 @@ pub async fn board(State(services): State<AppServices>) -> ApiResult<BoardData> 
     Ok(Json(services.board().await.map_err(ApiError::from_action)?))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct CreateTicketRequest {
     pub title: String,
     /// OpenSpec change id; when the change's proposal exists on disk the
     /// ticket starts `proposed`, otherwise it starts `idea` (missing
-    /// proposal) — and when absent the ticket is a raw idea.
+    /// proposal). When absent, the server derives and reserves one from the
+    /// title (design D2).
     #[serde(default)]
     pub change_id: Option<String>,
+    /// The creator's guided intake (design D1) — the lists are pre-split
+    /// arrays here (the form path sends raw text and the server splits it on
+    /// newlines). All-empty intake stores as no intake.
+    #[serde(default)]
+    pub intake: Option<CreateIntake>,
+}
+
+/// The create request's guided-intake body (design D1).
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateIntake {
+    /// The free-text goal; `None` when omitted.
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    #[serde(default)]
+    pub acceptance: Vec<String>,
 }
 
 pub async fn create_ticket(
     State(services): State<AppServices>,
     Json(request): Json<CreateTicketRequest>,
 ) -> Result<(StatusCode, Json<TicketSummary>), ApiError> {
+    let CreateIntake {
+        goal,
+        constraints,
+        acceptance,
+    } = request.intake.unwrap_or_default();
     let summary = services
-        .create_ticket(&request.title, request.change_id.as_deref())
+        .create_ticket(
+            &request.title,
+            request.change_id.as_deref(),
+            goal,
+            constraints,
+            acceptance,
+        )
         .await
         .map_err(ApiError::from_action)?;
     Ok((StatusCode::CREATED, Json(summary)))
