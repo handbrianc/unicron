@@ -25,7 +25,9 @@
 //!   triggers are re-derived from ticket status on a timer (design D8:
 //!   triggers are re-derivable; re-publishing costs latency, never
 //!   correctness). Tickets whose next gate was refused are skipped — they
-//!   wait for human input.
+//!   wait for human input, except the proposal gate: there the loop links
+//!   the planner's drafted `proposal.md` back onto the ticket and advances
+//!   it (design D3).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -343,7 +345,9 @@ fn reconcile_interval() -> Duration {
 /// Skipped:
 /// - terminal statuses (done/blocked delegate nothing),
 /// - tickets whose next gate was refused — they wait for human input (e.g.
-///   the Definition of Ready's human approval),
+///   the Definition of Ready's human approval) — except the proposal gate:
+///   there the loop links the planner's drafted `proposal.md` back onto the
+///   ticket and advances it (design D3, [`AppServices::attach_drafted_proposal`]),
 /// - tickets touched within the interval: an agent is mid-step or a trigger
 ///   was just published; the debounce keeps one attempt in flight,
 /// - tickets whose role opened a session within two intervals: a step is
@@ -359,7 +363,10 @@ async fn reconcile_loop(services: AppServices, interval: Duration) {
     }
 }
 
-async fn reconcile_once(
+/// One reconcile pass over every ticket — the unit [`reconcile_loop`] runs
+/// on its timer. Public so the integration tests can drive a single tick
+/// against the in-memory harness.
+pub async fn reconcile_once(
     services: &AppServices,
     interval: Duration,
 ) -> Result<(), unicron_core::StorageError> {
@@ -377,6 +384,27 @@ async fn reconcile_once(
             && !result.approved
             && !gate_criteria_met(gate, &ticket)
         {
+            // The drafted-proposal link-back (design D3): the planner's step
+            // completed and recorded this refusal — the runner has no
+            // filesystem access by design, so the proposal.md it drafted
+            // lands on disk unnoticed. Reconcile is the sanctioned "come
+            // back later" path that already holds the project path: when the
+            // refused gate is the proposal gate and the ticket links an
+            // OpenSpec change, try to attach the draft. The method saves and
+            // publishes itself (the status change delegates to the
+            // gatekeeper) — nothing to publish here.
+            if gate == GateKind::Proposal && ticket.openspec.is_some() {
+                match services.attach_drafted_proposal(ticket.id).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!(
+                            ticket = %ticket.id,
+                            "attaching the drafted proposal failed: {error}"
+                        );
+                    }
+                }
+            }
             debug!(ticket = %ticket.id, %gate, "gate refused; the ticket waits for human input");
             continue;
         }

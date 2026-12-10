@@ -383,6 +383,99 @@ impl AppServices {
         Ok(self.summary(&ticket))
     }
 
+    /// The drafted-proposal link-back (design D3): the reconcile loop's path
+    /// from "the planner finished and the proposal gate refused" to "the
+    /// change is linked and the ticket is proposed". The runner has no
+    /// filesystem or project access by design — it judges only the transcript
+    /// verdict — so the proposal the planner drafted into the change
+    /// directory never reaches the ticket on its own, and this is the one
+    /// production caller of [`Ticket::attach_openspec`]: the project path
+    /// lives here (reconcile already holds it), `derive_ready_inputs` is
+    /// server-side, and re-running the planner to link its own draft would
+    /// re-pay a full agent session per ticket.
+    ///
+    /// `Ok(true)` means the draft was found and attached, the
+    /// Definition-of-Ready inputs derived, and the ticket advanced
+    /// idea → proposed as the system and saved — the status change publishes
+    /// the gatekeeper trigger. `Ok(false)` means there was nothing to do (the
+    /// ticket is not a raw idea, links no change, already carries the
+    /// proposal text, or the linked change's `proposal.md` is not on disk
+    /// yet) — the caller keeps its current behavior (reconcile: the ticket
+    /// waits for human input, design D6). `Err` is reserved for storage and
+    /// unknown-ticket problems.
+    pub async fn attach_drafted_proposal(&self, id: TicketId) -> Result<bool, MutationError> {
+        let mut ticket = self.ticket(id).await?;
+        if ticket.status != Status::Idea {
+            return Ok(false);
+        }
+        let Some(link) = ticket
+            .openspec
+            .as_ref()
+            .filter(|link| link.proposal.is_none())
+        else {
+            return Ok(false);
+        };
+        let change_id = link.change_id.clone();
+        let dir = self.change_dir(&change_id);
+        // The planner was told (prompt + agent definition) to draft into
+        // `<changes>/<id>/proposal.md`; a misplaced draft simply never links
+        // — the ticket waits visibly instead of linking the wrong file (the
+        // design's risk note).
+        let Ok(proposal) = tokio::fs::read_to_string(dir.join("proposal.md")).await else {
+            return Ok(false);
+        };
+        let supplemental_docs = supplemental_doc_names(&dir).await;
+        ticket.attach_openspec(change_id, proposal, supplemental_docs);
+
+        // The drafted change now provides the Definition-of-Ready inputs
+        // (checklist, design) — the same derivation `create_ticket` runs for
+        // a change created with its proposal already on disk.
+        self.derive_ready_inputs(&mut ticket).await;
+
+        match advance(
+            &mut ticket,
+            Status::Proposed,
+            Actor::system(),
+            &RuleBasedGateDecider,
+        ) {
+            Ok(_) => {}
+            Err(unicron_core::TransitionError::GateRefused {
+                gate,
+                unmet_criteria,
+            }) => {
+                // Defensive: with the text attached this pass cannot refuse.
+                // The refusal is already recorded on the ticket (the gate
+                // pushed its result) — persist it and report "nothing to do"
+                // so the stall stays visible instead of surfacing as an
+                // error (design D6).
+                tracing::warn!(
+                    ticket = %ticket.id,
+                    %gate,
+                    ?unmet_criteria,
+                    "the proposal gate refused after the draft was attached"
+                );
+                self.save_and_publish(&mut ticket).await?;
+                return Ok(false);
+            }
+            Err(unicron_core::TransitionError::IllegalTransition { from, to, allowed }) => {
+                return Err(MutationError::new(
+                    "illegal_transition",
+                    format!("illegal transition from {from} to {to}"),
+                )
+                .with_transition(
+                    from.to_string(),
+                    to.to_string(),
+                    allowed.iter().map(|s| s.to_string()).collect(),
+                ));
+            }
+            Err(unicron_core::TransitionError::InvalidState(message)) => {
+                return Err(MutationError::new("invalid_state", message));
+            }
+        }
+        self.save_and_publish(&mut ticket).await?;
+        Ok(true)
+    }
+
     /// Advance a ticket along the pipeline. Gate refusals are recorded on the
     /// ticket and returned as errors (the API maps them to 409 payloads).
     pub async fn advance(&self, id: TicketId, to: Status) -> Result<TicketSummary, MutationError> {
