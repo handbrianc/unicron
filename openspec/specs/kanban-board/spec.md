@@ -41,7 +41,7 @@ Opening a ticket SHALL show a drill-down view containing the ticket's OpenSpec p
 
 #### Scenario: Ticket without proposal
 - **WHEN** a user opens a ticket that has no proposal attached
-- **THEN** the drill-down states that no proposal exists and links the factory rule requiring one before code is written
+- **THEN** the drill-down states that no proposal exists and links the factory rule requiring one before code is written — a working HTTP URL served by the dashboard, never a `file://` path
 
 ### Requirement: Blocked tickets are distinct and actionable
 

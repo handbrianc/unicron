@@ -99,8 +99,21 @@ context: |
   - The CLI (`ticket create/list`, `status`'s board section) is a thin HTTP
     client of the running instance at `http://<bind>` — same unicron.toml +
     `UNICRON_BIND` the server honors; no second write path.
-  - The Compose image ships the OpenCode v2 CLI; `app` self-hosts OpenCode
-    on its loopback (port published for board deep links).
+  - The Compose image ships the OpenCode v2 CLI; `app` self-hosts OpenCode on
+    its loopback, unpublished — the dashboard reverse-proxies it (the board's
+    browser origin is the only published port).
+  - The dashboard is the browser's single origin for the factory: its router
+    fallback serves static assets, then reverse-proxies everything else to the
+    OpenCode server (path preserved, credentials injected from what the
+    dashboard holds, SSE streams through; WebSocket tunneling refused with
+    501, unreachable upstream 502). Deep links are same-origin at the SPA's
+    `/server/{key}/session/{id}` route (the key is the base64url of the
+    board's own origin) unless OpenChamber is configured. The factory
+    project's
+    OpenSpec documents are served read-only at `/api/files/openspec/{path}`
+    (traversal-proof). The CLI's OpenCode health check (`init`, `status`)
+    falls back to probing through the dashboard's proxy when the direct URL
+    is not published on the machine it runs on.
   - Integration tests skip (with a notice) when Postgres/NATS are not
     reachable, so `cargo test --workspace` passes on fresh clones.
 
