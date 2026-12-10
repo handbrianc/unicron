@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use unicron_config::Role;
 use unicron_core::{
-    ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, EventKind,
+    ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, EventKind, Intake,
     RuleBasedGateDecider, SessionGateway, SessionRequest, Status, StorageError, Ticket,
     TicketRepository, TranscriptEntry, TransitionError, WorkQueue, WorkTrigger, escalate, machine,
     proposal_awaiting_approval,
@@ -176,14 +176,23 @@ enum Persisted {
     Stale,
 }
 
-/// What the role is asked to do for the ticket's current status.
-fn step_ask(status: Status, role: ActorRole) -> String {
+/// What the role is asked to do for the ticket's current status. The idea
+/// ask names the ticket's linked OpenSpec change as the write target when
+/// one is linked (design D4); without a link it stays path-independent.
+fn step_ask(status: Status, role: ActorRole, change_id: Option<&str>) -> String {
     match (status, role) {
-        (Status::Idea, ActorRole::Planner) => {
-            "Draft the OpenSpec proposal for this idea in INVEST format and break it down \
-             atomically so the Definition of Ready can be met."
-                .to_string()
-        }
+        (Status::Idea, ActorRole::Planner) => match change_id {
+            Some(change_id) => format!(
+                "Draft the OpenSpec proposal for this idea in INVEST format and break it down \
+                 atomically so the Definition of Ready can be met. Write the proposal to \
+                 openspec/changes/{change_id}/proposal.md and keep the atomic task breakdown \
+                 (tasks.md) and any supplemental documentation alongside it in that change \
+                 directory."
+            ),
+            None => "Draft the OpenSpec proposal for this idea in INVEST format and break it down \
+                     atomically so the Definition of Ready can be met."
+                .to_string(),
+        },
         (Status::Proposed, ActorRole::Gatekeeper) => {
             "Review the proposal: assess atomicity, prepare the Definition of Ready inputs, \
              and flag any contradiction with current or past requirements."
@@ -207,6 +216,31 @@ fn step_ask(status: Status, role: ActorRole) -> String {
     }
 }
 
+/// The `## Details and context` section built from the ticket's guided
+/// intake (design D4): the creator's goal and one-bullet-per-entry
+/// constraint and acceptance lists. `None` when the intake carries no
+/// content — no goal and no entries — so the section appears only when
+/// there is something to read.
+fn details_and_context(intake: &Intake) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(goal) = intake.goal.as_deref().filter(|goal| !goal.is_empty()) {
+        lines.push(format!("- Goal: {goal}"));
+    }
+    if !intake.constraints.is_empty() {
+        lines.push("- Constraints:".to_string());
+        for constraint in &intake.constraints {
+            lines.push(format!("  - {constraint}"));
+        }
+    }
+    if !intake.acceptance.is_empty() {
+        lines.push("- Acceptance criteria:".to_string());
+        for criterion in &intake.acceptance {
+            lines.push(format!("  - {criterion}"));
+        }
+    }
+    (!lines.is_empty()).then(|| format!("\n## Details and context\n{}\n", lines.join("\n")))
+}
+
 /// The prompt delivered to a role's session: instruction context (sidecar
 /// guardrails, when configured), the ticket's proposal and documentation, the
 /// step's ask, and the verdict protocol.
@@ -220,6 +254,11 @@ fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) ->
         "You are acting as the {role} for ticket {} (\"{}\"), currently in status {}.\n",
         ticket.id, ticket.title, ticket.status
     ));
+    if let Some(intake) = &ticket.intake
+        && let Some(section) = details_and_context(intake)
+    {
+        prompt.push_str(&section);
+    }
     if let Some(link) = &ticket.openspec {
         prompt.push_str(&format!("\nOpenSpec change: {}\n", link.change_id));
         if let Some(proposal) = &link.proposal {
@@ -240,7 +279,11 @@ fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) ->
     }
     prompt.push_str(&format!(
         "\n## Your step\n{}\n",
-        step_ask(ticket.status, role)
+        step_ask(
+            ticket.status,
+            role,
+            ticket.openspec.as_ref().map(|link| link.change_id.as_str())
+        )
     ));
     prompt.push_str(&format!(
         "\nEnd your final message with a machine-readable verdict line \
@@ -903,8 +946,9 @@ mod tests {
     use std::sync::Mutex;
     use unicron_config::{DefaultsConfig, ProjectConfig, RoleConfig, RolesConfig};
     use unicron_core::{
-        Escalation, EscalationCase, EventKind, GateKind, GatewayError, SuiteResult, TestResults,
-        TicketId, advance, memory::InMemoryTicketRepository, memory::InMemoryWorkQueue,
+        Escalation, EscalationCase, EventKind, GateKind, GatewayError, OpenSpecLink, SuiteResult,
+        TestResults, TicketId, advance, memory::InMemoryTicketRepository,
+        memory::InMemoryWorkQueue,
     };
 
     fn config() -> unicron_config::Config {
@@ -2162,11 +2206,113 @@ mod tests {
 
     #[test]
     fn step_asks_cover_the_pipeline() {
-        for status in Status::ALL {
-            if let Some(role) = status.default_role() {
-                let ask = step_ask(status, role);
-                assert!(!ask.is_empty());
+        for change_id in [None, Some("some-change")] {
+            for status in Status::ALL {
+                if let Some(role) = status.default_role() {
+                    let ask = step_ask(status, role, change_id);
+                    assert!(!ask.is_empty());
+                }
             }
         }
+    }
+
+    /// The idea planner's prompt carries the creator's intake as a Details
+    /// and context section and names the linked change as the write target
+    /// (design D4).
+    #[test]
+    fn the_planner_prompt_carries_the_intake_and_names_the_write_target() {
+        let mut ticket = Ticket::new("Ship login");
+        ticket.openspec = Some(OpenSpecLink {
+            change_id: "add-login".into(),
+            proposal: None,
+            supplemental_docs: Vec::new(),
+        });
+        ticket.intake = Intake::from_parts(
+            Some("Add cookie-based login".to_string()),
+            vec![
+                "sessions expire after 30 days".to_string(),
+                "no plaintext passwords".to_string(),
+            ],
+            vec!["the user stays logged in across restarts".to_string()],
+        );
+
+        let prompt = build_prompt(&ticket, ActorRole::Planner, None);
+
+        assert!(prompt.contains("## Details and context"), "{prompt}");
+        assert!(
+            prompt.contains("- Goal: Add cookie-based login"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "- Constraints:\n  - sessions expire after 30 days\n  - no plaintext passwords"
+            ),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("- Acceptance criteria:\n  - the user stays logged in across restarts"),
+            "{prompt}"
+        );
+        // The details come before the linked change block.
+        let details = prompt
+            .find("## Details and context")
+            .expect("details section");
+        let change = prompt
+            .find("OpenSpec change: add-login")
+            .expect("change line");
+        assert!(details < change);
+        // The ask names the concrete write target.
+        assert!(
+            prompt.contains("openspec/changes/add-login/proposal.md"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("tasks.md"), "{prompt}");
+        assert!(prompt.contains("Draft the OpenSpec proposal"), "{prompt}");
+    }
+
+    /// A ticket without intake (or with an intake that carries no content)
+    /// emits no Details and context section at all.
+    #[test]
+    fn a_prompt_without_intake_content_has_no_details_and_context_section() {
+        let ticket = ticket_in(Status::Verifying);
+        let prompt = build_prompt(&ticket, ActorRole::Verifier, None);
+        assert!(!prompt.contains("Details and context"), "{prompt}");
+
+        // An intake object that is present but empty is no content either.
+        let mut ticket = Ticket::new("Ship login");
+        ticket.intake = Some(unicron_core::Intake {
+            goal: None,
+            constraints: Vec::new(),
+            acceptance: Vec::new(),
+        });
+        let prompt = build_prompt(&ticket, ActorRole::Planner, None);
+        assert!(!prompt.contains("Details and context"), "{prompt}");
+    }
+
+    /// Without a linked change the idea ask stays path-independent: the
+    /// fallback wording, no write target.
+    #[test]
+    fn an_idea_without_a_linked_change_asks_for_the_proposal_without_a_path() {
+        let mut ticket = Ticket::new("Ship login");
+        ticket.intake =
+            Intake::from_parts(None, vec!["must ship this quarter".to_string()], Vec::new());
+
+        let prompt = build_prompt(&ticket, ActorRole::Planner, None);
+
+        // The intake still reaches the planner, goal-less.
+        assert!(prompt.contains("## Details and context"), "{prompt}");
+        assert!(
+            prompt.contains("- Constraints:\n  - must ship this quarter"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("- Goal:"), "{prompt}");
+        assert!(
+            prompt.contains(
+                "Draft the OpenSpec proposal for this idea in INVEST format and break it down \
+                 atomically so the Definition of Ready can be met."
+            ),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("openspec/changes/"), "{prompt}");
     }
 }
