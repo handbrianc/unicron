@@ -19,6 +19,7 @@ pub use ports::{
 };
 pub use registry::{SessionEntry, SessionRegistry};
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,8 +33,8 @@ use unicron_core::memory::{
     InMemoryTicketRepository, InMemoryTranscriptStore,
 };
 use unicron_core::{
-    Actor, ActorRole, Escalation, RuleBasedGateDecider, SessionRequest, Status, Ticket, TicketId,
-    WorkTrigger, advance, escalate, resume,
+    Actor, ActorRole, Escalation, Intake, RuleBasedGateDecider, SessionRequest, Status, Ticket,
+    TicketId, WorkTrigger, advance, escalate, resume,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
@@ -43,7 +44,8 @@ use crate::dto::{
 };
 use crate::events::{EventFanout, InMemoryFanout};
 use mapping::{
-    blocked_info, store_entry, supplemental_doc_names, transcript_message, valid_change_id,
+    blocked_info, intake_info, next_free_change_id, slugify_title, store_entry,
+    supplemental_doc_names, transcript_message, valid_change_id,
 };
 
 /// Session slots the in-memory fan-out buffers before dropping the oldest for
@@ -215,6 +217,7 @@ impl AppServices {
             created_at: ticket.created_at.to_rfc3339(),
             updated_at: ticket.updated_at.to_rfc3339(),
             change_id,
+            intake: ticket.intake.as_ref().map(intake_info),
             dashboard_facing: ticket.dashboard_facing,
             blocked: ticket.blocked.as_ref().map(blocked_info),
             approved: ticket.approval.is_some(),
@@ -313,12 +316,21 @@ impl AppServices {
     // --- mutations ----------------------------------------------------------
 
     /// Create a ticket: an existing OpenSpec change (proposal on disk) starts
-    /// in `proposed`; a raw idea or a change without a proposal starts in
-    /// `idea` with the missing-proposal drill-down state.
+    /// in `proposed`; a change without a proposal — explicit, or derived from
+    /// the title when none is given (design D2) — starts in `idea` with the
+    /// missing-proposal drill-down state. `goal`, `constraints`, and
+    /// `acceptance` carry the creator's guided intake (design D1): the lists
+    /// arrive as pre-split arrays from the JSON API and as raw one-per-line
+    /// text from the form (split at the server-function boundary), and are
+    /// normalized here via [`Intake::from_parts`] so both write paths share
+    /// one spelling — all-empty intake stores as no intake.
     pub async fn create_ticket(
         &self,
         title: &str,
         change_id: Option<&str>,
+        goal: Option<String>,
+        constraints: Vec<String>,
+        acceptance: Vec<String>,
     ) -> Result<TicketSummary, MutationError> {
         let title = title.trim();
         if title.is_empty() {
@@ -327,35 +339,40 @@ impl AppServices {
                 "ticket title must not be empty",
             ));
         }
-        let change_id = change_id.map(str::trim).filter(|id| !id.is_empty());
-        let change_id = change_id.map(valid_change_id).transpose()?;
+        // An explicit id keeps today's behavior byte-for-byte (validation and
+        // the proposal-on-disk → proposed path); only a missing id is derived.
+        let change_id = match change_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(explicit) => valid_change_id(explicit)?,
+            None => self.derive_change_id(title).await?,
+        };
 
-        let mut ticket = match &change_id {
-            Some(change_id) => {
-                let dir = self.change_dir(change_id);
-                match tokio::fs::read_to_string(dir.join("proposal.md")).await {
-                    Ok(proposal) => {
-                        let mut ticket = Ticket::for_openspec_change(title, change_id, proposal);
-                        ticket.openspec = Some(unicron_core::OpenSpecLink {
-                            change_id: change_id.clone(),
-                            proposal: ticket.openspec.as_ref().and_then(|o| o.proposal.clone()),
-                            supplemental_docs: supplemental_doc_names(&dir).await,
-                        });
-                        ticket
-                    }
-                    Err(_) => {
-                        let mut ticket = Ticket::new(title);
-                        ticket.openspec = Some(unicron_core::OpenSpecLink {
-                            change_id: change_id.clone(),
-                            proposal: None,
-                            supplemental_docs: Vec::new(),
-                        });
-                        ticket
-                    }
+        let mut ticket = {
+            let dir = self.change_dir(&change_id);
+            match tokio::fs::read_to_string(dir.join("proposal.md")).await {
+                Ok(proposal) => {
+                    let mut ticket = Ticket::for_openspec_change(title, &change_id, proposal);
+                    ticket.openspec = Some(unicron_core::OpenSpecLink {
+                        change_id: change_id.clone(),
+                        proposal: ticket.openspec.as_ref().and_then(|o| o.proposal.clone()),
+                        supplemental_docs: supplemental_doc_names(&dir).await,
+                    });
+                    ticket
+                }
+                Err(_) => {
+                    // The reserved change (design D2): the link exists, the
+                    // proposal gate refuses until the drafted proposal
+                    // attaches (the link-back, design D3).
+                    let mut ticket = Ticket::new(title);
+                    ticket.openspec = Some(unicron_core::OpenSpecLink {
+                        change_id: change_id.clone(),
+                        proposal: None,
+                        supplemental_docs: Vec::new(),
+                    });
+                    ticket
                 }
             }
-            None => Ticket::new(title),
         };
+        ticket.intake = Intake::from_parts(goal, constraints, acceptance);
 
         // Derive the Definition-of-Ready inputs from the linked change at
         // creation (resolved ambiguity R1): the board reads the change's
@@ -381,6 +398,41 @@ impl AppServices {
         // review starts without a human nudge).
         self.publish_status_trigger(&ticket);
         Ok(self.summary(&ticket))
+    }
+
+    /// Derive and reserve the change id for a raw idea (design D2): the
+    /// title, slugified, de-collided with `-2`, `-3`, … suffixes against
+    /// everything that already holds a change id — the directories under
+    /// `openspec/changes/` and the ids tickets link. A derived id must never
+    /// adopt an existing change's directory (its proposal would be silently
+    /// attached) or another ticket's link (the link-back would attach that
+    /// ticket's draft) — the design's collision risk note.
+    async fn derive_change_id(&self, title: &str) -> Result<String, MutationError> {
+        let base = slugify_title(title);
+        let mut taken = self.linked_change_ids().await?;
+        let changes = self.project_path.join("openspec").join("changes");
+        if let Ok(mut entries) = tokio::fs::read_dir(&changes).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                if entry.file_type().await.is_ok_and(|ft| ft.is_dir()) {
+                    taken.insert(entry.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        Ok(next_free_change_id(&base, &taken))
+    }
+
+    /// The change ids tickets already link — the storage half of the
+    /// derivation's de-collision set (the disk half is the changes
+    /// directory's contents, read in [`Self::derive_change_id`]).
+    async fn linked_change_ids(&self) -> Result<HashSet<String>, MutationError> {
+        Ok(self
+            .tickets
+            .list()
+            .await
+            .map_err(|e| MutationError::new("storage", e.to_string()))?
+            .into_iter()
+            .filter_map(|ticket| ticket.openspec.map(|link| link.change_id))
+            .collect())
     }
 
     /// The drafted-proposal link-back (design D3): the reconcile loop's path

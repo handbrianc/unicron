@@ -64,6 +64,18 @@ pub struct Doc {
     pub content: String,
 }
 
+/// The creator's guided intake in the drill-down (design D1): what the
+/// ticket is for plus the one-per-line constraint and acceptance lists the
+/// planner is prompted with. Absent (`null`) when the creator supplied
+/// nothing — all-empty intake stores as no intake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct IntakeInfo {
+    /// The free-text goal; `None` when the creator left it blank.
+    pub goal: Option<String>,
+    pub constraints: Vec<String>,
+    pub acceptance: Vec<String>,
+}
+
 /// Board columns in pipeline order (matches `unicron_core::Status::ALL`).
 pub const COLUMNS: [&str; 7] = [
     "idea",
@@ -101,6 +113,9 @@ pub struct TicketDetail {
     pub created_at: String,
     pub updated_at: String,
     pub change_id: Option<String>,
+    /// The creator's guided intake (design D1); `None` when the creator
+    /// supplied nothing.
+    pub intake: Option<IntakeInfo>,
     pub dashboard_facing: bool,
     pub blocked: Option<BlockedInfo>,
     /// The proposal, when one exists (disk first, then the stored snapshot).

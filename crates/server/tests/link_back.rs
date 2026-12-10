@@ -179,7 +179,7 @@ async fn attach_drafted_proposal_links_the_draft_and_advances_to_proposed() {
     // Creation: the change id is reserved without a proposal — the ticket
     // starts in idea with the missing-proposal link.
     let summary = services
-        .create_ticket("draft me", Some("draft-me"))
+        .create_ticket("draft me", Some("draft-me"), None, Vec::new(), Vec::new())
         .await
         .expect("create");
     assert_eq!(summary.status, "idea");
@@ -255,15 +255,21 @@ async fn attach_drafted_proposal_reports_nothing_to_do_without_a_draft() {
     );
 
     let no_draft = services
-        .create_ticket("no draft", Some("no-draft"))
+        .create_ticket("no draft", Some("no-draft"), None, Vec::new(), Vec::new())
         .await
         .expect("create");
     let raw_idea = services
-        .create_ticket("raw idea", None)
+        .create_ticket("raw idea", None, None, Vec::new(), Vec::new())
         .await
         .expect("create");
     let proposed = services
-        .create_ticket("already there", Some("already-there"))
+        .create_ticket(
+            "already there",
+            Some("already-there"),
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
         .await
         .expect("create");
     let no_draft_id: TicketId = no_draft.id.parse().expect("uuid");
@@ -281,13 +287,14 @@ async fn attach_drafted_proposal_reports_nothing_to_do_without_a_draft() {
             .expect("attach"),
         "no proposal.md on disk: nothing to do"
     );
-    // The raw idea links no change.
+    // The raw idea's reserved change (`raw-idea`, derived from the title at
+    // creation) has no draft on disk either — the link-back finds nothing.
     assert!(
         !services
             .attach_drafted_proposal(raw_id)
             .await
             .expect("attach"),
-        "no linked change: nothing to do"
+        "no draft on disk: nothing to do"
     );
     // The proposed ticket already carries the proposal text (and is not in
     // idea).
@@ -358,11 +365,11 @@ async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_the_gatekeeper
     // Two linked idea tickets; creation publishes one idea (planner) trigger
     // per ticket through the sink bridge.
     let drafted = services
-        .create_ticket("draft me", Some("draft-me"))
+        .create_ticket("draft me", Some("draft-me"), None, Vec::new(), Vec::new())
         .await
         .expect("create");
     let control = services
-        .create_ticket("control", Some("no-draft"))
+        .create_ticket("control", Some("no-draft"), None, Vec::new(), Vec::new())
         .await
         .expect("create");
     let drafted_id: TicketId = drafted.id.parse().expect("uuid");

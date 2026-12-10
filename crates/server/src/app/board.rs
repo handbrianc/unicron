@@ -154,7 +154,11 @@ fn create_ticket_action(
         } else {
             Some(change)
         };
-        match crate::app::fns::create_ticket(title, change_id).await {
+        // Intake fields arrive with the dashboard-form lane (task 3.1); for
+        // now the create call keeps its shape with no intake.
+        match crate::app::fns::create_ticket(title, change_id, None, String::new(), String::new())
+            .await
+        {
             Ok(_) => {
                 new_title.set(String::new());
                 new_change.set(String::new());
