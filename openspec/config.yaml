@@ -106,8 +106,10 @@ context: |
     fallback serves static assets, then reverse-proxies everything else to the
     OpenCode server (path preserved, credentials injected from what the
     dashboard holds, SSE streams through; WebSocket tunneling refused with
-    501, unreachable upstream 502). Deep links are same-origin
-    (`/session/{id}`) unless OpenChamber is configured. The factory project's
+    501, unreachable upstream 502). Deep links are same-origin at the SPA's
+    `/server/{key}/session/{id}` route (the key is the base64url of the
+    board's own origin) unless OpenChamber is configured. The factory
+    project's
     OpenSpec documents are served read-only at `/api/files/openspec/{path}`
     (traversal-proof). The CLI's OpenCode health check (`init`, `status`)
     falls back to probing through the dashboard's proxy when the direct URL

@@ -130,7 +130,13 @@ async fn async_main() {
         // A minimal session page: the board's deep links open
         // `/session/{id}` through the dashboard's proxy, and the E2E follows
         // one end-to-end. The real OpenCode web UI renders its own.
-        .route("/session/{session_id}", axum::routing::get(session_page))
+        // The board's deep links carry OpenCode's SPA route shape
+        // (`/server/{base64url key}/session/{id}`); the stub serves the
+        // session page for it directly.
+        .route(
+            "/server/{server_key}/session/{session_id}",
+            axum::routing::get(session_page),
+        )
         .route("/stub/emit", axum::routing::post(emit))
         .with_state(state);
 
@@ -290,12 +296,15 @@ async fn messages(State(state): State<StubState>, Path(session_id): Path<String>
     Json(json!({ "data": messages }))
 }
 
-/// A minimal session page: the board's deep links open `/session/{id}`
+/// A minimal session page: the board's deep links open
+/// `/server/{key}/session/{id}` (the real OpenCode SPA's route shape)
 /// through the dashboard's proxy, and the E2E follows one end-to-end. The
 /// real OpenCode web UI renders its own.
-async fn session_page(Path(session_id): Path<String>) -> Html<String> {
+async fn session_page(Path((server_key, session_id)): Path<(String, String)>) -> Html<String> {
+    // The SPA validates the key against the origin it is served from; the
+    // stub just echoes both so the E2E can assert the id survived the trip.
     Html(format!(
-        "<!doctype html><html><body><h1 id=\"stub-session-page\">session {session_id}</h1></body></html>"
+        "<!doctype html><html><body><h1 id=\"stub-session-page\">server {server_key} session {session_id}</h1></body></html>"
     ))
 }
 

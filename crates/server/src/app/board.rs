@@ -458,12 +458,16 @@ fn detail_view(
         "OpenCode"
     };
     // Same-origin deep links: without OpenChamber, the OpenCode session page
-    // is reached through this dashboard's own reverse proxy — `/session/{id}`
-    // on the board's origin, from any browser that can reach the board, with
-    // no published OpenCode port and no basic-auth prompt (the proxy carries
-    // the credentials). OpenChamber keeps its absolute URL: it is an
-    // operator-run service with its own deployment, not proxied here.
-    let deep_link_base = data.openchamber.clone().unwrap_or_default();
+    // is reached through this dashboard's own reverse proxy, from any browser
+    // that can reach the board, with no published OpenCode port and no
+    // basic-auth prompt (the proxy carries the credentials). The SPA routes
+    // the session as `/server/{key}/session/{id}`, keying its (only) server
+    // entry — the URL it is served from — as base64url; through the proxy
+    // that URL is this page's own origin, which only the browser knows (the
+    // drill-down renders on click, so the link is built client-side).
+    // OpenChamber keeps its absolute URL: it is an operator-run service with
+    // its own deployment, not proxied here.
+    let openchamber_base = data.openchamber.clone();
 
     view! {
         <div class="detail">
@@ -632,8 +636,10 @@ fn detail_view(
                         .sessions
                         .iter()
                         .map(|session| {
-                            let link =
-                                format!("{}/session/{}", deep_link_base, session.session_id);
+                            let link = match openchamber_base.as_deref() {
+                                Some(base) => format!("{base}/session/{}", session.session_id),
+                                None => opencode_session_link(&session.session_id),
+                            };
                             let ticket = data.id.clone();
                             let sid = session.session_id.clone();
                             view! {
@@ -746,5 +752,75 @@ fn transcript_view(
                 None => view! { <p class="muted">"Loading transcript…"</p> }.into_any(),
             }}
         </div>
+    }
+}
+
+/// The OpenCode session page's same-origin path:
+/// `/server/{key}/session/{id}`. The SPA keys its (only) server entry — the
+/// URL it is served from — as base64url and validates the route's key
+/// against it, so the key must be the base64url of the page's own origin.
+/// Through the dashboard's reverse proxy the OpenCode server is served from
+/// the board's origin, which only the browser knows; the drill-down renders
+/// on click, so this runs in the browser by construction.
+#[cfg(feature = "hydrate")]
+fn opencode_session_link(session_id: &str) -> String {
+    let origin = web_sys::window()
+        .and_then(|window| window.location().origin().ok())
+        .unwrap_or_default();
+    format!("/server/{}/session/{}", base64url(&origin), session_id)
+}
+
+/// The SSR twin: the drill-down is never rendered server-side (it opens on
+/// click in the browser), so this only keeps the shared view code compiling.
+#[cfg(not(feature = "hydrate"))]
+fn opencode_session_link(session_id: &str) -> String {
+    format!("/session/{session_id}")
+}
+
+/// base64url (RFC 4648 §5: URL-safe alphabet, no padding) — the encoding the
+/// OpenCode SPA applies to its server URL for the session route's key.
+// The SSR build without tests never calls it (the deep link is built in the
+// browser only); test builds keep it for the unit tests below.
+#[cfg(any(feature = "hydrate", test))]
+fn base64url(input: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.as_bytes().chunks(3) {
+        let bytes = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base64url;
+
+    #[test]
+    fn base64url_matches_the_browser_encoder_for_a_board_origin() {
+        // `Buffer.from("http://localhost:8080").toString("base64url")`
+        assert_eq!(
+            base64url("http://localhost:8080"),
+            "aHR0cDovL2xvY2FsaG9zdDo4MDgw"
+        );
+    }
+
+    #[test]
+    fn base64url_is_url_safe_and_unpadded() {
+        assert_eq!(base64url("http://a"), "aHR0cDovL2E");
+        assert_eq!(base64url("http://ab"), "aHR0cDovL2Fi");
+        assert!(!base64url("http://a/b+c=").contains(['+', '/', '=']));
     }
 }

@@ -41,7 +41,13 @@ async-nats = { version = "0.53", optional = true }
 unicron-orchestrator = { path = "../orchestrator", optional = true }
 
 # --- hydrate (WASM islands) ---
-web-sys = { version = "0.3", optional = true, features = ["EventSource", "MessageEvent"] }
+web-sys = { version = "0.3", optional = true, features = [
+    "EventSource",
+    "MessageEvent",
+    # The session deep link reads the page's own origin (`window.location`).
+    "Window",
+    "Location",
+] }
 wasm-bindgen = { version = "0.2", optional = true }
 
 [features]

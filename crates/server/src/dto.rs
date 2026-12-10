@@ -121,7 +121,8 @@ pub struct TicketDetail {
     /// dashboard's own OpenCode proxy otherwise, with a "not connected" note.
     pub openchamber: Option<String>,
     /// OpenCode base URL — where the dashboard's OpenCode proxy forwards.
-    /// Informational: deep links are same-origin (`/session/{id}`).
+    /// Informational: deep links are same-origin, at the SPA's
+    /// `/server/{key}/session/{id}` route.
     pub opencode_base: String,
 }
 

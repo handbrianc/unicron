@@ -71,7 +71,9 @@ yourself? Set `OPENCODE_PASSWORD` (and `OPENCODE_USERNAME` if it is not
 calls and passes them to the proxy the same way.
 
 The dashboard is the browser's single origin for the factory: a session's
-"open in OpenCode" link is a same-origin URL (`/session/{id}`), and the
+"open in OpenCode" link is a same-origin URL (`/server/{key}/session/{id}`,
+where the key is the base64url of the board's own origin — OpenCode's SPA
+keys its server entry that way), and the
 dashboard reverse-proxies every request it does not claim itself to the
 OpenCode server — the web UI, its API, and its SSE event feed all work
 through it, from any machine that can reach the board, with OpenCode's port
