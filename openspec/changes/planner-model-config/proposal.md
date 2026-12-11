@@ -28,6 +28,13 @@ deployment needs to set the model without a rebuild.
 - `unicron config check` provenance covers the default model: it reports
   whether the effective model came from the environment, the file, or the
   built-in default.
+- The runner's step protocol survives the current OpenCode behavior where
+  the prompt response returns before the run finishes (observed live during
+  the proof): the runner waits for the session to report idle — bounded,
+  with a delivery-timeout fall-through — before reading the verdict from
+  the transcript. The reconcile loop holds a ticket's work trigger while
+  the role's step is in flight, so a multi-minute step no longer piles up
+  duplicate triggers (also observed live during the proof).
 - The e2e stub flow is untouched: the stub ignores the requested model
   (echoes `stub-model`), and `e2e-app` keeps its baked configuration.
 
@@ -42,6 +49,9 @@ None.
 - `factory-configuration` — adds the requirement that the instance default
   model is deployment-configurable (`UNICRON_DEFAULT_MODEL`) with provenance
   reporting, and that the Compose stack runs the planner out of the box.
+- `agent-orchestration` — adds the requirement that a step waits for the
+  agent run to finish (completion poll with a bounded wait) before reading
+  its verdict from the transcript.
 
 ## Impact
 
@@ -56,6 +66,7 @@ None.
   string; only its resolution changes.
 - Out of scope: startup-time validation of the model against OpenCode's live
   catalog (a stale model still fails at session spawn, as today); the
-  failed-step retry/escalation gap that leaves dead planner sessions stuck in
-  `idea` (separate change candidate); the baked
-  `[orchestration] failure_threshold` value for real deployments.
+  failed-step retry/escalation gap for genuinely failed steps (separate
+  change candidate — the instant-empty-transcript cause of `idea`-stuck
+  tickets found by the live proof is fixed in this change instead); the
+  baked `[orchestration] failure_threshold` value for real deployments.

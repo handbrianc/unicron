@@ -17,4 +17,46 @@
 - [ ] 3.1 Live Compose proof: rebuild the stack, create a ticket with intake, and watch the planner session run with the shipped default — no `ModelUnavailableError` in the app/OpenCode logs, a drafted proposal attached, the ticket off `idea`. Verify: board API shows the session's effective model and the advanced status.
 - [x] 3.2 README: document `UNICRON_DEFAULT_MODEL` where the environment overrides and the Compose stack are described (out-of-the-box planner note, `.env` override, free-model rationale). Verify: `grep -n "UNICRON_DEFAULT_MODEL" README.md` hits.
 - [x] 3.3 Update `openspec/config.yaml`'s context block (runtime-knobs / implemented-baseline paragraph) to record the model override and the new shipped default, per the project convention. Verify: the context block names `UNICRON_DEFAULT_MODEL`.
-- [ ] 3.4 Full gates: `cargo fmt --check`, `cargo clippy --workspace --all-targets`, `cargo test --workspace`, and the Playwright suite (`cd e2e && npm test`). Verify: all green, e2e still 8/8-style passing with the stub flow untouched.
+- [x] 3.4 Full gates: `cargo fmt --check`, `cargo clippy --workspace --all-targets`, `cargo test --workspace`, and the Playwright suite (`cd e2e && npm test`). Verify: all green, e2e still 8/8-style passing with the stub flow untouched.
+
+## 4. Amendment: the runner waits for the agent run to finish
+
+The live proof (task 3.1) surfaced a second out-of-the-box breaker in the
+same flow: the shipped OpenCode build answers the prompt POST as soon as the
+prompt is recorded (~8 ms, probed 2026-12-11) instead of holding it until
+the run finishes. The step then read an empty transcript, parsed a
+`Completed` verdict, and the idea→proposed advance was refused by the
+proposal gate — the ticket parked in `idea` awaiting a human (reproduced
+twice). The runner now waits for completion explicitly, and the reconcile no
+longer piles up duplicate triggers while a step runs (4.5).
+
+- [x] 4.1 Gateway completion poll: `OpenCodeSessionGateway::send_prompt`
+  waits for the session detail's `time.idle` before returning — bounded
+  wait, retried probes, 404 fails fast — and caps the prompt POST itself, a
+  delivery timeout falling through to the poll instead of re-delivering.
+  Verify: wiremock unit tests — busy→idle flip, never-idle timeout, slow
+  delivery fall-through, deleted-session fail-fast.
+- [x] 4.2 The e2e stub serves `GET /api/session/{id}` with `time.busy` /
+  `time.idle` (set synchronously with the answer; the stub's step policy is
+  untouched). Verify: the Playwright suite passes with the poll active
+  against the stub.
+- [x] 4.3 Spec delta for `agent-orchestration` (completion wait, bounded
+  timeout, delivery fall-through) and design D5. Verify: `openspec validate
+  --changes --strict`.
+- [ ] 4.4 Re-run the gates and the live proof: workspace tests, clippy/fmt,
+  the Playwright suite; then a fresh Compose stack — the planner session
+  runs the shipped default and the ticket advances off `idea` with the
+  proposal attached. Verify: board API shows the advanced status, the
+  linked change, and the session's effective model.
+  *(Gates and the mechanical proof re-ran green 2026-12-11: the planner and
+  pipeline sessions run `opencode/deepseek-v4.1-flash-free`, the poll waits
+  for the session's real end, and every leg holds single-flight — one
+  session per step. The "advances off `idea`" clause is blocked by the
+  link-attach gap (no mechanism attaches a drafted change after create);
+  the criterion awaits the follow-up decision.)*
+- [x] 4.5 The reconcile holds a work trigger while the role's step is in
+  flight: a session opened after the ticket's last save (within the
+  gateway's step-duration bound) suppresses the re-derived trigger; past
+  the bound it is a crashed step and the trigger flows again. Verify: unit
+  tests on the guard, and the live proof shows one planner session for one
+  idea ticket — not a per-interval pile-up.
