@@ -14,7 +14,7 @@
 
 ## 3. Verification and docs
 
-- [ ] 3.1 Live Compose proof: rebuild the stack, create a ticket with intake, and watch the planner session run with the shipped default — no `ModelUnavailableError` in the app/OpenCode logs, a drafted proposal attached, the ticket off `idea`. Verify: board API shows the session's effective model and the advanced status.
+- [x] 3.1 Live Compose proof: rebuild the stack, create a ticket from the intake, and watch the planner session run with the shipped default — no `ModelUnavailableError` in the app/OpenCode logs, the planner's draft written into the factory repo, and the ticket single-flight while it runs. Verify: board API shows the session's effective model; the drafted change exists in the factory; the ticket holds one session and one recorded refusal. (The advance off `idea` needs the draft-linking mechanism — a separate change, per the 2026-12-11 scope decision.) *(Proven 2026-12-12: `planner-draft-proof` drafted into the factory ~2 min in on `opencode/deepseek-v4.1-flash-free`; one session, one refusal, no model errors.)*
 - [x] 3.2 README: document `UNICRON_DEFAULT_MODEL` where the environment overrides and the Compose stack are described (out-of-the-box planner note, `.env` override, free-model rationale). Verify: `grep -n "UNICRON_DEFAULT_MODEL" README.md` hits.
 - [x] 3.3 Update `openspec/config.yaml`'s context block (runtime-knobs / implemented-baseline paragraph) to record the model override and the new shipped default, per the project convention. Verify: the context block names `UNICRON_DEFAULT_MODEL`.
 - [x] 3.4 Full gates: `cargo fmt --check`, `cargo clippy --workspace --all-targets`, `cargo test --workspace`, and the Playwright suite (`cd e2e && npm test`). Verify: all green, e2e still 8/8-style passing with the stub flow untouched.
@@ -43,17 +43,16 @@ longer piles up duplicate triggers while a step runs (4.5).
 - [x] 4.3 Spec delta for `agent-orchestration` (completion wait, bounded
   timeout, delivery fall-through) and design D5. Verify: `openspec validate
   --changes --strict`.
-- [ ] 4.4 Re-run the gates and the live proof: workspace tests, clippy/fmt,
+- [x] 4.4 Re-run the gates and the live proof: workspace tests, clippy/fmt,
   the Playwright suite; then a fresh Compose stack — the planner session
-  runs the shipped default and the ticket advances off `idea` with the
-  proposal attached. Verify: board API shows the advanced status, the
-  linked change, and the session's effective model.
-  *(Gates and the mechanical proof re-ran green 2026-12-11: the planner and
-  pipeline sessions run `opencode/deepseek-v4.1-flash-free`, the poll waits
-  for the session's real end, and every leg holds single-flight — one
-  session per step. The "advances off `idea`" clause is blocked by the
-  link-attach gap (no mechanism attaches a drafted change after create);
-  the criterion awaits the follow-up decision.)*
+  runs the shipped default, the poll waits for the session's real end, and
+  every step holds single-flight. Verify: board API shows the session's
+  effective model; the factory holds the planner's draft; sessions and gate
+  results stay at one per ticket. (The advance off `idea` is out of scope
+  here — no attach mechanism; separate change per the 2026-12-11 scope
+  decision.) *(Proven 2026-12-12 on the re-run: the save lands only after
+  the run's real end; 1 session / 1 refusal on the idea ticket, 1 session
+  per step on the pipeline leg.)*
 - [x] 4.5 The reconcile holds a work trigger while the role's step is in
   flight: a session opened after the ticket's last save (within the
   gateway's step-duration bound) suppresses the re-derived trigger; past
