@@ -43,7 +43,7 @@
   approval the pipeline advances through its steps. Verify: exactly one
   session per step, the link on the board, no `Completed` without a real
   transcript.
-- [ ] 3.3 Errored-run proof at the integration level (wiremock errored
+- [x] 3.3 Errored-run proof at the integration level (wiremock errored
   run): the step records `Failed` with the provider error on the ticket
   and the threshold block fires on repetition. Verify: the ticket's
   failure history shows the error, not a completion.
