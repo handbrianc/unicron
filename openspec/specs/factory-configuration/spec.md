@@ -150,3 +150,30 @@ full URL).
 #### Scenario: Empty environment value means unset
 - **WHEN** an endpoint environment variable is set to an empty string
 - **THEN** every consumer treats it as unset and falls back to the next layer
+
+### Requirement: Instance default model is deployment-configurable
+
+The instance default model SHALL be configurable without a rebuild: the
+`UNICRON_DEFAULT_MODEL` environment variable SHALL override `[defaults].model`
+in `unicron.toml`, which overrides the built-in default. An empty
+`UNICRON_DEFAULT_MODEL` SHALL mean unset. The built-in default and the Compose
+deployment SHALL name a model the bundled OpenCode server can serve without
+credentials, so the Compose stack runs agent sessions out of the box.
+`unicron config check` SHALL report where the effective default model came
+from (environment, file, or built-in default).
+
+#### Scenario: Environment override beats the file
+- **WHEN** `UNICRON_DEFAULT_MODEL=opencode/mimo-v2.6-flash-free` is set and `unicron.toml` configures `[defaults] model = "opencode/deepseek-v4.1-flash-free"`
+- **THEN** sessions for roles without a role model run with `opencode/mimo-v2.6-flash-free`
+
+#### Scenario: Empty environment value means unset
+- **WHEN** `UNICRON_DEFAULT_MODEL` is set to an empty string
+- **THEN** the instance default falls back to the file value, then the built-in default
+
+#### Scenario: Compose stack runs the planner out of the box
+- **WHEN** the Compose stack starts with no model configuration beyond what it ships
+- **THEN** a created ticket's planner session runs with the shipped default model instead of failing as unavailable
+
+#### Scenario: Provenance covers the default model
+- **WHEN** `unicron config check` prints its summary
+- **THEN** the default model's source (environment, file, or built-in default) is reported like the endpoints' sources are
