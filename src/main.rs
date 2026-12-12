@@ -132,8 +132,8 @@ const INIT_FILE_HEADER: &str = "\
 # This file configures the unicron instance (the directory it lives in); the
 # factory project it drives is [project] path. Environment variables override
 # these values: DATABASE_URL, NATS_URL, OPENCODE_BASE_URL,
-# UNICRON_OPENCHAMBER_URL, UNICRON_BIND. Re-run `unicron init --force` to
-# regenerate it.
+# UNICRON_OPENCHAMBER_URL, UNICRON_BIND, UNICRON_DEFAULT_MODEL. Re-run
+# `unicron init --force` to regenerate it.
 ";
 
 fn init(args: &InitArgs) -> anyhow::Result<()> {
@@ -366,6 +366,7 @@ fn print_config_summary(config: &Config) -> Vec<String> {
     );
 
     println!("models:");
+    println!("{}", format_default_model(config));
     for role in ROLES {
         match config.effective_model_with_source(role) {
             Ok((model, source)) => {
@@ -392,6 +393,17 @@ fn print_endpoint(name: &str, value: Option<&str>, source: ValueSource, required
     }
 }
 
+/// The `models:` section's instance-default line, as `config check` prints
+/// it: the effective `[defaults]` model (the built-in default when neither
+/// the file nor the environment set one) and where it came from.
+fn format_default_model(config: &Config) -> String {
+    let model = config.defaults.model.as_deref().unwrap_or(DEFAULT_MODEL);
+    format!(
+        "  default:     {model} ({})",
+        config.sources.default_model.describe()
+    )
+}
+
 /// Runs the dashboard + API server (task 7.1). Configuration comes from
 /// `unicron.toml` when present; without one (fresh checkout, quick demo) the
 /// server starts with the in-memory defaults, honoring `UNICRON_BIND` and
@@ -414,6 +426,8 @@ async fn serve() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// The client crate deliberately does not depend on the config crate
     /// (adding the dependency would invert the layering; design D2), so its
     /// endpoint consts are pinned here — the root crate is the one place
@@ -428,6 +442,37 @@ mod tests {
         assert_eq!(
             unicron_opencode_client::BASE_URL_ENV,
             unicron_config::ENV_OPENCODE_BASE_URL
+        );
+    }
+
+    #[test]
+    fn default_model_line_reports_file_and_env_provenance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = "[project]\npath = \"/tmp/factory\"\n\n[defaults]\n\
+                       model = \"opencode/mimo-v2.6-flash-free\"\n\n[sidecar]\n\
+                       source = \"/tmp/bestpractices\"\n";
+        std::fs::write(dir.path().join(CONFIG_FILE_NAME), fixture).expect("write unicron.toml");
+
+        // File-provided: the summary names the file as the model's origin.
+        let config = Config::load_from(dir.path()).expect("load");
+        assert_eq!(
+            format_default_model(&config),
+            "  default:     opencode/mimo-v2.6-flash-free (from unicron.toml)"
+        );
+
+        // Environment-overridden: `UNICRON_DEFAULT_MODEL` wins, and the
+        // summary says so.
+        struct EnvModel;
+        impl unicron_config::EnvSource for EnvModel {
+            fn get(&self, key: &str) -> Option<String> {
+                (key == unicron_config::ENV_DEFAULT_MODEL)
+                    .then(|| "opencode/kimi-k2.5-free".to_string())
+            }
+        }
+        let config = Config::load_from_with(dir.path(), &EnvModel).expect("load");
+        assert_eq!(
+            format_default_model(&config),
+            "  default:     opencode/kimi-k2.5-free (from environment)"
         );
     }
 }

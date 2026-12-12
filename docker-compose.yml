@@ -53,6 +53,11 @@ services:
       # generates one and prints it once at startup (`docker compose logs
       # app`).
       OPENCODE_PASSWORD: ${OPENCODE_PASSWORD:-}
+      # The instance default model: a model the bundled OpenCode catalog
+      # serves without credentials, so the planner runs out of the box. Set
+      # UNICRON_DEFAULT_MODEL in a .env file to pick another model — no
+      # rebuild needed (the environment beats the baked unicron.toml).
+      UNICRON_DEFAULT_MODEL: ${UNICRON_DEFAULT_MODEL:-opencode/deepseek-v4.1-flash-free}
     volumes:
       - "${PWD}:${PWD}"
     ports:

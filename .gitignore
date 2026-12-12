@@ -8,3 +8,4 @@ e2e/playwright-report/
 e2e/.state.json
 e2e/.compose-state.json
 e2e/.browser-libs/
+e2e/.browser-libs

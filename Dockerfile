@@ -51,10 +51,12 @@ RUN tar -xzf /tmp/opencode.tar.gz -C /usr/local/bin \
 WORKDIR /app
 COPY --from=builder /build/dist /app/dist
 COPY e2e/fixtures/compose/demo-change /app/factory/openspec/changes/demo-change
-# The baked configuration: the stub model, and the orchestration threshold
-# tuned to the stub's step policy — the engine escalates when consecutive
-# failures EXCEED the threshold, so a threshold of 2 escalates exactly on the
-# 3rd failed implementer step.
-RUN printf '[project]\npath = "factory"\n\n[defaults]\nmodel = "opencode/grok-code"\n\n[sidecar]\nsource = "https://github.com/handbrianc/bestpractices"\n\n[orchestration]\nfailure_threshold = 2\n' > /app/unicron.toml
+# The baked configuration: the shipped default model (a free-tier catalog
+# model, so agent sessions run without credentials — the compose `app`
+# service overrides it via UNICRON_DEFAULT_MODEL), and the orchestration
+# threshold tuned to the stub's step policy — the engine escalates when
+# consecutive failures EXCEED the threshold, so a threshold of 2 escalates
+# exactly on the 3rd failed implementer step.
+RUN printf '[project]\npath = "factory"\n\n[defaults]\nmodel = "opencode/deepseek-v4.1-flash-free"\n\n[sidecar]\nsource = "https://github.com/handbrianc/bestpractices"\n\n[orchestration]\nfailure_threshold = 2\n' > /app/unicron.toml
 EXPOSE 8080
 CMD ["unicron", "serve"]

@@ -45,13 +45,16 @@ use unicron_core::pg::{
     PgEscalationStore, PgSessionStore, PgTicketRepository, PgTranscriptStore, connect,
     run_migrations,
 };
+use unicron_core::ports::SessionHandle;
 use unicron_core::{
-    DEFAULT_FAILURE_THRESHOLD, NATS_SUBJECT_PREFIX, Status, TicketId, WorkTrigger, machine,
+    ActorRole, DEFAULT_FAILURE_THRESHOLD, NATS_SUBJECT_PREFIX, Status, TicketId, WorkTrigger,
+    machine,
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
     DEFAULT_RUNNER_POLL_MS, NatsEventFanout, NatsWorkQueue, OpenCodeSessionGateway, RoleModels,
-    RoleRunner, RunnerOptions, SessionObserver, TranscriptMirror, trigger_subject,
+    RoleRunner, RunnerOptions, SessionObserver, TranscriptMirror, step_duration_bound,
+    trigger_subject,
 };
 
 use crate::dto::BoardEvent;
@@ -387,20 +390,27 @@ async fn reconcile_once(
             continue;
         };
         // A step for this status may still be in flight: the runner opens a
-        // session at step start and saves the ticket at step end, so a
-        // recently opened session means the trigger is being processed —
-        // re-publishing would queue a duplicate step.
-        let step_in_flight = services
-            .session_store
-            .list_for_ticket(ticket.id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .any(|handle| {
-                handle.role == role && now.signed_duration_since(handle.opened_at) < interval * 2
-            });
+        // session at step start and saves the ticket only at step end, so a
+        // session opened after the ticket's last save belongs to a step that
+        // has not finished — re-publishing would queue a duplicate step, and
+        // the completion wait makes multi-minute steps normal (a per-interval
+        // age check would pile up one duplicate trigger per interval — 174
+        // duplicate planner sessions in the 2026-12-11 proof). The
+        // step-duration bound is the escape hatch: a session opened after the
+        // last save but older than the bound is a crashed step's remnant, and
+        // the trigger must flow again.
+        let step_in_flight = step_is_in_flight(
+            role,
+            ticket.updated_at,
+            services
+                .session_store
+                .list_for_ticket(ticket.id)
+                .await
+                .unwrap_or_default(),
+            now,
+        );
         if step_in_flight {
-            debug!(ticket = %ticket.id, %role, "step session is recent; the trigger is in flight");
+            debug!(ticket = %ticket.id, %role, "step session is in flight; the trigger waits");
             continue;
         }
         debug!(ticket = %ticket.id, status = %ticket.status, "re-deriving the work trigger");
@@ -409,10 +419,107 @@ async fn reconcile_once(
     Ok(())
 }
 
+/// Whether a step for `role` is still in flight: its session opened after
+/// the ticket's last save (the runner saves the ticket only at step end) and
+/// within the step-duration bound — past the bound the session is a crashed
+/// step's remnant, not a running one. Sessions opened before the last save
+/// belong to finished steps.
+fn step_is_in_flight(
+    role: ActorRole,
+    last_save: chrono::DateTime<chrono::Utc>,
+    sessions: Vec<SessionHandle>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let bound = chrono::Duration::from_std(step_duration_bound())
+        .unwrap_or_else(|_| chrono::Duration::hours(1));
+    sessions.iter().any(|handle| {
+        handle.role == role
+            && handle.opened_at > last_save
+            && now.signed_duration_since(handle.opened_at) < bound
+    })
+}
+
 fn gate_criteria_met(gate: GateKind, ticket: &unicron_core::Ticket) -> bool {
     match gate {
         GateKind::Proposal => check_proposal_present(ticket).approved,
         GateKind::DefinitionOfReady => check_definition_of_ready(ticket).approved,
         GateKind::DefinitionOfDone => check_definition_of_done(ticket).approved,
+    }
+}
+
+#[cfg(test)]
+mod reconcile_in_flight {
+    use super::*;
+
+    fn handle(role: ActorRole, opened_at: chrono::DateTime<chrono::Utc>) -> SessionHandle {
+        SessionHandle {
+            session_id: "ses_test".to_string(),
+            ticket_id: TicketId::nil(),
+            role,
+            model: None,
+            opened_at,
+        }
+    }
+
+    #[test]
+    fn a_session_opened_after_the_last_save_holds_the_trigger() {
+        let now = chrono::Utc::now();
+        let sessions = vec![handle(
+            ActorRole::Planner,
+            now - chrono::Duration::seconds(5),
+        )];
+        assert!(step_is_in_flight(
+            ActorRole::Planner,
+            now - chrono::Duration::minutes(10),
+            sessions,
+            now
+        ));
+    }
+
+    #[test]
+    fn a_session_older_than_the_step_bound_is_a_crashed_step() {
+        let now = chrono::Utc::now();
+        let bound = chrono::Duration::from_std(step_duration_bound())
+            .expect("the step bound fits in a chrono duration");
+        let sessions = vec![handle(
+            ActorRole::Planner,
+            now - bound - chrono::Duration::seconds(1),
+        )];
+        assert!(!step_is_in_flight(
+            ActorRole::Planner,
+            now - chrono::Duration::hours(2),
+            sessions,
+            now
+        ));
+    }
+
+    #[test]
+    fn a_session_opened_before_the_last_save_is_a_finished_step() {
+        let now = chrono::Utc::now();
+        let sessions = vec![handle(
+            ActorRole::Planner,
+            now - chrono::Duration::minutes(5),
+        )];
+        assert!(!step_is_in_flight(
+            ActorRole::Planner,
+            now - chrono::Duration::seconds(1),
+            sessions,
+            now
+        ));
+    }
+
+    #[test]
+    fn another_role_s_session_does_not_hold_the_trigger() {
+        let now = chrono::Utc::now();
+        let sessions = vec![handle(
+            ActorRole::Implementer,
+            now - chrono::Duration::seconds(5),
+        )];
+        assert!(!step_is_in_flight(
+            ActorRole::Planner,
+            now - chrono::Duration::minutes(10),
+            sessions,
+            now
+        ));
     }
 }
