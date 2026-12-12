@@ -2,12 +2,17 @@
 //!
 //! Mirrors the port's semantics — unknown sessions behave like a 404
 //! (`GatewayError::SessionNotFound`) — and lets tests script the transcript
-//! an "agent" would produce or fail the gateway outright.
+//! an "agent" would produce or fail the gateway outright. The default
+//! answer is an explicit `unicron-verdict: ok`: since honest-step-completion
+//! a transcript without a verdict line is a failed step, so an empty default
+//! would turn every unscripted test into a failure test.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 
 use unicron_core::{GatewayError, SessionGateway, SessionHandle, SessionRequest, TranscriptEntry};
+
+use crate::runner::VERDICT_PREFIX;
 
 #[derive(Debug, Default)]
 struct Inner {
@@ -37,7 +42,20 @@ fn lock(mutex: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
 
 impl StubSessionGateway {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Mutex::new(Inner {
+                // The stub agent's default answer: an explicit ok verdict.
+                // An empty transcript would honestly read as a failed step
+                // (no assistant message), which is not what the tests that
+                // never script a transcript are about.
+                transcript: vec![TranscriptEntry {
+                    speaker: "assistant".to_string(),
+                    content: format!("{VERDICT_PREFIX} ok"),
+                    at: unicron_core::time::now(),
+                }],
+                ..Inner::default()
+            }),
+        }
     }
 
     /// The session requests received so far, in order.

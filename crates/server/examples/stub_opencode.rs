@@ -8,10 +8,13 @@
 //! - `POST   /api/session/{id}/prompt` — stores a user message, answers
 //!   synchronously with a verdict assistant message (see the policy below),
 //!   and emits `session.text.ended` + `session.idle`,
+//! - `GET    /api/session/{id}` — the session detail (`time.busy`/`time.idle`
+//!   the runner's prompt completion poll reads),
 //! - `DELETE /api/session/{id}` — closes a session (emits `session.deleted`),
 //! - `GET    /api/session/{id}/message` — the transcript (stored messages),
-//! - `POST   /stub/emit` — test hook: `{session_id, text?, status?}` stores an
-//!   assistant message and/or emits a session status event.
+//! - `POST   /stub/emit` — test hook: `{session_id, text?, status?, error?}`
+//!   stores an assistant message and/or emits a session status event; `error`
+//!   marks the run errored (failed idle marker + failed session detail).
 //!
 //! The step policy (the full-flow E2E, task 8.1): the **implementer** fails
 //! its first `STUB_IMPLEMENTER_FAILURES` prompts (default 3) per
@@ -31,7 +34,9 @@ use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,6 +49,8 @@ struct StubState {
     messages: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
     /// session id -> the ticket/role parsed from the session title
     sessions: Arc<Mutex<BTreeMap<String, (String, String)>>>,
+    /// session id -> the session-detail JSON (`GET /api/session/{id}`)
+    details: Arc<Mutex<BTreeMap<String, Value>>>,
     /// (ticket, role) -> prompts answered (the fail-then-succeed policy)
     attempts: Arc<Mutex<BTreeMap<(String, String), u32>>>,
     /// fan-out of emitted events (SSE subscribers each get a receiver)
@@ -68,6 +75,13 @@ struct EmitRequest {
     /// Session status to emit (`busy` or `idle`), as `session.status`.
     #[serde(default)]
     status: Option<String>,
+    /// Marks the run errored: appends the terminal idle message with
+    /// `outcome: "failed"` and this error payload, marks the session detail
+    /// failed + idle, and emits `session.idle` — the runner's verdict read
+    /// then treats the step as failed whatever the transcript said
+    /// (honest-step-completion D1).
+    #[serde(default)]
+    error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,6 +121,7 @@ async fn async_main() {
     let state = StubState {
         messages: Arc::new(Mutex::new(BTreeMap::new())),
         sessions: Arc::new(Mutex::new(BTreeMap::new())),
+        details: Arc::new(Mutex::new(BTreeMap::new())),
         attempts: Arc::new(Mutex::new(BTreeMap::new())),
         tx,
     };
@@ -120,7 +135,7 @@ async fn async_main() {
         )
         .route(
             "/api/session/{session_id}",
-            axum::routing::delete(close_session),
+            axum::routing::get(session_detail).delete(close_session),
         )
         .route(
             "/api/session/{session_id}/message",
@@ -196,6 +211,8 @@ async fn create_session(
             "model": body.model,
         },
     }));
+    lock(&state.details).insert(id.clone(), info.clone());
+
     // The client unwraps the `{ "data": … }` envelope (DataEnvelope).
     Json(json!({ "data": info }))
 }
@@ -230,7 +247,29 @@ async fn prompt(
         "model": { "id": "stub-model", "providerID": "stub" },
         "content": [{ "type": "text", "text": verdict }],
     }));
+    // The run's terminal marker, as real OpenCode serves it in the message
+    // list: the runner's verdict read checks it for a failed run before it
+    // looks at the verdict line (honest-step-completion D1).
+    transcript.push(json!({
+        "id": format!("msg_i_{}", nanos()),
+        "type": "idle",
+        "time": { "created": now_ms() },
+        "outcome": "succeeded",
+    }));
     drop(messages);
+
+    // The runner's completion poll reads the session detail: the run is
+    // busy from the prompt on and idle once the answer is in — both set
+    // before the prompt response returns (the stub answers synchronously).
+    if let Some(info) = lock(&state.details).get_mut(&session_id) {
+        let now = now_ms();
+        if let Some(time) = info.get_mut("time").and_then(Value::as_object_mut) {
+            time.insert("updated".to_string(), json!(now));
+            time.insert("busy".to_string(), json!(now));
+            time.insert("idle".to_string(), json!(now));
+        }
+        info["outcome"] = json!("succeeded");
+    }
 
     // The answer is in before the prompt response returns: the runner reads
     // the transcript exactly once, right after the prompt.
@@ -268,6 +307,7 @@ async fn close_session(
     Path(session_id): Path<String>,
 ) -> Json<Value> {
     lock(&state.sessions).remove(&session_id);
+    lock(&state.details).remove(&session_id);
     lock(&state.messages).remove(&session_id);
     let _ = state.tx.send(json!({
         "id": format!("evt_{}", nanos()),
@@ -275,6 +315,16 @@ async fn close_session(
         "data": { "sessionID": session_id },
     }));
     Json(json!({ "ok": true }))
+}
+
+async fn session_detail(
+    State(state): State<StubState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match lock(&state.details).get(&session_id).cloned() {
+        Some(info) => Json(json!({ "data": info })).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn messages(State(state): State<StubState>, Path(session_id): Path<String>) -> Json<Value> {
@@ -318,6 +368,35 @@ async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) 
                 "sessionID": request.session_id,
                 "status": { "type": status },
             },
+        }));
+    }
+    if let Some(error) = &request.error {
+        let marker = json!({
+            "id": format!("msg_i_{}", nanos()),
+            "type": "idle",
+            "time": { "created": now_ms() },
+            "outcome": "failed",
+            "error": {
+                "type": "provider_error",
+                "message": error,
+            },
+        });
+        lock(&state.messages)
+            .entry(request.session_id.clone())
+            .or_default()
+            .push(marker.clone());
+        if let Some(info) = lock(&state.details).get_mut(&request.session_id) {
+            let now = now_ms();
+            if let Some(time) = info.get_mut("time").and_then(Value::as_object_mut) {
+                time.insert("updated".to_string(), json!(now));
+                time.insert("idle".to_string(), json!(now));
+            }
+            info["outcome"] = json!("failed");
+        }
+        let _ = state.tx.send(json!({
+            "id": format!("evt_{}", nanos()),
+            "type": "session.idle",
+            "data": { "sessionID": request.session_id },
         }));
     }
     Json(json!({ "ok": true }))

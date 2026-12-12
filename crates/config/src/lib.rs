@@ -19,10 +19,11 @@ pub use agents::{AGENT_DIR, InstalledAgents, install_agent_definitions};
 pub use config::{
     CONFIG_FILE_NAME, Config, ConfigSources, DEFAULT_BIND, DEFAULT_MODEL, DEFAULT_NATS_URL,
     DEFAULT_OPENCODE_BASE_URL, DEFAULT_PG_MAX_CONNECTIONS, DEFAULT_POSTGRES_URL, DefaultsConfig,
-    ENV_BIND, ENV_DATABASE_URL, ENV_NATS_URL, ENV_OPENCHAMBER_URL, ENV_OPENCODE_BASE_URL,
-    ENV_PG_MAX_CONNECTIONS, ENV_PROJECT_PATH, ENV_RUNNER_POLL_MS, EndpointsConfig, EnvSource,
-    ModelSource, OrchestrationConfig, ProcessEnv, ProjectConfig, RoleConfig, RolesConfig,
-    ServerConfig, SidecarConfig, StaticEnv, ValueSource, pg_max_connections, runner_poll_ms,
+    ENV_BIND, ENV_DATABASE_URL, ENV_DEFAULT_MODEL, ENV_NATS_URL, ENV_OPENCHAMBER_URL,
+    ENV_OPENCODE_BASE_URL, ENV_PG_MAX_CONNECTIONS, ENV_PROJECT_PATH, ENV_RUNNER_POLL_MS,
+    EndpointsConfig, EnvSource, ModelSource, OrchestrationConfig, ProcessEnv, ProjectConfig,
+    RoleConfig, RolesConfig, ServerConfig, SidecarConfig, StaticEnv, ValueSource,
+    pg_max_connections, runner_poll_ms,
 };
 pub use error::ConfigError;
 pub use opencode::{

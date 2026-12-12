@@ -24,8 +24,11 @@ pub const CONFIG_FILE_NAME: &str = "unicron.toml";
 pub const DEFAULT_OPENCODE_BASE_URL: &str = "http://localhost:4096";
 /// Built-in default dashboard bind address (overridable via `UNICRON_BIND`).
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
-/// Instance default model written by `unicron init` (`--model` overrides it).
-pub const DEFAULT_MODEL: &str = "opencode/grok-code";
+/// Instance default model written by `unicron init` (`--model` overrides it);
+/// overridable without a rebuild via `UNICRON_DEFAULT_MODEL`. Names a model
+/// the bundled OpenCode catalog serves without credentials, so the Compose
+/// stack runs agent sessions out of the box.
+pub const DEFAULT_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
 /// Postgres URL written by `unicron init`; matches the Compose stack's
 /// published ports as seen from the host.
 pub const DEFAULT_POSTGRES_URL: &str = "postgres://unicron:unicron@localhost:5432/unicron";
@@ -40,6 +43,9 @@ pub const ENV_NATS_URL: &str = "NATS_URL";
 pub const ENV_OPENCODE_BASE_URL: &str = "OPENCODE_BASE_URL";
 pub const ENV_OPENCHAMBER_URL: &str = "UNICRON_OPENCHAMBER_URL";
 pub const ENV_BIND: &str = "UNICRON_BIND";
+/// Instance default model override: beats `[defaults]` `model` in
+/// `unicron.toml`, which beats [`DEFAULT_MODEL`].
+pub const ENV_DEFAULT_MODEL: &str = "UNICRON_DEFAULT_MODEL";
 
 /// Environment knob for the Postgres connection-pool size. Environment-only
 /// (there is no `unicron.toml` section for it); the built-in default is
@@ -90,6 +96,8 @@ pub struct ConfigSources {
     pub opencode: ValueSource,
     pub openchamber: ValueSource,
     pub bind: ValueSource,
+    /// Provenance of the effective instance default model.
+    pub default_model: ValueSource,
 }
 
 /// Whether a role's effective model came from a role override or the instance
@@ -357,6 +365,7 @@ impl Config {
             opencode: file_source(self.endpoints.opencode.is_some()),
             openchamber: file_source(self.endpoints.openchamber.is_some()),
             bind: file_source(self.server.bind.is_some()),
+            default_model: file_source(self.defaults.model.is_some()),
         };
         self.sources = file_sources;
 
@@ -383,6 +392,10 @@ impl Config {
         if let Some(value) = env.get(ENV_BIND) {
             self.server.bind = Some(value);
             self.sources.bind = ValueSource::Env;
+        }
+        if let Some(value) = env.get(ENV_DEFAULT_MODEL) {
+            self.defaults.model = Some(value);
+            self.sources.default_model = ValueSource::Env;
         }
     }
 
@@ -709,7 +722,7 @@ mod tests {
 path = \"/tmp/factory\"
 
 [defaults]
-model = \"opencode/grok-code\"
+model = \"opencode/deepseek-v4.1-flash-free\"
 
 [sidecar]
 source = \"/tmp/bestpractices\"
@@ -720,7 +733,7 @@ source = \"/tmp/bestpractices\"
 path = \"/tmp/factory\"
 
 [defaults]
-model = \"opencode/grok-code\"
+model = \"opencode/deepseek-v4.1-flash-free\"
 
 [endpoints]
 postgres = \"postgres://file/db\"
@@ -743,7 +756,7 @@ source = \"/tmp/bestpractices\"
 path = \"/tmp/factory\"
 
 [defaults]
-model = \"opencode/grok-code\"
+model = \"opencode/deepseek-v4.1-flash-free\"
 
 [endpoints]
 opencode = \"http://file\"
@@ -781,16 +794,18 @@ source = \"/tmp/bestpractices\"
         assert_eq!(config.sources.bind, ValueSource::Builtin);
         assert_eq!(config.sources.postgres, ValueSource::Builtin);
         assert_eq!(config.config_dir(), Some(dir.as_path()));
+        // MINIMAL configures `[defaults]` `model` from the file.
+        assert_eq!(config.sources.default_model, ValueSource::File);
 
         for role in ROLES {
             assert_eq!(
                 config.effective_model(role).expect("effective model"),
-                "opencode/grok-code"
+                "opencode/deepseek-v4.1-flash-free"
             );
             let (model, source) = config
                 .effective_model_with_source(role)
                 .expect("with source");
-            assert_eq!(model, "opencode/grok-code");
+            assert_eq!(model, "opencode/deepseek-v4.1-flash-free");
             assert_eq!(source, ModelSource::InstanceDefault);
         }
     }
@@ -805,7 +820,7 @@ source = \"/tmp/bestpractices\"
 path = \"/tmp/factory\"
 
 [defaults]
-model = \"opencode/grok-code\"
+model = \"opencode/deepseek-v4.1-flash-free\"
 
 [roles.verifier]
 model = \"anthropic/claude-sonnet-4\"
@@ -825,8 +840,34 @@ source = \"/tmp/bestpractices\"
         let (planner, source) = config
             .effective_model_with_source(Role::Planner)
             .expect("planner");
-        assert_eq!(planner, "opencode/grok-code");
+        assert_eq!(planner, "opencode/deepseek-v4.1-flash-free");
         assert_eq!(source, ModelSource::InstanceDefault);
+    }
+
+    #[test]
+    fn env_default_model_beats_the_file() {
+        let dir = temp_dir("env-model");
+        write_config(&dir, MINIMAL);
+        let env = StaticEnv(&[(ENV_DEFAULT_MODEL, "opencode/mimo-v2.6-flash-free")]);
+        let config = Config::load_from_with(&dir, &env).expect("load");
+
+        assert_eq!(
+            config.defaults.model.as_deref(),
+            Some("opencode/mimo-v2.6-flash-free")
+        );
+        assert_eq!(config.sources.default_model, ValueSource::Env);
+    }
+
+    #[test]
+    fn empty_env_default_model_means_unset() {
+        let dir = temp_dir("env-model-empty");
+        write_config(&dir, MINIMAL);
+        let env = StaticEnv(&[(ENV_DEFAULT_MODEL, "")]);
+        let config = Config::load_from_with(&dir, &env).expect("load");
+
+        // The file value survives; the empty override is treated as unset.
+        assert_eq!(config.defaults.model.as_deref(), Some(DEFAULT_MODEL));
+        assert_eq!(config.sources.default_model, ValueSource::File);
     }
 
     #[test]
@@ -839,7 +880,7 @@ source = \"/tmp/bestpractices\"
 path = \"/tmp/factory\"
 
 [defaults]
-model = \"opencode/grok-code\"
+model = \"opencode/deepseek-v4.1-flash-free\"
 
 [roles.planner]
 
@@ -851,7 +892,7 @@ source = \"/tmp/bestpractices\"
         let (model, source) = config
             .effective_model_with_source(Role::Planner)
             .expect("planner");
-        assert_eq!(model, "opencode/grok-code");
+        assert_eq!(model, "opencode/deepseek-v4.1-flash-free");
         assert_eq!(source, ModelSource::InstanceDefault);
     }
 
@@ -1246,7 +1287,7 @@ source = \"/tmp/bestpractices\"
 path = \"/tmp/factory\"
 
 [defaults]
-model = \"opencode/grok-code\"
+model = \"opencode/deepseek-v4.1-flash-free\"
 
 [roles.gatekeeper]
 model = \"gatekeeper-model\"
@@ -1269,7 +1310,7 @@ source = \"/tmp/bestpractices\"
 path = \"/tmp/factory\"
 
 [defaults]
-model = \"opencode/grok-code\"
+model = \"opencode/deepseek-v4.1-flash-free\"
 
 [sidecar]
 source = \"/tmp/bestpractices\"
@@ -1363,7 +1404,7 @@ source = \"/tmp/bestpractices\"
                 path: Some(PathBuf::from("/tmp/factory")),
             },
             defaults: DefaultsConfig {
-                model: Some("opencode/grok-code".to_string()),
+                model: Some("opencode/deepseek-v4.1-flash-free".to_string()),
             },
             roles: RolesConfig {
                 verifier: Some(RoleConfig {
@@ -1398,7 +1439,7 @@ source = \"/tmp/bestpractices\"
         );
         assert_eq!(
             loaded.effective_model(Role::Planner).expect("planner"),
-            "opencode/grok-code"
+            "opencode/deepseek-v4.1-flash-free"
         );
         assert_eq!(loaded.postgres_url(), Some(DEFAULT_POSTGRES_URL));
         assert_eq!(loaded.nats_url(), Some(DEFAULT_NATS_URL));

@@ -29,7 +29,10 @@ CLI), and reuses an already-running one otherwise.
    the container runs its own OpenCode server (spawned by `unicron serve`),
    whose sessions address the project through that path. Set
    `OPENCODE_PASSWORD` in a `.env` file to choose its browser password;
-   when unset, unicron generates one and prints it once at startup.
+   when unset, unicron generates one and prints it once at startup. The
+   factory ships a default model the bundled OpenCode catalog serves without
+   credentials, so the planner runs out of the box; to run a different model,
+   set `UNICRON_DEFAULT_MODEL` in the same `.env` file — no rebuild needed.
 
 2. Open the board at <http://localhost:8080>.
 
@@ -58,7 +61,11 @@ Two more knobs tune the running factory without a rebuild:
 `UNICRON_PG_MAX_CONNECTIONS` (Postgres connection-pool size, default 5) and
 `UNICRON_RUNNER_POLL_MS` (how often role runners poll for work, in
 milliseconds, default 250). Both expect a positive integer; an unparsable
-value refuses startup with an error naming the variable.
+value refuses startup with an error naming the variable. The instance
+default model is a third: `UNICRON_DEFAULT_MODEL` overrides `[defaults]`
+`model` in `unicron.toml` (an empty value means unset); `unicron config
+check` reports which layer — environment, file, or built-in default —
+supplied the effective model.
 
 OpenCode v2 always answers behind HTTP basic auth. A spawned server runs
 with the environment's `OPENCODE_PASSWORD` when one is set, and otherwise
