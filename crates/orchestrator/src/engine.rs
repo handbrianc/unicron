@@ -29,6 +29,12 @@ pub struct RoleOutcome {
     /// session could be opened at all.
     pub session_id: Option<String>,
     pub kind: OutcomeKind,
+    /// The OpenSpec change the step names as its drafted product: the
+    /// planner's verdict line carries it, or the runner resolved it from
+    /// the ticket's link or the factory's on-disk diff. The runner attaches
+    /// it to the ticket before the advance attempt (honest-step-completion
+    /// D3/D4/D5). `None` for every other role and outcome.
+    pub change_id: Option<String>,
 }
 
 /// The kind of outcome a role's step had.
@@ -59,6 +65,17 @@ impl RoleOutcome {
         Self {
             session_id: Some(session_id.into()),
             kind: OutcomeKind::Completed,
+            change_id: None,
+        }
+    }
+
+    /// A completed planner step that named the OpenSpec change it drafted
+    /// (the verdict line's id, or the runner's on-disk resolution).
+    pub fn completed_with_change(session_id: impl Into<String>, change_id: String) -> Self {
+        Self {
+            session_id: Some(session_id.into()),
+            kind: OutcomeKind::Completed,
+            change_id: Some(change_id),
         }
     }
 
@@ -73,6 +90,7 @@ impl RoleOutcome {
                 summary: summary.into(),
                 evidence,
             },
+            change_id: None,
         }
     }
 
@@ -87,6 +105,7 @@ impl RoleOutcome {
                 summary: summary.into(),
                 output_refs,
             },
+            change_id: None,
         }
     }
 
@@ -101,6 +120,7 @@ impl RoleOutcome {
                 reason: reason.into(),
                 evidence,
             },
+            change_id: None,
         }
     }
 

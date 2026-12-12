@@ -37,10 +37,13 @@ suite re-run.
 ### D3 — The change id rides the verdict line
 
 The planner's prompt is extended: the final verdict line carries the
-drafted change id, e.g. `unicron-verdict: completed: planner-draft-proof`
-(the existing `unicron-verdict:<head>:<detail>` shape — no new marker
-format). The runner parses the detail when the role is the planner and the
-head is `completed`.
+drafted change id, e.g. `unicron-verdict: ok: planner-draft-proof` (the
+existing `unicron-verdict:<head>:<detail>` shape — no new marker, and no
+new head: `ok` is the completion head every role already reports, so an
+unrecognized head stays a failed step under D2). The runner parses the
+detail when the role is the planner and the head is `ok`; a detail that
+cannot be a change id counts as no id, and the directory diff decides
+instead.
 
 ### D4 — Directory-diff fallback, exactly-one rule
 

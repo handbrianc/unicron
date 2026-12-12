@@ -8,16 +8,20 @@
 //!
 //! # Step outcomes and the verdict protocol
 //!
-//! The baseline runner judges what it can observe mechanically: a session
-//! that opens, accepts the prompt, and yields a transcript is a completed
-//! step; any gateway failure is a failed step (and feeds the escalation
-//! engine). Agents report semantic outcomes with a machine-readable verdict
-//! line at the end of their final message (see [`VERDICT_PREFIX`]); the
-//! runner parses the last such line of the last assistant message and passes
-//! it to the [`EscalationEngine`]. Absence of a verdict line counts as
-//! completed — the baseline errs on the side of not escalating.
+//! The baseline runner judges what it can observe mechanically: a step is
+//! completed only when the run itself finished cleanly (the transcript's
+//! terminal idle marker reports no failure) and the last assistant message
+//! carries an explicit verdict line (see [`VERDICT_PREFIX`]). An errored or
+//! interrupted run, a transcript with no assistant message, and an assistant
+//! message without a verdict line are all failed steps (honest-step-
+//! completion D1/D2) — they feed the [`EscalationEngine`] like any failure.
+//! The runner parses the last such line of the last assistant message and
+//! passes the verdict to the engine; the planner's `ok` may name the change
+//! it drafted (`unicron-verdict: ok: <change-id>`), which the runner attaches
+//! to the ticket before the advance attempt (D3–D5).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -26,13 +30,15 @@ use unicron_config::Role;
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, EventKind,
     RuleBasedGateDecider, SessionGateway, SessionRequest, Status, StorageError, Ticket,
-    TicketRepository, TranscriptEntry, TransitionError, WorkQueue, WorkTrigger, escalate, machine,
-    proposal_awaiting_approval,
+    TicketRepository, TranscriptEntry, TransitionError, WorkQueue, WorkTrigger,
+    apply_change_artifacts, change_ids_on_disk, escalate, machine, proposal_awaiting_approval,
+    read_change_artifacts, valid_change_id,
 };
 
 use crate::engine::{EscalationEngine, OutcomeKind, RoleOutcome};
 use crate::error::OrchestrationError;
 use crate::fanout::EventFanout;
+use crate::gateway::{SPEAKER_IDLE, run_marker_failure};
 use crate::models::{RoleModels, config_role};
 
 /// Prefix of the machine-readable verdict line an agent ends its final
@@ -47,8 +53,10 @@ pub const NO_SESSION_ACTOR: &str = "no-session";
 /// The verdict an agent reported for its step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// No verdict line, or an explicit `ok`: the step completed.
-    Completed,
+    /// An explicit `ok`. The planner's `ok` may name the OpenSpec change it
+    /// drafted (`unicron-verdict: ok: <change-id>`); every other role's
+    /// detail is ignored by the runner.
+    Completed { change_id: Option<String> },
     /// `unicron-verdict: failed: <summary>`
     Failed { summary: String },
     /// `unicron-verdict: failing-tests: <summary>` (verifier)
@@ -57,16 +65,32 @@ pub enum Verdict {
     ContradictoryRequirements { reason: String },
 }
 
-/// Parses the last verdict line of the last assistant message in a
-/// transcript. Unknown verdict kinds are ignored (completed) — the baseline
-/// errs on the side of not escalating.
+/// Parses the step's verdict out of a transcript: the run's terminal idle
+/// marker decides first — an errored or interrupted run is a failed step
+/// whatever any assistant message said before it (honest-step-completion
+/// D1) — then the last verdict line of the last assistant message. No
+/// assistant message, no verdict line, and an unrecognized marker are all
+/// failed steps too (D2): a finished-but-silent run is a protocol violation,
+/// and the escalation engine is the existing handler for that.
 pub fn parse_verdict(transcript: &[TranscriptEntry]) -> Verdict {
+    if let Some(failure) = transcript
+        .iter()
+        .rev()
+        .find(|entry| entry.speaker == SPEAKER_IDLE)
+        .and_then(|entry| run_marker_failure(&entry.content))
+    {
+        return Verdict::Failed {
+            summary: format!("run errored: {failure}"),
+        };
+    }
     let Some(entry) = transcript
         .iter()
         .rev()
         .find(|entry| entry.speaker == "assistant")
     else {
-        return Verdict::Completed;
+        return Verdict::Failed {
+            summary: "the transcript has no assistant message".to_string(),
+        };
     };
     let Some(line) = entry
         .content
@@ -74,11 +98,15 @@ pub fn parse_verdict(transcript: &[TranscriptEntry]) -> Verdict {
         .rev()
         .find(|line| line.trim().starts_with(VERDICT_PREFIX))
     else {
-        return Verdict::Completed;
+        return Verdict::Failed {
+            summary: "the final assistant message has no verdict line".to_string(),
+        };
     };
     parse_verdict_line(line).unwrap_or_else(|| {
-        debug!(line, "ignoring unknown verdict marker");
-        Verdict::Completed
+        debug!(line, "unrecognized verdict marker counts as a failure");
+        Verdict::Failed {
+            summary: "the verdict line was not recognized".to_string(),
+        }
     })
 }
 
@@ -90,7 +118,12 @@ fn parse_verdict_line(line: &str) -> Option<Verdict> {
     };
     let detail = (!detail.is_empty()).then(|| detail.to_string());
     match head {
-        "ok" => Some(Verdict::Completed),
+        "ok" => Some(Verdict::Completed {
+            // The planner's drafted change id; a detail that cannot be a
+            // change id is no id (the runner falls back to the directory
+            // diff).
+            change_id: detail.filter(|id| valid_change_id(id)),
+        }),
         "failed" => Some(Verdict::Failed {
             summary: detail.unwrap_or_else(|| "agent reported a failure without detail".into()),
         }),
@@ -248,6 +281,13 @@ fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) ->
          `{VERDICT_PREFIX} failing-tests: <summary>`, or \
          `{VERDICT_PREFIX} contradictory-requirements: <reason>`).\n"
     ));
+    if role == ActorRole::Planner {
+        prompt.push_str(&format!(
+            "\nAs the planner, end with `{VERDICT_PREFIX} ok: <change-id>` instead of a \
+             bare `{VERDICT_PREFIX} ok`, where <change-id> is the id of the OpenSpec change \
+             directory you drafted the proposal into under `openspec/changes/`.\n"
+        ));
+    }
     prompt
 }
 
@@ -263,6 +303,12 @@ pub struct RunnerOptions {
     /// (the `[orchestration]` `failure_threshold` override, else core's
     /// default).
     pub failure_threshold: u32,
+    /// The factory project root (config `project.path`): where the planner's
+    /// draft detection snapshots `openspec/changes/` and reads a drafted
+    /// change's artifacts to attach it to the ticket (honest-step-completion
+    /// D4/D5). `None` — the in-memory test stacks — disables draft linking;
+    /// a planner completion then advances nothing, as before this change.
+    pub factory_root: Option<PathBuf>,
 }
 
 impl Default for RunnerOptions {
@@ -271,6 +317,7 @@ impl Default for RunnerOptions {
             instructions: HashMap::new(),
             poll_interval: DEFAULT_RUNNER_POLL_MS,
             failure_threshold: DEFAULT_FAILURE_THRESHOLD,
+            factory_root: None,
         }
     }
 }
@@ -291,6 +338,7 @@ pub struct RoleRunner<Q, G, R, F> {
     engine: EscalationEngine,
     instructions: HashMap<Role, String>,
     poll_interval: Duration,
+    factory_root: Option<PathBuf>,
 }
 
 impl<Q, G, R, F> RoleRunner<Q, G, R, F>
@@ -318,6 +366,7 @@ where
             engine,
             instructions: options.instructions,
             poll_interval: options.poll_interval,
+            factory_root: options.factory_root,
         }
     }
 
@@ -485,7 +534,21 @@ where
         // rule as at the load above (design D2).
         let step_start_status = ticket.status;
 
-        let outcome = self.run_step(&ticket, role, config_role).await;
+        // The planner's draft detection snapshots the factory's change
+        // directories before the step runs (design D4): whatever appears
+        // under `openspec/changes/` during the step is a draft created by
+        // it.
+        let change_snapshot = match role {
+            ActorRole::Planner => self
+                .factory_root
+                .as_ref()
+                .map(|root| change_ids_on_disk(root)),
+            _ => None,
+        };
+
+        let outcome = self
+            .run_step(&ticket, role, config_role, change_snapshot)
+            .await;
 
         // Audit, escalation engine, pipeline advance — then persist with
         // conflict re-apply (design D2). The step itself is never re-run.
@@ -795,6 +858,18 @@ where
             );
         }
 
+        // The planner's draft attach (design D5): link the resolved change
+        // and re-derive the gate inputs from the factory's on-disk artifacts
+        // BEFORE the advance attempt, so the same completion flow that today
+        // records a refusal records the advance. A vanished draft directory
+        // (or no factory root) attaches nothing — the advance is then
+        // refused as before, which keeps the failure visible on the ticket
+        // (D6).
+        if let (Some(change_id), Some(root)) = (&outcome.change_id, &self.factory_root) {
+            let artifacts = read_change_artifacts(root, change_id);
+            apply_change_artifacts(ticket, change_id, &artifacts);
+        }
+
         // On a completed step, advance the pipeline: the new status's role
         // is invoked via a fresh work trigger once the save lands ("agents
         // delegate to each other"). Gate refusals are recorded on the ticket
@@ -830,7 +905,13 @@ where
     /// role's effective model), deliver the prompt, read the transcript,
     /// parse the verdict. Gateway failures become failed outcomes — they are
     /// escalation input, not orchestrator errors.
-    async fn run_step(&self, ticket: &Ticket, role: ActorRole, config_role: Role) -> RoleOutcome {
+    async fn run_step(
+        &self,
+        ticket: &Ticket,
+        role: ActorRole,
+        config_role: Role,
+        change_snapshot: Option<HashSet<String>>,
+    ) -> RoleOutcome {
         let instructions = self.instructions.get(&config_role).map(String::as_str);
         let model = match self.models.for_actor(role) {
             Some(model) => model.to_string(),
@@ -880,7 +961,24 @@ where
         };
 
         match parse_verdict(&transcript) {
-            Verdict::Completed => RoleOutcome::completed(&handle.session_id),
+            Verdict::Completed { change_id } => {
+                // The planner's drafted change rides the verdict line (D3);
+                // when the verdict carries no id, the directory diff decides
+                // (D4). Every other role ignores the detail. Resolution
+                // happens once here — the attach itself re-runs
+                // deterministically from the resolved id on a conflict
+                // re-apply (D6).
+                let change_id = match role {
+                    ActorRole::Planner => {
+                        change_id.or_else(|| self.resolve_new_change_dir(change_snapshot.as_ref()))
+                    }
+                    _ => None,
+                };
+                match change_id {
+                    Some(id) => RoleOutcome::completed_with_change(&handle.session_id, id),
+                    None => RoleOutcome::completed(&handle.session_id),
+                }
+            }
             Verdict::Failed { summary } => {
                 RoleOutcome::failed(Some(handle.session_id), summary, Vec::new())
             }
@@ -892,6 +990,21 @@ where
             }
         }
     }
+
+    /// The directory-diff fallback (design D4): the exactly-one change
+    /// directory created during the step that carries a proposal. Zero or
+    /// several candidates leave the link unset — the fallback never guesses,
+    /// and it only runs when the step snapshotted a factory root.
+    fn resolve_new_change_dir(&self, snapshot: Option<&HashSet<String>>) -> Option<String> {
+        let root = self.factory_root.as_ref()?;
+        let snapshot = snapshot?;
+        let candidates: Vec<String> = change_ids_on_disk(root)
+            .difference(snapshot)
+            .filter(|id| read_change_artifacts(root, id).has_proposal())
+            .cloned()
+            .collect();
+        (candidates.len() == 1).then(|| candidates.into_iter().next().expect("exactly one"))
+    }
 }
 
 #[cfg(test)]
@@ -900,11 +1013,13 @@ mod tests {
     use crate::fanout::CollectorFanout;
     use crate::models::RoleModels;
     use crate::stub::StubSessionGateway;
+    use std::path::Path;
     use std::sync::Mutex;
     use unicron_config::{DefaultsConfig, ProjectConfig, RoleConfig, RolesConfig};
     use unicron_core::{
-        Escalation, EscalationCase, EventKind, GateKind, GatewayError, SuiteResult, TestResults,
-        TicketId, advance, memory::InMemoryTicketRepository, memory::InMemoryWorkQueue,
+        Escalation, EscalationCase, EventKind, GateKind, GatewayError, SessionHandle, SuiteResult,
+        TestResults, TicketId, advance, memory::InMemoryTicketRepository,
+        memory::InMemoryWorkQueue,
     };
 
     fn config() -> unicron_config::Config {
@@ -977,6 +1092,94 @@ mod tests {
             content: content.to_string(),
             at: unicron_core::time::now(),
         }
+    }
+
+    /// The run's terminal marker as the gateway renders it: `run succeeded`,
+    /// `run failed: <error>`, or `run interrupted`.
+    fn idle_entry(marker: &str) -> TranscriptEntry {
+        TranscriptEntry {
+            speaker: crate::gateway::SPEAKER_IDLE.to_string(),
+            content: marker.to_string(),
+            at: unicron_core::time::now(),
+        }
+    }
+
+    /// A gateway whose "agent" drafts OpenSpec changes into the factory
+    /// while it runs (the planner's real behavior): `send_prompt` creates
+    /// `<root>/openspec/changes/<id>/` with the scripted files before the
+    /// transcript is read, so the runner's before-step snapshot and after-
+    /// step diff see a real on-disk change.
+    struct DraftingGateway {
+        inner: StubSessionGateway,
+        root: PathBuf,
+        drafts: Vec<(String, Vec<(&'static str, &'static str)>)>,
+    }
+
+    impl DraftingGateway {
+        fn set_transcript(&self, transcript: Vec<TranscriptEntry>) {
+            self.inner.set_transcript(transcript);
+        }
+    }
+
+    impl SessionGateway for DraftingGateway {
+        async fn open(&self, request: SessionRequest) -> Result<SessionHandle, GatewayError> {
+            self.inner.open(request).await
+        }
+
+        async fn send_prompt(&self, session_id: &str, prompt: String) -> Result<(), GatewayError> {
+            for (id, files) in &self.drafts {
+                let dir = self.root.join("openspec").join("changes").join(id);
+                std::fs::create_dir_all(&dir).expect("draft directory");
+                for (name, content) in files {
+                    std::fs::write(dir.join(name), content).expect("draft file");
+                }
+            }
+            self.inner.send_prompt(session_id, prompt).await
+        }
+
+        async fn transcript(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, GatewayError> {
+            self.inner.transcript(session_id).await
+        }
+
+        async fn close(&self, session_id: &str) -> Result<(), GatewayError> {
+            self.inner.close(session_id).await
+        }
+    }
+
+    type DraftingRunner =
+        RoleRunner<InMemoryWorkQueue, DraftingGateway, InMemoryTicketRepository, CollectorFanout>;
+
+    /// A runner whose factory root is a real temp directory, wired with the
+    /// drafting gateway: the planner's draft detection runs against disk.
+    fn drafting_runner(
+        root: &Path,
+        drafts: Vec<(String, Vec<(&'static str, &'static str)>)>,
+    ) -> DraftingRunner {
+        RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            DraftingGateway {
+                inner: StubSessionGateway::new(),
+                root: root.to_path_buf(),
+                drafts,
+            },
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                factory_root: Some(root.to_path_buf()),
+                ..RunnerOptions::default()
+            },
+        )
+    }
+
+    /// The draft files a believable planner leaves behind: proposal,
+    /// checklist (atomicity evidence), and design (current-state seed).
+    fn draft_files() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("proposal.md", "INVEST: one deliverable"),
+            ("checklist.md", "- [ ] a\n- [ ] b\n- [ ] c\n"),
+            ("design.md", "current state: ad hoc"),
+        ]
     }
 
     #[tokio::test]
@@ -1620,6 +1823,307 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_errored_run_records_the_provider_error_as_a_failure() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        // The provider killed the run mid-flight: chatter exists, the
+        // terminal idle marker carries the error, no verdict line does.
+        runner.gateway().set_transcript(vec![
+            assistant_entry("partway through the change"),
+            idle_entry("run failed: provider.free-limit: usage limit reached, retry after 54m"),
+        ]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.consecutive_failures, 1);
+        assert!(!saved.is_blocked(), "below the default threshold of 3");
+        assert_eq!(saved.failure_history.len(), 1);
+        assert!(
+            saved.failure_history[0]
+                .summary
+                .contains("provider.free-limit: usage limit reached"),
+            "the provider error is surfaced on the ticket: {:?}",
+            saved.failure_history[0].summary
+        );
+        let activity: Vec<_> = saved.agent_activity().collect();
+        assert!(activity.iter().all(|event| matches!(
+            event.kind,
+            EventKind::AgentAction {
+                outcome: ActionOutcome::Failed,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn repeated_errored_runs_block_the_ticket_at_the_threshold() {
+        let mut ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        let inner = InMemoryTicketRepository::new();
+        inner.save(&mut ticket).await.unwrap();
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            inner,
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                failure_threshold: 2,
+                ..RunnerOptions::default()
+            },
+        );
+        runner.gateway().set_transcript(vec![idle_entry(
+            "run failed: provider.free-limit: usage limit reached",
+        )]);
+        // threshold + 1 errored triggers: two stay unescalated, the third
+        // crosses the repeatedly-failing-loop threshold.
+        for _ in 0..3 {
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+                .await
+                .unwrap();
+        }
+
+        runner.run_until_idle(8).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.consecutive_failures, 3);
+        assert_eq!(saved.status, Status::Blocked);
+        assert_eq!(
+            saved.blocked.as_ref().expect("escalated").case,
+            EscalationCase::RepeatedlyFailingLoop
+        );
+        assert!(
+            saved.failure_history.iter().all(|record| record
+                .summary
+                .contains("provider.free-limit: usage limit reached")),
+            "every failure carries the provider error: {:?}",
+            saved.failure_history
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_run_is_a_failed_step_never_a_completion() {
+        // An assistant message without a verdict line, and a transcript
+        // with no assistant message at all: both are protocol violations
+        // recorded as failures (D2).
+        for transcript in [
+            vec![assistant_entry("worked on it, looks good to me")],
+            Vec::new(),
+        ] {
+            let runner = test_runner();
+            let mut ticket = ticket_in(Status::Implementing);
+            let ticket_id = ticket.id;
+            runner.repo().save(&mut ticket).await.unwrap();
+            runner.gateway().set_transcript(transcript);
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+                .await
+                .unwrap();
+
+            runner.run_until_idle(4).await.unwrap();
+
+            let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+            assert_eq!(saved.consecutive_failures, 1, "{:?}", saved.status);
+            assert!(!saved.is_blocked(), "below the default threshold of 3");
+            assert_eq!(saved.failure_history.len(), 1);
+            let activity: Vec<_> = saved.agent_activity().collect();
+            assert!(activity.iter().all(|event| matches!(
+                event.kind,
+                EventKind::AgentAction {
+                    outcome: ActionOutcome::Failed,
+                    ..
+                }
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_planners_completed_verdict_attaches_the_named_draft() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = drafting_runner(
+            dir.path(),
+            vec![("planner-draft".to_string(), draft_files())],
+        );
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "drafted the proposal\nunicron-verdict: ok: planner-draft",
+        )]);
+        let mut ticket = Ticket::new("a raw idea");
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Idea))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        // The draft is linked with its on-disk artifacts, and the gate
+        // inputs were re-derived exactly as for a create-with-change ticket.
+        let link = saved.openspec.as_ref().expect("draft linked");
+        assert_eq!(link.change_id, "planner-draft");
+        assert_eq!(link.proposal.as_deref(), Some("INVEST: one deliverable"));
+        let atomicity = saved.atomicity.as_ref().expect("atomicity derived");
+        assert!(atomicity.atomic);
+        assert_eq!(
+            saved.current_state_doc.as_deref(),
+            Some("current state: ad hoc")
+        );
+
+        // The same completion flow advanced the ticket off idea: the
+        // proposal gate passed, the gatekeeper was delegated, and the unmet
+        // DoR (no human approval yet) blocked the ticket for review.
+        assert!(saved.events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::StatusChanged {
+                from: Status::Idea,
+                to: Status::Proposed,
+                ..
+            }
+        )));
+        assert_eq!(saved.status, Status::Blocked);
+        assert_eq!(
+            saved.blocked.as_ref().expect("blocked").case,
+            EscalationCase::ProposalApproval
+        );
+    }
+
+    #[tokio::test]
+    async fn a_draft_without_a_verdict_id_is_found_by_the_directory_diff() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = drafting_runner(
+            dir.path(),
+            vec![("unannounced-draft".to_string(), draft_files())],
+        );
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("drafted it\nunicron-verdict: ok")]);
+        let mut ticket = Ticket::new("a raw idea");
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Idea))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        let link = saved.openspec.as_ref().expect("the draft was found");
+        assert_eq!(link.change_id, "unannounced-draft");
+        assert_eq!(saved.status, Status::Blocked);
+        assert_eq!(
+            saved.blocked.as_ref().expect("blocked").case,
+            EscalationCase::ProposalApproval
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_or_absent_draft_leaves_the_link_unset() {
+        // Several new directories, or none: the fallback never guesses, and
+        // the advance is refused as before this change.
+        for drafts in [
+            vec![
+                ("draft-one".to_string(), draft_files()),
+                ("draft-two".to_string(), draft_files()),
+            ],
+            Vec::new(),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runner = drafting_runner(dir.path(), drafts);
+            runner
+                .gateway()
+                .set_transcript(vec![assistant_entry("unicron-verdict: ok")]);
+            let mut ticket = Ticket::new("a raw idea");
+            let ticket_id = ticket.id;
+            runner.repo().save(&mut ticket).await.unwrap();
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(ticket_id, Status::Idea))
+                .await
+                .unwrap();
+
+            runner.run_until_idle(4).await.unwrap();
+
+            let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+            assert!(
+                saved.openspec.is_none(),
+                "no unambiguous draft must not attach: {:?}",
+                saved.openspec
+            );
+            assert_eq!(saved.status, Status::Idea);
+            assert_eq!(saved.consecutive_failures, 0, "not a step failure");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_named_draft_that_vanished_attaches_nothing_and_the_refusal_is_recorded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The verdict names a draft the factory never received (D6).
+        let runner = drafting_runner(dir.path(), Vec::new());
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "drafted it\nunicron-verdict: ok: ghost-draft",
+        )]);
+        let mut ticket = Ticket::new("a raw idea");
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Idea))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert!(saved.openspec.is_none());
+        assert_eq!(saved.status, Status::Idea);
+        assert_eq!(saved.consecutive_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn a_non_planner_ok_detail_never_attaches_a_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The gateway creates a draft during the step, but the role is the
+        // verifier: its `ok: <id>` detail is ignored.
+        let runner = drafting_runner(
+            dir.path(),
+            vec![("verifier-draft".to_string(), draft_files())],
+        );
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "verified\nunicron-verdict: ok: verifier-draft",
+        )]);
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        let link = saved.openspec.as_ref().expect("the fixture link stays");
+        assert_eq!(link.change_id, "add-login", "no attach from a verifier");
+        assert_eq!(saved.status, Status::Verifying);
+    }
+
+    #[tokio::test]
     async fn gateway_failures_become_failed_steps() {
         let runner = test_runner();
         let mut ticket = ticket_in(Status::Verifying);
@@ -2066,7 +2570,10 @@ mod tests {
             assistant_entry("thinking out loud"),
             assistant_entry("all good\nunicron-verdict: ok"),
         ];
-        assert_eq!(parse_verdict(&transcript), Verdict::Completed);
+        assert_eq!(
+            parse_verdict(&transcript),
+            Verdict::Completed { change_id: None }
+        );
 
         let transcript = vec![assistant_entry(
             "worked on it\nunicron-verdict: failed: tests crashed on login",
@@ -2098,18 +2605,32 @@ mod tests {
             }
         );
 
-        // No assistant message at all, or no verdict line: completed.
+        // No assistant message at all, or no verdict line: failed (D2) —
+        // a finished-but-silent run is a protocol violation.
         assert_eq!(
             parse_verdict(&[TranscriptEntry {
                 speaker: "user".into(),
                 content: "do the thing".into(),
                 at: unicron_core::time::now(),
             }]),
-            Verdict::Completed
+            Verdict::Failed {
+                summary: "the transcript has no assistant message".to_string()
+            }
         );
-        assert_eq!(parse_verdict(&[]), Verdict::Completed);
+        assert_eq!(
+            parse_verdict(&[]),
+            Verdict::Failed {
+                summary: "the transcript has no assistant message".to_string()
+            }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry("worked on it, all green")]),
+            Verdict::Failed {
+                summary: "the final assistant message has no verdict line".to_string()
+            }
+        );
 
-        // The LAST verdict line wins; unknown kinds are ignored.
+        // The LAST verdict line wins; an unrecognized marker is a failure.
         let transcript = vec![assistant_entry(
             "unicron-verdict: ok\nunicron-verdict: failed: late report",
         )];
@@ -2122,7 +2643,80 @@ mod tests {
         let transcript = vec![assistant_entry(
             "unicron-verdict: banana\nunicron-verdict: ok",
         )];
-        assert_eq!(parse_verdict(&transcript), Verdict::Completed);
+        assert_eq!(
+            parse_verdict(&transcript),
+            Verdict::Completed { change_id: None }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry("unicron-verdict: banana")]),
+            Verdict::Failed {
+                summary: "the verdict line was not recognized".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn the_terminal_idle_marker_decides_before_the_verdict_line() {
+        // An errored run is a failed step whatever the assistant said (D1):
+        // the error payload rides the idle marker.
+        let transcript = vec![
+            assistant_entry("all good\nunicron-verdict: ok"),
+            idle_entry("run failed: provider.free-limit: usage limit reached"),
+        ];
+        assert_eq!(
+            parse_verdict(&transcript),
+            Verdict::Failed {
+                summary: "run errored: provider.free-limit: usage limit reached".to_string()
+            }
+        );
+        // An interrupted run is equally not a completion.
+        let transcript = vec![
+            assistant_entry("unicron-verdict: ok"),
+            idle_entry("run interrupted"),
+        ];
+        assert_eq!(
+            parse_verdict(&transcript),
+            Verdict::Failed {
+                summary: "run errored: the run was interrupted".to_string()
+            }
+        );
+        // A clean run defers to the verdict line.
+        let transcript = vec![
+            assistant_entry("unicron-verdict: ok: planner-draft"),
+            idle_entry("run succeeded"),
+        ];
+        assert_eq!(
+            parse_verdict(&transcript),
+            Verdict::Completed {
+                change_id: Some("planner-draft".to_string())
+            }
+        );
+        // No idle marker at all (older builds, scripted stubs): the verdict
+        // line alone decides.
+        assert_eq!(
+            parse_verdict(&[assistant_entry("unicron-verdict: ok")]),
+            Verdict::Completed { change_id: None }
+        );
+    }
+
+    #[test]
+    fn the_planners_ok_detail_carries_the_change_id() {
+        // Present, absent, and an unusable detail (falls back to no id, so
+        // the runner's directory diff decides).
+        assert_eq!(
+            parse_verdict(&[assistant_entry("unicron-verdict: ok: board-dark-mode")]),
+            Verdict::Completed {
+                change_id: Some("board-dark-mode".to_string())
+            }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry("unicron-verdict: ok")]),
+            Verdict::Completed { change_id: None }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry("unicron-verdict: ok: ../escape")]),
+            Verdict::Completed { change_id: None }
+        );
     }
 
     #[test]
@@ -2158,6 +2752,19 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("Run the test suites"), "{prompt}");
+
+        // The planner's verdict line carries the drafted change id.
+        let prompt = build_prompt(&ticket, ActorRole::Planner, None);
+        assert!(
+            prompt.contains(&format!("{VERDICT_PREFIX} ok: <change-id>")),
+            "{prompt}"
+        );
+        // Every other role keeps the bare `ok`.
+        let prompt = build_prompt(&ticket, ActorRole::Gatekeeper, None);
+        assert!(
+            !prompt.contains("ok: <change-id>"),
+            "only the planner names the change id: {prompt}"
+        );
     }
 
     #[test]

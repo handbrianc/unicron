@@ -377,6 +377,21 @@ pub(crate) fn run_marker(outcome: MessageOutcome, error: Option<&str>) -> String
     }
 }
 
+/// The failure an idle run marker reports: `run failed: <error>` or
+/// `run interrupted`. `None` for a succeeded run (or any other text) — one
+/// matcher for the marker [`run_marker`] writes, so the runner's
+/// terminal-outcome check cannot drift from the writer.
+pub(crate) fn run_marker_failure(marker: &str) -> Option<String> {
+    if let Some(error) = marker.strip_prefix("run failed: ") {
+        return Some(error.to_string());
+    }
+    match marker {
+        "run failed" => Some("the run failed without an error message".to_string()),
+        "run interrupted" => Some("the run was interrupted".to_string()),
+        _ => None,
+    }
+}
+
 /// OpenCode timestamps are epoch milliseconds (`created`, optional on the
 /// event envelope); an absent or out-of-range stamp falls back to now.
 pub(crate) fn epoch_millis_to_utc(millis: Option<f64>) -> DateTime<Utc> {
@@ -442,6 +457,31 @@ mod tests {
         let unknown: SessionMessage =
             serde_json::from_str(r#"{"type":"brand-new-kind","id":"msg_4"}"#).expect("unknown");
         assert!(transcript_entry(&unknown).is_none());
+    }
+
+    #[test]
+    fn run_marker_failures_round_trip_through_the_writer() {
+        assert_eq!(
+            run_marker_failure(&run_marker(
+                MessageOutcome::Failed,
+                Some("provider refused")
+            )),
+            Some("provider refused".to_string())
+        );
+        assert_eq!(
+            run_marker_failure(&run_marker(MessageOutcome::Failed, None)),
+            Some("the run failed without an error message".to_string())
+        );
+        assert_eq!(
+            run_marker_failure(&run_marker(MessageOutcome::Interrupted, None)),
+            Some("the run was interrupted".to_string())
+        );
+        assert_eq!(
+            run_marker_failure(&run_marker(MessageOutcome::Succeeded, None)),
+            None,
+            "a succeeded run reports no failure"
+        );
+        assert_eq!(run_marker_failure("something else entirely"), None);
     }
 
     #[test]
@@ -654,5 +694,91 @@ mod prompt_completion {
             matches!(error, GatewayError::SessionNotFound(_)),
             "a gone session fails as not-found: {error}"
         );
+    }
+
+    /// An errored run is still a finished run: the poll returns (the session
+    /// went idle with `outcome: "failed"`), and the transcript read delivers
+    /// the idle marker whose payload preserves the provider error the runner
+    /// surfaces on the ticket (design D1).
+    #[tokio::test]
+    async fn an_errored_run_polls_through_and_carries_its_error_in_the_transcript() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(prompt_route()))
+            .respond_with(prompt_response())
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(detail_route()))
+            .respond_with(errored_session_detail())
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/session/{SESSION}/message")))
+            .respond_with(errored_messages())
+            .mount(&server)
+            .await;
+
+        let gateway = gateway(&server);
+        gateway
+            .send_prompt(SESSION, "do the step".to_string())
+            .await
+            .expect("an errored run is a finished run: the poll returns");
+        let transcript = gateway.transcript(SESSION).await.expect("transcript read");
+        assert_eq!(transcript.len(), 2);
+        assert_eq!(transcript[1].speaker, "idle");
+        assert_eq!(
+            transcript[1].content,
+            "run failed: provider.free-limit: usage limit reached"
+        );
+    }
+
+    /// The session detail of a run that went idle in error: `time.idle` is
+    /// present (the poll completes) and `outcome` names the failure.
+    fn errored_session_detail() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "id": SESSION,
+                "projectID": "stub",
+                "cost": 0.0,
+                "tokens": {
+                    "input": 0.0, "output": 0.0, "reasoning": 0.0,
+                    "cache": {"read": 0.0, "write": 0.0},
+                },
+                "outcome": "failed",
+                "time": {
+                    "created": 1797000000000.0,
+                    "updated": 1797000000001.0,
+                    "busy": 1797000000002.0,
+                    "idle": 1797000001000.0,
+                },
+                "location": {"directory": "/tmp"},
+            }
+        }))
+    }
+
+    /// The message list of an errored run: the terminal idle message with
+    /// its structured error payload (no assistant message survived).
+    fn errored_messages() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {
+                    "id": "msg_u_1",
+                    "type": "user",
+                    "time": {"created": 1797000000000.0},
+                    "text": "do the step",
+                },
+                {
+                    "id": "msg_i_1",
+                    "type": "idle",
+                    "time": {"created": 1797000001000.0},
+                    "outcome": "failed",
+                    "error": {
+                        "type": "provider_free_limit",
+                        "message": "provider.free-limit: usage limit reached",
+                    },
+                },
+            ]
+        }))
     }
 }

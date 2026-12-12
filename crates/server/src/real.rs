@@ -211,6 +211,9 @@ pub async fn start(
         failure_threshold: config
             .failure_threshold()
             .unwrap_or(DEFAULT_FAILURE_THRESHOLD),
+        // The factory root: the planner's draft detection snapshots and
+        // attaches against the same directory the agent sessions run in.
+        factory_root: Some(services.project_path.clone()),
     };
     let fanout = NatsEventFanout::connect(nats_url)
         .await

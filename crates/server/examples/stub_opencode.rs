@@ -12,8 +12,9 @@
 //!   the runner's prompt completion poll reads),
 //! - `DELETE /api/session/{id}` — closes a session (emits `session.deleted`),
 //! - `GET    /api/session/{id}/message` — the transcript (stored messages),
-//! - `POST   /stub/emit` — test hook: `{session_id, text?, status?}` stores an
-//!   assistant message and/or emits a session status event.
+//! - `POST   /stub/emit` — test hook: `{session_id, text?, status?, error?}`
+//!   stores an assistant message and/or emits a session status event; `error`
+//!   marks the run errored (failed idle marker + failed session detail).
 //!
 //! The step policy (the full-flow E2E, task 8.1): the **implementer** fails
 //! its first `STUB_IMPLEMENTER_FAILURES` prompts (default 3) per
@@ -74,6 +75,13 @@ struct EmitRequest {
     /// Session status to emit (`busy` or `idle`), as `session.status`.
     #[serde(default)]
     status: Option<String>,
+    /// Marks the run errored: appends the terminal idle message with
+    /// `outcome: "failed"` and this error payload, marks the session detail
+    /// failed + idle, and emits `session.idle` — the runner's verdict read
+    /// then treats the step as failed whatever the transcript said
+    /// (honest-step-completion D1).
+    #[serde(default)]
+    error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -239,6 +247,15 @@ async fn prompt(
         "model": { "id": "stub-model", "providerID": "stub" },
         "content": [{ "type": "text", "text": verdict }],
     }));
+    // The run's terminal marker, as real OpenCode serves it in the message
+    // list: the runner's verdict read checks it for a failed run before it
+    // looks at the verdict line (honest-step-completion D1).
+    transcript.push(json!({
+        "id": format!("msg_i_{}", nanos()),
+        "type": "idle",
+        "time": { "created": now_ms() },
+        "outcome": "succeeded",
+    }));
     drop(messages);
 
     // The runner's completion poll reads the session detail: the run is
@@ -251,6 +268,7 @@ async fn prompt(
             time.insert("busy".to_string(), json!(now));
             time.insert("idle".to_string(), json!(now));
         }
+        info["outcome"] = json!("succeeded");
     }
 
     // The answer is in before the prompt response returns: the runner reads
@@ -350,6 +368,35 @@ async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) 
                 "sessionID": request.session_id,
                 "status": { "type": status },
             },
+        }));
+    }
+    if let Some(error) = &request.error {
+        let marker = json!({
+            "id": format!("msg_i_{}", nanos()),
+            "type": "idle",
+            "time": { "created": now_ms() },
+            "outcome": "failed",
+            "error": {
+                "type": "provider_error",
+                "message": error,
+            },
+        });
+        lock(&state.messages)
+            .entry(request.session_id.clone())
+            .or_default()
+            .push(marker.clone());
+        if let Some(info) = lock(&state.details).get_mut(&request.session_id) {
+            let now = now_ms();
+            if let Some(time) = info.get_mut("time").and_then(Value::as_object_mut) {
+                time.insert("updated".to_string(), json!(now));
+                time.insert("idle".to_string(), json!(now));
+            }
+            info["outcome"] = json!("failed");
+        }
+        let _ = state.tx.send(json!({
+            "id": format!("evt_{}", nanos()),
+            "type": "session.idle",
+            "data": { "sessionID": request.session_id },
         }));
     }
     Json(json!({ "ok": true }))
