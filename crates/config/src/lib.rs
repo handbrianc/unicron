@@ -31,7 +31,8 @@ pub use opencode::{
     OpenCodeProvisioned, ensure_opencode, ensure_opencode_with,
 };
 pub use reachability::{
-    DEFAULT_SIDECAR_SOURCE, SidecarRef, check_opencode, check_sidecar, classify_sidecar,
+    DEFAULT_SIDECAR_SOURCE, SidecarRef, check_opencode, check_opencode_via_dashboard,
+    check_sidecar, classify_sidecar,
 };
 pub use role::{ROLES, Role};
 pub use sidecar::load_sidecar_instructions;

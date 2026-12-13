@@ -123,6 +123,16 @@ impl OpenCodeClient {
         &self.base_url
     }
 
+    /// The basic-auth credentials this client sends, if any. The OpenCode
+    /// reverse proxy reuses them so browser-facing URLs authenticate the
+    /// same way the API calls do (spec: the proxy authenticates with the
+    /// OpenCode server).
+    pub fn credentials(&self) -> Option<(String, String)> {
+        self.auth
+            .as_ref()
+            .map(|auth| (auth.username.clone(), auth.password.clone()))
+    }
+
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         let mut builder = self
             .http
