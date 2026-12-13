@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::{Actor, Ticket};
+use crate::{Actor, TestResults, Ticket};
 
 /// Change ids that cannot escape the changes directory: non-empty, no path
 /// separators, no `..`, no leading dot. One validator for every caller that
@@ -47,6 +47,23 @@ impl ChangeArtifacts {
 /// The changes directory of a factory project root.
 fn changes_dir(project_root: &Path) -> PathBuf {
     project_root.join("openspec").join("changes")
+}
+
+/// The test results a change's verifier recorded
+/// (`openspec/changes/<id>/test-results.json`, written by the verifier's
+/// step), parsed as the ticket's `TestResults` — the Definition-of-done
+/// gate's inputs (record-test-results design D1/D2). A missing or malformed
+/// file is `None`: the reader never guesses, and an invalid change id never
+/// reaches the filesystem.
+pub fn read_test_results(project_root: &Path, change_id: &str) -> Option<TestResults> {
+    if !valid_change_id(change_id) {
+        return None;
+    }
+    let path = changes_dir(project_root)
+        .join(change_id)
+        .join("test-results.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 /// The change ids currently on disk under `<root>/openspec/changes` — the
@@ -145,6 +162,45 @@ mod tests {
         }
         assert!(valid_change_id("board-dark-mode"));
         assert!(valid_change_id("a.b"));
+    }
+
+    #[test]
+    fn test_results_parse_from_the_verifiers_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        temp_change(
+            dir.path(),
+            "draft",
+            &[(
+                "test-results.json",
+                r#"{"unit":{"passed":true,"summary":"42 passed"},"integration":{"passed":true,"summary":"7 passed"}}"#,
+            )],
+        );
+
+        let results = read_test_results(dir.path(), "draft").expect("results");
+        let unit = results.unit.expect("unit suite");
+        assert!(unit.passed);
+        assert_eq!(unit.summary, "42 passed");
+        assert!(results.integration.expect("integration suite").passed);
+        assert!(results.e2e.is_none());
+    }
+
+    #[test]
+    fn test_results_missing_or_malformed_is_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // No file at all.
+        assert!(read_test_results(dir.path(), "draft").is_none());
+        // Malformed JSON.
+        temp_change(dir.path(), "draft", &[("test-results.json", "{not json")]);
+        assert!(read_test_results(dir.path(), "draft").is_none());
+        // The wrong shape (a bare boolean where a suite belongs).
+        temp_change(
+            dir.path(),
+            "draft",
+            &[("test-results.json", r#"{"unit": true}"#)],
+        );
+        assert!(read_test_results(dir.path(), "draft").is_none());
+        // An invalid change id never reaches the filesystem.
+        assert!(read_test_results(dir.path(), "..").is_none());
     }
 
     #[test]

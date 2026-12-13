@@ -93,6 +93,26 @@ required suites, with honest summaries naming applicability (e.g.
 reads `passed`; the summary is the audit surface. Teaching the gate "not
 applicable" is out of scope (non-goal) and can follow if the corner bites.
 
+**D6 — A refused Definition of Done never waits for human input in the
+reconcile loop** (added during apply: the threshold path needs a driver).
+The loop skipped any ticket whose next gate was refused and unmet — that
+skip WAS the silent stall: after the refusal nothing re-triggered the
+verifier, so the failure could never repeat and the threshold could never
+block. Since D3 makes the refusal a failed step, the loop now re-derives
+the trigger for a refused DoD (`refused_gate_waits` exempts
+`DefinitionOfDone`): the verifier re-runs, and the escalation engine bounds
+the retries at the threshold — blocked for a human, resumable, after which a
+passing run reaches `done`. The exemption also un-stalls tickets refused
+before this change (they carry a bare refusal with no failed step). Every
+other refused gate still waits. Cost: at most `threshold + 1` verifier
+re-runs per stall, the same profile as implementer failures.
+
+**D7 — The drill-down carries the recorded results.** `TicketDetail` gains
+`test_results` (a wire mirror of the domain type) and the drill-down renders
+the recorded suites — the human auditing a `done` ticket sees what the gate
+consumed without leaving the board. Read-only; no mutation surface (still a
+non-goal).
+
 ## Risks / Trade-offs
 
 - **Trust:** the results are the verifier's attestation — the same trust the

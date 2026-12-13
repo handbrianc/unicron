@@ -39,7 +39,8 @@ use unicron_config::{
     runner_poll_ms,
 };
 use unicron_core::gate::{
-    GateKind, check_definition_of_done, check_definition_of_ready, check_proposal_present,
+    GateKind, GateResult, check_definition_of_done, check_definition_of_ready,
+    check_proposal_present,
 };
 use unicron_core::pg::{
     PgEscalationStore, PgSessionStore, PgTicketRepository, PgTranscriptStore, connect,
@@ -47,8 +48,8 @@ use unicron_core::pg::{
 };
 use unicron_core::ports::SessionHandle;
 use unicron_core::{
-    ActorRole, DEFAULT_FAILURE_THRESHOLD, NATS_SUBJECT_PREFIX, Status, TicketId, WorkTrigger,
-    machine,
+    ActorRole, DEFAULT_FAILURE_THRESHOLD, NATS_SUBJECT_PREFIX, Status, Ticket, TicketId,
+    WorkTrigger, machine,
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
@@ -380,8 +381,7 @@ async fn reconcile_once(
         if let Some(next) = ticket.status.next_pipeline()
             && let Some(gate) = machine::gate_for(ticket.status, next)
             && let Some(result) = ticket.latest_gate_result(gate)
-            && !result.approved
-            && !gate_criteria_met(gate, &ticket)
+            && refused_gate_waits(gate, &ticket, result)
         {
             debug!(ticket = %ticket.id, %gate, "gate refused; the ticket waits for human input");
             continue;
@@ -442,7 +442,17 @@ fn step_is_in_flight(
     })
 }
 
-fn gate_criteria_met(gate: GateKind, ticket: &unicron_core::Ticket) -> bool {
+/// Whether a refused gate leaves the ticket waiting for human input (the
+/// reconcile loop then skips it). A refused Definition of Done never waits
+/// (record-test-results D6): the refusal is a failed step, so the escalation
+/// engine bounds the retries at the threshold, and only a re-run of the
+/// verifier can record the results the gate needs — no human path records
+/// results. Every other refused gate still waits.
+fn refused_gate_waits(gate: GateKind, ticket: &Ticket, result: &GateResult) -> bool {
+    !result.approved && !gate_criteria_met(gate, ticket) && gate != GateKind::DefinitionOfDone
+}
+
+fn gate_criteria_met(gate: GateKind, ticket: &Ticket) -> bool {
     match gate {
         GateKind::Proposal => check_proposal_present(ticket).approved,
         GateKind::DefinitionOfReady => check_definition_of_ready(ticket).approved,
@@ -523,6 +533,50 @@ mod reconcile_in_flight {
             now - chrono::Duration::minutes(10),
             sessions,
             now
+        ));
+    }
+
+    fn refused(gate: GateKind) -> GateResult {
+        GateResult {
+            gate,
+            approved: false,
+            unmet_criteria: vec!["unit test results are recorded".to_string()],
+            decided_by: "rule-engine".to_string(),
+            at: chrono::Utc::now(),
+        }
+    }
+
+    /// A refused Definition of Done never holds the ticket: the refusal is a
+    /// failed step (record-test-results D3) and the escalation engine bounds
+    /// the verifier's retries — re-deriving is how the loop reaches the
+    /// threshold instead of stalling silently.
+    #[test]
+    fn a_refused_definition_of_done_never_waits_for_human_input() {
+        let ticket = Ticket::new("no results recorded");
+        assert!(!refused_gate_waits(
+            GateKind::DefinitionOfDone,
+            &ticket,
+            &refused(GateKind::DefinitionOfDone)
+        ));
+    }
+
+    #[test]
+    fn other_refused_gates_still_wait_but_met_criteria_do_not() {
+        let ticket = Ticket::new("no proposal yet");
+        assert!(refused_gate_waits(
+            GateKind::Proposal,
+            &ticket,
+            &refused(GateKind::Proposal)
+        ));
+
+        // Criteria met since the refusal: the gate would pass now, so the
+        // trigger flows.
+        let mut ready = Ticket::new("with a proposal");
+        ready.attach_openspec("add-login", "INVEST: add login", Vec::new());
+        assert!(!refused_gate_waits(
+            GateKind::Proposal,
+            &ready,
+            &refused(GateKind::Proposal)
         ));
     }
 }

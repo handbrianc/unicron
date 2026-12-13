@@ -60,7 +60,7 @@ pub use gate::{
 pub use machine::{TransitionError, advance};
 pub use openspec_fs::{
     ChangeArtifacts, apply_change_artifacts, change_ids_on_disk, read_change_artifacts,
-    valid_change_id,
+    read_test_results, valid_change_id,
 };
 pub use ports::{
     EscalationRecord, EscalationStore, GatewayError, QueueError, SessionGateway, SessionHandle,

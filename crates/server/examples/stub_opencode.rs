@@ -22,6 +22,14 @@
 //! succeeds; every other role always succeeds. A session's ticket and role
 //! come from the gateway's title convention (`unicron <role> for ticket <id>`).
 //!
+//! The verifier records what it ran (record-test-results D1): it writes
+//! `test-results.json` into the linked change directory of its session's
+//! factory project (`OpenSpec change: <id>` in the prompt, the location
+//! directory as the root), before answering `ok`. A ticket whose title
+//! carries `(no recorded results)` exercises the failure path: the verifier
+//! answers `ok` but records nothing, the Definition-of-done gate refuses,
+//! and the refusal escalates as a failed step.
+//!
 //! Run it and point the unicron server at it:
 //!
 //! ```sh
@@ -47,8 +55,9 @@ use tokio_stream::StreamExt;
 struct StubState {
     /// session id -> stored messages (OpenCode message shapes)
     messages: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
-    /// session id -> the ticket/role parsed from the session title
-    sessions: Arc<Mutex<BTreeMap<String, (String, String)>>>,
+    /// session id -> (ticket, role, factory directory) parsed from the
+    /// session title and the creation location
+    sessions: Arc<Mutex<BTreeMap<String, (String, String, String)>>>,
     /// session id -> the session-detail JSON (`GET /api/session/{id}`)
     details: Arc<Mutex<BTreeMap<String, Value>>>,
     /// (ticket, role) -> prompts answered (the fail-then-succeed policy)
@@ -183,7 +192,7 @@ async fn create_session(
         .as_deref()
         .and_then(parse_session_title)
         .unwrap_or_default();
-    lock(&state.sessions).insert(id.clone(), binding);
+    lock(&state.sessions).insert(id.clone(), (binding.0, binding.1, directory.clone()));
 
     let info = json!({
         "id": id,
@@ -227,6 +236,11 @@ async fn prompt(
         .cloned()
         .unwrap_or_default();
     let text = body.text.unwrap_or_default();
+    // The verifier records what it ran BEFORE the answer lands: the runner
+    // reads the transcript exactly once, right after the prompt, and
+    // attaches the recorded results before the advance attempt
+    // (record-test-results D2).
+    verifier_records_results(&binding, &text);
     let verdict = verdict_for(&state, &binding).await;
 
     let user_id = format!("msg_u_{}", nanos());
@@ -410,6 +424,63 @@ fn parse_session_title(title: &str) -> Option<(String, String)> {
     Some((ticket.to_string(), role.to_string()))
 }
 
+/// The verifier records the suite results it observed into the linked change
+/// directory (record-test-results D1): `openspec/changes/<id>/test-results.json`
+/// in the ticket's `TestResults` shape — the file the runner reads back and
+/// attaches before the advance attempt. The change id comes from the prompt
+/// (`OpenSpec change: <id>`), the factory root from the session's location
+/// directory. A ticket titled `(no recorded results)` skips the write: the
+/// verifier's `ok` then cannot clear the gate, and the refusal escalates.
+///
+/// Best-effort: a failed write leaves no file, which is exactly the failure
+/// path the runner must handle.
+fn verifier_records_results(binding: &(String, String, String), prompt: &str) {
+    let (ticket, role, directory) = binding;
+    if role != "verifier" || ticket.is_empty() || prompt.contains("(no recorded results)") {
+        return;
+    }
+    let Some(change_id) = prompt
+        .lines()
+        .find_map(|line| line.strip_prefix("OpenSpec change: "))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    let change_dir = std::path::Path::new(directory)
+        .join("openspec")
+        .join("changes")
+        .join(change_id);
+    if std::fs::create_dir_all(&change_dir).is_err() {
+        return;
+    }
+    // Browser e2e when the ticket is dashboard-facing (the prompt carries
+    // the parenthetical only then); the gate requires it then.
+    let e2e = prompt
+        .contains("(this ticket is dashboard-facing)")
+        .then(|| {
+            json!({
+                "passed": true,
+                "summary": "stub browser e2e: 6 passed",
+            })
+        });
+    let results = json!({
+        "unit": {
+            "passed": true,
+            "summary": format!("stub unit suite for {ticket}: 42 passed"),
+        },
+        "integration": {
+            "passed": true,
+            "summary": "stub integration suite: 7 passed",
+        },
+        "e2e": e2e,
+    });
+    let _ = std::fs::write(
+        change_dir.join("test-results.json"),
+        serde_json::to_vec_pretty(&results).unwrap_or_default(),
+    );
+}
+
 /// Optional pause before a successful verdict (`STUB_OK_DELAY_MS`): the
 /// stub otherwise answers in milliseconds, so E2E assertions cannot observe
 /// the transient pre-advance column (e.g. `ready` right after a resume).
@@ -427,7 +498,7 @@ async fn ok_delay() {
 
 /// The step policy: the implementer fails its first `n` prompts per
 /// (ticket, role), then succeeds; every other role always succeeds.
-async fn verdict_for(state: &StubState, (ticket, role): &(String, String)) -> String {
+async fn verdict_for(state: &StubState, (ticket, role, _): &(String, String, String)) -> String {
     if role != "implementer" {
         ok_delay().await;
         return "unicron-verdict: ok".to_string();

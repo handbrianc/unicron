@@ -4,13 +4,14 @@
 use std::path::Path;
 
 use unicron_core::{
-    ActorRole, BlockInfo, EscalationCase, GateKind, Status, TranscriptEntry, USER_SPEAKER,
+    ActorRole, BlockInfo, EscalationCase, GateKind, Status, SuiteResult, TranscriptEntry,
+    USER_SPEAKER,
 };
 use unicron_opencode_client::types::message::{
     AssistantContent, KnownContent, KnownMessage, SessionMessage, ToolState,
 };
 
-use crate::dto::{BlockedInfo, MutationError, TranscriptMessage};
+use crate::dto::{BlockedInfo, MutationError, SuiteResultDto, TranscriptMessage};
 
 pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
     BlockedInfo {
@@ -20,6 +21,16 @@ pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
         evidence: blocked.evidence.clone(),
         prior_status: blocked.prior_status.to_string(),
         blocked_at: blocked.blocked_at.to_rfc3339(),
+    }
+}
+
+/// One suite's wire result (record-test-results D1): the verifier's
+/// attestation, mirrored verbatim.
+pub(super) fn suite_result(suite: &SuiteResult) -> SuiteResultDto {
+    SuiteResultDto {
+        passed: suite.passed,
+        summary: suite.summary.clone(),
+        output_ref: suite.output_ref.clone(),
     }
 }
 

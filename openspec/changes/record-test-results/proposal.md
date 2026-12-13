@@ -46,11 +46,21 @@ implementer → verifier, then stalled before `done` with the refusal recorded
 - `crates/core/src/openspec_fs.rs` — new results reader (serde parse of the
   ticket's `TestResults`).
 - `crates/orchestrator/src/runner.rs` — verifier-step attach, the
-  DoD-refusal → failed-step mapping, the verifier prompt.
+  DoD-refusal → failed-step mapping (the unmet criteria ride as the
+  failure's evidence, so a threshold block names them), the verifier prompt.
+- `crates/server/src/real.rs` — the reconcile loop re-derives a refused DoD
+  (design D6): the escalation engine bounds the retries; every other refused
+  gate still waits for human input.
+- `crates/server/src/dto.rs` + `crates/server/src/state/` — the drill-down
+  carries `test_results` (read-only wire mirror, design D7).
+- `crates/server/src/app/board.rs` — the drill-down renders the recorded
+  suites.
 - `crates/server/examples/stub_opencode.rs` — the stub's verifier writes the
-  results file; a variant omits it for the failure path.
-- e2e suite — the pipeline test extended to reach `done`.
-- No API/CLI surface change; no migration (`test_results` is already a
+  results file into its session's factory directory; a ticket titled
+  `(no recorded results)` omits it for the failure path.
+- e2e suite — the pipeline test extended to reach `done`; a new variant walks
+  the refusal to the threshold block.
+- No API/CLI mutation surface; no migration (`test_results` is already a
   persisted ticket column, `crates/core/src/pg/ticket_repo.rs`).
 - Trust: the results are the verifier's attestation, at the same trust level
   as its verdict; the file is auditable in the factory repo and the runner

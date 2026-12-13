@@ -28,11 +28,11 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use unicron_config::Role;
 use unicron_core::{
-    ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, EventKind,
+    ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, EventKind, GateKind,
     RuleBasedGateDecider, SessionGateway, SessionRequest, Status, StorageError, Ticket,
     TicketRepository, TranscriptEntry, TransitionError, WorkQueue, WorkTrigger,
     apply_change_artifacts, change_ids_on_disk, escalate, machine, proposal_awaiting_approval,
-    read_change_artifacts, valid_change_id,
+    read_change_artifacts, read_test_results, valid_change_id,
 };
 
 use crate::engine::{EscalationEngine, OutcomeKind, RoleOutcome};
@@ -231,7 +231,8 @@ fn step_ask(status: Status, role: ActorRole) -> String {
                 .to_string()
         }
         (Status::Verifying, ActorRole::Verifier) => {
-            "Run the test suites, record the results, and report pass/fail with evidence."
+            "Run the test suites, record the results in the linked OpenSpec change \
+             directory's `test-results.json`, and report pass/fail with evidence."
                 .to_string()
         }
         (status, role) => format!(
@@ -295,6 +296,21 @@ fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) ->
              when your review passes, end with `{VERDICT_PREFIX} ok` even though the ticket \
              is not approved yet; the system blocks it for proposal approval on its own, and \
              a `{VERDICT_PREFIX} failed` line here records a failed review step.\n"
+        ));
+    }
+    if role == ActorRole::Verifier && ticket.status == Status::Verifying {
+        prompt.push_str(&format!(
+            "\nAs the verifier, record what you ran: write `test-results.json` into the OpenSpec \
+             change directory, in the test-results shape — \
+             `{{\"unit\": {{\"passed\": true, \"summary\": \"…\"}}, \"integration\": {{…}}}}`, \
+             plus `\"e2e\"` when the ticket is dashboard-facing{}. Report \
+             `{VERDICT_PREFIX} failing-tests: <summary>` when suites fail and \
+             `{VERDICT_PREFIX} failed: <summary>` when you cannot run them.\n",
+            if ticket.dashboard_facing {
+                " (this ticket is dashboard-facing)"
+            } else {
+                ""
+            }
         ));
     }
     prompt
@@ -858,6 +874,22 @@ where
             },
         );
 
+        // The verifier's recorded results (record-test-results D2): attach
+        // what the verifier wrote into the linked change directory BEFORE
+        // the escalation engine and the advance attempt — failing recorded
+        // suites then escalate through the engine's completed-step branch,
+        // and the DoD gate evaluates recorded results on the same completion
+        // flow that records the verdict. Only verifier completions attach
+        // results (gate inputs come from the role that produced them); a
+        // missing or malformed file attaches nothing.
+        if role == ActorRole::Verifier
+            && let Some(link) = ticket.openspec.clone()
+            && let Some(root) = &self.factory_root
+            && let Some(results) = read_test_results(root, &link.change_id)
+        {
+            ticket.attach_test_results(results);
+        }
+
         // Escalation engine: failures, failing tests, and contradictions move
         // the ticket to blocked through the core state machine.
         if let Err(error) = self.engine.apply(ticket, outcome, actor.clone()) {
@@ -891,6 +923,40 @@ where
         {
             match machine::advance(ticket, next, actor.clone(), &RuleBasedGateDecider) {
                 Ok(_) => delegated = true,
+                Err(TransitionError::GateRefused {
+                    gate: GateKind::DefinitionOfDone,
+                    unmet_criteria,
+                }) if role == ActorRole::Verifier => {
+                    // record-test-results D3: a verifier's ok whose evidence
+                    // the DoD gate rejects is a failed step, not a silent
+                    // stall. The refusal is already recorded on the ticket;
+                    // the failed step feeds the escalation engine, so the
+                    // failure is visible on the board and counts toward the
+                    // threshold.
+                    ticket.record_agent_action(
+                        actor.clone(),
+                        step_action(role),
+                        ActionOutcome::Failed,
+                    );
+                    let failed = RoleOutcome::failed(
+                        outcome.session_id.clone(),
+                        format!(
+                            "the definition-of-done gate refused the advance: {}",
+                            unmet_criteria.join("; ")
+                        ),
+                        // The unmet criteria ride as evidence: the escalation
+                        // engine's threshold block aggregates failure
+                        // evidence, so the blocked card names what the gate
+                        // found missing.
+                        unmet_criteria.clone(),
+                    );
+                    if let Err(error) = self.engine.apply(ticket, &failed, actor.clone()) {
+                        warn!(
+                            ticket = %ticket.id,
+                            "could not record the refused definition of done: {error}"
+                        );
+                    }
+                }
                 Err(error) => {
                     debug!(
                         ticket = %ticket.id,
@@ -1223,17 +1289,28 @@ mod tests {
         );
         assert!(prompt.contains("current state: auth is ad hoc"), "{prompt}");
         assert!(prompt.contains("Run the test suites"), "{prompt}");
+        assert!(prompt.contains("test-results.json"), "{prompt}");
+        assert!(prompt.contains("failing-tests"), "{prompt}");
         assert!(prompt.contains(VERDICT_PREFIX), "{prompt}");
 
-        // The step is auditable and fanned out: succeeded, no escalation.
+        // The step is auditable and fanned out: the run succeeded, and the
+        // unmet DoD (no recorded results) is a failed step
+        // (record-test-results D3).
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         let activity: Vec<_> = saved.agent_activity().collect();
-        assert_eq!(activity.len(), 1);
+        assert_eq!(activity.len(), 2);
         assert_eq!(activity[0].actor.role, ActorRole::Verifier);
         assert!(matches!(
             activity[0].kind,
             EventKind::AgentAction {
                 outcome: ActionOutcome::Succeeded,
+                ..
+            }
+        ));
+        assert!(matches!(
+            activity[1].kind,
+            EventKind::AgentAction {
+                outcome: ActionOutcome::Failed,
                 ..
             }
         ));
@@ -1736,8 +1813,10 @@ mod tests {
         runner.run_until_idle(4).await.unwrap();
 
         // The verifier's step completed, but the DoD is unmet (no test
-        // results recorded): the refusal is on the audit trail, the ticket
-        // stays, nothing is delegated, and no failure is counted.
+        // results recorded): the refusal is on the audit trail and —
+        // record-test-results D3 — the step is recorded as failed, counted
+        // toward the threshold. The ticket stays in verifying: nothing is
+        // delegated until a human advances or a resume re-runs the step.
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         assert_eq!(saved.status, Status::Verifying);
         let refused = saved
@@ -1751,7 +1830,7 @@ mod tests {
                 .any(|event| event.kind.name() == "gate_failed"),
             "the refusal is on the audit trail"
         );
-        assert_eq!(saved.consecutive_failures, 0);
+        assert_eq!(saved.consecutive_failures, 1);
         assert!(runner.queue().receive().await.unwrap().is_none());
     }
 
@@ -2133,6 +2212,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_verifiers_recorded_results_reach_the_done_gate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = drafting_runner(
+            dir.path(),
+            vec![(
+                "add-login".to_string(),
+                vec![(
+                    "test-results.json",
+                    r#"{"unit":{"passed":true,"summary":"42 passed"},"integration":{"passed":true,"summary":"7 passed"}}"#,
+                )],
+            )],
+        );
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        // The verifier's file is the gate's input: attached before the
+        // advance attempt, the Definition-of-done gate passes and the
+        // ticket reaches done on the same completion flow.
+        let results = saved.test_results.as_ref().expect("results attached");
+        assert!(results.unit.as_ref().expect("unit").passed);
+        assert!(results.integration.as_ref().expect("integration").passed);
+        assert_eq!(saved.status, Status::Done);
+        assert!(saved.events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::StatusChanged {
+                from: Status::Verifying,
+                to: Status::Done,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_planners_completion_never_attaches_test_results() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The draft carries a results file, but the planner's step must not
+        // set the DoD gate's inputs — they come from the verifier.
+        let runner = drafting_runner(
+            dir.path(),
+            vec![(
+                "planner-draft".to_string(),
+                vec![
+                    ("proposal.md", "INVEST: one deliverable"),
+                    (
+                        "test-results.json",
+                        r#"{"unit":{"passed":true,"summary":"forged"}}"#,
+                    ),
+                ],
+            )],
+        );
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "drafted the proposal\nunicron-verdict: ok: planner-draft",
+        )]);
+        let mut ticket = Ticket::new("a raw idea");
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Idea))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert!(saved.openspec.is_some(), "the draft itself links");
+        assert!(saved.test_results.is_none(), "no results from a planner");
+    }
+
+    #[tokio::test]
+    async fn a_refused_done_gate_after_a_verifier_ok_fails_the_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // No results file: the verifier's ok cannot clear the DoD gate.
+        let runner = drafting_runner(dir.path(), Vec::new());
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        // The escalation blocks past the threshold (more than 3 consecutive
+        // failures), so one round past the limit proves the counting.
+        for _ in 0..(DEFAULT_FAILURE_THRESHOLD + 1) {
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+                .await
+                .unwrap();
+            runner.run_until_idle(4).await.unwrap();
+            ticket = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        }
+
+        // The refusal is a failed step every time: visible in the failure
+        // history with the gate's unmet criteria, counted by the threshold,
+        // and blocking for a human past the limit.
+        assert_eq!(ticket.consecutive_failures, DEFAULT_FAILURE_THRESHOLD + 1);
+        assert_eq!(ticket.status, Status::Blocked);
+        assert_eq!(
+            ticket.blocked.as_ref().expect("blocked").case,
+            EscalationCase::RepeatedlyFailingLoop
+        );
+        assert!(
+            ticket
+                .failure_history
+                .iter()
+                .any(|f| f.summary.contains("definition-of-done gate refused"))
+        );
+        // The unmet criteria ride as evidence — the blocked card names what
+        // the gate found missing.
+        let blocked = ticket.blocked.as_ref().expect("blocked");
+        assert!(
+            blocked
+                .evidence
+                .iter()
+                .any(|item| item.contains("unit test results are recorded"))
+        );
+        assert!(
+            blocked
+                .evidence
+                .iter()
+                .any(|item| item.contains("integration test results are recorded"))
+        );
+    }
+
+    #[tokio::test]
     async fn gateway_failures_become_failed_steps() {
         let runner = test_runner();
         let mut ticket = ticket_in(Status::Verifying);
@@ -2318,13 +2534,22 @@ mod tests {
             "a moved-on ticket is not failed due to stale persistence"
         );
         // The step is auditable on the moved ticket (visible, not
-        // destructive — design D2), but nothing delegated or advanced.
+        // destructive — design D2), but nothing delegated or advanced. The
+        // step's audit batch carries the run (succeeded) and the DoD
+        // refusal recorded as a failed step (record-test-results D3) —
+        // appended as audit only, so the failure count stays the human's.
         let activity: Vec<_> = saved.agent_activity().collect();
-        assert_eq!(activity.len(), 1, "the step's audit event is recorded");
+        assert_eq!(activity.len(), 2, "the step's audit events are recorded");
         let published = runner.fanout().events();
-        assert_eq!(published.len(), 1);
+        // The audit append carries the step's agent actions only (the run
+        // and the refused-gate failed step) — the failure record is the
+        // moved-on ticket's business, not the human block's.
+        assert_eq!(published.len(), 2);
         assert!(matches!(published[0].kind, EventKind::AgentAction { .. }));
-        assert_eq!(published[0], *saved.events.last().expect("audit was saved"));
+        assert_eq!(
+            published.last().expect("events published"),
+            saved.events.last().expect("audit was saved")
+        );
         assert!(
             runner.queue().receive().await.unwrap().is_none(),
             "a blocked ticket delegates nothing"
