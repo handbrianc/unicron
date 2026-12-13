@@ -51,13 +51,17 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio_stream::StreamExt;
 
+/// A session's binding: (ticket, role, factory directory) — the ticket/role
+/// parsed from the session title, the factory root from the creation
+/// location.
+type SessionBinding = (String, String, String);
+
 #[derive(Debug, Clone)]
 struct StubState {
     /// session id -> stored messages (OpenCode message shapes)
     messages: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
-    /// session id -> (ticket, role, factory directory) parsed from the
-    /// session title and the creation location
-    sessions: Arc<Mutex<BTreeMap<String, (String, String, String)>>>,
+    /// session id -> the session's binding
+    sessions: Arc<Mutex<BTreeMap<String, SessionBinding>>>,
     /// session id -> the session-detail JSON (`GET /api/session/{id}`)
     details: Arc<Mutex<BTreeMap<String, Value>>>,
     /// (ticket, role) -> prompts answered (the fail-then-succeed policy)
@@ -434,7 +438,7 @@ fn parse_session_title(title: &str) -> Option<(String, String)> {
 ///
 /// Best-effort: a failed write leaves no file, which is exactly the failure
 /// path the runner must handle.
-fn verifier_records_results(binding: &(String, String, String), prompt: &str) {
+fn verifier_records_results(binding: &SessionBinding, prompt: &str) {
     let (ticket, role, directory) = binding;
     if role != "verifier" || ticket.is_empty() || prompt.contains("(no recorded results)") {
         return;
@@ -498,7 +502,7 @@ async fn ok_delay() {
 
 /// The step policy: the implementer fails its first `n` prompts per
 /// (ticket, role), then succeeds; every other role always succeeds.
-async fn verdict_for(state: &StubState, (ticket, role, _): &(String, String, String)) -> String {
+async fn verdict_for(state: &StubState, (ticket, role, _): &SessionBinding) -> String {
     if role != "implementer" {
         ok_delay().await;
         return "unicron-verdict: ok".to_string();

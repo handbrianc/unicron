@@ -86,6 +86,11 @@ services:
       # column (e.g. `ready` after a resume) stays visible long enough for
       # the E2E assertions to observe it. Failures stay fast.
       STUB_OK_DELAY_MS: "1500"
+    volumes:
+      # The factory both e2e services share (compose-global-setup.ts seeds
+      # it from the fixture): the stub's verifier records the suite results
+      # here and the app's runner reads them back (record-test-results D1).
+      - ./e2e/.compose-factory:/app/factory
     ports:
       # The e2e harness reads the stub's published port from E2E_STUB_PORT
       # (e2e/compose-global-setup.ts, fallback 4097): change it here and set
@@ -109,6 +114,11 @@ services:
       NATS_URL: nats://nats:4222
       OPENCODE_BASE_URL: http://stub-opencode:4096
       RUST_LOG: info
+    volumes:
+      # The same shared factory the stub writes into — read-only here: the
+      # app only reads the change artifacts and the verifier's recorded
+      # results.
+      - ./e2e/.compose-factory:/app/factory:ro
     ports:
       # The e2e harness reads the app's published port from E2E_APP_PORT
       # (e2e/compose-global-setup.ts, fallback 8081): change it here and set

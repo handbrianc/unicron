@@ -32,6 +32,15 @@ export async function globalSetup() {
     `[compose-e2e] app port ${APP_PORT}, stub port ${STUB_PORT}, database ${e2eDatabase}`,
   );
 
+  // The factory both e2e services share (bind-mounted at /app/factory):
+  // the stub's verifier records the suite results into the linked change
+  // directory and the app's runner reads them back (record-test-results
+  // D1) — one host directory, reset and seeded from the fixture every run
+  // so no previous run's results leak into this one.
+  const factoryDir = path.join(here, ".compose-factory");
+  fs.rmSync(factoryDir, { recursive: true, force: true });
+  fs.cpSync(path.join(here, "fixtures", "compose"), factoryDir, { recursive: true });
+
   let healthy = false;
   let ready = false;
   try {
