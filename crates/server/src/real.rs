@@ -401,13 +401,19 @@ pub async fn reconcile_once(
                     .iter()
                     .rev()
                     .take_while(|event| !matches!(event.kind, EventKind::StatusChanged { .. }))
-                    .any(|event| {
+                    .find(|event| {
                         event.actor.role == ActorRole::Planner
-                            && matches!(
-                                &event.kind,
-                                EventKind::AgentAction { action, outcome: ActionOutcome::Succeeded }
-                                    if action == "draft proposal"
-                            )
+                            && matches!(&event.kind, EventKind::AgentAction { action, .. }
+                                if action == "draft proposal")
+                    })
+                    .is_some_and(|event| {
+                        matches!(
+                            event.kind,
+                            EventKind::AgentAction {
+                                outcome: ActionOutcome::Succeeded,
+                                ..
+                            }
+                        )
                     })
             {
                 match services.attach_drafted_proposal(ticket.id).await {

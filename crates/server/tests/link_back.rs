@@ -542,6 +542,25 @@ async fn reconcile_waits_for_current_planner_completion() {
         Status::Idea
     );
 
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Planner, "completed"),
+        "draft proposal",
+        ActionOutcome::Succeeded,
+    );
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Planner, "later-failure"),
+        "draft proposal",
+        ActionOutcome::Failed,
+    );
+    services.tickets.save(&mut ticket).await.unwrap();
+    reconcile_once(&services, std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        services.tickets.get(id).await.unwrap().unwrap().status,
+        Status::Idea
+    );
+
     std::fs::write(change.join("tasks.md"), "- [ ] Task\n").unwrap();
     ticket.record_agent_action(
         Actor::agent(ActorRole::Planner, "current"),
