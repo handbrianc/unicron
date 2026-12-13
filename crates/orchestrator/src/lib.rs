@@ -28,7 +28,9 @@ pub mod stub;
 pub use engine::{EscalationEngine, OutcomeKind, RoleOutcome};
 pub use error::OrchestrationError;
 pub use fanout::{CollectorFanout, EventFanout, NatsEventFanout};
-pub use gateway::{OpenCodeSessionGateway, parse_session_title, session_title};
+pub use gateway::{
+    OpenCodeSessionGateway, parse_session_title, session_title, step_duration_bound,
+};
 pub use mirror::{SessionObserver, TranscriptMirror};
 pub use models::{RoleModels, config_role};
 pub use queue::{

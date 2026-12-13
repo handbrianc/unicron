@@ -95,17 +95,21 @@ mod tests {
 
     #[test]
     fn every_role_resolves_to_the_instance_default() {
-        let config = config_with(Some("opencode/grok-code"), &[]);
+        let config = config_with(Some("opencode/deepseek-v4.1-flash-free"), &[]);
         let models = RoleModels::from_config(&config).expect("all roles resolved");
         for role in ROLES {
-            assert_eq!(models.model_for(role), Some("opencode/grok-code"), "{role}");
+            assert_eq!(
+                models.model_for(role),
+                Some("opencode/deepseek-v4.1-flash-free"),
+                "{role}"
+            );
         }
     }
 
     #[test]
     fn role_overrides_win_over_the_instance_default() {
         let config = config_with(
-            Some("opencode/grok-code"),
+            Some("opencode/deepseek-v4.1-flash-free"),
             &[("verifier", "anthropic/claude-sonnet-4")],
         );
         let models = RoleModels::from_config(&config).expect("all roles resolved");
@@ -115,7 +119,7 @@ mod tests {
         );
         assert_eq!(
             models.model_for(Role::Implementer),
-            Some("opencode/grok-code")
+            Some("opencode/deepseek-v4.1-flash-free")
         );
         assert_eq!(
             models.for_actor(ActorRole::Verifier),
@@ -123,20 +127,22 @@ mod tests {
         );
         assert_eq!(
             models.for_actor(ActorRole::Implementer),
-            Some("opencode/grok-code")
+            Some("opencode/deepseek-v4.1-flash-free")
         );
     }
 
     #[test]
-    fn resolving_fails_fast_when_a_role_has_no_model() {
+    fn resolving_uses_builtin_when_no_model_is_configured() {
         let config = config_with(None, &[]);
-        let error = RoleModels::from_config(&config).expect_err("no model configured");
-        assert!(error.to_string().contains("planner"), "{error}");
+        let models = RoleModels::from_config(&config).expect("all roles resolved");
+        for role in ROLES {
+            assert_eq!(models.model_for(role), Some(unicron_config::DEFAULT_MODEL));
+        }
     }
 
     #[test]
     fn human_and_system_actors_have_no_model() {
-        let config = config_with(Some("opencode/grok-code"), &[]);
+        let config = config_with(Some("opencode/deepseek-v4.1-flash-free"), &[]);
         let models = RoleModels::from_config(&config).expect("all roles resolved");
         assert_eq!(models.for_actor(ActorRole::Human), None);
         assert_eq!(models.for_actor(ActorRole::System), None);

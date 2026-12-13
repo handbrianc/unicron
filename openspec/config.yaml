@@ -69,7 +69,14 @@ context: |
     plus the `unicron` CLI bin.
   - Roles: planner, implementer, verifier, gatekeeper. Per-role models in
     `unicron.toml` (`[roles.<role>] model`) with `[defaults] model` fallback;
-    env overrides beat file values.
+    env overrides beat file values. The instance default model is also an env
+    override — `UNICRON_DEFAULT_MODEL` beats `[defaults] model` (empty =
+    unset), and the shipped default (`DEFAULT_MODEL`, the `unicron init`
+    template, the Dockerfile bake, the compose `app` env) is
+    `opencode/deepseek-v4.1-flash-free`: a free-tier model the bundled
+    OpenCode catalog serves without credentials, so the Compose stack runs
+    the planner out of the box. `config check` reports the model's provenance
+    (environment / file / built-in default).
   - `serve` wiring: the persisted stack is the only serve stack — Postgres +
     NATS + four role runners + the transcript mirror + a reconcile loop
     (`UNICRON_RECONCILE_MS`); the in-memory services are the test harness.
