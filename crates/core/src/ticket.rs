@@ -26,6 +26,52 @@ pub struct OpenSpecLink {
     pub supplemental_docs: Vec<String>,
 }
 
+/// The creator's guided intake (design D1): what the ticket is for plus
+/// one-per-line constraint and acceptance lists, carried with the ticket so
+/// the planner is prompted with the creator's details and context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Intake {
+    /// The free-text goal; `None` when the creator left it blank.
+    pub goal: Option<String>,
+    pub constraints: Vec<String>,
+    pub acceptance: Vec<String>,
+}
+
+impl Intake {
+    /// Build an intake from the create form's parts, normalizing: entries
+    /// are trimmed and empties dropped (one entry per line, mirroring how
+    /// the planner consumes the lists), and input with no goal and no
+    /// entries yields `None` — all-empty intake stores as no intake, not as
+    /// an empty object.
+    pub fn from_parts(
+        goal: Option<String>,
+        constraints: Vec<String>,
+        acceptance: Vec<String>,
+    ) -> Option<Self> {
+        let goal = goal
+            .map(|goal| goal.trim().to_string())
+            .filter(|goal| !goal.is_empty());
+        let constraints = Self::normalize_lines(constraints);
+        let acceptance = Self::normalize_lines(acceptance);
+        if goal.is_none() && constraints.is_empty() && acceptance.is_empty() {
+            return None;
+        }
+        Some(Self {
+            goal,
+            constraints,
+            acceptance,
+        })
+    }
+
+    fn normalize_lines(lines: Vec<String>) -> Vec<String> {
+        lines
+            .into_iter()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect()
+    }
+}
+
 /// A human approval of the ticket's proposal (DoR criterion 1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HumanApproval {
@@ -96,6 +142,9 @@ pub struct Ticket {
     pub approval: Option<HumanApproval>,
     pub atomicity: Option<AtomicityVerdict>,
     pub current_state_doc: Option<String>,
+    /// The creator's guided intake (design D1); `None` when the creator
+    /// supplied nothing (all-empty intake stores as no intake).
+    pub intake: Option<Intake>,
     /// Whether the ticket changes dashboard-facing behavior (requires browser
     /// E2E for the Definition of Done).
     pub dashboard_facing: bool,
@@ -129,6 +178,7 @@ impl Ticket {
             approval: None,
             atomicity: None,
             current_state_doc: None,
+            intake: None,
             dashboard_facing: false,
             test_results: None,
             blocked: None,
@@ -292,6 +342,7 @@ impl Ticket {
         approval: Option<HumanApproval>,
         atomicity: Option<AtomicityVerdict>,
         current_state_doc: Option<String>,
+        intake: Option<Intake>,
         dashboard_facing: bool,
         test_results: Option<TestResults>,
         blocked: Option<BlockInfo>,
@@ -319,6 +370,7 @@ impl Ticket {
             approval,
             atomicity,
             current_state_doc,
+            intake,
             dashboard_facing,
             test_results,
             blocked,
@@ -372,4 +424,79 @@ pub(crate) fn check_event_sequences(events: &[DomainEvent]) -> Result<(), Storag
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_tickets_start_without_intake() {
+        assert!(Ticket::new("raw idea").intake.is_none());
+    }
+
+    #[test]
+    fn from_parts_drops_an_all_empty_intake() {
+        assert!(Intake::from_parts(None, Vec::new(), Vec::new()).is_none());
+        assert!(
+            Intake::from_parts(Some("   ".to_string()), vec!["  ".to_string()], Vec::new(),)
+                .is_none(),
+            "whitespace-only input is all-empty too"
+        );
+    }
+
+    #[test]
+    fn from_parts_trims_entries_and_drops_empties() {
+        let intake = Intake::from_parts(
+            Some("  ship the cookie login  ".to_string()),
+            vec!["keep the old URL working".to_string(), "   ".to_string()],
+            vec!["".to_string(), "login survives a restart".to_string()],
+        )
+        .expect("populated input builds an intake");
+        assert_eq!(
+            intake,
+            Intake {
+                goal: Some("ship the cookie login".to_string()),
+                constraints: vec!["keep the old URL working".to_string()],
+                acceptance: vec!["login survives a restart".to_string()],
+            }
+        );
+    }
+
+    /// `reassemble` is the persistence path (the sqlx repository rebuilds
+    /// the aggregate from the row's parts); intake must survive it.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn intake_survives_a_reassemble_round_trip() {
+        let mut ticket = Ticket::new("guided idea");
+        ticket.intake = Intake::from_parts(
+            Some("ship the cookie login".to_string()),
+            vec!["keep the old URL working".to_string()],
+            Vec::new(),
+        );
+        let rebuilt = Ticket::reassemble(
+            ticket.id,
+            ticket.title.clone(),
+            ticket.status,
+            ticket.created_at,
+            ticket.updated_at,
+            ticket.openspec.clone(),
+            ticket.approval.clone(),
+            ticket.atomicity.clone(),
+            ticket.current_state_doc.clone(),
+            ticket.intake.clone(),
+            ticket.dashboard_facing,
+            ticket.test_results.clone(),
+            ticket.blocked.clone(),
+            ticket.consecutive_failures,
+            ticket.version,
+            ticket.failure_history.clone(),
+            ticket.gate_results.clone(),
+            ticket.events.clone(),
+        );
+        assert_eq!(
+            rebuilt, ticket,
+            "every aggregate field, intake included, survives the rebuild"
+        );
+    }
 }

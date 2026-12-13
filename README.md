@@ -69,11 +69,29 @@ supplied the effective model.
 
 OpenCode v2 always answers behind HTTP basic auth. A spawned server runs
 with the environment's `OPENCODE_PASSWORD` when one is set, and otherwise
-with a generated one that unicron prints once at startup — that is the
-password the board's OpenCode deep links ask for in the browser. Reusing an
-already-running server whose password you did not choose yourself? Set
-`OPENCODE_PASSWORD` (and `OPENCODE_USERNAME` if it is not `opencode`) to
-what that server expects.
+with a generated one that unicron prints once at startup. Browser-facing
+URLs never need the password: the dashboard reverse-proxies its OpenCode
+server and authenticates proxied requests with the credentials it already
+holds. Reusing an already-running server whose password you did not choose
+yourself? Set `OPENCODE_PASSWORD` (and `OPENCODE_USERNAME` if it is not
+`opencode`) to what that server expects — unicron needs them for its API
+calls and passes them to the proxy the same way.
+
+The dashboard is the browser's single origin for the factory: a session's
+"open in OpenCode" link is a same-origin URL (`/server/{key}/session/{id}`,
+where the key is the base64url of the board's own origin — OpenCode's SPA
+keys its server entry that way), and the
+dashboard reverse-proxies every request it does not claim itself to the
+OpenCode server — the web UI, its API, and its SSE event feed all work
+through it, from any machine that can reach the board, with OpenCode's port
+left unpublished. Limits: an unreachable OpenCode answers 502, and
+OpenCode's interactive terminal (a WebSocket) does not tunnel through the
+proxy — the proxy refuses it with an explicit 501. The factory project's
+OpenSpec documents are served too, read-only and confined to `openspec/`,
+at `/api/files/openspec/{path}` — where the board's factory-rule links
+point. `unicron init` and `unicron status` report OpenCode the same way:
+when its direct URL is not published on this machine, they check it
+through the dashboard's proxy instead.
 
 `unicron init` writes `unicron.toml` (project binding, per-role models,
 endpoints) and the role agent definitions into the project's
@@ -85,6 +103,17 @@ cargo run -- ticket create "Add a sleep timer" --change add-sleep-timer
 cargo run -- ticket list
 cargo run -- status        # config summary + ticket counts and blocked reasons
 ```
+
+Creating a ticket on the board is guided: the form asks for a goal,
+constraints, and acceptance criteria — the details and context the planner
+needs. With no OpenSpec change id given, the server derives one from the
+title (de-collided against existing changes), reserves
+`openspec/changes/<id>/` for the ticket, and hands the reserved change plus
+that intake to the planner, which drafts `proposal.md` (INVEST format), the
+atomic task breakdown, and any supplemental documentation there. Once the
+draft lands on disk, the ticket links it and advances to proposed for human
+review — approval stays with you at the Definition-of-Ready gate. The CLI's
+`ticket create` still creates title-only tickets.
 
 
 ## Architecture

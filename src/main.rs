@@ -7,8 +7,8 @@ use unicron_config::{
     CONFIG_FILE_NAME, Config, DEFAULT_BIND, DEFAULT_MODEL, DEFAULT_NATS_URL,
     DEFAULT_OPENCODE_BASE_URL, DEFAULT_POSTGRES_URL, DEFAULT_SIDECAR_SOURCE, DefaultsConfig,
     ENV_BIND, ENV_OPENCHAMBER_URL, ENV_OPENCODE_BASE_URL, EndpointsConfig, ProjectConfig, ROLES,
-    RolesConfig, ServerConfig, SidecarConfig, ValueSource, check_opencode, check_sidecar,
-    install_agent_definitions,
+    RolesConfig, ServerConfig, SidecarConfig, ValueSource, check_opencode,
+    check_opencode_via_dashboard, check_sidecar, install_agent_definitions,
 };
 
 // The commands that talk to the running instance (design D3) live in cli.rs.
@@ -167,13 +167,8 @@ fn init(args: &InitArgs) -> anyhow::Result<()> {
     // without it), but init says so loudly instead of failing.
     let opencode_url =
         env_opt(ENV_OPENCODE_BASE_URL).unwrap_or_else(|| DEFAULT_OPENCODE_BASE_URL.to_string());
-    match check_opencode(&opencode_url) {
-        Ok(()) => println!("  opencode: {opencode_url} — reachable"),
-        Err(message) => println!(
-            "  opencode: {opencode_url} — NOT reachable ({message}); init continues, but \
-             agent sessions will fail until it is up"
-        ),
-    }
+    let bind = env_opt(ENV_BIND).unwrap_or_else(|| DEFAULT_BIND.to_string());
+    print_opencode_reachability("  opencode: ", &opencode_url, &cli::instance_url(&bind));
 
     let openspec_dir = project.join("openspec");
     if openspec_dir.exists() {
@@ -223,9 +218,7 @@ fn init(args: &InitArgs) -> anyhow::Result<()> {
         sidecar: SidecarConfig {
             source: Some(args.sidecar.clone()),
         },
-        server: ServerConfig {
-            bind: Some(env_opt(ENV_BIND).unwrap_or_else(|| DEFAULT_BIND.to_string())),
-        },
+        server: ServerConfig { bind: Some(bind) },
         ..Config::default()
     };
     let body = config
@@ -276,6 +269,25 @@ fn status() -> anyhow::Result<()> {
     // the same unicron.toml + UNICRON_BIND the server honored.
     let base = cli::instance_url(config.bind_addr());
     cli::print_board_section(&base)
+}
+
+/// One OpenCode reachability line, shared by `init` and the config summary
+/// (`status`, `config check`). A failed direct probe falls back to asking
+/// the dashboard's OpenCode proxy: a containerized server self-hosts OpenCode
+/// behind its dashboard and publishes no OpenCode port, so "unreachable
+/// directly" is the normal shape there — the proxy's answer is the truth
+/// about the factory. When both paths fail, both facts are reported.
+fn print_opencode_reachability(prefix: &str, opencode_url: &str, dashboard_base: &str) {
+    match check_opencode(opencode_url) {
+        Ok(()) => println!("{prefix}{opencode_url} — reachable"),
+        Err(direct_error) => match check_opencode_via_dashboard(dashboard_base) {
+            Ok(()) => println!(
+                "{prefix}{opencode_url} — not published on this machine; reachable through \
+                 the dashboard's proxy at {dashboard_base}"
+            ),
+            Err(via_error) => println!("{prefix}{direct_error}; {via_error}"),
+        },
+    }
 }
 
 /// Prints the configuration summary shared by `config check` and `status`,
@@ -335,11 +347,11 @@ fn print_config_summary(config: &Config) -> Vec<String> {
         }
     }
 
-    match check_opencode(config.opencode_base_url()) {
-        Ok(()) => println!("opencode:     {} — reachable", config.opencode_base_url()),
-        Err(message) => println!("opencode:     {message}"),
-    }
-
+    print_opencode_reachability(
+        "opencode:     ",
+        config.opencode_base_url(),
+        &cli::instance_url(config.bind_addr()),
+    );
     print_endpoint(
         "postgres",
         config.postgres_url(),
