@@ -83,6 +83,12 @@ context: |
     triggers for quiet non-terminal tickets.
   - Transcript mirror: binds sessions by title `unicron <role> for ticket
     <id>`, mirrors `*.ended` events and execution run markers, forward-only.
+  - Creation-time drafting: the board's create form captures guided intake
+    (goal, constraints, acceptance); with no change id given the server
+    derives one from the title, reserves `openspec/changes/<id>/`, and the
+    planner drafts the proposal there — the reconcile loop links the draft
+    back and advances the ticket to proposed for human review (no
+    re-invocation while no draft exists).
   - OpenCode client: optional basic auth, SSE `/api/event` stream, unknown
     event/message kinds pass through as `Unknown(Value)`.
   - Escalation tuning: `[orchestration] failure_threshold` (default 3).

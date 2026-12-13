@@ -97,6 +97,17 @@ cargo run -- ticket list
 cargo run -- status        # config summary + ticket counts and blocked reasons
 ```
 
+Creating a ticket on the board is guided: the form asks for a goal,
+constraints, and acceptance criteria — the details and context the planner
+needs. With no OpenSpec change id given, the server derives one from the
+title (de-collided against existing changes), reserves
+`openspec/changes/<id>/` for the ticket, and hands the reserved change plus
+that intake to the planner, which drafts `proposal.md` (INVEST format), the
+atomic task breakdown, and any supplemental documentation there. Once the
+draft lands on disk, the ticket links it and advances to proposed for human
+review — approval stays with you at the Definition-of-Ready gate. The CLI's
+`ticket create` still creates title-only tickets.
+
 
 ## Architecture
 
