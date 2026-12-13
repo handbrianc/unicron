@@ -21,7 +21,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{Request, Response, StatusCode, header};
+use axum::http::{HeaderMap, Request, Response, StatusCode, header};
 use axum::response::IntoResponse;
 use tower::Service;
 
@@ -36,9 +36,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PROXY_BODY: usize = 8 * 1024 * 1024;
 
 /// Hop-by-hop headers: meaningful only on one HTTP connection, so they are
-/// never forwarded in either direction. (Headers named inside a
-/// `Connection` header are likewise hop-by-hop; the standard set below
-/// covers what browsers and OpenCode actually send.)
+/// never forwarded in either direction.
 fn hop_by_hop() -> &'static [header::HeaderName] {
     static HOP_BY_HOP: std::sync::LazyLock<Vec<header::HeaderName>> =
         std::sync::LazyLock::new(|| {
@@ -55,6 +53,21 @@ fn hop_by_hop() -> &'static [header::HeaderName] {
             ]
         });
     &HOP_BY_HOP
+}
+
+fn remove_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<header::HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .filter_map(|name| {
+            let name = name.trim_ascii();
+            header::HeaderName::from_bytes(name).ok()
+        })
+        .collect();
+    for name in named.iter().chain(hop_by_hop()) {
+        headers.remove(name);
+    }
 }
 
 /// The OpenCode reverse proxy as a tower service — the router's fallback
@@ -76,6 +89,7 @@ impl OpenCodeProxy {
         let base = services.client.base_url().trim_end_matches('/').to_string();
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("the proxy's HTTP client builds (rustls is always available)");
         Self {
@@ -102,9 +116,7 @@ impl OpenCodeProxy {
         let url = format!("{}{}", self.base, path_and_query.as_str());
 
         let mut headers = request.headers().clone();
-        for name in hop_by_hop() {
-            headers.remove(name);
-        }
+        remove_hop_by_hop(&mut headers);
         // The upstream authority is reqwest's to set; the browser's Host is
         // forwarded as the standard proxy hint instead.
         let forwarded_host = headers.remove(header::HOST);
@@ -132,12 +144,10 @@ impl OpenCodeProxy {
             Err(error) => return bad_gateway(&self.base, &error),
         };
 
-        let response_headers = upstream.headers().clone();
+        let mut response_headers = upstream.headers().clone();
+        remove_hop_by_hop(&mut response_headers);
         let mut builder = Response::builder().status(upstream.status());
         for (name, value) in &response_headers {
-            if hop_by_hop().contains(name) {
-                continue;
-            }
             builder = builder.header(name, value);
         }
         // Streamed, not buffered: an SSE feed must reach the browser while

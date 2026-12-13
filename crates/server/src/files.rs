@@ -31,13 +31,19 @@ pub async fn openspec_file(
 
     // `canonicalize` resolves symlinks and `..`; the target must stay inside
     // the subtree it claims to be in. A missing path fails here too.
-    let served = match (std::fs::canonicalize(&root), std::fs::canonicalize(&target)) {
-        (Ok(root), Ok(target)) if target.is_file() && target.starts_with(&root) => target,
+    let result = tokio::task::spawn_blocking(move || {
+        let root = std::fs::canonicalize(root).ok()?;
+        let target = std::fs::canonicalize(target).ok()?;
+        if !target.starts_with(&root) || !target.is_file() {
+            return None;
+        }
+        let content = std::fs::read(&target).ok()?;
+        Some((target, content))
+    })
+    .await;
+    let (served, content) = match result {
+        Ok(Some(file)) => file,
         _ => return not_found(),
-    };
-    let content = match std::fs::read(&served) {
-        Ok(content) => content,
-        Err(_) => return not_found(),
     };
 
     // Only document formats are named; everything else — including HTML —

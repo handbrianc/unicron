@@ -303,9 +303,51 @@ async fn messages(State(state): State<StubState>, Path(session_id): Path<String>
 async fn session_page(Path((server_key, session_id)): Path<(String, String)>) -> Html<String> {
     // The SPA validates the key against the origin it is served from; the
     // stub just echoes both so the E2E can assert the id survived the trip.
+    let server_key = escape_html(&server_key);
+    let session_id = escape_html(&session_id);
     Html(format!(
         "<!doctype html><html><body><h1 id=\"stub-session-page\">server {server_key} session {session_id}</h1></body></html>"
     ))
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn session_page_escapes_decoded_path_segments() {
+        let app = axum::Router::new().route(
+            "/server/{server_key}/session/{session_id}",
+            axum::routing::get(session_page),
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/server/%3Ckey%3E/session/%3Cimg%20src=x%20onerror=alert(1)%3E%26%22%27")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains(
+            "server &lt;key&gt; session &lt;img src=x onerror=alert(1)&gt;&amp;&quot;&#39;"
+        ));
+    }
 }
 
 async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) -> Json<Value> {

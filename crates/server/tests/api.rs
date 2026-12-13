@@ -209,6 +209,23 @@ async fn missing_openspec_files_are_404() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn openspec_symlinks_outside_the_project_are_refused() {
+    let (_dir, project) = tmp_project();
+    std::fs::write(project.join("secret.txt"), "not for the board").unwrap();
+    std::os::unix::fs::symlink(
+        project.join("secret.txt"),
+        project.join("openspec/link.txt"),
+    )
+    .unwrap();
+    let app = test_app(&project);
+
+    let (status, _, body) = get_raw(&app, "/api/files/openspec/link.txt").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!String::from_utf8_lossy(&body).contains("not for the board"));
+}
+
 #[tokio::test]
 async fn health_and_empty_board() {
     let (_dir, project) = tmp_project();

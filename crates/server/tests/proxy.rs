@@ -84,6 +84,38 @@ async fn spawn_upstream() -> (SocketAddr, SeenLog) {
                 }
             }),
         )
+        .route(
+            "/redirect",
+            axum::routing::get(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header("location", "/redirect-target")
+                    .header("set-cookie", "first=1")
+                    .header("set-cookie", "second=2")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/headers",
+            axum::routing::get(|headers: HeaderMap| async move {
+                Response::builder()
+                    .header("connection", "X-Response-One, x-response-two")
+                    .header("connection", "X-Response-Three")
+                    .header("x-response-one", "private")
+                    .header("x-response-two", "private")
+                    .header("x-response-three", "private")
+                    .header("x-response-end-to-end", "preserved")
+                    .body(Body::from(format!(
+                        "{} {} {} {}",
+                        headers.contains_key("x-request-one"),
+                        headers.contains_key("x-request-two"),
+                        headers.contains_key("x-request-three"),
+                        headers.contains_key("x-request-end-to-end")
+                    )))
+                    .unwrap()
+            }),
+        )
         .fallback(record)
         .with_state(log.clone())
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024));
@@ -235,6 +267,59 @@ async fn post_bodies_are_forwarded() {
         "end-to-end headers are forwarded"
     );
     assert!(seen.body.contains("unicron planner"));
+}
+
+#[tokio::test]
+async fn redirects_are_returned_without_following_them() {
+    let (addr, seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), None);
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/redirect")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()["location"], "/redirect-target");
+    let cookies: Vec<_> = response.headers().get_all("set-cookie").iter().collect();
+    assert_eq!(cookies, ["first=1", "second=2"]);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn connection_named_headers_are_removed_in_both_directions() {
+    let (addr, _) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), None);
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/headers")
+                .header("connection", "X-Request-One, x-request-two")
+                .header("connection", "X-Request-Three")
+                .header("x-request-one", "private")
+                .header("x-request-two", "private")
+                .header("x-request-three", "private")
+                .header("x-request-end-to-end", "preserved")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for name in [
+        "connection",
+        "x-response-one",
+        "x-response-two",
+        "x-response-three",
+    ] {
+        assert!(!response.headers().contains_key(name), "{name}");
+    }
+    assert_eq!(response.headers()["x-response-end-to-end"], "preserved");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"false false false true");
 }
 
 #[tokio::test]
