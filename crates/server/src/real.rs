@@ -35,8 +35,7 @@ use async_nats::jetstream;
 use futures_util::StreamExt;
 use tracing::{debug, info, warn};
 use unicron_config::{
-    Config, DEFAULT_MODEL, ProcessEnv, ROLES, load_sidecar_instructions, pg_max_connections,
-    runner_poll_ms,
+    Config, ProcessEnv, ROLES, load_sidecar_instructions, pg_max_connections, runner_poll_ms,
 };
 use unicron_core::gate::{
     GateKind, check_definition_of_done, check_definition_of_ready, check_proposal_present,
@@ -245,16 +244,9 @@ pub async fn start(
     Ok(services)
 }
 
-/// Resolves the per-role models, failing fast at startup when a role has no
-/// configured model. A config without a `[defaults]` model still runs on the
-/// built-in instance default (the stub ignores models; real deployments get
-/// `unicron init`'s written default).
+/// Resolves the per-role models using the shared configuration layering.
 fn role_models(config: &Config) -> anyhow::Result<RoleModels> {
-    let mut config = config.clone();
-    if config.defaults.model.is_none() {
-        config.defaults.model = Some(DEFAULT_MODEL.to_string());
-    }
-    RoleModels::from_config(&config).map_err(|error| anyhow::anyhow!("{error}"))
+    RoleModels::from_config(config).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 /// Publishes work triggers into the orchestrator's JetStream queue.

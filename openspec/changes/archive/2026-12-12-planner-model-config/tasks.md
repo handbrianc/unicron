@@ -5,12 +5,12 @@
 - [x] 1.1 Add `ENV_DEFAULT_MODEL = "UNICRON_DEFAULT_MODEL"` beside the other `ENV_*` constants and apply it in `apply_env_overrides`: a non-empty value replaces `[defaults].model`, an empty one is ignored (existing non-empty filter). Verify: unit test — env set beats the file value; env empty falls through.
 - [x] 1.2 Add `default_model: ValueSource` to `ConfigSources`: `Env` when the override applied, `File` when `unicron.toml` set it, `Builtin` otherwise. Verify: unit test asserting the source for all three layers.
 - [x] 1.3 Replace the retired model everywhere in the crate: the `DEFAULT_MODEL` constant, the `unicron init` template's `[defaults] model`, and the template test fixtures — `opencode/grok-code` → `opencode/deepseek-v4.1-flash-free`. Verify: `cargo test -p unicron-config` green and `grep -rn "grok-code" crates/` finds nothing.
-- [x] 1.4 `unicron config check` reports the default model's source (environment / file / built-in default) alongside the endpoints' provenance. Verify: check-output test covering an env-overridden and a file-provided model.
+- [x] 1.4 Share built-in fallback resolution between sessions and `unicron config check`, which reports the default model's source (environment / file / built-in default) alongside the endpoints' provenance. Verify: check-output tests covering an env-overridden, file-provided, and absent model.
 
 ## 2. Deployment wiring
 
 - [x] 2.1 Dockerfile: the baked `/app/unicron.toml` `RUN printf` writes `opencode/deepseek-v4.1-flash-free`. Verify: `docker compose build app` succeeds and `docker compose run --rm --entrypoint cat app /app/unicron.toml` shows the new model.
-- [x] 2.2 `docker-compose.yml` `app` service: `UNICRON_DEFAULT_MODEL: ${UNICRON_DEFAULT_MODEL:-opencode/deepseek-v4.1-flash-free}` with a comment naming `.env` as the override surface; `e2e-app` intentionally untouched. Verify: `docker compose config` renders the variable and the e2e profile is unchanged.
+- [x] 2.2 `docker-compose.yml` `app` service: `UNICRON_DEFAULT_MODEL: ${UNICRON_DEFAULT_MODEL:-}` with a comment naming `.env` as the override surface; `e2e-app` intentionally untouched. Verify: `docker compose config` passes empty values through and the e2e profile is unchanged.
 
 ## 3. Verification and docs
 

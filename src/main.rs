@@ -397,7 +397,7 @@ fn print_endpoint(name: &str, value: Option<&str>, source: ValueSource, required
 /// it: the effective `[defaults]` model (the built-in default when neither
 /// the file nor the environment set one) and where it came from.
 fn format_default_model(config: &Config) -> String {
-    let model = config.defaults.model.as_deref().unwrap_or(DEFAULT_MODEL);
+    let model = config.default_model();
     format!(
         "  default:     {model} ({})",
         config.sources.default_model.describe()

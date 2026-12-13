@@ -61,7 +61,7 @@ diverges from the established environment-beats-file pattern
 
 **D2: `opencode/deepseek-v4.1-flash-free` as the default everywhere.** Replace
 the retired model in the `DEFAULT_MODEL` constant, the `unicron init`
-template, the Dockerfile bake, and the Compose default. Rationale: verified
+template, and the Dockerfile bake. Rationale: verified
 live in this very stack on 2026-12-10 (a planner session drafted a complete
 INVEST proposal with it), present in the shipped CLI's catalog, and free-tier
 models run without an `auth.json` in the container. Alternative considered:
@@ -75,11 +75,13 @@ when the file provided it, `Builtin` otherwise; `unicron config check` prints
 it like the endpoints' sources. The existing `ModelSource`
 (RoleOverride/InstanceDefault) reports which layer a *role's* model came
 from; the new field reports where the *instance default* came from —
-orthogonal, both stay.
+orthogonal, both stay. Role resolution uses the built-in default when neither
+the role nor the instance default is configured, for both checks and sessions.
 
 **D4: Compose wiring.** The `app` service gets
-`UNICRON_DEFAULT_MODEL: ${UNICRON_DEFAULT_MODEL:-opencode/deepseek-v4.1-flash-free}`
-with a comment pointing at `.env` for overrides. The `e2e-app` service is
+`UNICRON_DEFAULT_MODEL: ${UNICRON_DEFAULT_MODEL:-}` with a comment pointing at
+`.env` for overrides. Unset or empty values preserve the baked configuration,
+which provides the shipped model. The `e2e-app` service is
 intentionally untouched: the stub echoes `stub-model` regardless of the
 requested model (no e2e test asserts a model string), and its deterministic
 baked configuration must not shift.
