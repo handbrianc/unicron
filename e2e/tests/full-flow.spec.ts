@@ -187,13 +187,14 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     test.setTimeout(240_000);
 
     // The ticket title carries the stub's marker: its verifier answers ok
-    // but records nothing (record-test-results D1's failure path). The
-    // ladder to verifying is the same as the first flow; the actions go
-    // through the API — the drill-down interactions are the first test's
-    // cover.
+    // but records nothing (record-test-results D1's failure path). It links
+    // its own change directory so the first test's recorded results cannot
+    // leak in. The ladder to verifying is the same as the first flow; the
+    // actions go through the API — the drill-down interactions are the
+    // first test's cover.
     const created = await api("POST", "/api/tickets", {
       title: "Compose no recorded results (no recorded results)",
-      change_id: "demo-change",
+      change_id: "demo-change-no-results",
     });
     expect(created.status).toBe(201);
     const ticket = (await created.json()) as { id: string };

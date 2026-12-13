@@ -36,10 +36,24 @@ export async function globalSetup() {
   // the stub's verifier records the suite results into the linked change
   // directory and the app's runner reads them back (record-test-results
   // D1) — one host directory, reset and seeded from the fixture every run
-  // so no previous run's results leak into this one.
+  // so no previous run's results leak into this one. The layout mirrors the
+  // image's baked factory (Dockerfile): the fixture's demo-change at
+  // `openspec/changes/demo-change`.
   const factoryDir = path.join(here, ".compose-factory");
   fs.rmSync(factoryDir, { recursive: true, force: true });
-  fs.cpSync(path.join(here, "fixtures", "compose"), factoryDir, { recursive: true });
+  fs.mkdirSync(path.join(factoryDir, "openspec", "changes"), { recursive: true });
+  // Two change directories: the happy-path flow records its results into
+  // `demo-change`; the no-results variant links `demo-change-no-results` so
+  // the first test's recorded file cannot leak into it — the variant's
+  // verifier must answer ok with nothing recorded (record-test-results D1's
+  // failure path).
+  for (const change of ["demo-change", "demo-change-no-results"]) {
+    fs.cpSync(
+      path.join(here, "fixtures", "compose", change),
+      path.join(factoryDir, "openspec", "changes", change),
+      { recursive: true },
+    );
+  }
 
   let healthy = false;
   let ready = false;
