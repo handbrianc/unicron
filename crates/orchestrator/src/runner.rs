@@ -288,6 +288,15 @@ fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) ->
              directory you drafted the proposal into under `openspec/changes/`.\n"
         ));
     }
+    if role == ActorRole::Gatekeeper && ticket.status == Status::Proposed {
+        prompt.push_str(&format!(
+            "\nAs the gatekeeper, review the proposal itself: atomicity, Definition of Ready \
+             inputs, contradictions. Whether a human has approved is not yours to enforce — \
+             when your review passes, end with `{VERDICT_PREFIX} ok` even though the ticket \
+             is not approved yet; the system blocks it for proposal approval on its own, and \
+             a `{VERDICT_PREFIX} failed` line here records a failed review step.\n"
+        ));
+    }
     prompt
 }
 
@@ -2765,6 +2774,15 @@ mod tests {
             !prompt.contains("ok: <change-id>"),
             "only the planner names the change id: {prompt}"
         );
+
+        // The gatekeeper at `proposed` leaves the human-approval gate to
+        // the system: a passing review ends with `ok` even though approval
+        // is pending (found live: the reviewer enforced the approval gate
+        // itself and reported `failed`, which the escalation engine counts
+        // as a failed review step).
+        let proposed = ticket_in(Status::Proposed);
+        let prompt = build_prompt(&proposed, ActorRole::Gatekeeper, None);
+        assert!(prompt.contains("not yours to enforce"), "{prompt}");
     }
 
     #[test]

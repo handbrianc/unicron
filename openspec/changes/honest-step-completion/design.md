@@ -45,6 +45,16 @@ detail when the role is the planner and the head is `ok`; a detail that
 cannot be a change id counts as no id, and the directory diff decides
 instead.
 
+The gatekeeper at `proposed` gets the mirror-image clarification (found
+live on the proof stack: the reviewer read the absent human approval as
+an unmet DoR criterion and reported `failed: DoR not met - human
+proposal approval is absent`, which the escalation engine counts as a
+failed review step — one attempt even tried to block the ticket through
+the API). The approval gate belongs to the runner's gate decider, not
+the reviewer: when the review criteria pass, the gatekeeper ends with
+`ok` even though the ticket is not approved yet, and the system blocks
+it for proposal approval on its own.
+
 ### D4 — Directory-diff fallback, exactly-one rule
 
 Before the step starts, the runner snapshots the factory's

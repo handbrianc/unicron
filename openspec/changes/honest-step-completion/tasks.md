@@ -31,6 +31,11 @@
   Verify: integration test — a raw-idea ticket whose planner completes
   with a draft advances to `proposed` (blocked: proposal approval) on the
   same completion flow, with the link visible on the ticket.
+- [x] 2.4 Gatekeeper prompt at `proposed` leaves the human-approval gate
+  to the system (a passing review ends with `ok` while approval is
+  pending; found live: the reviewer enforced the gate itself and reported
+  `failed`, one attempt even tried to block the ticket through the API).
+  Verify: unit test on the gatekeeper prompt at `proposed`.
 
 ## 3. Gates and proof
 
