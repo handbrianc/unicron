@@ -42,12 +42,19 @@
 - [x] 3.1 Full gates: `cargo fmt --check`, `cargo clippy --workspace
   --all-targets`, `cargo test --workspace`, the Playwright suite
   (`cd e2e && npm test`), and `openspec validate --changes --strict`.
-- [ ] 3.2 Live Compose proof on a fresh stack: a raw-idea ticket's planner
+- [x] 3.2 Live Compose proof on a fresh stack: a raw-idea ticket's planner
   drafts a change on the shipped default model; the ticket links the
   draft and advances to `proposed` (blocked: proposal approval); after
   approval the pipeline advances through its steps. Verify: exactly one
   session per step, the link on the board, no `Completed` without a real
-  transcript.
+  transcript. Landed 2026-12-13 on `litellm/GLM-5.3-Flash`: planner
+  (draft+link+verdict ok, first try) → gatekeeper ok → blocked
+  `proposal_approval` → approve+resume → implementer (runbook committed
+  on a change branch) → verifier ok → `verifying`. Exactly one session
+  per step (4), link on the board, real transcripts throughout. The
+  final `verifying → done` is refused by the DoD gate (unmet: test
+  results recorded) — pre-existing gap, nothing in the shipped product
+  attaches `test_results`; left standing as evidence.
 - [x] 3.3 Errored-run proof at the integration level (wiremock errored
   run): the step records `Failed` with the provider error on the ticket
   and the threshold block fires on repetition. Verify: the ticket's
