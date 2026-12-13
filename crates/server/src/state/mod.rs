@@ -411,19 +411,24 @@ impl AppServices {
         let base = slugify_title(title);
         let mut taken = self.linked_change_ids().await?;
         let changes = self.project_path.join("openspec").join("changes");
-        if let Ok(mut entries) = tokio::fs::read_dir(&changes).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                if entry.file_type().await.is_ok_and(|ft| ft.is_dir()) {
-                    taken.insert(entry.file_name().to_string_lossy().into_owned());
+        tokio::fs::create_dir_all(&changes)
+            .await
+            .map_err(|e| MutationError::new("storage", e.to_string()))?;
+        loop {
+            let candidate = next_free_change_id(&base, &taken);
+            match tokio::fs::create_dir(changes.join(&candidate)).await {
+                Ok(()) => return Ok(candidate),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    taken.insert(candidate);
                 }
+                Err(error) => return Err(MutationError::new("storage", error.to_string())),
             }
         }
-        Ok(next_free_change_id(&base, &taken))
     }
 
     /// The change ids tickets already link — the storage half of the
-    /// derivation's de-collision set (the disk half is the changes
-    /// directory's contents, read in [`Self::derive_change_id`]).
+    /// derivation's de-collision set (the disk half is claimed atomically
+    /// in [`Self::derive_change_id`]).
     async fn linked_change_ids(&self) -> Result<HashSet<String>, MutationError> {
         Ok(self
             .tickets
@@ -825,7 +830,7 @@ impl AppServices {
 
     /// Derives the Definition-of-Ready gate inputs from the OpenSpec change
     /// on disk (resolved ambiguity R1): the atomicity review reads the
-    /// change's `checklist.md` — its presence is the breakdown evidence —
+    /// change's `checklist.md` or `tasks.md` — its presence is the breakdown evidence —
     /// and the current-state doc is seeded from `design.md`. A change
     /// without those docs skips the input; the gate then reports it as an
     /// unmet criterion instead of guessing.
@@ -834,11 +839,18 @@ impl AppServices {
             return;
         };
         let dir = self.change_dir(&change_id);
-        if let Some(checklist) = self.read_change_doc(&dir, "checklist.md").await {
-            let lines = checklist.content.lines().count();
+        let breakdown = match self.read_change_doc(&dir, "checklist.md").await {
+            Some(checklist) => Some(checklist),
+            None => self.read_change_doc(&dir, "tasks.md").await,
+        };
+        if let Some(breakdown) = breakdown {
+            let lines = breakdown.content.lines().count();
             ticket.record_atomicity(
                 true,
-                format!("the change's checklist.md is present ({lines} lines of task breakdown)"),
+                format!(
+                    "the change's {} is present ({lines} lines of task breakdown)",
+                    breakdown.name
+                ),
                 Actor::system(),
             );
         }

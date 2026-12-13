@@ -24,15 +24,17 @@ Each ticket SHALL link to an OpenSpec change containing its proposal and supplem
 
 #### Scenario: Ticket created from a raw idea
 - **WHEN** a ticket is created from an idea with no OpenSpec change yet
-- **THEN** creation reserves the OpenSpec change for it — derived from the title unless the creator names one — links the ticket to the reserved change, and the ticket enters the idea column pending its proposal
+- **THEN** creation atomically reserves a unique OpenSpec change directory for a derived title-based ID, or uses the creator's explicit ID, links the ticket to the change, and the ticket enters the idea column pending its proposal
 
 #### Scenario: Drafted proposal links back
-- **WHEN** a proposal exists on disk for the ticket's reserved change
+- **WHEN** the planner completes for the current idea status and a proposal exists on disk for the ticket's reserved change
 - **THEN** the ticket links the proposal content and advances to proposed for human review
 
 ### Requirement: Definition of Ready gates implementation
 
 A ticket SHALL NOT move from ready to implementing until its Definition of Ready is met: current-state documentation written, implementation broken down atomically, and the proposal approved by a human.
+
+The presence of either `tasks.md` or `checklist.md` in the linked change is task-breakdown evidence.
 
 #### Scenario: Advance refused while not ready
 - **WHEN** a ticket attempts to enter implementing with unmet Definition of Ready criteria

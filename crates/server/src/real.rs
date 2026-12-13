@@ -48,7 +48,8 @@ use unicron_core::pg::{
     run_migrations,
 };
 use unicron_core::{
-    DEFAULT_FAILURE_THRESHOLD, NATS_SUBJECT_PREFIX, Status, TicketId, WorkTrigger, machine,
+    ActionOutcome, ActorRole, DEFAULT_FAILURE_THRESHOLD, EventKind, NATS_SUBJECT_PREFIX, Status,
+    TicketId, WorkTrigger, machine,
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
@@ -393,7 +394,22 @@ pub async fn reconcile_once(
             // OpenSpec change, try to attach the draft. The method saves and
             // publishes itself (the status change delegates to the
             // gatekeeper) — nothing to publish here.
-            if gate == GateKind::Proposal && ticket.openspec.is_some() {
+            if gate == GateKind::Proposal
+                && ticket.openspec.is_some()
+                && ticket
+                    .events
+                    .iter()
+                    .rev()
+                    .take_while(|event| !matches!(event.kind, EventKind::StatusChanged { .. }))
+                    .any(|event| {
+                        event.actor.role == ActorRole::Planner
+                            && matches!(
+                                &event.kind,
+                                EventKind::AgentAction { action, outcome: ActionOutcome::Succeeded }
+                                    if action == "draft proposal"
+                            )
+                    })
+            {
                 match services.attach_drafted_proposal(ticket.id).await {
                     Ok(true) => continue,
                     Ok(false) => {}

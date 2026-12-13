@@ -19,8 +19,8 @@ use unicron_core::memory::{
     InMemoryTicketRepository, InMemoryTranscriptStore, InMemoryWorkQueue,
 };
 use unicron_core::{
-    ActorRole, GateKind, QueueError, Status, StorageError, Ticket, TicketId, TicketRepository,
-    TranscriptEntry, WorkQueue, WorkTrigger,
+    ActionOutcome, Actor, ActorRole, GateKind, QueueError, Status, StorageError, Ticket, TicketId,
+    TicketRepository, TranscriptEntry, WorkQueue, WorkTrigger,
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
@@ -407,6 +407,16 @@ async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_the_gatekeeper
         DRAFTED_PROPOSAL,
     )
     .expect("draft");
+    std::fs::write(
+        dir.path().join("openspec/changes/draft-me/tasks.md"),
+        "- [ ] Implement\n",
+    )
+    .expect("tasks");
+    std::fs::write(
+        dir.path().join("openspec/changes/draft-me/design.md"),
+        "Design\n",
+    )
+    .expect("design");
 
     // One reconcile tick: the drafted ticket links back and advances; the
     // control keeps waiting for human input (design D6).
@@ -422,8 +432,17 @@ async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_the_gatekeeper
         .expect("stored");
     assert_eq!(drafted.status, Status::Proposed);
     assert_eq!(
-        drafted.openspec.expect("link").proposal.as_deref(),
+        drafted.openspec.as_ref().expect("link").proposal.as_deref(),
         Some(DRAFTED_PROPOSAL)
+    );
+    assert!(drafted.atomicity.as_ref().expect("atomicity").atomic);
+    assert!(
+        drafted
+            .atomicity
+            .as_ref()
+            .unwrap()
+            .rationale
+            .contains("tasks.md")
     );
     let control = services
         .tickets
@@ -444,4 +463,144 @@ async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_the_gatekeeper
     assert_eq!(trigger.status, Status::Proposed);
     assert_eq!(trigger.role, Some(ActorRole::Gatekeeper));
     assert!(queue.is_empty(), "no planner re-trigger for the control");
+
+    services
+        .advance(drafted_id, Status::Ready)
+        .await
+        .expect("ready");
+    assert!(
+        services
+            .advance(drafted_id, Status::Implementing)
+            .await
+            .is_err()
+    );
+    services
+        .approve(drafted_id, "reviewer")
+        .await
+        .expect("approve");
+    services
+        .advance(drafted_id, Status::Implementing)
+        .await
+        .expect("approved draft meets Definition of Ready");
+}
+
+#[tokio::test]
+async fn reconcile_waits_for_current_planner_completion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let change = dir.path().join("openspec/changes/draft");
+    std::fs::create_dir_all(&change).expect("change dir");
+    let sink = Arc::new(RecordingSink::default());
+    let services = services_with(
+        dir.path(),
+        SharedRepo(Arc::new(InMemoryTicketRepository::new())),
+        Some(sink.clone()),
+    );
+    let summary = services
+        .create_ticket("draft", Some("draft"), None, vec![], vec![])
+        .await
+        .expect("create");
+    let id: TicketId = summary.id.parse().expect("id");
+    services
+        .advance(id, Status::Proposed)
+        .await
+        .expect_err("no proposal");
+    std::fs::write(change.join("proposal.md"), DRAFTED_PROPOSAL).expect("draft");
+
+    reconcile_once(&services, std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        services.tickets.get(id).await.unwrap().unwrap().status,
+        Status::Idea
+    );
+    assert_eq!(sink.triggers().len(), 1);
+
+    let mut ticket = services.tickets.get(id).await.unwrap().unwrap();
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Planner, "old"),
+        "draft proposal",
+        ActionOutcome::Succeeded,
+    );
+    unicron_core::escalate(
+        &mut ticket,
+        unicron_core::Escalation::new(unicron_core::EscalationCase::InitialArchitecture, "waiting"),
+        Actor::system(),
+    )
+    .unwrap();
+    unicron_core::resume(&mut ticket, Actor::human("reviewer")).unwrap();
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Planner, "failed"),
+        "draft proposal",
+        ActionOutcome::Failed,
+    );
+    services.tickets.save(&mut ticket).await.unwrap();
+    reconcile_once(&services, std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        services.tickets.get(id).await.unwrap().unwrap().status,
+        Status::Idea
+    );
+
+    std::fs::write(change.join("tasks.md"), "- [ ] Task\n").unwrap();
+    ticket.record_agent_action(
+        Actor::agent(ActorRole::Planner, "current"),
+        "draft proposal",
+        ActionOutcome::Succeeded,
+    );
+    services.tickets.save(&mut ticket).await.unwrap();
+    reconcile_once(&services, std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    let ticket = services.tickets.get(id).await.unwrap().unwrap();
+    assert_eq!(ticket.status, Status::Proposed);
+    assert!(ticket.atomicity.unwrap().rationale.contains("tasks.md"));
+    assert_eq!(sink.triggers().len(), 2);
+}
+
+#[tokio::test]
+async fn checklist_still_provides_task_breakdown_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let change = dir.path().join("openspec/changes/existing");
+    std::fs::create_dir_all(&change).unwrap();
+    std::fs::write(change.join("proposal.md"), DRAFTED_PROPOSAL).unwrap();
+    std::fs::write(change.join("checklist.md"), "- [ ] Task\n").unwrap();
+    let services = services_with(
+        dir.path(),
+        SharedRepo(Arc::new(InMemoryTicketRepository::new())),
+        None,
+    );
+    let summary = services
+        .create_ticket("existing", Some("existing"), None, vec![], vec![])
+        .await
+        .unwrap();
+    let ticket = services
+        .tickets
+        .get(summary.id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ticket.atomicity.unwrap().rationale.contains("checklist.md"));
+}
+
+#[tokio::test]
+async fn concurrent_generated_ids_claim_distinct_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let services = services_with(
+        dir.path(),
+        SharedRepo(Arc::new(InMemoryTicketRepository::new())),
+        None,
+    );
+    let results = futures_util::future::join_all(
+        (0..32).map(|_| services.create_ticket("Same title", None, None, vec![], vec![])),
+    )
+    .await;
+    let ids: std::collections::HashSet<_> = results
+        .into_iter()
+        .map(|result| result.expect("create").change_id.expect("change id"))
+        .collect();
+    assert_eq!(ids.len(), 32);
+    for id in ids {
+        assert!(dir.path().join("openspec/changes").join(id).is_dir());
+    }
 }
