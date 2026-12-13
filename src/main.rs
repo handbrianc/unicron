@@ -379,7 +379,6 @@ fn print_config_summary(config: &Config) -> Vec<String> {
 
     println!("models:");
     println!("{}", format_default_model(config));
-    let config = config_with_model_fallback(config);
     for role in ROLES {
         match config.effective_model_with_source(role) {
             Ok((model, source)) => {
@@ -393,14 +392,6 @@ fn print_config_summary(config: &Config) -> Vec<String> {
     }
 
     failures
-}
-
-fn config_with_model_fallback(config: &Config) -> Config {
-    let mut config = config.clone();
-    if config.defaults.model.is_none() {
-        config.defaults.model = Some(DEFAULT_MODEL.to_string());
-    }
-    config
 }
 
 fn print_endpoint(name: &str, value: Option<&str>, source: ValueSource, required_for_serve: bool) {
@@ -507,7 +498,6 @@ mod tests {
         std::fs::write(dir.path().join(CONFIG_FILE_NAME), fixture).expect("write unicron.toml");
         let config =
             Config::load_from_with(dir.path(), &unicron_config::StaticEnv(&[])).expect("load");
-        let config = config_with_model_fallback(&config);
         for role in ROLES {
             let (model, source) = config.effective_model_with_source(role).expect("model");
             if role == unicron_config::Role::Planner {
@@ -518,7 +508,7 @@ mod tests {
             } else {
                 assert_eq!(
                     (model, source.describe()),
-                    (DEFAULT_MODEL, "instance default")
+                    (DEFAULT_MODEL, "built-in default")
                 );
             }
         }

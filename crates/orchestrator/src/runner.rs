@@ -2937,6 +2937,7 @@ mod tests {
             ),
             "{prompt}"
         );
-        assert!(!prompt.contains("openspec/changes/"), "{prompt}");
+        let ask = step_ask(ticket.status, ActorRole::Planner, None);
+        assert!(!ask.contains("openspec/changes/"), "{ask}");
     }
 }
