@@ -93,6 +93,15 @@ context: |
   - OpenCode client: optional basic auth, SSE `/api/event` stream, unknown
     event/message kinds pass through as `Unknown(Value)`.
   - Escalation tuning: `[orchestration] failure_threshold` (default 3).
+  - Test-results recording (record-test-results): the verifier writes
+    `test-results.json` (unit / integration / e2e, each `passed` + `summary`
+    + optional `output_ref`) into the linked OpenSpec change directory; the
+    runner attaches it on verifier completions and the Definition of Done
+    gate reads `passed`. A refused DoD after a verifier `ok` is a failed
+    step carrying the unmet criteria as evidence, and the reconcile loop
+    re-derives a refused DoD (every other refused gate still waits for
+    human input) so the escalation threshold bounds the retries. The
+    drill-down renders the recorded suites.
   - Compose: `app` serves the real stack on :8080; the `e2e` profile adds
     `stub-opencode` (STUB_OK_DELAY_MS widens transient board columns) and
     `e2e-app` on :8081 against database `unicron_e2e`.

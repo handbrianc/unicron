@@ -29,16 +29,16 @@
 
 ## 3. Proof
 
-- [ ] 3.1 Stub + e2e: the stub's verifier writes `test-results.json` before
+- [x] 3.1 Stub + e2e: the stub's verifier writes `test-results.json` before
   its verdict; a variant reports `ok` without the file. The e2e pipeline
   test reaches `done` (board Done column, results on the ticket); the
   no-file variant shows the failed step and the threshold block.
-- [ ] 3.2 Live Compose proof on the proof stack: resume the stalled runbook
+- [x] 3.2 Live Compose proof on the proof stack: resume the stalled runbook
   ticket (at `verifying`, DoD-refused); the verifier re-runs, records the
   results, the gate passes → `done`. Verify: exactly one new session,
   results attached and visible on the ticket, the board Done column, no
   `Completed` without a real transcript.
-- [ ] 3.3 Full gates: `cargo fmt --check`, `cargo clippy --workspace
+- [x] 3.3 Full gates: `cargo fmt --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, `cargo test --workspace`, the Playwright
   suite (`cd e2e && npm test`), and `openspec validate --changes --strict`.
 
