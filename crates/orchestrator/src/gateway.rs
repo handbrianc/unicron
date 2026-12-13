@@ -253,6 +253,13 @@ impl SessionGateway for OpenCodeSessionGateway {
                 None => break,
             }
         }
+        // The message list arrives newest-first (the terminal idle marker is
+        // its head). The transcript is chronological: sort by timestamp — a
+        // stable sort keeps same-instant entries in list order — so "the last
+        // assistant message" is the run's actual final answer, not its
+        // opening line (found live: the verdict line sat in the newest
+        // message while the runner graded the oldest one).
+        entries.sort_by_key(|entry| entry.at);
         Ok(entries)
     }
 
@@ -780,5 +787,62 @@ mod prompt_completion {
                 },
             ]
         }))
+    }
+
+    /// The real message list arrives NEWEST-FIRST — the terminal idle marker
+    /// is its head and the user prompt its tail (observed live on the proof
+    /// stack). The transcript must read chronologically: the verdict line
+    /// sits in the run's actual final answer, and a list-order read grades
+    /// the model's opening line instead — which silently read as `Completed`
+    /// under the lenient fallback and records a false failure under the
+    /// honest flip.
+    fn newest_first_messages() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {
+                    "id": "msg_i_1",
+                    "type": "idle",
+                    "time": {"created": 1797000001000.0},
+                    "outcome": "succeeded",
+                },
+                {
+                    "id": "msg_a_1",
+                    "type": "assistant",
+                    "time": {"created": 1797000000500.0},
+                    "agent": "planner",
+                    "model": {"id": "m", "providerID": "p"},
+                    "content": [{"type": "text", "text": "done\nunicron-verdict: ok: board-dark-mode"}],
+                },
+                {
+                    "id": "msg_u_1",
+                    "type": "user",
+                    "time": {"created": 1797000000000.0},
+                    "text": "do the step",
+                },
+            ]
+        }))
+    }
+
+    /// The newest-first list reads back chronological, and the verdict comes
+    /// from the run's actual final answer.
+    #[tokio::test]
+    async fn the_transcript_is_chronological_over_a_newest_first_message_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/session/{SESSION}/message")))
+            .respond_with(newest_first_messages())
+            .mount(&server)
+            .await;
+
+        let gateway = gateway(&server);
+        let transcript = gateway.transcript(SESSION).await.expect("transcript read");
+        let speakers: Vec<&str> = transcript.iter().map(|e| e.speaker.as_str()).collect();
+        assert_eq!(speakers, vec!["user", "assistant", "idle"]);
+        assert_eq!(
+            crate::runner::parse_verdict(&transcript),
+            crate::runner::Verdict::Completed {
+                change_id: Some("board-dark-mode".to_string())
+            }
+        );
     }
 }
