@@ -69,6 +69,6 @@ pub use ports::{
 };
 pub use status::Status;
 pub use ticket::{
-    AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, OpenSpecLink, SuiteResult,
+    AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, Intake, OpenSpecLink, SuiteResult,
     TestResults, Ticket, TicketId,
 };
