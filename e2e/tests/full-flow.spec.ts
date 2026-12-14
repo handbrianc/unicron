@@ -10,8 +10,10 @@
  * resumes (→ ready, and the pre-dispatch gate moves the ticket straight on
  * to implementing); the stub implementer fails three consecutive steps (→
  * blocked, repeatedly-failing-loop case). A second resume lets the
- * implementer succeed (implementing → verifying, where the DoD gate refuses
- * — no test results are recorded — and the ticket waits).
+ * implementer succeed (implementing → verifying), where the stub verifier
+ * records the suites it ran into the change directory; the runner attaches
+ * them before the advance attempt and the Definition-of-done gate passes
+ * (→ done).
  *
  * The `ready` and `implementing` passes between escalations last under a
  * second (the pre-dispatch gate and the stub's failures are instant), so the
@@ -34,8 +36,13 @@ interface TicketDetail {
   id: string;
   status: string;
   approved: boolean;
-  blocked: { case: string; case_label: string; reason: string; prior_status: string } | null;
+  blocked: { case: string; case_label: string; reason: string; prior_status: string; evidence: string[] } | null;
   sessions: Array<{ role: string; session_id: string }>;
+  test_results: {
+    unit?: { passed: boolean; summary: string };
+    integration?: { passed: boolean; summary: string };
+    e2e?: { passed: boolean; summary: string } | null;
+  } | null;
 }
 
 /** Poll the drill-down until the ticket reaches `status`. */
@@ -71,7 +78,7 @@ async function waitForSession(id: string, role: string, timeout = 30_000): Promi
 }
 
 test.describe("8.1 — the full factory flow on the Compose stack", () => {
-  test("change → blocked (approval) → unblock → blocked (failures) → unblock → verifying", async ({
+  test("change → blocked (approval) → unblock → blocked (failures) → unblock → verifying → done", async ({
     page,
   }) => {
     test.setTimeout(240_000);
@@ -156,20 +163,75 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     // verifying).
     expect(roles.filter((role) => role === "implementer").length).toBeGreaterThanOrEqual(4);
 
-    // The board agrees, and the ticket stays in verifying: nothing (no
-    // recorded test results, no agent) moves it past the DoD gate. Poll the
-    // Sample the API throughout a bounded window so a later wrong move is
-    // caught, not just a single successful response.
+    // The stub verifier records the suites it ran into the change directory
+    // (record-test-results D1); the runner attaches them before the advance
+    // attempt, the Definition-of-done gate passes, and the ticket reaches
+    // done on the same completion flow that recorded the verdict.
+    const doneDetail = await waitForStatus(ticket.id, "done", 60_000);
+    expect(doneDetail.blocked).toBeNull();
+    const results = doneDetail.test_results;
+    expect(results?.unit?.passed).toBe(true);
+    expect(results?.integration?.passed).toBe(true);
+    // The ticket is not dashboard-facing: no browser e2e is required or
+    // recorded.
+    expect(results?.e2e ?? null).toBeNull();
+
+    // The board agrees: the card sits in the Done column.
     await page.goto(boardUrl());
-    await expect(cardInColumn(page, ticket.id, "verifying")).toBeVisible();
-    let settled!: TicketDetail;
-    const observationDeadline = Date.now() + 5_000;
-    while (Date.now() < observationDeadline) {
-      const response = await api("GET", `/api/tickets/${ticket.id}`);
-      settled = (await response.json()) as TicketDetail;
-      expect(settled.status).toBe("verifying");
-      await page.waitForTimeout(250);
-    }
-    expect(settled.blocked).toBeNull();
+    await expect(cardInColumn(page, ticket.id, "done")).toBeVisible();
+  });
+
+  test("a verifier ok without recorded results fails the step and blocks at the threshold", async ({
+    page,
+  }) => {
+    test.setTimeout(240_000);
+
+    // The ticket title carries the stub's marker: its verifier answers ok
+    // but records nothing (record-test-results D1's failure path). It links
+    // its own change directory so the first test's recorded results cannot
+    // leak in. The ladder to verifying is the same as the first flow; the
+    // actions go through the API — the drill-down interactions are the
+    // first test's cover.
+    const created = await api("POST", "/api/tickets", {
+      title: "Compose no recorded results (no recorded results)",
+      change_id: "demo-change-no-results",
+    });
+    expect(created.status).toBe(201);
+    const ticket = (await created.json()) as { id: string };
+    expect(ticket.id).toBeTruthy();
+
+    const blockedForApproval = await waitForStatus(ticket.id, "blocked");
+    expect(blockedForApproval.blocked?.case).toBe("proposal_approval");
+    await api("POST", `/api/tickets/${ticket.id}/approve`, {});
+    await api("POST", `/api/tickets/${ticket.id}/resume`, {});
+
+    // The stub implementer fails three consecutive steps again (→ blocked,
+    // repeatedly-failing-loop), then a second resume lets it succeed and
+    // hand over to the verifier.
+    const blockedForFailures = await waitForStatus(ticket.id, "blocked", 60_000);
+    expect(blockedForFailures.blocked?.case).toBe("repeatedly_failing_loop");
+    await api("POST", `/api/tickets/${ticket.id}/resume`, {});
+
+    // The verifier answers ok with nothing recorded: the runner attaches
+    // nothing, the DoD gate refuses, and the refusal is a failed step
+    // (record-test-results D3). The reconcile loop re-derives the trigger —
+    // a refused DoD never waits for human input — so the verifier re-runs
+    // until the consecutive-failure threshold blocks the ticket for a
+    // human.
+    const blocked = await waitForStatus(ticket.id, "blocked", 120_000);
+    expect(blocked.blocked?.case).toBe("repeatedly_failing_loop");
+    expect(blocked.blocked?.prior_status).toBe("verifying");
+    // The refusal's unmet criteria ride as the failures' evidence: the
+    // blocked card names what the gate found missing.
+    expect(blocked.blocked?.evidence).toContain("unit test results are recorded");
+    expect(blocked.blocked?.evidence).toContain("integration test results are recorded");
+    // Nothing was ever attached: no recorded results on the ticket.
+    expect(blocked.test_results).toBeNull();
+
+    // The board shows the blocked card with the escalation.
+    await page.goto(boardUrl());
+    const blockedCard = cardInColumn(page, ticket.id, "blocked");
+    await expect(blockedCard).toBeVisible();
+    await expect(blockedCard).toContainText("repeatedly failing loop");
   });
 });

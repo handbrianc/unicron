@@ -39,12 +39,12 @@ use unicron_core::{
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
 use crate::dto::{
-    BoardData, BoardEvent, Doc, MutationError, SessionInfo, TicketDetail, TicketSummary,
-    TranscriptData,
+    BoardData, BoardEvent, Doc, MutationError, SessionInfo, TestResultsDto, TicketDetail,
+    TicketSummary, TranscriptData,
 };
 use crate::events::{EventFanout, InMemoryFanout};
 use mapping::{
-    blocked_info, intake_info, next_free_change_id, slugify_title, store_entry,
+    blocked_info, intake_info, next_free_change_id, slugify_title, store_entry, suite_result,
     supplemental_doc_names, transcript_message, valid_change_id,
 };
 
@@ -221,6 +221,11 @@ impl AppServices {
             dashboard_facing: ticket.dashboard_facing,
             blocked: ticket.blocked.as_ref().map(blocked_info),
             approved: ticket.approval.is_some(),
+            test_results: ticket.test_results.as_ref().map(|results| TestResultsDto {
+                unit: results.unit.as_ref().map(suite_result),
+                integration: results.integration.as_ref().map(suite_result),
+                e2e: results.e2e.as_ref().map(suite_result),
+            }),
             proposal,
             supplemental_docs,
             proposal_missing,

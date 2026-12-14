@@ -104,6 +104,24 @@ mod tests {
     }
 }
 
+/// One recorded suite's result in the drill-down (the verifier's
+/// attestation, record-test-results D1): what ran and whether it passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SuiteResultDto {
+    pub passed: bool,
+    pub summary: String,
+    pub output_ref: Option<String>,
+}
+
+/// The recorded test results the Definition-of-done gate consumed — a wire
+/// mirror of `unicron_core::ticket::TestResults`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TestResultsDto {
+    pub unit: Option<SuiteResultDto>,
+    pub integration: Option<SuiteResultDto>,
+    pub e2e: Option<SuiteResultDto>,
+}
+
 /// Full drill-down data for one ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TicketDetail {
@@ -128,6 +146,10 @@ pub struct TicketDetail {
     /// Whether a human approval of the proposal is recorded (the Definition
     /// of Ready's approval criterion).
     pub approved: bool,
+    /// The test results the verifier recorded and the Definition-of-done
+    /// gate consumed (record-test-results D1); `None` until a verifier
+    /// records them.
+    pub test_results: Option<TestResultsDto>,
     /// The factory project directory (informational; its `openspec/` docs
     /// are served by the dashboard at `/api/files/openspec/{path}`).
     pub project: String,

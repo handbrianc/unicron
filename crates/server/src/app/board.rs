@@ -9,7 +9,10 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::future::Future;
 
-use crate::dto::{BoardData, COLUMNS, IntakeInfo, TicketDetail, TicketSummary, TranscriptData};
+use crate::dto::{
+    BoardData, COLUMNS, IntakeInfo, SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary,
+    TranscriptData,
+};
 
 /// The board: columns left to right, one card per ticket.
 #[island]
@@ -490,6 +493,57 @@ fn card_view(
     }
 }
 
+/// One recorded suite in the "Test results" section: the suite label, the
+/// pass/fail verdict (the cards' chip vocabulary; `chip warn` marks the
+/// failing case), the summary, and the muted output reference when recorded.
+fn suite_row(label: &'static str, suite: SuiteResultDto) -> impl IntoView {
+    let (verdict_class, verdict) = if suite.passed {
+        ("chip", "pass")
+    } else {
+        ("chip warn", "fail")
+    };
+    view! {
+        <li>
+            <span class="chip">{label}</span>
+            " "
+            <span class=verdict_class>{verdict}</span>
+            " "
+            <span>{suite.summary}</span>
+            {suite
+                .output_ref
+                .map(|output| view! { <span class="muted">" — "{output}</span> })}
+        </li>
+    }
+}
+
+/// The "Test results" section of the drill-down (record-test-results): what
+/// the verifier recorded and the Definition-of-done gate consumed. Rendered
+/// only once results exist, one row per recorded suite. The rows reuse the
+/// drill-down's row-list styling (`ul.sessions`) but carry no `.session`
+/// class, so session-scoped styling and selectors keep matching session rows
+/// only.
+fn test_results_view(results: TestResultsDto) -> impl IntoView {
+    let TestResultsDto {
+        unit,
+        integration,
+        e2e,
+    } = results;
+    let rows: Vec<_> = [("unit", unit), ("integration", integration), ("e2e", e2e)]
+        .into_iter()
+        .filter_map(|(label, suite)| suite.map(|suite| suite_row(label, suite)))
+        .collect();
+    let no_rows = rows.is_empty();
+    view! {
+        <section class="detail-section">
+            <h3>"Test results"</h3>
+            <ul class="sessions">
+                {rows}
+            </ul>
+            {no_rows.then(|| view! { <p class="muted">"No suite results recorded."</p> })}
+        </section>
+    }
+}
+
 fn detail_view(
     data: TicketDetail,
     board: RwSignal<BoardData>,
@@ -716,6 +770,8 @@ fn detail_view(
                     .is_empty()
                     .then(|| view! { <p class="muted">"No supplemental documents."</p> })}
             </section>
+
+            {data.test_results.clone().map(test_results_view)}
 
             <section class="detail-section">
                 <h3>"Sessions"</h3>
