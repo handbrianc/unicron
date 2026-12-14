@@ -198,6 +198,36 @@ impl<E: unicron_core::EscalationStore> EscalationRecords for E {
     }
 }
 
+/// Factory state (mirrors [`unicron_core::ports::FactoryStateStore`]): the
+/// single-row active-project binding (create-projects-on-volume D6) — which
+/// factory project the instance was last bound to, persisted so a restart
+/// re-binds it (design D2's `persisted` tier).
+pub trait FactoryStateRecords: Send + Sync {
+    /// The persisted active project path; `None` when unbound.
+    fn get_active(&self) -> BoxFuture<'_, Result<Option<String>, unicron_core::StorageError>>;
+
+    /// Persist (or clear) the active project path.
+    fn set_active<'a>(
+        &'a self,
+        path: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
+}
+
+impl<S: unicron_core::ports::FactoryStateStore> FactoryStateRecords for S {
+    fn get_active(&self) -> BoxFuture<'_, Result<Option<String>, unicron_core::StorageError>> {
+        Box::pin(unicron_core::ports::FactoryStateStore::get_active(self))
+    }
+
+    fn set_active<'a>(
+        &'a self,
+        path: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::ports::FactoryStateStore::set_active(
+            self, path,
+        ))
+    }
+}
+
 /// Work-trigger publisher: the seam between status changes and the
 /// orchestrator's queue. The in-memory stack has no lane (`None`); the real
 /// stack publishes into NATS JetStream. Fire-and-forget by design: triggers

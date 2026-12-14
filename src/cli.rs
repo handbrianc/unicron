@@ -62,6 +62,21 @@ pub fn create_ticket(base: &str, title: &str, change: Option<&str>) -> anyhow::R
     Ok(())
 }
 
+/// `unicron project create`: POSTs the project and prints the created
+/// summary (`project <name> — <path>`).
+pub fn create_project(base: &str, name: &str) -> anyhow::Result<()> {
+    let summary = request_json(
+        ureq::post(&format!("{base}/api/projects")).send_json(serde_json::json!({ "name": name })),
+        base,
+    )?;
+    println!(
+        "project {} — {}",
+        str_of(&summary["name"]),
+        str_of(&summary["path"])
+    );
+    Ok(())
+}
+
 /// `unicron ticket list`: the board as aligned plain-text columns.
 pub fn list_tickets(base: &str) -> anyhow::Result<()> {
     let board = request_json(ureq::get(&format!("{base}/api/board")).call(), base)?;

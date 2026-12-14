@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT active_project FROM factory_state WHERE id = 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "active_project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "factory_state",
+            "name": "active_project"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "eac5b59c011674da72d884d137a658ff56a6ec11925c24a22169f2b92fe6814d"
+}

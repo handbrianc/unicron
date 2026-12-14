@@ -28,12 +28,125 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let new_constraints = RwSignal::new(String::new());
     let new_acceptance = RwSignal::new(String::new());
 
+    // Project binding (design D7): the create-project form's state. While the
+    // instance is unbound the form is always visible; while bound it stays
+    // collapsed until the "New project" affordance reveals it.
+    let new_project_name = RwSignal::new(String::new());
+    let show_project_form = RwSignal::new(false);
+    let project_pending = RwSignal::new(false);
+    let project_error = RwSignal::new(None::<String>);
+    let project_notice = RwSignal::new(None::<String>);
+
     // --- live updates (client only; a no-op while rendering on the server) ---
     connect_events(board, transcript_session, transcript);
 
     // --- layout -------------------------------------------------------------
     view! {
         <div class="board-wrap">
+            // Project binding (design D7): the island renders its own project
+            // strip above the columns — while unbound it is the create-project
+            // panel (the only way to bind the instance, so it renders first),
+            // while bound it collapses to a topbar row with the active path
+            // and a new-project affordance. Server-rendered with the island,
+            // so the page reads without JS.
+            //
+            // The form itself is a static node below the reactive strip: the
+            // strip re-renders on every board refetch, and a form inside it
+            // would re-create the name input mid-keystroke (focus and caret
+            // lost on every SSE event). Only visibility is reactive — the
+            // `hidden` attribute — so one input serves both states.
+            <section
+                class="project-area"
+                class:unbound=move || board.get().project.is_none()
+            >
+                {move || {
+                    match board.get().project {
+                        Some(path) => {
+                            let full_path = path.clone();
+                            view! {
+                                <div class="project-topbar">
+                                    <span class="project-label">"Project"</span>
+                                    <span
+                                        class="project-path"
+                                        data-testid="project-path"
+                                        title=full_path
+                                    >
+                                        {path}
+                                    </span>
+                                    <button
+                                        class="button project-toggle"
+                                        data-testid="new-project-toggle"
+                                        on:click=move |_| toggle_project_form(
+                                            show_project_form,
+                                            project_error,
+                                            project_notice,
+                                        )
+                                    >
+                                        {move || {
+                                            if show_project_form.get() {
+                                                "Cancel".to_string()
+                                            } else {
+                                                "New project".to_string()
+                                            }
+                                        }}
+                                    </button>
+                                </div>
+                            }
+                                .into_any()
+                        }
+                        None => {
+                            view! {
+                                <div class="project-intro">
+                                    <p class="project-heading">"No project bound"</p>
+                                    <p class="muted">
+                                        "Create a project to start: the factory creates \
+                                         the project folder on the projects volume, and the \
+                                         name becomes the top-level folder."
+                                    </p>
+                                </div>
+                            }
+                                .into_any()
+                        }
+                    }
+                }}
+
+                <div
+                    class="project-form"
+                    hidden=move || board.get().project.is_some() && !show_project_form.get()
+                >
+                    <input
+                        class="input"
+                        placeholder="Project name"
+                        data-testid="create-project-name"
+                        bind:value=new_project_name
+                    />
+                    <button
+                        class="button primary"
+                        data-testid="create-project-submit"
+                        disabled=move || project_pending.get()
+                        on:click=move |_| create_project_action(
+                            new_project_name,
+                            project_pending,
+                            show_project_form,
+                            project_error,
+                            project_notice,
+                            board,
+                        )
+                    >
+                        "Create project"
+                    </button>
+                </div>
+
+                {move || {
+                    project_error.get().map(|text| view! { <p class="error-line">{text}</p> })
+                }}
+                {move || {
+                    project_notice
+                        .get()
+                        .map(|text| view! { <p class="muted project-notice">{text}</p> })
+                }}
+            </section>
+
             <div class="board-toolbar">
                 <input
                     class="input"
@@ -219,6 +332,64 @@ fn create_ticket_action(
             Err(error) => message.set(Some(error.to_string())),
         }
     });
+}
+
+/// Creates a factory project by name (design D5/D7): the server creates the
+/// folder on the projects volume, binds it as the active project, and returns
+/// its absolute path. On success the form resets and hides, the board
+/// refetches (the strip then shows the bound path), and the path seeds a
+/// short success line; on failure the message shows near the form. The only
+/// client-side check is non-empty — the server owns the name rules and its
+/// messages are the truth.
+fn create_project_action(
+    new_project_name: RwSignal<String>,
+    project_pending: RwSignal<bool>,
+    show_project_form: RwSignal<bool>,
+    project_error: RwSignal<Option<String>>,
+    project_notice: RwSignal<Option<String>>,
+    board: RwSignal<BoardData>,
+) {
+    spawn_local(async move {
+        // A create already running owns the form: the disabled button hides
+        // this from the user, but a queued double click would race the same
+        // name into `project_exists`.
+        if project_pending.get_untracked() {
+            return;
+        }
+        // The notice describes the previous create; a new attempt starts clean.
+        project_notice.set(None);
+        let name = new_project_name.get_untracked().trim().to_string();
+        if name.is_empty() {
+            project_error.set(Some("Enter a project name.".to_string()));
+            return;
+        }
+        project_pending.set(true);
+        let result = crate::app::fns::create_project(name).await;
+        project_pending.set(false);
+        match result {
+            Ok(project) => {
+                new_project_name.set(String::new());
+                show_project_form.set(false);
+                project_error.set(None);
+                project_notice.set(Some(format!("Project created at {}", project.path)));
+                refetch_board(board);
+            }
+            Err(error) => project_error.set(Some(error.to_string())),
+        }
+    });
+}
+
+/// Reveals or hides the create-project form in the bound state (the unbound
+/// panel keeps it always visible). A fresh reveal starts clean: leftovers
+/// from the previous attempt would read as feedback about the next one.
+fn toggle_project_form(
+    show_project_form: RwSignal<bool>,
+    project_error: RwSignal<Option<String>>,
+    project_notice: RwSignal<Option<String>>,
+) {
+    show_project_form.update(|open| *open = !*open);
+    project_error.set(None);
+    project_notice.set(None);
 }
 
 fn open_detail_action(

@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use futures_util::FutureExt;
 use unicron_config::{Config, DefaultsConfig, ProjectConfig, RolesConfig};
 use unicron_core::memory::{
-    InMemoryEscalationStore, InMemorySessionGateway, InMemorySessionStore,
-    InMemoryTicketRepository, InMemoryTranscriptStore, InMemoryWorkQueue,
+    InMemoryEscalationStore, InMemoryFactoryStateStore, InMemorySessionGateway,
+    InMemorySessionStore, InMemoryTicketRepository, InMemoryTranscriptStore, InMemoryWorkQueue,
 };
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, GateKind, QueueError, Status, StorageError, Ticket, TicketId,
@@ -28,7 +28,7 @@ use unicron_orchestrator::{
 };
 use unicron_server::events::InMemoryFanout;
 use unicron_server::real::reconcile_once;
-use unicron_server::state::{AppServices, SessionRegistry, TriggerSink};
+use unicron_server::state::{AppServices, ProjectHandle, SessionRegistry, TriggerSink};
 
 /// The proposal the "planner" drafts (the gate only checks presence).
 const DRAFTED_PROPOSAL: &str = "# Proposal\n\nINVEST: add cookie-based login as one deliverable\n";
@@ -123,12 +123,14 @@ fn services_with(
         session_store: Arc::new(InMemorySessionStore::new()),
         transcripts: Arc::new(InMemoryTranscriptStore::new()),
         escalations: Arc::new(InMemoryEscalationStore::new()),
+        factory_state: Arc::new(InMemoryFactoryStateStore::new()),
         fanout: InMemoryFanout::shared(64),
         client: Arc::new(
             OpenCodeClient::new("http://127.0.0.1:1").expect("client with unreachable endpoint"),
         ),
         registry: SessionRegistry::new(),
-        project_path: project.to_path_buf(),
+        project: ProjectHandle::new(Some(project.to_path_buf())),
+        projects_root: None,
         openchamber: None,
         triggers,
     }

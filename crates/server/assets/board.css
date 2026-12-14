@@ -124,6 +124,90 @@ body {
   padding: var(--space-2) var(--space-3);
 }
 
+/* --- project binding (design D7) ------------------------------------------ */
+
+/* The island's project strip above the columns: while unbound it is the
+   create-project panel — the card language of the columns, with an accent
+   edge so the state is impossible to miss but not garish — while bound it
+   collapses to a compact topbar row with the active path. */
+
+.project-area {
+  margin-bottom: var(--space-3);
+}
+
+.project-area.unbound {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius);
+  padding: var(--space-3) var(--space-4);
+}
+
+.project-intro p {
+  margin: 0 0 var(--space-1);
+}
+
+.project-heading {
+  font-weight: 600;
+}
+
+.project-topbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.project-label {
+  font-size: 0.85rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+/* The active project's path: muted and truncating; the full path stays on
+   the title attribute. */
+.project-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.button.project-toggle {
+  flex: 0 0 auto;
+  padding: 3px 10px;
+  font-size: 0.85rem;
+}
+
+/* One static form node shared by the unbound panel and the bound reveal —
+   hidden, never unmounted, so board refetches cannot re-create the name
+   input under a typing user. */
+.project-form {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-top: var(--space-2);
+}
+
+.project-form .input {
+  flex: 1 1 240px;
+  max-width: 360px;
+}
+
+.project-form[hidden] {
+  display: none;
+}
+
+.project-area .error-line,
+.project-area .project-notice {
+  margin: var(--space-2) 0 0;
+}
+
 /* --- columns and cards -------------------------------------------------- */
 
 .board {

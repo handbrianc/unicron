@@ -12,6 +12,7 @@
 //! the single source of those spellings.
 
 pub mod escalation_store;
+pub mod factory_state_store;
 pub mod session_store;
 pub mod ticket_repo;
 pub mod transcript_store;
@@ -26,6 +27,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
 pub use escalation_store::PgEscalationStore;
+pub use factory_state_store::PgFactoryStateStore;
 pub use session_store::PgSessionStore;
 pub use ticket_repo::PgTicketRepository;
 pub use transcript_store::PgTranscriptStore;

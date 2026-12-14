@@ -11,7 +11,7 @@ use serde_json::json;
 use unicron_core::{Escalation, Status, TicketId};
 
 use crate::dto::{
-    BoardData, MutationError, SessionInfo, TicketDetail, TicketSummary, TranscriptData,
+    BoardData, MutationError, ProjectData, SessionInfo, TicketDetail, TicketSummary, TranscriptData,
 };
 use crate::state::{self, AppServices, DASHBOARD_ACTOR};
 
@@ -30,8 +30,14 @@ impl ApiError {
     fn from_action(error: MutationError) -> Self {
         let status = match error.code.as_str() {
             "ticket_not_found" => StatusCode::NOT_FOUND,
-            "gate_refused" | "illegal_transition" | "invalid_state" => StatusCode::CONFLICT,
-            "invalid_input" | "invalid_status" | "invalid_case" => StatusCode::BAD_REQUEST,
+            // Conflicts with the instance's state: a refused gate, an illegal
+            // move, an existing project folder, or no bound project to create
+            // a ticket in (a retry after creating one can succeed).
+            "gate_refused" | "illegal_transition" | "invalid_state" | "project_exists"
+            | "no_project" => StatusCode::CONFLICT,
+            "invalid_input" | "invalid_status" | "invalid_case" | "invalid_name" => {
+                StatusCode::BAD_REQUEST
+            }
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, error)
@@ -144,6 +150,27 @@ pub async fn ticket_detail(
             .await
             .map_err(ApiError::from_action)?,
     ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateProjectRequest {
+    /// The project's name — also the top-level folder name on the projects
+    /// root (design D5).
+    pub name: String,
+}
+
+/// Create a factory project under the configured projects root and bind the
+/// instance to it (design D5). The response carries the answer — the UI
+/// refetches the board from it, no SSE event is needed.
+pub async fn create_project(
+    State(services): State<AppServices>,
+    Json(request): Json<CreateProjectRequest>,
+) -> Result<(StatusCode, Json<ProjectData>), ApiError> {
+    let project = services
+        .create_project(&request.name)
+        .await
+        .map_err(ApiError::from_action)?;
+    Ok((StatusCode::CREATED, Json(project)))
 }
 
 #[derive(Debug, Deserialize)]

@@ -107,6 +107,10 @@ pub struct SessionRequest {
     pub ticket_id: TicketId,
     pub role: ActorRole,
     pub model: Option<String>,
+    /// The directory agent sessions for this request run in (design D4): the
+    /// ticket's stamped project, set by the callers. `None` = the gateway's
+    /// default directory.
+    pub directory: Option<String>,
 }
 
 /// The handle returned when a session is opened.
@@ -233,4 +237,21 @@ pub trait EscalationStore: Send + Sync {
         &self,
         ticket_id: TicketId,
     ) -> impl Future<Output = Result<Vec<EscalationRecord>, StorageError>> + Send;
+}
+
+/// Factory-state persistence port (design D6): the single active project
+/// binding, persisted in the one-row `factory_state` table so a restart
+/// rebinds to the project the operator left active (the boot-time pin and
+/// the config file still take precedence over it — design D2's resolution
+/// order). `None` = no project is bound (the unbound state).
+pub trait FactoryStateStore: Send + Sync {
+    /// The active project binding's absolute path, if any.
+    fn get_active(&self) -> impl Future<Output = Result<Option<String>, StorageError>> + Send;
+
+    /// Replace the active project binding; `None` clears it (unused for now,
+    /// but keeps the port honest).
+    fn set_active(
+        &self,
+        path: Option<&str>,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
 }

@@ -41,6 +41,11 @@ enum Command {
         #[command(subcommand)]
         command: TicketCommand,
     },
+    /// Manage factory projects (created on the projects root)
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
     /// Print a factory status summary
     Status,
     /// Validate configuration
@@ -79,6 +84,19 @@ enum TicketCommand {
     Create(CreateTicketArgs),
     /// List tickets
     List,
+}
+
+#[derive(Subcommand)]
+enum ProjectCommand {
+    /// Create a factory project under the configured projects root
+    /// (`<root>/<name>` becomes the directory the factory works on)
+    Create(CreateProjectArgs),
+}
+
+#[derive(clap::Args)]
+struct CreateProjectArgs {
+    /// Project name — also the top-level folder name under the projects root
+    name: String,
 }
 
 #[derive(clap::Args)]
@@ -120,6 +138,12 @@ async fn main() -> anyhow::Result<()> {
                 cli::list_tickets(&base)
             }
         },
+        Command::Project { command } => match command {
+            ProjectCommand::Create(args) => {
+                let base = cli::base_url()?;
+                cli::create_project(&base, &args.name)
+            }
+        },
         Command::Status => status(),
         Command::Config { command } => match command {
             ConfigCommand::Check => config_check(),
@@ -132,7 +156,9 @@ const INIT_FILE_HEADER: &str = "\
 # This file configures the unicron instance (the directory it lives in); the
 # factory project it drives is [project] path. Environment variables override
 # these values: DATABASE_URL, NATS_URL, OPENCODE_BASE_URL,
-# UNICRON_OPENCHAMBER_URL, UNICRON_BIND, UNICRON_DEFAULT_MODEL. Re-run
+# UNICRON_OPENCHAMBER_URL, UNICRON_BIND, UNICRON_DEFAULT_MODEL,
+# UNICRON_PROJECTS_ROOT (where dashboard-created projects live; a configured
+# root also allows starting without a [project] binding). Re-run
 # `unicron init --force` to regenerate it.
 ";
 

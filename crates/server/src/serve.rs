@@ -90,6 +90,7 @@ pub fn build_router(services: AppServices) -> Router {
         .route("/api/health", get(crate::api::health))
         .route("/api/board", get(crate::api::board))
         .route("/api/tickets", post(crate::api::create_ticket))
+        .route("/api/projects", post(crate::api::create_project))
         .route("/api/tickets/{id}", get(crate::api::ticket_detail))
         .route("/api/tickets/{id}/advance", post(crate::api::advance))
         .route("/api/tickets/{id}/approve", post(crate::api::approve))

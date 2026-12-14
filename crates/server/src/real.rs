@@ -29,6 +29,7 @@
 //!   the planner's drafted `proposal.md` back onto the ticket and advances
 //!   it (design D3).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,20 +38,21 @@ use async_nats::jetstream;
 use futures_util::StreamExt;
 use tracing::{debug, info, warn};
 use unicron_config::{
-    Config, ProcessEnv, ROLES, load_sidecar_instructions, pg_max_connections, runner_poll_ms,
+    Config, ProcessEnv, ROLES, ValueSource, load_sidecar_instructions, pg_max_connections,
+    runner_poll_ms,
 };
 use unicron_core::gate::{
     GateKind, GateResult, check_definition_of_done, check_definition_of_ready,
     check_proposal_present,
 };
 use unicron_core::pg::{
-    PgEscalationStore, PgSessionStore, PgTicketRepository, PgTranscriptStore, connect,
-    run_migrations,
+    PgEscalationStore, PgFactoryStateStore, PgSessionStore, PgTicketRepository, PgTranscriptStore,
+    connect, run_migrations,
 };
 use unicron_core::ports::SessionHandle;
 use unicron_core::{
-    ActionOutcome, ActorRole, DEFAULT_FAILURE_THRESHOLD, EventKind, NATS_SUBJECT_PREFIX, Status,
-    Ticket, TicketId, WorkTrigger, machine,
+    ActionOutcome, ActorRole, DEFAULT_FAILURE_THRESHOLD, EventKind, FactoryStateStore,
+    NATS_SUBJECT_PREFIX, Status, Ticket, TicketId, WorkTrigger, machine,
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
@@ -60,7 +62,7 @@ use unicron_orchestrator::{
 
 use crate::dto::BoardEvent;
 use crate::events::InMemoryFanout;
-use crate::state::{AppServices, FANOUT_CAPACITY, SessionRegistry, TriggerSink};
+use crate::state::{AppServices, FANOUT_CAPACITY, ProjectHandle, SessionRegistry, TriggerSink};
 
 /// The reconcile-loop interval override, in milliseconds.
 const ENV_RECONCILE_MS: &str = "UNICRON_RECONCILE_MS";
@@ -139,6 +141,17 @@ pub async fn start(
         .context("running the database migrations")?;
     info!("postgres ports ready (migrations applied)");
 
+    // The active factory-project binding (design D2): resolved once at boot
+    // into the shared handle — pin > persisted > file > unbound. Unbound is
+    // legal when a projects root is configured (design D1): the dashboard
+    // then offers project creation.
+    let factory_state = PgFactoryStateStore::new(pool.clone());
+    let binding = resolve_binding(config, &factory_state).await;
+    match &binding {
+        Some(project) => info!(project = %project.display(), "factory project bound"),
+        None => info!("no factory project bound; projects can be created from the dashboard"),
+    }
+
     let nats = async_nats::connect(nats_url)
         .await
         .with_context(|| format!("connecting to NATS at {nats_url}"))?;
@@ -150,19 +163,30 @@ pub async fn start(
     ));
 
     let session_store = PgSessionStore::new(pool.clone());
+    // The gateway's constructor directory is the boot-time binding as the
+    // fallback (empty when unbound): a stamped `SessionRequest.directory`
+    // wins per ticket (design D4).
+    let gateway_fallback = binding
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let services = AppServices {
         tickets: Arc::new(PgTicketRepository::new(pool.clone())),
         sessions: Arc::new(OpenCodeSessionGateway::new(
             (*client).clone(),
-            config.project_path(),
+            gateway_fallback.clone(),
         )),
         session_store: Arc::new(session_store.clone()),
         transcripts: Arc::new(PgTranscriptStore::new(pool.clone())),
         escalations: Arc::new(PgEscalationStore::new(pool.clone())),
+        factory_state: Arc::new(factory_state),
         fanout: InMemoryFanout::shared(FANOUT_CAPACITY),
         client,
         registry: SessionRegistry::new(),
-        project_path: config.project_path(),
+        // The live binding is the handle (design D3); the runner keeps the
+        // boot-time value as its legacy fallback (design D4).
+        project: ProjectHandle::new(binding.clone()),
+        projects_root: config.projects_root(),
         openchamber: config.openchamber_url().map(str::to_string),
         triggers: Some(Arc::new(NatsTriggerSink::new(nats.clone()))),
     };
@@ -212,9 +236,10 @@ pub async fn start(
         failure_threshold: config
             .failure_threshold()
             .unwrap_or(DEFAULT_FAILURE_THRESHOLD),
-        // The factory root: the planner's draft detection snapshots and
-        // attaches against the same directory the agent sessions run in.
-        factory_root: Some(services.project_path.clone()),
+        // The boot-time binding (design D3/D4): the legacy rows' fallback
+        // root for draft snapshot/attach and verifier results — new tickets
+        // carry their project and never consult this.
+        factory_root: binding.clone(),
     };
     let fanout = NatsEventFanout::connect(nats_url)
         .await
@@ -225,7 +250,7 @@ pub async fn start(
             .map_err(|error| anyhow::anyhow!("connecting the {role} work queue: {error}"))?;
         let repo = PgTicketRepository::new(pool.clone());
         let gateway =
-            OpenCodeSessionGateway::new((*services.client).clone(), services.project_path.clone());
+            OpenCodeSessionGateway::new((*services.client).clone(), gateway_fallback.clone());
         let runner = RoleRunner::new(
             queue,
             repo,
@@ -247,6 +272,54 @@ pub async fn start(
 
     crate::relay::spawn(services.clone());
     Ok(services)
+}
+
+/// Resolves the active factory-project binding at boot (design D2), in
+/// precedence order:
+///
+/// 1. **pin** — `UNICRON_PROJECT_PATH` (`sources.project == Env`): the
+///    operator pointed the instance at a directory explicitly; it wins over
+///    everything, including the persisted binding.
+/// 2. **persisted** — the project the instance was last bound to
+///    (`factory_state.active_project`, design D6), when its directory still
+///    exists; a vanished directory warns and falls through — the same
+///    honesty the file binding has always had (the design's risk note on
+///    name/folder drift).
+/// 3. **file** — `[project] path` in `unicron.toml`
+///    (`sources.project == File`).
+/// 4. **unbound** — `None`, legal when a projects root is configured
+///    (design D1): the dashboard renders the create-project form.
+///
+/// `Config::project_path()` keeps merging env+file for the CLI surfaces;
+/// the server distinguishes env-pin from file via the existing
+/// `sources.project` provenance.
+async fn resolve_binding(config: &Config, factory_state: &PgFactoryStateStore) -> Option<PathBuf> {
+    let pin = (config.sources.project == ValueSource::Env).then(|| config.project_path());
+    let persisted = if pin.is_some() {
+        None
+    } else {
+        match factory_state.get_active().await {
+            Ok(Some(path)) => {
+                let path = PathBuf::from(path);
+                if path.is_dir() {
+                    Some(path)
+                } else {
+                    warn!(
+                        project = %path.display(),
+                        "the persisted project's directory no longer exists; starting unbound"
+                    );
+                    None
+                }
+            }
+            Ok(None) => None,
+            Err(error) => {
+                warn!("reading the persisted project binding failed: {error}");
+                None
+            }
+        }
+    };
+    let file = (config.sources.project == ValueSource::File).then(|| config.project_path());
+    pin.or(persisted).or(file)
 }
 
 /// Resolves the per-role models using the shared configuration layering.

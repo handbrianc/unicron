@@ -21,7 +21,7 @@
 //! to the ticket before the advance attempt (D3–D5).
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -374,11 +374,16 @@ pub struct RunnerOptions {
     /// (the `[orchestration]` `failure_threshold` override, else core's
     /// default).
     pub failure_threshold: u32,
-    /// The factory project root (config `project.path`): where the planner's
-    /// draft detection snapshots `openspec/changes/` and reads a drafted
-    /// change's artifacts to attach it to the ticket (honest-step-completion
-    /// D4/D5). `None` — the in-memory test stacks — disables draft linking;
-    /// a planner completion then advances nothing, as before this change.
+    /// The boot-time factory project binding (config `project.path`, when
+    /// one was resolved at startup): the fallback for tickets that carry no
+    /// project stamp — legacy rows created before per-ticket stamps (D4 of
+    /// create-projects-on-volume). Stamped tickets address their own project
+    /// and never read this. Where the planner's draft detection snapshots
+    /// `openspec/changes/` and reads a drafted change's artifacts to attach
+    /// it to the ticket (honest-step-completion D4/D5) for unstamped
+    /// tickets. `None` — the in-memory test stacks — disables draft linking
+    /// for them; a planner completion then advances nothing, as before this
+    /// change.
     pub factory_root: Option<PathBuf>,
 }
 
@@ -605,15 +610,13 @@ where
         // rule as at the load above (design D2).
         let step_start_status = ticket.status;
 
-        // The planner's draft detection snapshots the factory's change
-        // directories before the step runs (design D4): whatever appears
-        // under `openspec/changes/` during the step is a draft created by
-        // it.
+        // The planner's draft detection snapshots the ticket project's
+        // change directories before the step runs (design D4): whatever
+        // appears under `openspec/changes/` during the step is a draft
+        // created by it. The root is the ticket's own stamp, falling back to
+        // the boot-time factory root for unstamped tickets.
         let change_snapshot = match role {
-            ActorRole::Planner => self
-                .factory_root
-                .as_ref()
-                .map(|root| change_ids_on_disk(root)),
+            ActorRole::Planner => self.root_for(&ticket).map(|root| change_ids_on_disk(&root)),
             _ => None,
         };
 
@@ -929,9 +932,9 @@ where
         // previously attached results rather than leaving stale gate inputs.
         if role == ActorRole::Verifier
             && let Some(link) = ticket.openspec.clone()
-            && let Some(root) = &self.factory_root
+            && let Some(root) = self.root_for(ticket)
         {
-            match read_test_results(root, &link.change_id) {
+            match read_test_results(&root, &link.change_id) {
                 Some(results) => ticket.attach_test_results(results),
                 None => ticket.test_results = None,
             }
@@ -947,14 +950,14 @@ where
         }
 
         // The planner's draft attach (design D5): link the resolved change
-        // and re-derive the gate inputs from the factory's on-disk artifacts
-        // BEFORE the advance attempt, so the same completion flow that today
-        // records a refusal records the advance. A vanished draft directory
-        // (or no factory root) attaches nothing — the advance is then
-        // refused as before, which keeps the failure visible on the ticket
-        // (D6).
-        if let (Some(change_id), Some(root)) = (&outcome.change_id, &self.factory_root) {
-            let artifacts = read_change_artifacts(root, change_id);
+        // and re-derive the gate inputs from the ticket project's on-disk
+        // artifacts BEFORE the advance attempt, so the same completion flow
+        // that today records a refusal records the advance. A vanished
+        // draft directory (or no project root — no stamp, no boot-time
+        // binding) attaches nothing — the advance is then refused as
+        // before, which keeps the failure visible on the ticket (D6).
+        if let (Some(change_id), Some(root)) = (&outcome.change_id, self.root_for(ticket)) {
+            let artifacts = read_change_artifacts(&root, change_id);
             apply_change_artifacts(ticket, change_id, &artifacts);
         }
 
@@ -1023,10 +1026,24 @@ where
         }
     }
 
+    /// The project directory this ticket addresses: the ticket's own stamp
+    /// (the project it was created under) first, the boot-time factory root
+    /// as the legacy fallback, `None` when neither exists. Every per-ticket
+    /// filesystem and session address resolves through this (D4 of
+    /// create-projects-on-volume).
+    fn root_for(&self, ticket: &Ticket) -> Option<PathBuf> {
+        ticket
+            .project
+            .clone()
+            .map(PathBuf::from)
+            .or_else(|| self.factory_root.clone())
+    }
+
     /// Runs one role step: open the session (role agent definition + the
-    /// role's effective model), deliver the prompt, read the transcript,
-    /// parse the verdict. Gateway failures become failed outcomes — they are
-    /// escalation input, not orchestrator errors.
+    /// role's effective model, in the ticket's project directory — the
+    /// stamp, else the boot-time root), deliver the prompt, read the
+    /// transcript, parse the verdict. Gateway failures become failed
+    /// outcomes — they are escalation input, not orchestrator errors.
     async fn run_step(
         &self,
         ticket: &Ticket,
@@ -1046,10 +1063,17 @@ where
             }
         };
 
+        // The session runs where the ticket's project is: its stamped
+        // project, falling back to the boot-time factory root for unstamped
+        // tickets (D4). `None` leaves the location to the gateway's own
+        // fallback.
         let request = SessionRequest {
             ticket_id: ticket.id,
             role,
             model: Some(model),
+            directory: self
+                .root_for(ticket)
+                .map(|root| root.to_string_lossy().into_owned()),
         };
         let handle = match self.gateway.open(request).await {
             Ok(handle) => handle,
@@ -1092,7 +1116,10 @@ where
                 // re-apply (D6).
                 let change_id = match role {
                     ActorRole::Planner => {
-                        change_id.or_else(|| self.resolve_new_change_dir(change_snapshot.as_ref()))
+                        let root = self.root_for(ticket);
+                        change_id.or_else(|| {
+                            self.resolve_new_change_dir(root.as_deref(), change_snapshot.as_ref())
+                        })
                     }
                     _ => None,
                 };
@@ -1114,11 +1141,17 @@ where
     }
 
     /// The directory-diff fallback (design D4): the exactly-one change
-    /// directory created during the step that carries a proposal. Zero or
-    /// several candidates leave the link unset — the fallback never guesses,
-    /// and it only runs when the step snapshotted a factory root.
-    fn resolve_new_change_dir(&self, snapshot: Option<&HashSet<String>>) -> Option<String> {
-        let root = self.factory_root.as_ref()?;
+    /// directory created during the step that carries a proposal, under the
+    /// project root the step snapshotted (the ticket's stamp, else the
+    /// boot-time root). Zero or several candidates leave the link unset —
+    /// the fallback never guesses, and a rootless ticket (no stamp, no
+    /// boot-time binding) attaches nothing.
+    fn resolve_new_change_dir(
+        &self,
+        root: Option<&Path>,
+        snapshot: Option<&HashSet<String>>,
+    ) -> Option<String> {
+        let root = root?;
         let snapshot = snapshot?;
         let candidates: Vec<String> = change_ids_on_disk(root)
             .difference(snapshot)
@@ -1172,13 +1205,22 @@ mod tests {
     /// An owned runner over the in-memory stack; the ports stay reachable
     /// through the runner's accessors for scripting and assertions.
     fn test_runner() -> TestRunner {
+        test_runner_with_factory_root(None)
+    }
+
+    /// The same stack with an explicit boot-time factory root (the
+    /// per-ticket-stamp tests point it away from the ticket's project).
+    fn test_runner_with_factory_root(factory_root: Option<PathBuf>) -> TestRunner {
         RoleRunner::new(
             InMemoryWorkQueue::new(),
             InMemoryTicketRepository::new(),
             StubSessionGateway::new(),
             CollectorFanout::new(),
             RoleModels::from_config(&config()).expect("models resolve"),
-            RunnerOptions::default(),
+            RunnerOptions {
+                factory_root,
+                ..RunnerOptions::default()
+            },
         )
     }
 
@@ -1277,18 +1319,30 @@ mod tests {
         root: &Path,
         drafts: Vec<(String, Vec<(&'static str, &'static str)>)>,
     ) -> DraftingRunner {
+        drafting_runner_with_factory_root(root, Some(root.to_path_buf()), drafts)
+    }
+
+    /// A drafting runner whose drafts land in `draft_root` while the
+    /// boot-time factory root is `factory_root` — the two differ in the
+    /// per-ticket-stamp tests (D4): the gateway writes where the ticket's
+    /// project is, the runner's fallback binding points elsewhere.
+    fn drafting_runner_with_factory_root(
+        draft_root: &Path,
+        factory_root: Option<PathBuf>,
+        drafts: Vec<(String, Vec<(&'static str, &'static str)>)>,
+    ) -> DraftingRunner {
         RoleRunner::new(
             InMemoryWorkQueue::new(),
             InMemoryTicketRepository::new(),
             DraftingGateway {
                 inner: StubSessionGateway::new(),
-                root: root.to_path_buf(),
+                root: draft_root.to_path_buf(),
                 drafts,
             },
             CollectorFanout::new(),
             RoleModels::from_config(&config()).expect("models resolve"),
             RunnerOptions {
-                factory_root: Some(root.to_path_buf()),
+                factory_root,
                 ..RunnerOptions::default()
             },
         )
@@ -2227,6 +2281,217 @@ mod tests {
         assert!(saved.openspec.is_none());
         assert_eq!(saved.status, Status::Idea);
         assert_eq!(saved.consecutive_failures, 0);
+    }
+
+    /// A ticket stamped with a project addresses that project, never the
+    /// boot-time factory root (D4 of create-projects-on-volume): the
+    /// planner's draft detection snapshots, diffs, and attaches against the
+    /// stamped directory — the draft left there links even though the
+    /// boot-time binding points elsewhere, and a decoy change pre-existing
+    /// under the boot root stays invisible.
+    #[tokio::test]
+    async fn a_stamped_ticket_drafts_from_its_own_project_never_the_factory_root() {
+        let stamped = tempfile::tempdir().expect("stamped project tempdir");
+        let boot = tempfile::tempdir().expect("boot factory tempdir");
+        // A believable draft pre-exists under the boot-time root: if the
+        // runner ever addressed it, this is what the attach would see.
+        let decoy = boot.path().join("openspec/changes/boot-decoy");
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::fs::write(decoy.join("proposal.md"), "INVEST: decoy").unwrap();
+
+        let runner = drafting_runner_with_factory_root(
+            stamped.path(),
+            Some(boot.path().to_path_buf()),
+            vec![("planner-draft".to_string(), draft_files())],
+        );
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("drafted it\nunicron-verdict: ok")]);
+        let mut ticket = Ticket::new("a raw idea");
+        ticket.project = Some(stamped.path().to_string_lossy().into_owned());
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Idea))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        let link = saved.openspec.as_ref().expect("the stamped draft linked");
+        assert_eq!(
+            link.change_id, "planner-draft",
+            "the attach addressed the ticket's project, not the boot root"
+        );
+        assert_eq!(link.proposal.as_deref(), Some("INVEST: one deliverable"));
+        assert_eq!(
+            saved.status,
+            Status::Blocked,
+            "the attach flowed into the advance (blocked on proposal approval)"
+        );
+    }
+
+    /// A stamped ticket's verifier results are read from its own project,
+    /// never the boot-time factory root (D4): the stamped change directory
+    /// records passing suites — the boot root carries a failing decoy that
+    /// would block the ticket if it were ever read.
+    #[tokio::test]
+    async fn a_stamped_ticket_verifies_against_its_own_project_never_the_factory_root() {
+        let stamped = tempfile::tempdir().expect("stamped project tempdir");
+        let boot = tempfile::tempdir().expect("boot factory tempdir");
+        let stamped_results = stamped
+            .path()
+            .join("openspec/changes/add-login/test-results.json");
+        std::fs::create_dir_all(stamped_results.parent().unwrap()).unwrap();
+        std::fs::write(
+            &stamped_results,
+            r#"{"unit":{"passed":true,"summary":"42 passed"},"integration":{"passed":true,"summary":"7 passed"}}"#,
+        )
+        .unwrap();
+        let boot_results = boot
+            .path()
+            .join("openspec/changes/add-login/test-results.json");
+        std::fs::create_dir_all(boot_results.parent().unwrap()).unwrap();
+        std::fs::write(
+            &boot_results,
+            r#"{"unit":{"passed":false,"summary":"decoy failure"},"integration":{"passed":false,"summary":"decoy failure"}}"#,
+        )
+        .unwrap();
+
+        let runner = drafting_runner_with_factory_root(
+            stamped.path(),
+            Some(boot.path().to_path_buf()),
+            Vec::new(),
+        );
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        let mut ticket = ticket_in(Status::Verifying);
+        ticket.project = Some(stamped.path().to_string_lossy().into_owned());
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        let results = saved.test_results.as_ref().expect("stamped results");
+        assert_eq!(
+            results.unit.as_ref().expect("unit").summary,
+            "42 passed",
+            "the results came from the ticket's project, not the boot root"
+        );
+        assert_eq!(
+            saved.status,
+            Status::Done,
+            "the stamped passing results clear the definition of done"
+        );
+    }
+
+    /// An unstamped ticket without a boot-time factory root has no project
+    /// to address: the draft attach attaches nothing even when the verdict
+    /// names a change — the pre-change in-memory semantics (D4).
+    #[tokio::test]
+    async fn an_unstamped_ticket_without_a_factory_root_attaches_nothing() {
+        let runner = test_runner();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "drafted it\nunicron-verdict: ok: named-draft",
+        )]);
+        let mut ticket = Ticket::new("a raw idea");
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Idea))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert!(saved.openspec.is_none(), "nothing to attach from");
+        assert_eq!(saved.status, Status::Idea);
+        assert_eq!(saved.consecutive_failures, 0, "not a step failure");
+    }
+
+    /// The session a step opens runs in the ticket's project directory: a
+    /// stamped ticket's session opens in its own project even though the
+    /// boot-time factory root points elsewhere (D4).
+    #[tokio::test]
+    async fn a_stamped_step_opens_its_session_in_the_tickets_project() {
+        let stamped = tempfile::tempdir().expect("stamped project tempdir");
+        let boot = tempfile::tempdir().expect("boot factory tempdir");
+        let runner = test_runner_with_factory_root(Some(boot.path().to_path_buf()));
+        let mut ticket = ticket_in(Status::Implementing);
+        ticket.project = Some(stamped.path().to_string_lossy().into_owned());
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let requests = runner.gateway().requests();
+        assert_eq!(requests.len(), 1);
+        let stamped_path = stamped.path().to_string_lossy().into_owned();
+        assert_eq!(
+            requests[0].directory.as_deref(),
+            Some(stamped_path.as_str()),
+            "the session opens in the ticket's project, not the boot root"
+        );
+    }
+
+    /// An unstamped ticket keeps the pre-change behavior: its session falls
+    /// back to the boot-time factory root when one was bound, and opens
+    /// with no directory at all when none was (the gateway then applies its
+    /// own fallback).
+    #[tokio::test]
+    async fn an_unstamped_step_falls_back_to_the_factory_root_or_none() {
+        // Boot-time root bound: the session runs there.
+        let boot = tempfile::tempdir().expect("boot factory tempdir");
+        let runner = test_runner_with_factory_root(Some(boot.path().to_path_buf()));
+        let mut ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+        runner.run_once().await.unwrap();
+        let boot_path = boot.path().to_string_lossy().into_owned();
+        assert_eq!(
+            runner.gateway().requests()[0].directory.as_deref(),
+            Some(boot_path.as_str()),
+            "the unstamped ticket addresses the boot-time root"
+        );
+
+        // No boot-time root: no directory at all — the gateway's own
+        // fallback decides.
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+        runner.run_once().await.unwrap();
+        assert_eq!(
+            runner.gateway().requests()[0].directory,
+            None,
+            "no root, no directory on the request"
+        );
     }
 
     #[tokio::test]

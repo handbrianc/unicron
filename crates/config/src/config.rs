@@ -1,9 +1,11 @@
 //! The `unicron.toml` schema, loading, validation, and effective-value accessors.
 //!
 //! The file lives in the instance working directory; `project.path` points at
-//! the factory project (the OpenSpec root unicron drives). Environment
-//! variables override file values: `UNICRON_PROJECT_PATH`, `DATABASE_URL`,
-//! `NATS_URL`, `OPENCODE_BASE_URL`, `UNICRON_OPENCHAMBER_URL`, `UNICRON_BIND`.
+//! the factory project (the OpenSpec root unicron drives), or `projects.root`
+//! names the directory dashboard-created factory projects live under — one of
+//! the two bindings is required. Environment variables override file values:
+//! `UNICRON_PROJECT_PATH`, `UNICRON_PROJECTS_ROOT`, `DATABASE_URL`, `NATS_URL`,
+//! `OPENCODE_BASE_URL`, `UNICRON_OPENCHAMBER_URL`, `UNICRON_BIND`.
 //! Two deployment knobs are environment-only (there is no file section for
 //! them, like `UNICRON_RECONCILE_MS`): `UNICRON_PG_MAX_CONNECTIONS` (Postgres
 //! pool size) and `UNICRON_RUNNER_POLL_MS` (role-runner poll interval); an
@@ -39,6 +41,9 @@ pub const DEFAULT_NATS_URL: &str = "nats://localhost:4222";
 /// Environment variables that override file values (environment wins).
 pub const ENV_DATABASE_URL: &str = "DATABASE_URL";
 pub const ENV_PROJECT_PATH: &str = "UNICRON_PROJECT_PATH";
+/// Projects root override: beats `[projects]` `root` in `unicron.toml` —
+/// where dashboard-created factory projects live.
+pub const ENV_PROJECTS_ROOT: &str = "UNICRON_PROJECTS_ROOT";
 pub const ENV_NATS_URL: &str = "NATS_URL";
 pub const ENV_OPENCODE_BASE_URL: &str = "OPENCODE_BASE_URL";
 pub const ENV_OPENCHAMBER_URL: &str = "UNICRON_OPENCHAMBER_URL";
@@ -91,6 +96,8 @@ impl ValueSource {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConfigSources {
     pub project: ValueSource,
+    /// Provenance of the effective projects root.
+    pub projects: ValueSource,
     pub postgres: ValueSource,
     pub nats: ValueSource,
     pub opencode: ValueSource,
@@ -153,6 +160,7 @@ impl EnvSource for StaticEnv {
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     pub project: ProjectConfig,
+    pub projects: ProjectsConfig,
     pub defaults: DefaultsConfig,
     #[serde(default, skip_serializing_if = "roles_are_default")]
     pub roles: RolesConfig,
@@ -179,6 +187,16 @@ pub struct ProjectConfig {
     /// holding `unicron.toml`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
+}
+
+/// Where dashboard-created factory projects live.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectsConfig {
+    /// Directory factory projects are created under. Relative paths resolve
+    /// against the directory holding `unicron.toml`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<PathBuf>,
 }
 
 /// Instance-wide defaults for values roles do not override.
@@ -361,6 +379,7 @@ impl Config {
         };
         let file_sources = ConfigSources {
             project: file_source(self.project.path.is_some()),
+            projects: file_source(self.projects.root.is_some()),
             postgres: file_source(self.endpoints.postgres.is_some()),
             nats: file_source(self.endpoints.nats.is_some()),
             opencode: file_source(self.endpoints.opencode.is_some()),
@@ -373,6 +392,10 @@ impl Config {
         if let Some(value) = env.get(ENV_PROJECT_PATH) {
             self.project.path = Some(PathBuf::from(value));
             self.sources.project = ValueSource::Env;
+        }
+        if let Some(value) = env.get(ENV_PROJECTS_ROOT) {
+            self.projects.root = Some(PathBuf::from(value));
+            self.sources.projects = ValueSource::Env;
         }
         if let Some(value) = env.get(ENV_DATABASE_URL) {
             self.endpoints.postgres = Some(value);
@@ -403,19 +426,32 @@ impl Config {
     /// Structural validation beyond parsing: required bindings, model id
     /// shapes, endpoint emptiness, bind address shape.
     fn validate(&self) -> Result<(), ConfigError> {
-        match self.project.path.as_deref() {
-            None => {
-                return Err(ConfigError::Invalid(
-                    "missing [project] `path`: a unicron instance is bound to exactly one factory project"
-                        .to_string(),
-                ))
-            }
-            Some(path) if path.as_os_str().is_empty() => {
-                return Err(ConfigError::Invalid(
-                    "[project] `path` must not be empty".to_string(),
-                ))
-            }
-            Some(_) => {}
+        // One binding is required: either the classic `[project]` `path` or
+        // the projects root dashboard-created projects live under. Neither
+        // present leaves the instance with no factory project and nowhere to
+        // create one — refused with both surfaces and both env spellings
+        // named (design D1).
+        if let Some(path) = &self.project.path
+            && path.as_os_str().is_empty()
+        {
+            return Err(ConfigError::Invalid(
+                "[project] `path` must not be empty".to_string(),
+            ));
+        }
+        if let Some(root) = &self.projects.root
+            && root.as_os_str().is_empty()
+        {
+            return Err(ConfigError::Invalid(
+                "[projects] `root` must not be empty".to_string(),
+            ));
+        }
+        if self.project.path.is_none() && self.projects.root.is_none() {
+            return Err(ConfigError::Invalid(
+                "missing [project] `path` and [projects] `root`: bind a factory project by path \
+                 or configure the projects root projects are created under (unicron.toml \
+                 sections, or UNICRON_PROJECT_PATH / UNICRON_PROJECTS_ROOT)"
+                    .to_string(),
+            ));
         }
 
         if self.sidecar_source().trim().is_empty() {
@@ -505,6 +541,22 @@ impl Config {
             Some(path) if path.is_absolute() => path.clone(),
             Some(path) => base.join(path),
             None => base,
+        }
+    }
+
+    /// The projects root dashboard-created factory projects live under, when
+    /// configured (`[projects]` `root`, or `UNICRON_PROJECTS_ROOT`).
+    /// Relative values resolve against the directory holding `unicron.toml`,
+    /// exactly like `project_path()`.
+    pub fn projects_root(&self) -> Option<PathBuf> {
+        let base = self
+            .config_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
+        match &self.projects.root {
+            Some(root) if root.is_absolute() => Some(root.clone()),
+            Some(root) => Some(base.join(root)),
+            None => None,
         }
     }
 
@@ -1184,6 +1236,129 @@ source = \"/tmp/bestpractices\"
     }
 
     #[test]
+    fn projects_root_from_file_is_loaded() {
+        let dir = temp_dir("projects-root-file");
+        write_config(
+            &dir,
+            "\
+[projects]
+root = \"/projects\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+
+        assert_eq!(config.projects_root(), Some(PathBuf::from("/projects")));
+        assert_eq!(config.sources.projects, ValueSource::File);
+    }
+
+    #[test]
+    fn projects_root_env_beats_the_file() {
+        let dir = temp_dir("projects-root-env");
+        write_config(
+            &dir,
+            "\
+[projects]
+root = \"/projects\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let env = StaticEnv(&[(ENV_PROJECTS_ROOT, "/env/projects")]);
+        let config = Config::load_from_with(&dir, &env).expect("load");
+
+        assert_eq!(config.projects_root(), Some(PathBuf::from("/env/projects")));
+        assert_eq!(config.sources.projects, ValueSource::Env);
+    }
+
+    #[test]
+    fn empty_projects_root_env_means_unset() {
+        let dir = temp_dir("projects-root-env-empty");
+        write_config(
+            &dir,
+            "\
+[projects]
+root = \"/projects\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let env = StaticEnv(&[(ENV_PROJECTS_ROOT, "")]);
+        let config = Config::load_from_with(&dir, &env).expect("load");
+
+        // The file value survives; the empty override is treated as unset.
+        assert_eq!(config.projects_root(), Some(PathBuf::from("/projects")));
+        assert_eq!(config.sources.projects, ValueSource::File);
+    }
+
+    #[test]
+    fn empty_projects_root_is_rejected() {
+        let dir = temp_dir("projects-root-empty");
+        write_config(
+            &dir,
+            "\
+[projects]
+root = \"\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let error = Config::load_from(&dir).expect_err("empty root");
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        assert!(
+            error.to_string().contains("`root` must not be empty"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn relative_projects_root_resolves_against_config_dir() {
+        let dir = temp_dir("projects-root-relative");
+        write_config(
+            &dir,
+            "\
+[projects]
+root = \"../projects\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+        assert_eq!(config.projects_root(), Some(dir.join("../projects")));
+    }
+
+    #[test]
+    fn projects_section_round_trips_through_to_toml() {
+        let dir = temp_dir("projects-roundtrip");
+        write_config(
+            &dir,
+            "\
+[projects]
+root = \"/projects\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+
+        // The section survives a write/read round trip (unicron init).
+        let body = config.to_toml().expect("serialize");
+        assert!(body.contains("[projects]"), "{body}");
+        assert!(body.contains("/projects"), "{body}");
+        let dir_roundtrip = temp_dir("projects-roundtrip-reload");
+        write_config(&dir_roundtrip, &body);
+        let reloaded = Config::load_from(&dir_roundtrip).expect("reload");
+        assert_eq!(reloaded.projects_root(), Some(PathBuf::from("/projects")));
+    }
+
+    #[test]
     fn missing_config_file_names_init_as_the_fix() {
         let dir = temp_dir("missing");
         let error = Config::load_from(&dir).expect_err("missing file");
@@ -1233,8 +1408,10 @@ url = \"postgres://x\"
     }
 
     #[test]
-    fn missing_project_binding_is_rejected() {
-        let dir = temp_dir("no-project");
+    fn project_path_or_projects_root_is_required() {
+        // Neither binding: refused, naming both surfaces and both env
+        // spellings (design D1).
+        let dir = temp_dir("no-binding");
         write_config(
             &dir,
             "\
@@ -1242,9 +1419,45 @@ url = \"postgres://x\"
 source = \"/tmp/bestpractices\"
 ",
         );
-        let error = Config::load_from(&dir).expect_err("no project");
+        let error = Config::load_from(&dir).expect_err("no binding");
         assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
-        assert!(error.to_string().contains("project"));
+        let message = error.to_string();
+        assert!(message.contains("[project] `path`"), "{message}");
+        assert!(message.contains("[projects] `root`"), "{message}");
+        assert!(message.contains("UNICRON_PROJECT_PATH"), "{message}");
+        assert!(message.contains("UNICRON_PROJECTS_ROOT"), "{message}");
+
+        // Only the projects root: legal — that is where created projects go.
+        let dir = temp_dir("root-only");
+        write_config(
+            &dir,
+            "\
+[projects]
+root = \"/projects\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("root only");
+        assert_eq!(config.projects_root(), Some(PathBuf::from("/projects")));
+
+        // Only the project path: legal — the classic binding; the projects
+        // root stays unset and reports the built-in default.
+        let dir = temp_dir("path-only");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("path only");
+        assert_eq!(config.projects_root(), None);
+        assert_eq!(config.sources.projects, ValueSource::Builtin);
     }
 
     #[test]

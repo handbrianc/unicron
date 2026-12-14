@@ -367,6 +367,32 @@ impl crate::ports::EscalationStore for InMemoryEscalationStore {
     }
 }
 
+// --- FactoryStateStore ------------------------------------------------------
+
+/// The single active project binding (design D6), guarded like the other
+/// in-memory stores.
+#[derive(Default)]
+pub struct InMemoryFactoryStateStore {
+    active_project: Mutex<Option<String>>,
+}
+
+impl InMemoryFactoryStateStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl crate::ports::FactoryStateStore for InMemoryFactoryStateStore {
+    async fn get_active(&self) -> Result<Option<String>, StorageError> {
+        Ok(lock(&self.active_project).clone())
+    }
+
+    async fn set_active(&self, path: Option<&str>) -> Result<(), StorageError> {
+        *lock(&self.active_project) = path.map(|path| path.to_string());
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,7 +401,8 @@ mod tests {
     use crate::gate::RuleBasedGateDecider;
     use crate::machine::advance;
     use crate::ports::{
-        EscalationStore, SessionGateway, SessionStore, TicketRepository, TranscriptStore, WorkQueue,
+        EscalationStore, FactoryStateStore, SessionGateway, SessionStore, TicketRepository,
+        TranscriptStore, WorkQueue,
     };
     use crate::status::Status;
     use crate::test_support::{PROPOSAL_TEXT, failing_suite, passing_results, passing_suite};
@@ -415,6 +442,7 @@ mod tests {
             ticket_id,
             role,
             model: Some("test-model".to_string()),
+            directory: None,
         }
     }
 
@@ -1010,5 +1038,25 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// The active project binding (design D6) round-trips, starts unbound,
+    /// and clearing (`set_active(None)`) unbinds.
+    #[tokio::test]
+    async fn factory_state_store_round_trips_the_active_project() {
+        let store = InMemoryFactoryStateStore::new();
+        assert_eq!(store.get_active().await.unwrap(), None);
+
+        store
+            .set_active(Some("/projects/cookie-shop"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_active().await.unwrap().as_deref(),
+            Some("/projects/cookie-shop")
+        );
+
+        store.set_active(None).await.unwrap();
+        assert_eq!(store.get_active().await.unwrap(), None);
     }
 }
