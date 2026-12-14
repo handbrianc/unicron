@@ -24,11 +24,17 @@ Each ticket SHALL link to an OpenSpec change containing its proposal and supplem
 
 #### Scenario: Ticket created from a raw idea
 - **WHEN** a ticket is created from an idea with no OpenSpec change yet
-- **THEN** it enters the idea column and cannot advance until a proposal exists
+- **THEN** creation atomically reserves a unique OpenSpec change directory for a derived title-based ID, or uses the creator's explicit ID, links the ticket to the change, and the ticket enters the idea column pending its proposal
+
+#### Scenario: Drafted proposal links back
+- **WHEN** the planner completes for the current idea status and a proposal exists on disk for the ticket's reserved change
+- **THEN** the ticket links the proposal content and advances to proposed for human review
 
 ### Requirement: Definition of Ready gates implementation
 
 A ticket SHALL NOT move from ready to implementing until its Definition of Ready is met: current-state documentation written, implementation broken down atomically, and the proposal approved by a human.
+
+The presence of either `tasks.md` or `checklist.md` in the linked change is task-breakdown evidence.
 
 #### Scenario: Advance refused while not ready
 - **WHEN** a ticket attempts to enter implementing with unmet Definition of Ready criteria
@@ -70,3 +76,19 @@ The system SHALL move a ticket to blocked when any of the defined human-in-the-l
 #### Scenario: Contradictory requirements detected
 - **WHEN** a reviewer detects requirements in the current change that contradict accepted past changes
 - **THEN** the ticket moves to blocked with case "contradictory requirements" and cites both sides of the contradiction
+
+### Requirement: Creation captures details and context
+
+The dashboard's ticket creation form SHALL capture the idea's details and context as guided intake — a goal, constraints, and acceptance criteria — and the ticket SHALL persist that intake and expose it in its drill-down. The planner invoked for the ticket SHALL receive the captured intake as context.
+
+#### Scenario: Guided intake on the creation form
+- **WHEN** a user opens the ticket creation form
+- **THEN** it asks for a goal, constraints, and acceptance criteria alongside the title
+
+#### Scenario: Intake reaches the planner
+- **WHEN** a ticket with captured intake is created
+- **THEN** the planner invoked for it receives the goal, constraints, and acceptance criteria as context
+
+#### Scenario: Intake is visible in the drill-down
+- **WHEN** a user opens a ticket that has captured intake
+- **THEN** the drill-down shows the goal, constraints, and acceptance criteria

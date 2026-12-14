@@ -12,7 +12,7 @@ use unicron_core::gate::RuleBasedGateDecider;
 use unicron_core::pg::PgTicketRepository;
 use unicron_core::ports::TicketRepository;
 use unicron_core::test_support::{CHANGE_ID, PROPOSAL_TEXT};
-use unicron_core::ticket::{SuiteResult, TestResults};
+use unicron_core::ticket::{Intake, SuiteResult, TestResults};
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, DomainEvent, Escalation, EscalationCase, GateKind, Status,
     Ticket, TicketId, advance, escalate, record_failure, resume,
@@ -188,6 +188,40 @@ async fn saved_ticket_round_trips_every_field() {
     assert_eq!(loaded, ticket);
     assert_eq!(loaded.status, Status::Done);
     assert!(loaded.blocked.is_none());
+
+    db.dispose(pool).await;
+}
+
+/// Guided intake (design D1): the creator's details and context persist with
+/// the ticket, and a ticket created without intake (the CLI path today)
+/// loads with none.
+#[tokio::test]
+async fn intake_round_trips_with_and_without_a_value() {
+    let Some((db, pool, repo)) = setup("ticket_intake").await else {
+        return;
+    };
+
+    let mut guided = Ticket::new("Ship cookie login");
+    guided.intake = Intake::from_parts(
+        Some("ship the cookie login".to_string()),
+        vec!["keep the old URL working".to_string(), "   ".to_string()],
+        vec!["login survives a restart".to_string()],
+    );
+    microsecond_precision(&mut guided);
+    repo.save(&mut guided).await.unwrap();
+    let loaded = repo.get(guided.id).await.unwrap().expect("ticket found");
+    assert_eq!(
+        loaded.intake, guided.intake,
+        "intake survives the round trip"
+    );
+    assert_eq!(loaded, guided, "every other aggregate field does too");
+
+    let mut bare = Ticket::new("bare idea");
+    microsecond_precision(&mut bare);
+    repo.save(&mut bare).await.unwrap();
+    let loaded = repo.get(bare.id).await.unwrap().expect("ticket found");
+    assert!(loaded.intake.is_none(), "no intake in, no intake out");
+    assert_eq!(loaded, bare);
 
     db.dispose(pool).await;
 }

@@ -19,6 +19,10 @@ pending work instead), so a storage failure never re-invokes a role.
 - **WHEN** a ticket becomes ready
 - **THEN** the implementing role is invoked with the ticket's proposal, supplemental docs, and current-state documentation
 
+#### Scenario: Idea ticket triggers the planner with its details and context
+- **WHEN** a ticket created from a raw idea enters the idea column
+- **THEN** the planner role is invoked with the ticket's reserved OpenSpec change id and captured intake as context, drafting the proposal into the reserved change directory
+
 #### Scenario: Status without a configured role
 - **WHEN** a ticket enters a status that has no agent role configured
 - **THEN** no agent is invoked and the ticket waits in that status until a human advances or configures a role
@@ -71,12 +75,12 @@ For every automated action taken on a ticket, the system SHALL record which agen
 
 When a role's step delivers its prompt, the system SHALL treat the run as
 finished only when the session reports idle (the session detail's
-`time.idle`), polling within a bounded wait, and SHALL read the step's
-verdict from the transcript only afterwards. The wait SHALL be bounded: a
-session that never reports idle fails the step with a named timeout error
-instead of hanging the runner, and a prompt delivery that does not return in
-time SHALL fall through to the completion poll rather than re-deliver the
-prompt (a re-delivery would run the agent twice).
+`time.idle`), and SHALL read the step's verdict from the transcript only
+afterwards. When the completion budget expires, the system SHALL continue
+polling until termination is known before recording a timeout failure and
+allowing a retry. A prompt delivery that does not return in time SHALL fall
+through to the completion poll rather than re-deliver the prompt (a
+re-delivery would run the agent twice).
 
 #### Scenario: Prompt response returns before the run finishes
 - **WHEN** the prompt request returns while the session is still running
@@ -84,7 +88,7 @@ prompt (a re-delivery would run the agent twice).
 
 #### Scenario: Session never reports idle
 - **WHEN** the session does not report idle within the step's wait budget
-- **THEN** the step fails with a named timeout error, the failure is recorded on the ticket, and the reconcile loop may re-derive the work
+- **THEN** the step remains non-retryable until termination is known, and only then is a named timeout failure recorded
 
 #### Scenario: Prompt delivery does not return in time
 - **WHEN** the prompt request does not return within its delivery budget
@@ -151,18 +155,19 @@ today.
 
 While a role's step for a ticket is in flight, the reconcile loop SHALL NOT
 re-derive a work trigger for that ticket and role. A step is in flight when
-the role's latest session for the ticket opened after the ticket's last
-save; a session opened after the last save but older than the step-duration
-bound is a crashed step's remnant, and the reconcile SHALL re-derive the
-work trigger for it.
+the role has a session for the ticket opened after the ticket's last save.
+Elapsed time alone SHALL NOT make such a session retryable, including after
+a runner restart, because its run or outcome persistence may still be active.
+An orphaned session without a saved outcome requires operator intervention
+after verifying that the run has stopped.
 
 #### Scenario: A multi-minute step does not accumulate duplicate triggers
 - **WHEN** a role's step runs for many reconcile intervals (the completion wait makes minutes normal)
 - **THEN** the reconcile publishes no further trigger for that ticket and role until the step's save lands
 
-#### Scenario: A crashed step's trigger flows again
-- **WHEN** the role's latest session for the ticket opened after the ticket's last save but is older than the step-duration bound
-- **THEN** the reconcile re-derives the work trigger
+#### Scenario: An old unsaved session remains unconfirmed
+- **WHEN** a role's session opened after the ticket's last save, regardless of its age
+- **THEN** the reconcile does not re-derive the work trigger
 
 ### Requirement: Verification results reach the Definition of Done gate
 
@@ -212,3 +217,14 @@ gate refusal SHALL stay recorded on the ticket.
   passing results
 - **THEN** the results are attached, the DoD gate passes, and the ticket
   reaches `done`
+### Requirement: The planner's draft links back and delegates
+
+When the planner invoked for an idea completes and the proposal it drafted exists on disk for the ticket's linked change, the system SHALL link the proposal content to the ticket, advance it from idea to proposed, and delegate to the gatekeeper role. While no draft exists on disk for the linked change, the system SHALL NOT re-invoke the planner for the same status entry.
+
+#### Scenario: Draft lands and the ticket advances
+- **WHEN** the planner's step completes and a proposal exists on disk for the ticket's linked change
+- **THEN** the proposal content links to the ticket, the ticket advances to proposed, and the gatekeeper role is invoked for the review
+
+#### Scenario: No draft, no re-invocation
+- **WHEN** the planner's step completes but no proposal exists on disk for the linked change
+- **THEN** the ticket waits in idea with the recorded gate refusal visible, and the planner is not re-invoked for that status entry

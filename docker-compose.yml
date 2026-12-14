@@ -53,17 +53,16 @@ services:
       # generates one and prints it once at startup (`docker compose logs
       # app`).
       OPENCODE_PASSWORD: ${OPENCODE_PASSWORD:-}
-      # The instance default model: a model the bundled OpenCode catalog
-      # serves without credentials, so the planner runs out of the box. Set
-      # UNICRON_DEFAULT_MODEL in a .env file to pick another model — no
-      # rebuild needed (the environment beats the baked unicron.toml).
-      UNICRON_DEFAULT_MODEL: ${UNICRON_DEFAULT_MODEL:-opencode/deepseek-v4.1-flash-free}
+      # Set UNICRON_DEFAULT_MODEL in a .env file to override the baked
+      # unicron.toml without rebuilding. Unset or empty keeps the file value.
+      UNICRON_DEFAULT_MODEL: ${UNICRON_DEFAULT_MODEL:-}
     volumes:
       - "${PWD}:${PWD}"
     ports:
-      # The board's OpenCode deep links (no OpenChamber configured) point at
-      # this port from the operator's browser — publish it loopback-only.
-      - "127.0.0.1:4096:4096"
+      # The board's OpenCode deep links are same-origin: the dashboard
+      # reverse-proxies its OpenCode server, so only the dashboard's port is
+      # published. To reach OpenCode directly from the host, re-add
+      # `127.0.0.1:4096:4096`.
       - "8080:8080"
     depends_on:
       postgres:

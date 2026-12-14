@@ -64,6 +64,18 @@ pub struct Doc {
     pub content: String,
 }
 
+/// The creator's guided intake in the drill-down (design D1): what the
+/// ticket is for plus the one-per-line constraint and acceptance lists the
+/// planner is prompted with. Absent (`null`) when the creator supplied
+/// nothing — all-empty intake stores as no intake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct IntakeInfo {
+    /// The free-text goal; `None` when the creator left it blank.
+    pub goal: Option<String>,
+    pub constraints: Vec<String>,
+    pub acceptance: Vec<String>,
+}
+
 /// Board columns in pipeline order (matches `unicron_core::Status::ALL`).
 pub const COLUMNS: [&str; 7] = [
     "idea",
@@ -119,6 +131,9 @@ pub struct TicketDetail {
     pub created_at: String,
     pub updated_at: String,
     pub change_id: Option<String>,
+    /// The creator's guided intake (design D1); `None` when the creator
+    /// supplied nothing.
+    pub intake: Option<IntakeInfo>,
     pub dashboard_facing: bool,
     pub blocked: Option<BlockedInfo>,
     /// The proposal, when one exists (disk first, then the stored snapshot).
@@ -135,14 +150,16 @@ pub struct TicketDetail {
     /// gate consumed (record-test-results D1); `None` until a verifier
     /// records them.
     pub test_results: Option<TestResultsDto>,
-    /// The factory project directory (the `file://` link target for the
-    /// factory rule lives under `<project>/openspec/`).
+    /// The factory project directory (informational; its `openspec/` docs
+    /// are served by the dashboard at `/api/files/openspec/{path}`).
     pub project: String,
     pub sessions: Vec<SessionInfo>,
-    /// OpenChamber base URL when configured; deep links fall back to
-    /// OpenCode (`opencode_base`) otherwise, with a "not connected" note.
+    /// OpenChamber base URL when configured; deep links fall back to the
+    /// dashboard's own OpenCode proxy otherwise, with a "not connected" note.
     pub openchamber: Option<String>,
-    /// OpenCode base URL, used for deep links when OpenChamber is unset.
+    /// OpenCode base URL — where the dashboard's OpenCode proxy forwards.
+    /// Informational: deep links are same-origin, at the SPA's
+    /// `/server/{key}/session/{id}` route.
     pub opencode_base: String,
 }
 

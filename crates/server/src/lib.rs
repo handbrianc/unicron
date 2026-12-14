@@ -4,10 +4,12 @@
 //! - [`dto`] — wire types shared by SSR and the WASM islands.
 //! - [`app`] — the Leptos app: shell, routes, pages, islands, server functions.
 //! - [`events`] — board event fan-out (SSE source seam).
+//! - [`files`] — the factory project's OpenSpec documents over HTTP.
 //! - [`state`] — application state over the core ports + shared domain actions.
 //! - [`api`] — the JSON API (`/api/…`).
 //! - [`sse`] — `GET /api/events` (SSE live updates).
 //! - [`relay`] — OpenCode event relay (session activity, transcript updates).
+//! - [`proxy`] — the OpenCode reverse proxy (the router's fallback).
 //! - [`serve`] — router construction, bind resolution, and the serve loop.
 //!
 //! Feature gates follow the Leptos conventions: `ssr` (default) builds the
@@ -52,6 +54,10 @@ pub fn hydrate_islands_entry() {
 pub mod api;
 #[cfg(feature = "ssr")]
 pub mod events;
+#[cfg(feature = "ssr")]
+pub mod files;
+#[cfg(feature = "ssr")]
+pub mod proxy;
 #[cfg(feature = "ssr")]
 pub mod real;
 #[cfg(feature = "ssr")]

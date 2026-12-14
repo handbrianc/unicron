@@ -55,20 +55,6 @@ const PROMPT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// re-delivering (a re-delivery would run the agent twice).
 const PROMPT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Slack over the two prompt timeouts for opening the session, reading the
-/// transcript, and persisting — what keeps [`step_duration_bound`] a true
-/// upper bound on one step's wall time.
-const STEP_OVERHEAD_SLACK: Duration = Duration::from_secs(60);
-
-/// Upper bound on one step's wall time: the prompt delivery timeout, the
-/// completion poll's bounded wait, and open/read/persist slack. A step
-/// cannot outlive it, so the reconcile loop uses the bound to tell an
-/// in-flight step (its session is younger) from a crashed one (older — the
-/// trigger must flow again).
-pub fn step_duration_bound() -> Duration {
-    PROMPT_DELIVERY_TIMEOUT + PROMPT_COMPLETION_TIMEOUT + STEP_OVERHEAD_SLACK
-}
-
 /// The completion-poll knobs, overridable in tests; production uses the
 /// `PROMPT_*` constants via [`Default`].
 #[derive(Debug, Clone, Copy)]
@@ -121,14 +107,28 @@ impl OpenCodeSessionGateway {
     /// `GET /api/session/{id}` until `time.idle` is present. A probe that
     /// errors or times out is retried until the budget runs out (transient
     /// server blips are not step failures); a 404 fails fast — the session
-    /// is gone and will not come back.
+    /// is gone and will not come back. After the budget, keep polling until
+    /// termination is known before returning the timeout failure.
     async fn wait_for_completion(&self, session_id: &str) -> Result<(), GatewayError> {
         let deadline = tokio::time::Instant::now() + self.timeouts.completion;
+        let mut timed_out = false;
         loop {
+            if !timed_out && tokio::time::Instant::now() >= deadline {
+                timed_out = true;
+                warn!(session = %session_id, "completion budget expired; waiting for termination before retrying");
+            }
             let probe =
                 tokio::time::timeout(self.timeouts.probe, self.client.get_session(session_id));
             match probe.await {
-                Ok(Ok(info)) if info.time.idle.is_some() => return Ok(()),
+                Ok(Ok(info)) if info.time.idle.is_some() => {
+                    if timed_out || tokio::time::Instant::now() >= deadline {
+                        return Err(GatewayError::Backend(format!(
+                            "session {session_id} did not go idle within {}s",
+                            self.timeouts.completion.as_secs()
+                        )));
+                    }
+                    return Ok(());
+                }
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => {
                     if error.status() == Some(404) {
@@ -143,13 +143,6 @@ impl OpenCodeSessionGateway {
                         "completion probe timed out; retrying"
                     );
                 }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(GatewayError::Backend(format!(
-                    "session {session_id} did not go idle within {}s; \
-                     the step's outcome is unknown",
-                    self.timeouts.completion.as_secs()
-                )));
             }
             tokio::time::sleep(self.timeouts.poll).await;
         }
@@ -519,7 +512,7 @@ mod prompt_completion {
     use super::*;
     use serde_json::json;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -616,28 +609,47 @@ mod prompt_completion {
             .expect("the prompt completes once the session goes idle");
     }
 
-    /// A session that never reports idle fails the step with a named error
-    /// once the wait budget runs out — the runner records a failed step
-    /// instead of hanging forever.
+    /// A timed-out session must not become retryable until it reports idle.
     #[tokio::test]
-    async fn a_session_that_never_goes_idle_times_out() {
+    async fn a_timed_out_session_waits_for_termination_before_failing() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(prompt_route()))
             .respond_with(prompt_response())
             .mount(&server)
             .await;
+        let idle = Arc::new(AtomicBool::new(false));
+        let server_idle = idle.clone();
         Mock::given(method("GET"))
             .and(path(detail_route()))
-            .respond_with(session_detail(usize::MAX))
+            .respond_with(move |request: &Request| {
+                if server_idle.load(Ordering::SeqCst) {
+                    session_detail(0)(request)
+                } else {
+                    session_detail(usize::MAX)(request)
+                }
+            })
             .mount(&server)
             .await;
 
-        let gateway = gateway(&server);
-        let error = gateway
-            .send_prompt(SESSION, "do the step".to_string())
+        let client = OpenCodeClient::new(&server.uri()).expect("valid base URL");
+        let gateway = OpenCodeSessionGateway::new(client, "/tmp/unicron-gateway-test")
+            .with_timeouts(PromptTimeouts {
+                completion: Duration::from_millis(40),
+                ..timeouts()
+            });
+        let mut prompt = Box::pin(gateway.send_prompt(SESSION, "do the step".to_string()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut prompt)
+                .await
+                .is_err(),
+            "an unconfirmed run must not become retryable"
+        );
+        idle.store(true, Ordering::SeqCst);
+        let error = tokio::time::timeout(Duration::from_secs(2), prompt)
             .await
-            .expect_err("a never-idle session is a failure");
+            .expect("the terminal session is observed")
+            .expect_err("the completed timeout is a failure");
         assert!(
             error.to_string().contains("did not go idle"),
             "the refusal names the timeout: {error}"

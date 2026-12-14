@@ -100,12 +100,12 @@ pub struct ConfigSources {
     pub default_model: ValueSource,
 }
 
-/// Whether a role's effective model came from a role override or the instance
-/// default.
+/// Where a role's effective model came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelSource {
     RoleOverride,
     InstanceDefault,
+    Builtin,
 }
 
 impl ModelSource {
@@ -114,6 +114,7 @@ impl ModelSource {
         match self {
             ModelSource::RoleOverride => "role override",
             ModelSource::InstanceDefault => "instance default",
+            ModelSource::Builtin => "built-in default",
         }
     }
 }
@@ -554,8 +555,13 @@ impl Config {
         self.orchestration.failure_threshold
     }
 
+    /// The effective instance default, including the built-in fallback.
+    pub fn default_model(&self) -> &str {
+        self.defaults.model.as_deref().unwrap_or(DEFAULT_MODEL)
+    }
+
     /// The model a role runs with: its `[roles.<role>]` override, else the
-    /// `[defaults]` instance default. Errors when neither is set.
+    /// `[defaults]` instance default, else the built-in default.
     pub fn effective_model(&self, role: Role) -> Result<&str, ConfigError> {
         self.effective_model_with_source(role)
             .map(|(model, _)| model)
@@ -575,9 +581,7 @@ impl Config {
         if let Some(model) = self.defaults.model.as_deref() {
             return Ok((model, ModelSource::InstanceDefault));
         }
-        Err(ConfigError::ModelNotConfigured {
-            role: role.as_str(),
-        })
+        Ok((self.default_model(), ModelSource::Builtin))
     }
 }
 
@@ -861,12 +865,18 @@ source = \"/tmp/bestpractices\"
     #[test]
     fn empty_env_default_model_means_unset() {
         let dir = temp_dir("env-model-empty");
-        write_config(&dir, MINIMAL);
+        write_config(
+            &dir,
+            &MINIMAL.replace(DEFAULT_MODEL, "opencode/mimo-v2.6-flash-free"),
+        );
         let env = StaticEnv(&[(ENV_DEFAULT_MODEL, "")]);
         let config = Config::load_from_with(&dir, &env).expect("load");
 
         // The file value survives; the empty override is treated as unset.
-        assert_eq!(config.defaults.model.as_deref(), Some(DEFAULT_MODEL));
+        assert_eq!(
+            config.defaults.model.as_deref(),
+            Some("opencode/mimo-v2.6-flash-free")
+        );
         assert_eq!(config.sources.default_model, ValueSource::File);
     }
 
@@ -1377,7 +1387,7 @@ source = \"/tmp/bestpractices\"
     }
 
     #[test]
-    fn missing_default_model_is_reported_per_role() {
+    fn missing_default_model_uses_builtin_for_each_role() {
         let dir = temp_dir("no-model");
         write_config(
             &dir,
@@ -1389,11 +1399,23 @@ path = \"/tmp/factory\"
 source = \"/tmp/bestpractices\"
 ",
         );
-        let config = Config::load_from(&dir).expect("load is valid without models");
-        let error = config.effective_model(Role::Planner).expect_err("no model");
-        assert!(
-            matches!(error, ConfigError::ModelNotConfigured { role: "planner" }),
-            "{error}"
+        let config = Config::load_from_with(&dir, &StaticEnv(&[])).expect("load");
+        assert_eq!(config.sources.default_model, ValueSource::Builtin);
+        for role in ROLES {
+            assert_eq!(
+                config.effective_model_with_source(role).expect("model"),
+                (DEFAULT_MODEL, ModelSource::Builtin)
+            );
+        }
+        let mut config = config;
+        config.roles.planner = Some(RoleConfig {
+            model: Some("example/custom".to_string()),
+        });
+        assert_eq!(
+            config
+                .effective_model_with_source(Role::Planner)
+                .expect("model"),
+            ("example/custom", ModelSource::RoleOverride)
         );
     }
 

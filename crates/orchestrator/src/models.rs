@@ -132,10 +132,12 @@ mod tests {
     }
 
     #[test]
-    fn resolving_fails_fast_when_a_role_has_no_model() {
+    fn resolving_uses_builtin_when_no_model_is_configured() {
         let config = config_with(None, &[]);
-        let error = RoleModels::from_config(&config).expect_err("no model configured");
-        assert!(error.to_string().contains("planner"), "{error}");
+        let models = RoleModels::from_config(&config).expect("all roles resolved");
+        for role in ROLES {
+            assert_eq!(models.model_for(role), Some(unicron_config::DEFAULT_MODEL));
+        }
     }
 
     #[test]

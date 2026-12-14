@@ -10,7 +10,8 @@ use leptos::task::spawn_local;
 use std::future::Future;
 
 use crate::dto::{
-    BoardData, COLUMNS, SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary, TranscriptData,
+    BoardData, COLUMNS, IntakeInfo, SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary,
+    TranscriptData,
 };
 
 /// The board: columns left to right, one card per ticket.
@@ -23,6 +24,9 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let message = RwSignal::new(None::<String>);
     let new_title = RwSignal::new(String::new());
     let new_change = RwSignal::new(String::new());
+    let new_goal = RwSignal::new(String::new());
+    let new_constraints = RwSignal::new(String::new());
+    let new_acceptance = RwSignal::new(String::new());
 
     // --- live updates (client only; a no-op while rendering on the server) ---
     connect_events(board, transcript_session, transcript);
@@ -46,9 +50,39 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                 <button class="button primary" on:click=move |_| create_ticket_action(
                     new_title,
                     new_change,
+                    new_goal,
+                    new_constraints,
+                    new_acceptance,
                     board,
                     message,
                 )>"Create ticket"</button>
+            </div>
+
+            // Guided intake (design D1): the optional creation details, a
+            // second row under the title/change-id controls. The goal is
+            // free text; the textareas go through as raw multi-line text and
+            // the server splits them one entry per line.
+            <div class="board-toolbar create-intake">
+                <input
+                    class="input"
+                    placeholder="Goal (optional)"
+                    data-testid="create-goal"
+                    bind:value=new_goal
+                />
+                <textarea
+                    class="input"
+                    rows=3
+                    placeholder="Constraints (one per line)"
+                    data-testid="create-constraints"
+                    bind:value=new_constraints
+                />
+                <textarea
+                    class="input"
+                    rows=3
+                    placeholder="Acceptance criteria (one per line)"
+                    data-testid="create-acceptance"
+                    bind:value=new_acceptance
+                />
             </div>
 
             {move || {
@@ -145,6 +179,9 @@ fn run_action<T>(
 fn create_ticket_action(
     new_title: RwSignal<String>,
     new_change: RwSignal<String>,
+    new_goal: RwSignal<String>,
+    new_constraints: RwSignal<String>,
+    new_acceptance: RwSignal<String>,
     board: RwSignal<BoardData>,
     message: RwSignal<Option<String>>,
 ) {
@@ -156,10 +193,26 @@ fn create_ticket_action(
         } else {
             Some(change)
         };
-        match crate::app::fns::create_ticket(title, change_id).await {
+        // Guided intake (design D1): the goal is optional free text (blank ⇒
+        // None); the textareas go through as raw multi-line text — the server
+        // splits one entry per line and normalizes, so all-empty intake
+        // stores as no intake at all.
+        let goal = new_goal.get_untracked();
+        let goal = if goal.trim().is_empty() {
+            None
+        } else {
+            Some(goal)
+        };
+        let constraints = new_constraints.get_untracked();
+        let acceptance = new_acceptance.get_untracked();
+        match crate::app::fns::create_ticket(title, change_id, goal, constraints, acceptance).await
+        {
             Ok(_) => {
                 new_title.set(String::new());
                 new_change.set(String::new());
+                new_goal.set(String::new());
+                new_constraints.set(String::new());
+                new_acceptance.set(String::new());
                 message.set(None);
                 refetch_board(board);
             }
@@ -510,17 +563,17 @@ fn detail_view(
     } else {
         "OpenCode"
     };
-    // A browser opens these on the dashboard viewer's machine: the
-    // unspecified address (`0.0.0.0`, `::`) is a bind wildcard — how a
-    // container listens on every interface — not a destination a browser
-    // can dial. Loopback is where deployments publish the port. The config
-    // normalizes ports at load, so only the ported forms appear here.
-    let deep_link_base = data.openchamber.clone().unwrap_or_else(|| {
-        data.opencode_base
-            .replace("://0.0.0.0:", "://127.0.0.1:")
-            .replace("://[::]:", "://[::1]:")
-    });
-    let factory_rule = format!("file://{}/openspec/config.yaml", data.project);
+    // Same-origin deep links: without OpenChamber, the OpenCode session page
+    // is reached through this dashboard's own reverse proxy, from any browser
+    // that can reach the board, with no published OpenCode port and no
+    // basic-auth prompt (the proxy carries the credentials). The SPA routes
+    // the session as `/server/{key}/session/{id}`, keying its (only) server
+    // entry — the URL it is served from — as base64url; through the proxy
+    // that URL is this page's own origin, which only the browser knows (the
+    // drill-down renders on click, so the link is built client-side).
+    // OpenChamber keeps its absolute URL: it is an operator-run service with
+    // its own deployment, not proxied here.
+    let openchamber_base = data.openchamber.clone();
 
     view! {
         <div class="detail">
@@ -594,6 +647,46 @@ fn detail_view(
                 }
             })}
 
+            {data.intake.clone().map(|intake| {
+                // Guided intake (design D1): what the creator supplied at
+                // creation — the free-text goal plus the one-per-line lists
+                // the planner is prompted with. Absent when they supplied
+                // nothing.
+                let IntakeInfo { goal, constraints, acceptance } = intake;
+                view! {
+                    <section class="detail-section intake">
+                        <h3>"Intake"</h3>
+                        {goal.map(|goal| view! { <p class="intake-goal">{goal}</p> })}
+                        {(!constraints.is_empty()).then(|| {
+                            view! {
+                                <div class="intake-group">
+                                    <p class="intake-label">"Constraints"</p>
+                                    <ul class="intake-list">
+                                        {constraints
+                                            .iter()
+                                            .map(|item| view! { <li>{item.clone()}</li> })
+                                            .collect::<Vec<_>>()}
+                                    </ul>
+                                </div>
+                            }
+                        })}
+                        {(!acceptance.is_empty()).then(|| {
+                            view! {
+                                <div class="intake-group">
+                                    <p class="intake-label">"Acceptance criteria"</p>
+                                    <ul class="intake-list">
+                                        {acceptance
+                                            .iter()
+                                            .map(|item| view! { <li>{item.clone()}</li> })
+                                            .collect::<Vec<_>>()}
+                                    </ul>
+                                </div>
+                            }
+                        })}
+                    </section>
+                }
+            })}
+
             <section class="detail-section">
                 <h3>"Proposal"</h3>
                 {(data.proposal.is_some() && !data.approved).then(|| {
@@ -631,9 +724,20 @@ fn detail_view(
                                     "No proposal exists yet. The factory requires an approved \
                                      OpenSpec proposal before code is written."
                                 </p>
-                                // Browsers refuse to navigate to `file://` links from an
-                                // http page, so the path is text to copy instead of a link.
-                                <p class="muted">"Factory rule — "{factory_rule}</p>
+                                // The factory rule is served by the dashboard
+                                // (`/api/files/openspec/{*path}`): a working link,
+                                // not a file:// path browsers refuse to follow.
+                                <p class="muted">
+                                    "Factory rule — "
+                                    <a
+                                        class="link"
+                                        href="/api/files/openspec/config.yaml"
+                                        target="_blank"
+                                        rel="noopener"
+                                    >
+                                        "openspec/config.yaml"
+                                    </a>
+                                </p>
                             </div>
                         }
                             .into_any()
@@ -680,8 +784,10 @@ fn detail_view(
                         .sessions
                         .iter()
                         .map(|session| {
-                            let link =
-                                format!("{}/session/{}", deep_link_base, session.session_id);
+                            let link = match openchamber_base.as_deref() {
+                                Some(base) => format!("{base}/session/{}", session.session_id),
+                                None => opencode_session_link(&session.session_id),
+                            };
                             let ticket = data.id.clone();
                             let sid = session.session_id.clone();
                             view! {
@@ -794,5 +900,75 @@ fn transcript_view(
                 None => view! { <p class="muted">"Loading transcript…"</p> }.into_any(),
             }}
         </div>
+    }
+}
+
+/// The OpenCode session page's same-origin path:
+/// `/server/{key}/session/{id}`. The SPA keys its (only) server entry — the
+/// URL it is served from — as base64url and validates the route's key
+/// against it, so the key must be the base64url of the page's own origin.
+/// Through the dashboard's reverse proxy the OpenCode server is served from
+/// the board's origin, which only the browser knows; the drill-down renders
+/// on click, so this runs in the browser by construction.
+#[cfg(feature = "hydrate")]
+fn opencode_session_link(session_id: &str) -> String {
+    let origin = web_sys::window()
+        .and_then(|window| window.location().origin().ok())
+        .unwrap_or_default();
+    format!("/server/{}/session/{}", base64url(&origin), session_id)
+}
+
+/// The SSR twin: the drill-down is never rendered server-side (it opens on
+/// click in the browser), so this only keeps the shared view code compiling.
+#[cfg(not(feature = "hydrate"))]
+fn opencode_session_link(session_id: &str) -> String {
+    format!("/session/{session_id}")
+}
+
+/// base64url (RFC 4648 §5: URL-safe alphabet, no padding) — the encoding the
+/// OpenCode SPA applies to its server URL for the session route's key.
+// The SSR build without tests never calls it (the deep link is built in the
+// browser only); test builds keep it for the unit tests below.
+#[cfg(any(feature = "hydrate", test))]
+fn base64url(input: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.as_bytes().chunks(3) {
+        let bytes = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base64url;
+
+    #[test]
+    fn base64url_matches_the_browser_encoder_for_a_board_origin() {
+        // `Buffer.from("http://localhost:8080").toString("base64url")`
+        assert_eq!(
+            base64url("http://localhost:8080"),
+            "aHR0cDovL2xvY2FsaG9zdDo4MDgw"
+        );
+    }
+
+    #[test]
+    fn base64url_is_url_safe_and_unpadded() {
+        assert_eq!(base64url("http://a"), "aHR0cDovL2E");
+        assert_eq!(base64url("http://ab"), "aHR0cDovL2Fi");
+        assert!(!base64url("http://a/b+c=").contains(['+', '/', '=']));
     }
 }

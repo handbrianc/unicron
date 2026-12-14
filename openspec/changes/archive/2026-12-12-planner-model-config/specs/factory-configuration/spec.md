@@ -19,6 +19,14 @@ from (environment, file, or built-in default).
 - **WHEN** `UNICRON_DEFAULT_MODEL` is set to an empty string
 - **THEN** the instance default falls back to the file value, then the built-in default
 
+#### Scenario: No configured model
+- **WHEN** neither a role model nor an instance default model is configured in the file or environment
+- **THEN** `unicron config check` and sessions use the built-in default model
+
+#### Scenario: Compose preserves a configured file model
+- **WHEN** `UNICRON_DEFAULT_MODEL` is unset or empty for the Compose app service
+- **THEN** the file model remains effective instead of being overridden by Compose
+
 #### Scenario: Compose stack runs the planner out of the box
 - **WHEN** the Compose stack starts with no model configuration beyond what it ships
 - **THEN** a created ticket's planner session runs with the shipped default model instead of failing as unavailable
