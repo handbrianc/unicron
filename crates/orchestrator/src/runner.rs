@@ -29,8 +29,7 @@ use tracing::{debug, info, warn};
 use unicron_config::Role;
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, EventKind, GateKind,
-    Intake,
-    RuleBasedGateDecider, SessionGateway, SessionRequest, Status, StorageError, Ticket,
+    Intake, RuleBasedGateDecider, SessionGateway, SessionRequest, Status, StorageError, Ticket,
     TicketRepository, TranscriptEntry, TransitionError, WorkQueue, WorkTrigger,
     apply_change_artifacts, change_ids_on_disk, escalate, machine, proposal_awaiting_approval,
     read_change_artifacts, read_test_results, valid_change_id,

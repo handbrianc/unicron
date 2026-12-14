@@ -44,8 +44,8 @@ use crate::dto::{
 };
 use crate::events::{EventFanout, InMemoryFanout};
 use mapping::{
-    blocked_info, intake_info, next_free_change_id, slugify_title, store_entry,
-    suite_result, supplemental_doc_names, transcript_message, valid_change_id,
+    blocked_info, intake_info, next_free_change_id, slugify_title, store_entry, suite_result,
+    supplemental_doc_names, transcript_message, valid_change_id,
 };
 
 /// Session slots the in-memory fan-out buffers before dropping the oldest for

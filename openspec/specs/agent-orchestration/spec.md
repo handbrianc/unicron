@@ -217,6 +217,7 @@ gate refusal SHALL stay recorded on the ticket.
   passing results
 - **THEN** the results are attached, the DoD gate passes, and the ticket
   reaches `done`
+
 ### Requirement: The planner's draft links back and delegates
 
 When the planner invoked for an idea completes and the proposal it drafted exists on disk for the ticket's linked change, the system SHALL link the proposal content to the ticket, advance it from idea to proposed, and delegate to the gatekeeper role. While no draft exists on disk for the linked change, the system SHALL NOT re-invoke the planner for the same status entry.
