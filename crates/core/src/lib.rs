@@ -28,6 +28,7 @@ pub mod event;
 pub mod gate;
 pub mod machine;
 pub mod memory;
+pub mod openspec_fs;
 #[cfg(feature = "postgres")]
 pub mod pg;
 pub mod ports;
@@ -57,6 +58,10 @@ pub use gate::{
     check_definition_of_ready, check_proposal_present,
 };
 pub use machine::{TransitionError, advance};
+pub use openspec_fs::{
+    ChangeArtifacts, apply_change_artifacts, change_ids_on_disk, read_change_artifacts,
+    valid_change_id,
+};
 pub use ports::{
     EscalationRecord, EscalationStore, GatewayError, QueueError, SessionGateway, SessionHandle,
     SessionRequest, SessionStore, StorageError, TicketRepository, TranscriptEntry, TranscriptStore,

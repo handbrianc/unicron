@@ -54,8 +54,7 @@ use unicron_core::{
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
     DEFAULT_RUNNER_POLL_MS, NatsEventFanout, NatsWorkQueue, OpenCodeSessionGateway, RoleModels,
-    RoleRunner, RunnerOptions, SessionObserver, TranscriptMirror, step_duration_bound,
-    trigger_subject,
+    RoleRunner, RunnerOptions, SessionObserver, TranscriptMirror, trigger_subject,
 };
 
 use crate::dto::BoardEvent;
@@ -212,6 +211,9 @@ pub async fn start(
         failure_threshold: config
             .failure_threshold()
             .unwrap_or(DEFAULT_FAILURE_THRESHOLD),
+        // The factory root: the planner's draft detection snapshots and
+        // attaches against the same directory the agent sessions run in.
+        factory_root: Some(services.project_path.clone()),
     };
     let fanout = NatsEventFanout::connect(nats_url)
         .await
@@ -345,8 +347,8 @@ fn reconcile_interval() -> Duration {
 ///   ticket and advances it (design D3, [`AppServices::attach_drafted_proposal`]),
 /// - tickets touched within the interval: an agent is mid-step or a trigger
 ///   was just published; the debounce keeps one attempt in flight,
-/// - tickets whose role opened a session within two intervals: a step is
-///   likely still running (the runner saves the ticket only at step end).
+/// - tickets whose role opened a session since the last save: the step may
+///   still be running (the runner saves the ticket only at step end).
 async fn reconcile_loop(services: AppServices, interval: Duration) {
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -435,20 +437,12 @@ pub async fn reconcile_once(
         // session opened after the ticket's last save belongs to a step that
         // has not finished — re-publishing would queue a duplicate step, and
         // the completion wait makes multi-minute steps normal (a per-interval
-        // age check would pile up one duplicate trigger per interval — 174
-        // duplicate planner sessions in the 2026-12-11 proof). The
-        // step-duration bound is the escape hatch: a session opened after the
-        // last save but older than the bound is a crashed step's remnant, and
-        // the trigger must flow again.
+        // age check would pile up duplicate triggers). Age alone cannot
+        // distinguish a crashed step from a live or unconfirmed run.
         let step_in_flight = step_is_in_flight(
             role,
             ticket.updated_at,
-            services
-                .session_store
-                .list_for_ticket(ticket.id)
-                .await
-                .unwrap_or_default(),
-            now,
+            services.session_store.list_for_ticket(ticket.id).await?,
         );
         if step_in_flight {
             debug!(ticket = %ticket.id, %role, "step session is in flight; the trigger waits");
@@ -461,23 +455,16 @@ pub async fn reconcile_once(
 }
 
 /// Whether a step for `role` is still in flight: its session opened after
-/// the ticket's last save (the runner saves the ticket only at step end) and
-/// within the step-duration bound — past the bound the session is a crashed
-/// step's remnant, not a running one. Sessions opened before the last save
-/// belong to finished steps.
+/// the ticket's last save (the runner saves the ticket only at step end).
+/// Sessions opened before the last save belong to finished steps.
 fn step_is_in_flight(
     role: ActorRole,
     last_save: chrono::DateTime<chrono::Utc>,
     sessions: Vec<SessionHandle>,
-    now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    let bound = chrono::Duration::from_std(step_duration_bound())
-        .unwrap_or_else(|_| chrono::Duration::hours(1));
-    sessions.iter().any(|handle| {
-        handle.role == role
-            && handle.opened_at > last_save
-            && now.signed_duration_since(handle.opened_at) < bound
-    })
+    sessions
+        .iter()
+        .any(|handle| handle.role == role && handle.opened_at > last_save)
 }
 
 fn gate_criteria_met(gate: GateKind, ticket: &unicron_core::Ticket) -> bool {
@@ -512,25 +499,18 @@ mod reconcile_in_flight {
         assert!(step_is_in_flight(
             ActorRole::Planner,
             now - chrono::Duration::minutes(10),
-            sessions,
-            now
+            sessions
         ));
     }
 
     #[test]
-    fn a_session_older_than_the_step_bound_is_a_crashed_step() {
+    fn an_old_unsaved_session_still_holds_the_trigger() {
         let now = chrono::Utc::now();
-        let bound = chrono::Duration::from_std(step_duration_bound())
-            .expect("the step bound fits in a chrono duration");
-        let sessions = vec![handle(
+        let sessions = vec![handle(ActorRole::Planner, now - chrono::Duration::hours(3))];
+        assert!(step_is_in_flight(
             ActorRole::Planner,
-            now - bound - chrono::Duration::seconds(1),
-        )];
-        assert!(!step_is_in_flight(
-            ActorRole::Planner,
-            now - chrono::Duration::hours(2),
-            sessions,
-            now
+            now - chrono::Duration::hours(4),
+            sessions
         ));
     }
 
@@ -544,8 +524,7 @@ mod reconcile_in_flight {
         assert!(!step_is_in_flight(
             ActorRole::Planner,
             now - chrono::Duration::seconds(1),
-            sessions,
-            now
+            sessions
         ));
     }
 
@@ -559,8 +538,7 @@ mod reconcile_in_flight {
         assert!(!step_is_in_flight(
             ActorRole::Planner,
             now - chrono::Duration::minutes(10),
-            sessions,
-            now
+            sessions
         ));
     }
 }

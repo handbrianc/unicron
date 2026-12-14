@@ -55,20 +55,6 @@ const PROMPT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// re-delivering (a re-delivery would run the agent twice).
 const PROMPT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Slack over the two prompt timeouts for opening the session, reading the
-/// transcript, and persisting — what keeps [`step_duration_bound`] a true
-/// upper bound on one step's wall time.
-const STEP_OVERHEAD_SLACK: Duration = Duration::from_secs(60);
-
-/// Upper bound on one step's wall time: the prompt delivery timeout, the
-/// completion poll's bounded wait, and open/read/persist slack. A step
-/// cannot outlive it, so the reconcile loop uses the bound to tell an
-/// in-flight step (its session is younger) from a crashed one (older — the
-/// trigger must flow again).
-pub fn step_duration_bound() -> Duration {
-    PROMPT_DELIVERY_TIMEOUT + PROMPT_COMPLETION_TIMEOUT + STEP_OVERHEAD_SLACK
-}
-
 /// The completion-poll knobs, overridable in tests; production uses the
 /// `PROMPT_*` constants via [`Default`].
 #[derive(Debug, Clone, Copy)]
@@ -121,14 +107,28 @@ impl OpenCodeSessionGateway {
     /// `GET /api/session/{id}` until `time.idle` is present. A probe that
     /// errors or times out is retried until the budget runs out (transient
     /// server blips are not step failures); a 404 fails fast — the session
-    /// is gone and will not come back.
+    /// is gone and will not come back. After the budget, keep polling until
+    /// termination is known before returning the timeout failure.
     async fn wait_for_completion(&self, session_id: &str) -> Result<(), GatewayError> {
         let deadline = tokio::time::Instant::now() + self.timeouts.completion;
+        let mut timed_out = false;
         loop {
+            if !timed_out && tokio::time::Instant::now() >= deadline {
+                timed_out = true;
+                warn!(session = %session_id, "completion budget expired; waiting for termination before retrying");
+            }
             let probe =
                 tokio::time::timeout(self.timeouts.probe, self.client.get_session(session_id));
             match probe.await {
-                Ok(Ok(info)) if info.time.idle.is_some() => return Ok(()),
+                Ok(Ok(info)) if info.time.idle.is_some() => {
+                    if timed_out || tokio::time::Instant::now() >= deadline {
+                        return Err(GatewayError::Backend(format!(
+                            "session {session_id} did not go idle within {}s",
+                            self.timeouts.completion.as_secs()
+                        )));
+                    }
+                    return Ok(());
+                }
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => {
                     if error.status() == Some(404) {
@@ -143,13 +143,6 @@ impl OpenCodeSessionGateway {
                         "completion probe timed out; retrying"
                     );
                 }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(GatewayError::Backend(format!(
-                    "session {session_id} did not go idle within {}s; \
-                     the step's outcome is unknown",
-                    self.timeouts.completion.as_secs()
-                )));
             }
             tokio::time::sleep(self.timeouts.poll).await;
         }
@@ -253,6 +246,13 @@ impl SessionGateway for OpenCodeSessionGateway {
                 None => break,
             }
         }
+        // The message list arrives newest-first (the terminal idle marker is
+        // its head). The transcript is chronological: sort by timestamp — a
+        // stable sort keeps same-instant entries in list order — so "the last
+        // assistant message" is the run's actual final answer, not its
+        // opening line (found live: the verdict line sat in the newest
+        // message while the runner graded the oldest one).
+        entries.sort_by_key(|entry| entry.at);
         Ok(entries)
     }
 
@@ -377,6 +377,21 @@ pub(crate) fn run_marker(outcome: MessageOutcome, error: Option<&str>) -> String
     }
 }
 
+/// The failure an idle run marker reports: `run failed: <error>` or
+/// `run interrupted`. `None` for a succeeded run (or any other text) — one
+/// matcher for the marker [`run_marker`] writes, so the runner's
+/// terminal-outcome check cannot drift from the writer.
+pub(crate) fn run_marker_failure(marker: &str) -> Option<String> {
+    if let Some(error) = marker.strip_prefix("run failed: ") {
+        return Some(error.to_string());
+    }
+    match marker {
+        "run failed" => Some("the run failed without an error message".to_string()),
+        "run interrupted" => Some("the run was interrupted".to_string()),
+        _ => None,
+    }
+}
+
 /// OpenCode timestamps are epoch milliseconds (`created`, optional on the
 /// event envelope); an absent or out-of-range stamp falls back to now.
 pub(crate) fn epoch_millis_to_utc(millis: Option<f64>) -> DateTime<Utc> {
@@ -445,6 +460,31 @@ mod tests {
     }
 
     #[test]
+    fn run_marker_failures_round_trip_through_the_writer() {
+        assert_eq!(
+            run_marker_failure(&run_marker(
+                MessageOutcome::Failed,
+                Some("provider refused")
+            )),
+            Some("provider refused".to_string())
+        );
+        assert_eq!(
+            run_marker_failure(&run_marker(MessageOutcome::Failed, None)),
+            Some("the run failed without an error message".to_string())
+        );
+        assert_eq!(
+            run_marker_failure(&run_marker(MessageOutcome::Interrupted, None)),
+            Some("the run was interrupted".to_string())
+        );
+        assert_eq!(
+            run_marker_failure(&run_marker(MessageOutcome::Succeeded, None)),
+            None,
+            "a succeeded run reports no failure"
+        );
+        assert_eq!(run_marker_failure("something else entirely"), None);
+    }
+
+    #[test]
     fn session_titles_round_trip_through_the_binding_convention() {
         let ticket = unicron_core::Ticket::new("titled").id;
         let title = session_title(ActorRole::Gatekeeper, ticket);
@@ -472,7 +512,7 @@ mod prompt_completion {
     use super::*;
     use serde_json::json;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -569,28 +609,47 @@ mod prompt_completion {
             .expect("the prompt completes once the session goes idle");
     }
 
-    /// A session that never reports idle fails the step with a named error
-    /// once the wait budget runs out — the runner records a failed step
-    /// instead of hanging forever.
+    /// A timed-out session must not become retryable until it reports idle.
     #[tokio::test]
-    async fn a_session_that_never_goes_idle_times_out() {
+    async fn a_timed_out_session_waits_for_termination_before_failing() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(prompt_route()))
             .respond_with(prompt_response())
             .mount(&server)
             .await;
+        let idle = Arc::new(AtomicBool::new(false));
+        let server_idle = idle.clone();
         Mock::given(method("GET"))
             .and(path(detail_route()))
-            .respond_with(session_detail(usize::MAX))
+            .respond_with(move |request: &Request| {
+                if server_idle.load(Ordering::SeqCst) {
+                    session_detail(0)(request)
+                } else {
+                    session_detail(usize::MAX)(request)
+                }
+            })
             .mount(&server)
             .await;
 
-        let gateway = gateway(&server);
-        let error = gateway
-            .send_prompt(SESSION, "do the step".to_string())
+        let client = OpenCodeClient::new(&server.uri()).expect("valid base URL");
+        let gateway = OpenCodeSessionGateway::new(client, "/tmp/unicron-gateway-test")
+            .with_timeouts(PromptTimeouts {
+                completion: Duration::from_millis(40),
+                ..timeouts()
+            });
+        let mut prompt = Box::pin(gateway.send_prompt(SESSION, "do the step".to_string()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut prompt)
+                .await
+                .is_err(),
+            "an unconfirmed run must not become retryable"
+        );
+        idle.store(true, Ordering::SeqCst);
+        let error = tokio::time::timeout(Duration::from_secs(2), prompt)
             .await
-            .expect_err("a never-idle session is a failure");
+            .expect("the terminal session is observed")
+            .expect_err("the completed timeout is a failure");
         assert!(
             error.to_string().contains("did not go idle"),
             "the refusal names the timeout: {error}"
@@ -653,6 +712,149 @@ mod prompt_completion {
         assert!(
             matches!(error, GatewayError::SessionNotFound(_)),
             "a gone session fails as not-found: {error}"
+        );
+    }
+
+    /// An errored run is still a finished run: the poll returns (the session
+    /// went idle with `outcome: "failed"`), and the transcript read delivers
+    /// the idle marker whose payload preserves the provider error the runner
+    /// surfaces on the ticket (design D1).
+    #[tokio::test]
+    async fn an_errored_run_polls_through_and_carries_its_error_in_the_transcript() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(prompt_route()))
+            .respond_with(prompt_response())
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(detail_route()))
+            .respond_with(errored_session_detail())
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/session/{SESSION}/message")))
+            .respond_with(errored_messages())
+            .mount(&server)
+            .await;
+
+        let gateway = gateway(&server);
+        gateway
+            .send_prompt(SESSION, "do the step".to_string())
+            .await
+            .expect("an errored run is a finished run: the poll returns");
+        let transcript = gateway.transcript(SESSION).await.expect("transcript read");
+        assert_eq!(transcript.len(), 2);
+        assert_eq!(transcript[1].speaker, "idle");
+        assert_eq!(
+            transcript[1].content,
+            "run failed: provider.free-limit: usage limit reached"
+        );
+    }
+
+    /// The session detail of a run that went idle in error: `time.idle` is
+    /// present (the poll completes) and `outcome` names the failure.
+    fn errored_session_detail() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "id": SESSION,
+                "projectID": "stub",
+                "cost": 0.0,
+                "tokens": {
+                    "input": 0.0, "output": 0.0, "reasoning": 0.0,
+                    "cache": {"read": 0.0, "write": 0.0},
+                },
+                "outcome": "failed",
+                "time": {
+                    "created": 1797000000000.0,
+                    "updated": 1797000000001.0,
+                    "busy": 1797000000002.0,
+                    "idle": 1797000001000.0,
+                },
+                "location": {"directory": "/tmp"},
+            }
+        }))
+    }
+
+    /// The message list of an errored run: the terminal idle message with
+    /// its structured error payload (no assistant message survived).
+    fn errored_messages() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {
+                    "id": "msg_u_1",
+                    "type": "user",
+                    "time": {"created": 1797000000000.0},
+                    "text": "do the step",
+                },
+                {
+                    "id": "msg_i_1",
+                    "type": "idle",
+                    "time": {"created": 1797000001000.0},
+                    "outcome": "failed",
+                    "error": {
+                        "type": "provider_free_limit",
+                        "message": "provider.free-limit: usage limit reached",
+                    },
+                },
+            ]
+        }))
+    }
+
+    /// The real message list arrives NEWEST-FIRST — the terminal idle marker
+    /// is its head and the user prompt its tail (observed live on the proof
+    /// stack). The transcript must read chronologically: the verdict line
+    /// sits in the run's actual final answer, and a list-order read grades
+    /// the model's opening line instead — which silently read as `Completed`
+    /// under the lenient fallback and records a false failure under the
+    /// honest flip.
+    fn newest_first_messages() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {
+                    "id": "msg_i_1",
+                    "type": "idle",
+                    "time": {"created": 1797000001000.0},
+                    "outcome": "succeeded",
+                },
+                {
+                    "id": "msg_a_1",
+                    "type": "assistant",
+                    "time": {"created": 1797000000500.0},
+                    "agent": "planner",
+                    "model": {"id": "m", "providerID": "p"},
+                    "content": [{"type": "text", "text": "done\nunicron-verdict: ok: board-dark-mode"}],
+                },
+                {
+                    "id": "msg_u_1",
+                    "type": "user",
+                    "time": {"created": 1797000000000.0},
+                    "text": "do the step",
+                },
+            ]
+        }))
+    }
+
+    /// The newest-first list reads back chronological, and the verdict comes
+    /// from the run's actual final answer.
+    #[tokio::test]
+    async fn the_transcript_is_chronological_over_a_newest_first_message_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/session/{SESSION}/message")))
+            .respond_with(newest_first_messages())
+            .mount(&server)
+            .await;
+
+        let gateway = gateway(&server);
+        let transcript = gateway.transcript(SESSION).await.expect("transcript read");
+        let speakers: Vec<&str> = transcript.iter().map(|e| e.speaker.as_str()).collect();
+        assert_eq!(speakers, vec!["user", "assistant", "idle"]);
+        assert_eq!(
+            crate::runner::parse_verdict(&transcript),
+            crate::runner::Verdict::Completed {
+                change_id: Some("board-dark-mode".to_string())
+            }
         );
     }
 }
