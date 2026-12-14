@@ -81,6 +81,53 @@ environment model configured) needs the `litellm` provider configured in
 OpenCode, while the Compose stack's baked configuration keeps a
 credential-free model so it runs out of the box.
 
+When the effective default names a gateway model, the OpenCode server that
+resolves it needs that provider configured. On the host this is the usual
+global config (`~/.config/opencode/opencode.json`). The Compose `app`
+container ships none and factory projects carry none, so its sessions fail on
+every attempt with `run errored: Model unavailable: <provider>/<model>` (three
+failures trip the escalation and block the ticket) until the container's
+OpenCode learns the provider. Write a provider-only config outside the repo
+and bind-mount it read-only at OpenCode's global path — the container runs as
+root:
+
+```yaml
+# docker-compose.override.yml — compose reads it automatically (gitignored)
+services:
+  app:
+    volumes:
+      - /home/you/.config/unicron/opencode.json:/root/.config/opencode/opencode.json:ro
+```
+
+```jsonc
+// /home/you/.config/unicron/opencode.json — keep it provider-only
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "litellm": {
+      "name": "LiteLLM",
+      "package": "aisdk:@ai-sdk/openai-compatible",
+      "settings": {
+        // the gateway's OpenAI-compatible endpoint; OpenCode also accepts
+        // "{env:VAR}" substitutions here
+        "baseURL": "http://litellm.internal.example.com:4000/v1",
+        "apiKey": "sk-..."
+      },
+      "models": {
+        // the model id exactly as the gateway serves it (GET /v1/models)
+        "GLM-5.3-Flash": { "modelID": "GLM-5.3-Flash", "name": "GLM-5.3-Flash" }
+      }
+    }
+  }
+}
+```
+
+`docker compose up -d` applies the mount without a rebuild (the bind mount
+lands on container recreate). If sessions still fail, check that the mount
+landed (`docker compose exec app cat /root/.config/opencode/opencode.json`)
+and that the gateway hostname resolves inside the container (`docker compose
+exec app getent hosts <gateway-host>`).
+
 The factory project binding resolves at startup in this order: an explicit
 `UNICRON_PROJECT_PATH` (pin), the persisted active project (a project created
 from the dashboard, stored in Postgres), `[project] path` in `unicron.toml`,
