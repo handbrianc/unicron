@@ -188,6 +188,8 @@ fn app_with_client(base_url: &str, password: Option<&str>) -> axum::Router {
         client: Arc::new(client),
         registry: SessionRegistry::new(),
         project: ProjectHandle::new(Some(PathBuf::from("/nonexistent-project"))),
+        boot_binding: Some(PathBuf::from("/nonexistent-project")),
+        binding_lock: Arc::new(tokio::sync::Mutex::new(())),
         projects_root: None,
         openchamber: None,
         triggers: None,

@@ -65,7 +65,11 @@ fn project_app(
         fanout: InMemoryFanout::shared(64),
         client: Arc::new(OpenCodeClient::new(base_url).expect("client with unreachable endpoint")),
         registry: unicron_server::state::SessionRegistry::new(),
-        project: ProjectHandle::new(binding),
+        project: ProjectHandle::new(binding.clone()),
+        // The boot binding is the same resolved value: the harness boots
+        // bound exactly as `real::start` would (design D4).
+        boot_binding: binding.clone(),
+        binding_lock: Arc::new(tokio::sync::Mutex::new(())),
         projects_root,
         openchamber: None,
         triggers: None,
@@ -1189,6 +1193,8 @@ async fn a_storage_failure_between_read_and_publish_emits_no_trigger() {
         ),
         registry: SessionRegistry::new(),
         project: ProjectHandle::new(Some(project.clone())),
+        boot_binding: Some(project.clone()),
+        binding_lock: Arc::new(tokio::sync::Mutex::new(())),
         projects_root: None,
         openchamber: None,
         triggers: Some(sink.clone()),
@@ -1420,4 +1426,140 @@ async fn switching_projects_keeps_old_tickets_addressing_their_folder() {
         "# Proposal\n\nin project one\n"
     );
     assert_eq!(detail["project"], first_dir.to_string_lossy().as_ref());
+}
+
+/// A legacy ticket (no project stamp — a row predating
+/// create-projects-on-volume) reads its change directory from the BOOT
+/// binding, not the live one: the runner and the session gateway fall back
+/// to the boot-time binding (design D4), so the server's own reads must
+/// agree with them — after a switch A→B the live handle says B while the
+/// legacy ticket's documents live in A, and a live-binding fallback would
+/// attach project B's documents to the ticket.
+#[tokio::test]
+async fn a_legacy_ticket_reads_the_boot_binding_not_the_live_one() {
+    let boot = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    // The boot project carries the legacy change with its proposal.
+    let change = boot.path().join("openspec/changes/legacy-change");
+    std::fs::create_dir_all(&change).unwrap();
+    std::fs::write(
+        change.join("proposal.md"),
+        "# Proposal\n\nin the boot project\n",
+    )
+    .unwrap();
+    // The switched-to project carries the same change id with a different
+    // proposal — a read through the live binding would attach the wrong
+    // project's document.
+    let other_change = other.path().join("openspec/changes/legacy-change");
+    std::fs::create_dir_all(&other_change).unwrap();
+    std::fs::write(
+        other_change.join("proposal.md"),
+        "# Proposal\n\nin the other project\n",
+    )
+    .unwrap();
+
+    // Booted bound to `boot`, then switched to `other` (the live handle).
+    let (app, _factory_state) =
+        project_app(Some(boot.path().to_path_buf()), None, "http://127.0.0.1:1");
+    app.services.project.set(Some(other.path().to_path_buf()));
+
+    // Seed the legacy row: no project stamp, linking the change id.
+    let mut ticket = unicron_core::Ticket::new("legacy work");
+    ticket.openspec = Some(unicron_core::OpenSpecLink {
+        change_id: "legacy-change".to_string(),
+        proposal: None,
+        supplemental_docs: Vec::new(),
+    });
+    ticket.project = None;
+    app.services.tickets.save(&mut ticket).await.unwrap();
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{}", ticket.id)).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    // The drill-down reads the boot project's proposal, not the live one's.
+    assert_eq!(
+        detail["proposal"]["content"].as_str().unwrap(),
+        "# Proposal\n\nin the boot project\n"
+    );
+    // And reports the boot binding as its project — the same fallback the
+    // runner and the gateway hold.
+    assert_eq!(detail["project"], boot.path().to_string_lossy().as_ref());
+}
+
+/// A factory-state store whose `set_active` always fails: the persisted
+/// write is the deepest fallible step of `create_project`, so a failure
+/// there exercises the whole rollback path.
+struct FailingSetActive(InMemoryFactoryStateStore);
+
+impl unicron_server::state::FactoryStateRecords for FailingSetActive {
+    fn get_active(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<Option<String>, unicron_core::StorageError>>
+    {
+        Box::pin(unicron_core::ports::FactoryStateStore::get_active(&self.0))
+    }
+
+    fn set_active<'a>(
+        &'a self,
+        _path: Option<&'a str>,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(async {
+            Err(unicron_core::StorageError::Backend(
+                "injected set_active failure".into(),
+            ))
+        })
+    }
+}
+
+/// A failed create rolls the created folder back: a storage failure after
+/// `create_dir` succeeded (here: the persisted-binding write) must not
+/// leave an orphan folder — the retry with the same name would otherwise be
+/// refused `project_exists` forever, with no way to bind the folder.
+#[tokio::test]
+async fn a_failed_create_rolls_the_folder_back() {
+    let root = tempfile::tempdir().unwrap();
+    let services = AppServices {
+        tickets: Arc::new(InMemoryTicketRepository::new()),
+        sessions: Arc::new(InMemorySessionGateway::new()),
+        session_store: Arc::new(InMemorySessionStore::new()),
+        transcripts: Arc::new(InMemoryTranscriptStore::new()),
+        escalations: Arc::new(InMemoryEscalationStore::new()),
+        factory_state: Arc::new(FailingSetActive(InMemoryFactoryStateStore::new())),
+        fanout: InMemoryFanout::shared(64),
+        client: Arc::new(OpenCodeClient::new("http://127.0.0.1:1").expect("client")),
+        registry: SessionRegistry::new(),
+        project: ProjectHandle::new(None),
+        boot_binding: None,
+        binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+        projects_root: Some(root.path().to_path_buf()),
+        openchamber: None,
+        triggers: None,
+    };
+    let app = TestApp {
+        router: build_router(services.clone()),
+        services,
+        transcripts: Arc::new(InMemoryTranscriptStore::new()),
+    };
+
+    // The create fails at the persisted-binding write.
+    let (status, refusal) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refusal}");
+    assert_eq!(refusal["code"], "storage", "{refusal}");
+
+    // ...and the folder is gone: the retry with the same name behaves like
+    // a fresh create instead of a permanent `project_exists`.
+    assert!(
+        !root.path().join("alpha").exists(),
+        "the orphan folder was rolled back"
+    );
+
+    let (retry_app, retry_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let (status, project) = post(&retry_app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    assert!(root.path().join("alpha").is_dir());
+    assert!(root.path().join("alpha").join("openspec").is_dir());
+    assert_eq!(
+        retry_state.get_active().await.unwrap(),
+        Some(root.path().join("alpha").to_string_lossy().into_owned())
+    );
 }

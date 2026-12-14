@@ -130,6 +130,8 @@ fn services_with(
         ),
         registry: SessionRegistry::new(),
         project: ProjectHandle::new(Some(project.to_path_buf())),
+        boot_binding: Some(project.to_path_buf()),
+        binding_lock: Arc::new(tokio::sync::Mutex::new(())),
         projects_root: None,
         openchamber: None,
         triggers,

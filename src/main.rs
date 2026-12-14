@@ -326,37 +326,55 @@ fn print_config_summary(config: &Config) -> Vec<String> {
         None => println!("config file:  (not loaded from disk)"),
     }
 
-    // The project path's provenance is reported like the endpoints'
-    // (spec: the summary covers every endpoint-like value).
-    let project = config.project_path();
+    // The project binding is optional (design D1): a configuration with only
+    // a projects root starts unbound and creates its projects from the
+    // dashboard. The raw `project.path` decides — `project_path()` falls
+    // back to the configuration directory when nothing is set, which would
+    // report that directory as bound.
     let project_source = config.sources.project.describe();
-    if project.exists() {
-        let openspec_dir = project.join("openspec");
-        if openspec_dir.exists() {
-            println!(
-                "project:      {} — bound, openspec/ present ({project_source})",
-                project.display()
-            );
-        } else {
-            println!(
-                "project:      {} — bound, but openspec/ is missing (not an OpenSpec root) \
-                 ({project_source})",
-                project.display()
-            );
-            failures.push(format!(
-                "project directory {} has no openspec/ directory",
-                project.display()
-            ));
+    match config.project.path.as_ref().map(|_| config.project_path()) {
+        Some(project) => {
+            if project.exists() {
+                let openspec_dir = project.join("openspec");
+                if openspec_dir.exists() {
+                    println!(
+                        "project:      {} — bound, openspec/ present ({project_source})",
+                        project.display()
+                    );
+                } else {
+                    println!(
+                        "project:      {} — bound, but openspec/ is missing (not an OpenSpec \
+                         root) ({project_source})",
+                        project.display()
+                    );
+                    failures.push(format!(
+                        "project directory {} has no openspec/ directory",
+                        project.display()
+                    ));
+                }
+            } else {
+                println!(
+                    "project:      {} — MISSING ({project_source})",
+                    project.display()
+                );
+                failures.push(format!(
+                    "project directory {} does not exist",
+                    project.display()
+                ));
+            }
         }
-    } else {
-        println!(
-            "project:      {} — MISSING ({project_source})",
-            project.display()
-        );
-        failures.push(format!(
-            "project directory {} does not exist",
-            project.display()
-        ));
+        None => println!("project:      (none — unbound; create projects on the dashboard)"),
+    }
+
+    // The projects root dashboard-created projects live under, reported with
+    // its provenance like every other endpoint-like value.
+    match config.projects_root() {
+        Some(root) => println!(
+            "projects:     {} — root for dashboard-created projects ({})",
+            root.display(),
+            config.sources.projects.describe()
+        ),
+        None => println!("projects:     (not configured)"),
     }
 
     match check_sidecar(config.sidecar_source()) {
