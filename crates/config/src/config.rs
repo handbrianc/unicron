@@ -25,10 +25,13 @@ pub const DEFAULT_OPENCODE_BASE_URL: &str = "http://localhost:4096";
 /// Built-in default dashboard bind address (overridable via `UNICRON_BIND`).
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 /// Instance default model written by `unicron init` (`--model` overrides it);
-/// overridable without a rebuild via `UNICRON_DEFAULT_MODEL`. Names a model
-/// the bundled OpenCode catalog serves without credentials, so the Compose
-/// stack runs agent sessions out of the box.
-pub const DEFAULT_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
+/// overridable without a rebuild via `UNICRON_DEFAULT_MODEL`. Names the
+/// factory's LiteLLM gateway model, so instances relying on this built-in
+/// default require OpenCode provider configuration for the `litellm`
+/// provider. The Compose deployment instead keeps naming a credential-free
+/// model in its baked `unicron.toml`, so it runs agent sessions out of the
+/// box.
+pub const DEFAULT_MODEL: &str = "litellm/GLM-5.3-Flash";
 /// Postgres URL written by `unicron init`; matches the Compose stack's
 /// published ports as seen from the host.
 pub const DEFAULT_POSTGRES_URL: &str = "postgres://unicron:unicron@localhost:5432/unicron";
@@ -867,7 +870,10 @@ source = \"/tmp/bestpractices\"
         let dir = temp_dir("env-model-empty");
         write_config(
             &dir,
-            &MINIMAL.replace(DEFAULT_MODEL, "opencode/mimo-v2.6-flash-free"),
+            &MINIMAL.replace(
+                "opencode/deepseek-v4.1-flash-free",
+                "opencode/mimo-v2.6-flash-free",
+            ),
         );
         let env = StaticEnv(&[(ENV_DEFAULT_MODEL, "")]);
         let config = Config::load_from_with(&dir, &env).expect("load");
