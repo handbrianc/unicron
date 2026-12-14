@@ -3,7 +3,9 @@
 //! Opens an agent session per role invocation: the role's OpenCode agent
 //! definition (installed by `unicron init`, design D6) and the role's
 //! effective model are applied at session creation, the session runs in the
-//! factory project directory, and transcripts are read back through
+//! request's directory — the ticket's stamped project, with the constructor
+//! directory as the fallback for requests that carry none (D4 of
+//! create-projects-on-volume) — and transcripts are read back through
 //! `list_messages` (the live transcript pane and failure evidence come
 //! through here).
 //!
@@ -80,15 +82,19 @@ impl Default for PromptTimeouts {
 #[derive(Debug, Clone)]
 pub struct OpenCodeSessionGateway {
     client: OpenCodeClient,
-    /// Directory the agent sessions run in (the factory project root).
+    /// The fallback directory agent sessions run in: the factory project
+    /// root this gateway was constructed with, used only for requests that
+    /// carry no directory of their own (D4 of create-projects-on-volume).
     directory: String,
     /// Completion-poll knobs (the `PROMPT_*` constants in production).
     timeouts: PromptTimeouts,
 }
 
 impl OpenCodeSessionGateway {
-    /// A gateway for `client`, opening sessions in `project_directory`
-    /// (config `project.path`, resolved).
+    /// A gateway for `client`. `project_directory` (config `project.path`,
+    /// resolved) is the fallback location: a request that carries a
+    /// `directory` (the ticket's stamped project) opens the session there
+    /// instead (D4 of create-projects-on-volume).
     pub fn new(client: OpenCodeClient, project_directory: impl Into<PathBuf>) -> Self {
         Self {
             client,
@@ -174,7 +180,15 @@ impl SessionGateway for OpenCodeSessionGateway {
         if let Some(model) = &request.model {
             create = create.with_model(model_ref(model)?);
         }
-        create = create.with_location(self.directory.clone());
+        // The session runs where the ticket's project is: the request's
+        // directory (its stamped project) first, this gateway's constructor
+        // directory as the fallback for requests that carry none (D4).
+        create = create.with_location(
+            request
+                .directory
+                .clone()
+                .unwrap_or_else(|| self.directory.clone()),
+        );
 
         let session = self
             .client
@@ -855,6 +869,111 @@ mod prompt_completion {
             crate::runner::Verdict::Completed {
                 change_id: Some("board-dark-mode".to_string())
             }
+        );
+    }
+}
+
+/// The location a session opens in (create-projects-on-volume D4): the
+/// request's directory — the ticket's stamped project — first, the
+/// constructor directory as the fallback for requests that carry none.
+#[cfg(test)]
+mod session_location {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    /// The create-session response the mock answers with (a decodable
+    /// session detail; the gateway reads nothing but the id back).
+    fn session_created() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "id": "ses_located",
+                "projectID": "stub",
+                "cost": 0.0,
+                "tokens": {
+                    "input": 0.0, "output": 0.0, "reasoning": 0.0,
+                    "cache": {"read": 0.0, "write": 0.0},
+                },
+                "time": {
+                    "created": 1797000000000.0,
+                    "updated": 1797000000001.0,
+                    "busy": 1797000000002.0,
+                },
+                "location": {"directory": "/tmp"},
+            }
+        }))
+    }
+
+    /// Mounts the create route, recording the `location.directory` each
+    /// request carried (`None` when the body carried no location at all).
+    async fn mount_create_recording_directories(
+        server: &MockServer,
+        captured: Arc<Mutex<Vec<Option<String>>>>,
+    ) {
+        Mock::given(method("POST"))
+            .and(path("/api/session"))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).unwrap_or_default();
+                captured
+                    .lock()
+                    .expect("captured directories")
+                    .push(body["location"]["directory"].as_str().map(str::to_string));
+                session_created()
+            })
+            .mount(server)
+            .await;
+    }
+
+    fn request(directory: Option<String>) -> SessionRequest {
+        SessionRequest {
+            ticket_id: unicron_core::Ticket::new("located").id,
+            role: ActorRole::Planner,
+            model: None,
+            directory,
+        }
+    }
+
+    /// A request that carries a directory opens the session there — even
+    /// though the gateway was constructed with a different one.
+    #[tokio::test]
+    async fn a_request_directory_wins_over_the_constructor_directory() {
+        let server = MockServer::start().await;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        mount_create_recording_directories(&server, captured.clone()).await;
+
+        let client = OpenCodeClient::new(&server.uri()).expect("valid base URL");
+        let gateway = OpenCodeSessionGateway::new(client, "/factory/other");
+        gateway
+            .open(request(Some("/projects/board-dark-mode".to_string())))
+            .await
+            .expect("session opens");
+
+        assert_eq!(
+            captured.lock().expect("captured directories").as_slice(),
+            &[Some("/projects/board-dark-mode".to_string())],
+            "the request's directory is where the session opens"
+        );
+    }
+
+    /// A request without a directory falls back to the constructor
+    /// directory — the pre-change behavior for unstamped tickets.
+    #[tokio::test]
+    async fn a_request_without_a_directory_uses_the_constructor_directory() {
+        let server = MockServer::start().await;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        mount_create_recording_directories(&server, captured.clone()).await;
+
+        let client = OpenCodeClient::new(&server.uri()).expect("valid base URL");
+        let gateway = OpenCodeSessionGateway::new(client, "/factory/other");
+        gateway.open(request(None)).await.expect("session opens");
+
+        assert_eq!(
+            captured.lock().expect("captured directories").as_slice(),
+            &[Some("/factory/other".to_string())],
+            "the constructor directory is the fallback"
         );
     }
 }

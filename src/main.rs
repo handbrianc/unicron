@@ -41,6 +41,11 @@ enum Command {
         #[command(subcommand)]
         command: TicketCommand,
     },
+    /// Manage factory projects (created on the projects root)
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
     /// Print a factory status summary
     Status,
     /// Validate configuration
@@ -79,6 +84,19 @@ enum TicketCommand {
     Create(CreateTicketArgs),
     /// List tickets
     List,
+}
+
+#[derive(Subcommand)]
+enum ProjectCommand {
+    /// Create a factory project under the configured projects root
+    /// (`<root>/<name>` becomes the directory the factory works on)
+    Create(CreateProjectArgs),
+}
+
+#[derive(clap::Args)]
+struct CreateProjectArgs {
+    /// Project name — also the top-level folder name under the projects root
+    name: String,
 }
 
 #[derive(clap::Args)]
@@ -120,6 +138,12 @@ async fn main() -> anyhow::Result<()> {
                 cli::list_tickets(&base)
             }
         },
+        Command::Project { command } => match command {
+            ProjectCommand::Create(args) => {
+                let base = cli::base_url()?;
+                cli::create_project(&base, &args.name)
+            }
+        },
         Command::Status => status(),
         Command::Config { command } => match command {
             ConfigCommand::Check => config_check(),
@@ -132,7 +156,9 @@ const INIT_FILE_HEADER: &str = "\
 # This file configures the unicron instance (the directory it lives in); the
 # factory project it drives is [project] path. Environment variables override
 # these values: DATABASE_URL, NATS_URL, OPENCODE_BASE_URL,
-# UNICRON_OPENCHAMBER_URL, UNICRON_BIND, UNICRON_DEFAULT_MODEL. Re-run
+# UNICRON_OPENCHAMBER_URL, UNICRON_BIND, UNICRON_DEFAULT_MODEL,
+# UNICRON_PROJECTS_ROOT (where dashboard-created projects live; a configured
+# root also allows starting without a [project] binding). Re-run
 # `unicron init --force` to regenerate it.
 ";
 
@@ -300,37 +326,55 @@ fn print_config_summary(config: &Config) -> Vec<String> {
         None => println!("config file:  (not loaded from disk)"),
     }
 
-    // The project path's provenance is reported like the endpoints'
-    // (spec: the summary covers every endpoint-like value).
-    let project = config.project_path();
+    // The project binding is optional (design D1): a configuration with only
+    // a projects root starts unbound and creates its projects from the
+    // dashboard. The raw `project.path` decides — `project_path()` falls
+    // back to the configuration directory when nothing is set, which would
+    // report that directory as bound.
     let project_source = config.sources.project.describe();
-    if project.exists() {
-        let openspec_dir = project.join("openspec");
-        if openspec_dir.exists() {
-            println!(
-                "project:      {} — bound, openspec/ present ({project_source})",
-                project.display()
-            );
-        } else {
-            println!(
-                "project:      {} — bound, but openspec/ is missing (not an OpenSpec root) \
-                 ({project_source})",
-                project.display()
-            );
-            failures.push(format!(
-                "project directory {} has no openspec/ directory",
-                project.display()
-            ));
+    match config.project.path.as_ref().map(|_| config.project_path()) {
+        Some(project) => {
+            if project.exists() {
+                let openspec_dir = project.join("openspec");
+                if openspec_dir.exists() {
+                    println!(
+                        "project:      {} — bound, openspec/ present ({project_source})",
+                        project.display()
+                    );
+                } else {
+                    println!(
+                        "project:      {} — bound, but openspec/ is missing (not an OpenSpec \
+                         root) ({project_source})",
+                        project.display()
+                    );
+                    failures.push(format!(
+                        "project directory {} has no openspec/ directory",
+                        project.display()
+                    ));
+                }
+            } else {
+                println!(
+                    "project:      {} — MISSING ({project_source})",
+                    project.display()
+                );
+                failures.push(format!(
+                    "project directory {} does not exist",
+                    project.display()
+                ));
+            }
         }
-    } else {
-        println!(
-            "project:      {} — MISSING ({project_source})",
-            project.display()
-        );
-        failures.push(format!(
-            "project directory {} does not exist",
-            project.display()
-        ));
+        None => println!("project:      (none — unbound; create projects on the dashboard)"),
+    }
+
+    // The projects root dashboard-created projects live under, reported with
+    // its provenance like every other endpoint-like value.
+    match config.projects_root() {
+        Some(root) => println!(
+            "projects:     {} — root for dashboard-created projects ({})",
+            root.display(),
+            config.sources.projects.describe()
+        ),
+        None => println!("projects:     (not configured)"),
     }
 
     match check_sidecar(config.sidecar_source()) {

@@ -56,7 +56,11 @@ COPY e2e/fixtures/compose/demo-change /app/factory/openspec/changes/demo-change
 # service overrides it via UNICRON_DEFAULT_MODEL), and the orchestration
 # threshold tuned to the stub's step policy — the engine escalates when
 # consecutive failures EXCEED the threshold, so a threshold of 2 escalates
-# exactly on the 3rd failed implementer step.
-RUN printf '[project]\npath = "factory"\n\n[defaults]\nmodel = "opencode/deepseek-v4.1-flash-free"\n\n[sidecar]\nsource = "https://github.com/handbrianc/bestpractices"\n\n[orchestration]\nfailure_threshold = 2\n' > /app/unicron.toml
+# exactly on the 3rd failed implementer step. No project binding is baked:
+# the compose `app` service configures the projects root
+# (UNICRON_PROJECTS_ROOT) and the e2e app pins its factory via
+# UNICRON_PROJECT_PATH; a container with neither refuses to start with a
+# message naming both.
+RUN printf '[defaults]\nmodel = "opencode/deepseek-v4.1-flash-free"\n\n[sidecar]\nsource = "https://github.com/handbrianc/bestpractices"\n\n[orchestration]\nfailure_threshold = 2\n' > /app/unicron.toml
 EXPOSE 8080
 CMD ["unicron", "serve"]

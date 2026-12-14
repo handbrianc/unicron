@@ -22,12 +22,12 @@ use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 use unicron_core::memory::{
-    InMemoryEscalationStore, InMemorySessionGateway, InMemorySessionStore,
-    InMemoryTicketRepository, InMemoryTranscriptStore,
+    InMemoryEscalationStore, InMemoryFactoryStateStore, InMemorySessionGateway,
+    InMemorySessionStore, InMemoryTicketRepository, InMemoryTranscriptStore,
 };
 use unicron_opencode_client::OpenCodeClient;
 
-use unicron_server::state::{AppServices, SessionRegistry};
+use unicron_server::state::{AppServices, ProjectHandle, SessionRegistry};
 use unicron_server::{events::InMemoryFanout, serve::build_router};
 
 /// What the stub upstream saw: enough of the forwarded request to assert
@@ -183,10 +183,14 @@ fn app_with_client(base_url: &str, password: Option<&str>) -> axum::Router {
         session_store: Arc::new(InMemorySessionStore::new()),
         transcripts: Arc::new(InMemoryTranscriptStore::new()),
         escalations: Arc::new(InMemoryEscalationStore::new()),
+        factory_state: Arc::new(InMemoryFactoryStateStore::new()),
         fanout: InMemoryFanout::shared(64),
         client: Arc::new(client),
         registry: SessionRegistry::new(),
-        project_path: PathBuf::from("/nonexistent-project"),
+        project: ProjectHandle::new(Some(PathBuf::from("/nonexistent-project"))),
+        boot_binding: Some(PathBuf::from("/nonexistent-project")),
+        binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+        projects_root: None,
         openchamber: None,
         triggers: None,
     };

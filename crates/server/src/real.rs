@@ -29,6 +29,8 @@
 //!   the planner's drafted `proposal.md` back onto the ticket and advances
 //!   it (design D3).
 
+use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,20 +39,21 @@ use async_nats::jetstream;
 use futures_util::StreamExt;
 use tracing::{debug, info, warn};
 use unicron_config::{
-    Config, ProcessEnv, ROLES, load_sidecar_instructions, pg_max_connections, runner_poll_ms,
+    Config, ProcessEnv, ROLES, ValueSource, load_sidecar_instructions, pg_max_connections,
+    runner_poll_ms,
 };
 use unicron_core::gate::{
     GateKind, GateResult, check_definition_of_done, check_definition_of_ready,
     check_proposal_present,
 };
 use unicron_core::pg::{
-    PgEscalationStore, PgSessionStore, PgTicketRepository, PgTranscriptStore, connect,
-    run_migrations,
+    PgEscalationStore, PgFactoryStateStore, PgSessionStore, PgTicketRepository, PgTranscriptStore,
+    connect, run_migrations,
 };
 use unicron_core::ports::SessionHandle;
 use unicron_core::{
-    ActionOutcome, ActorRole, DEFAULT_FAILURE_THRESHOLD, EventKind, NATS_SUBJECT_PREFIX, Status,
-    Ticket, TicketId, WorkTrigger, machine,
+    ActionOutcome, ActorRole, DEFAULT_FAILURE_THRESHOLD, EventKind, FactoryStateStore,
+    NATS_SUBJECT_PREFIX, Status, Ticket, TicketId, WorkTrigger, machine,
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
@@ -60,7 +63,7 @@ use unicron_orchestrator::{
 
 use crate::dto::BoardEvent;
 use crate::events::InMemoryFanout;
-use crate::state::{AppServices, FANOUT_CAPACITY, SessionRegistry, TriggerSink};
+use crate::state::{AppServices, FANOUT_CAPACITY, ProjectHandle, SessionRegistry, TriggerSink};
 
 /// The reconcile-loop interval override, in milliseconds.
 const ENV_RECONCILE_MS: &str = "UNICRON_RECONCILE_MS";
@@ -139,6 +142,17 @@ pub async fn start(
         .context("running the database migrations")?;
     info!("postgres ports ready (migrations applied)");
 
+    // The active factory-project binding (design D2): resolved once at boot
+    // into the shared handle — pin > persisted > file/fallback > unbound.
+    // Unbound is legal when a projects root is configured (design D1): the
+    // dashboard then offers project creation.
+    let factory_state = PgFactoryStateStore::new(pool.clone());
+    let binding = resolve_binding(config, factory_state.get_active()).await;
+    match &binding {
+        Some(project) => info!(project = %project.display(), "factory project bound"),
+        None => info!("no factory project bound; projects can be created from the dashboard"),
+    }
+
     let nats = async_nats::connect(nats_url)
         .await
         .with_context(|| format!("connecting to NATS at {nats_url}"))?;
@@ -150,19 +164,35 @@ pub async fn start(
     ));
 
     let session_store = PgSessionStore::new(pool.clone());
+    // The gateway's constructor directory is the boot-time binding as the
+    // fallback (empty when unbound): a stamped `SessionRequest.directory`
+    // wins per ticket (design D4).
+    let gateway_fallback = binding
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let services = AppServices {
         tickets: Arc::new(PgTicketRepository::new(pool.clone())),
         sessions: Arc::new(OpenCodeSessionGateway::new(
             (*client).clone(),
-            config.project_path(),
+            gateway_fallback.clone(),
         )),
         session_store: Arc::new(session_store.clone()),
         transcripts: Arc::new(PgTranscriptStore::new(pool.clone())),
         escalations: Arc::new(PgEscalationStore::new(pool.clone())),
+        factory_state: Arc::new(factory_state),
         fanout: InMemoryFanout::shared(FANOUT_CAPACITY),
         client,
         registry: SessionRegistry::new(),
-        project_path: config.project_path(),
+        // The live binding is the handle (design D3); the runner keeps the
+        // boot-time value as its legacy fallback (design D4).
+        project: ProjectHandle::new(binding.clone()),
+        // The boot binding (design D4): the server-side per-ticket fallback
+        // for legacy rows — the same value the runner and the gateway hold,
+        // so every fallback agrees across a switch.
+        boot_binding: binding.clone(),
+        binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+        projects_root: config.projects_root(),
         openchamber: config.openchamber_url().map(str::to_string),
         triggers: Some(Arc::new(NatsTriggerSink::new(nats.clone()))),
     };
@@ -212,9 +242,10 @@ pub async fn start(
         failure_threshold: config
             .failure_threshold()
             .unwrap_or(DEFAULT_FAILURE_THRESHOLD),
-        // The factory root: the planner's draft detection snapshots and
-        // attaches against the same directory the agent sessions run in.
-        factory_root: Some(services.project_path.clone()),
+        // The boot-time binding (design D3/D4): the legacy rows' fallback
+        // root for draft snapshot/attach and verifier results — new tickets
+        // carry their project and never consult this.
+        factory_root: binding.clone(),
     };
     let fanout = NatsEventFanout::connect(nats_url)
         .await
@@ -225,7 +256,7 @@ pub async fn start(
             .map_err(|error| anyhow::anyhow!("connecting the {role} work queue: {error}"))?;
         let repo = PgTicketRepository::new(pool.clone());
         let gateway =
-            OpenCodeSessionGateway::new((*services.client).clone(), services.project_path.clone());
+            OpenCodeSessionGateway::new((*services.client).clone(), gateway_fallback.clone());
         let runner = RoleRunner::new(
             queue,
             repo,
@@ -247,6 +278,73 @@ pub async fn start(
 
     crate::relay::spawn(services.clone());
     Ok(services)
+}
+
+/// Resolves the active factory-project binding at boot (design D2), in
+/// precedence order:
+///
+/// 1. **pin** — `UNICRON_PROJECT_PATH` (`sources.project == Env`): the
+///    operator pointed the instance at a directory explicitly; it wins over
+///    everything, including the persisted binding.
+/// 2. **persisted** — the project the instance was last bound to
+///    (`factory_state.active_project`, design D6), when its directory still
+///    exists; a vanished directory warns and falls through — the same
+///    honesty the file binding has always had (the design's risk note on
+///    name/folder drift).
+/// 3. **file or fallback** — `[project] path` in `unicron.toml`
+///    (`sources.project == File`) and the no-config fallback
+///    (`Config::fallback`, which populates `project.path` with the cwd and
+///    marks the source `Builtin`): both are the operator naming a directory
+///    in a configuration surface, so both bind. The raw `project.path`
+///    presence is checked, not just the source, because `project_path()`
+///    falls back to the config directory — a root-only config
+///    (`[projects] root` without `[project] path`, source `Builtin`) must
+///    stay unbound, not silently bind the config directory.
+/// 4. **unbound** — `None`, legal when a projects root is configured
+///    (design D1): the dashboard renders the create-project form.
+///
+/// `Config::project_path()` keeps merging env+file for the CLI surfaces;
+/// the server distinguishes env-pin from file via the existing
+/// `sources.project` provenance. `persisted_lookup` is the store's
+/// `get_active()` future, injected so the tiers are unit-testable without
+/// Postgres (futures are lazy — creating it does not touch the store).
+async fn resolve_binding(
+    config: &Config,
+    persisted_lookup: impl Future<Output = Result<Option<String>, unicron_core::StorageError>>,
+) -> Option<PathBuf> {
+    let pin = (config.sources.project == ValueSource::Env).then(|| config.project_path());
+    let persisted = if pin.is_some() {
+        None
+    } else {
+        match persisted_lookup.await {
+            Ok(Some(path)) => {
+                let path = PathBuf::from(path);
+                if path.is_dir() {
+                    Some(path)
+                } else {
+                    warn!(
+                        project = %path.display(),
+                        "the persisted project's directory no longer exists; starting unbound"
+                    );
+                    None
+                }
+            }
+            Ok(None) => None,
+            Err(error) => {
+                warn!("reading the persisted project binding failed: {error}");
+                None
+            }
+        }
+    };
+    // The file tier covers `File` and the no-config fallback (`Builtin`
+    // with the path populated — see the doc above); the raw path-presence
+    // guard keeps a root-only config from binding `project_path()`'s
+    // config-directory fallback.
+    let file = ((config.sources.project == ValueSource::File
+        || config.sources.project == ValueSource::Builtin)
+        && config.project.path.is_some())
+    .then(|| config.project_path());
+    pin.or(persisted).or(file)
 }
 
 /// Resolves the per-role models using the shared configuration layering.
@@ -594,5 +692,103 @@ mod reconcile_in_flight {
             &ready,
             &refused(GateKind::Proposal)
         ));
+    }
+}
+
+/// The boot-resolution tiers (design D2), unit-tested without Postgres: the
+/// persisted lookup is injected as a future.
+#[cfg(test)]
+mod resolve_binding_tiers {
+    use super::*;
+    use unicron_config::{ConfigSources, ProjectConfig, ProjectsConfig};
+
+    async fn no_persisted() -> Result<Option<String>, unicron_core::StorageError> {
+        Ok(None)
+    }
+
+    /// A boot with no `unicron.toml` (`Config::fallback`): the path is
+    /// populated and the source is `Builtin` — the fallback tier binds it,
+    /// restoring the pre-change behavior (the cwd was the factory project)
+    /// that a File-only check silently dropped.
+    #[tokio::test]
+    async fn the_no_config_fallback_binds_the_populated_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            project: ProjectConfig {
+                path: Some(dir.path().to_path_buf()),
+            },
+            config_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        assert_eq!(
+            resolve_binding(&config, no_persisted()).await,
+            Some(dir.path().to_path_buf())
+        );
+    }
+
+    /// A root-only config (`[projects] root`, no `[project] path`, source
+    /// `Builtin`) binds nothing: `project_path()` falls back to the config
+    /// directory, and the raw path-presence guard keeps that from silently
+    /// binding — the create-project flow is the path forward (design D1/D2).
+    #[tokio::test]
+    async fn a_root_only_config_binds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            projects: ProjectsConfig {
+                root: Some(dir.path().to_path_buf()),
+            },
+            config_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        // The guard's point: `project_path()` would hand back the config
+        // directory here.
+        assert_eq!(config.project_path().as_path(), dir.path());
+        assert_eq!(resolve_binding(&config, no_persisted()).await, None);
+    }
+
+    /// A `[project] path` from `unicron.toml` still binds (the file tier,
+    /// unchanged by the fallback addition).
+    #[tokio::test]
+    async fn a_file_backed_path_binds() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            project: ProjectConfig {
+                path: Some(dir.path().to_path_buf()),
+            },
+            config_dir: Some(dir.path().to_path_buf()),
+            sources: ConfigSources {
+                project: ValueSource::File,
+                ..ConfigSources::default()
+            },
+            ..Config::default()
+        };
+        assert_eq!(
+            resolve_binding(&config, no_persisted()).await,
+            Some(dir.path().to_path_buf())
+        );
+    }
+
+    /// The persisted tier still outranks the fallback: a boot without
+    /// `unicron.toml` re-binds the project the instance was last bound to
+    /// (design D2), not the fallback's cwd.
+    #[tokio::test]
+    async fn a_persisted_binding_outranks_the_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let persisted = dir.path().join("alpha");
+        // The persisted tier ignores bindings whose directory vanished.
+        std::fs::create_dir_all(&persisted).unwrap();
+        let config = Config {
+            project: ProjectConfig {
+                path: Some(dir.path().to_path_buf()),
+            },
+            config_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let lookup = async {
+            Ok::<Option<String>, unicron_core::StorageError>(Some(
+                persisted.to_string_lossy().into_owned(),
+            ))
+        };
+        assert_eq!(resolve_binding(&config, lookup).await, Some(persisted));
     }
 }

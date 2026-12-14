@@ -113,6 +113,23 @@ context: |
   - Compose: `app` serves the real stack on :8080; the `e2e` profile adds
     `stub-opencode` (STUB_OK_DELAY_MS widens transient board columns) and
     `e2e-app` on :8081 against database `unicron_e2e`.
+  - Projects on a mounted volume (create-projects-on-volume): a projects
+    root (`[projects] root`, overridden by `UNICRON_PROJECTS_ROOT`) is where
+    dashboard-created projects live; the Compose `app` mounts a named volume
+    at `/projects` and no longer mounts the unicron checkout, so nothing
+    unicron-specific (markdown, specs, repo files) can reach a project.
+    Projects are created by name from the board's create-project form (or
+    `unicron project create <name>`): the name is validated
+    (`A-Za-z0-9._-`, no leading separator/dot) and becomes the top-level
+    folder `<root>/<name>`, seeded only with an empty `openspec/` root and
+    the four role agent definitions. The active binding resolves at boot:
+    `UNICRON_PROJECT_PATH` (pin) > the persisted active project
+    (`factory_state` single-row table) > `[project] path` > unbound — legal
+    when a root is configured, and the board then offers creation. Tickets
+    carry the project they were created under (`tickets.project`): their
+    OpenSpec docs, drafts, recorded results, and sessions always address
+    that folder, so creating a new project and switching never misroutes
+    old tickets; the board shows all tickets regardless of project.
   - `serve` brings up OpenCode itself: an endpoint that already answers is
     reused; otherwise (loopback only) unicron spawns `opencode serve` on the
     configured host/port and waits, bounded. OpenCode v2 always requires

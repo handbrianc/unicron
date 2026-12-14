@@ -17,14 +17,15 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use unicron_core::memory::{
-    InMemoryEscalationStore, InMemorySessionGateway, InMemorySessionStore,
-    InMemoryTicketRepository, InMemoryTranscriptStore,
+    InMemoryEscalationStore, InMemoryFactoryStateStore, InMemorySessionGateway,
+    InMemorySessionStore, InMemoryTicketRepository, InMemoryTranscriptStore,
 };
+use unicron_core::ports::FactoryStateStore;
 use unicron_core::{ActorRole, SessionHandle, TicketRepository, TranscriptStore};
 use unicron_opencode_client::OpenCodeClient;
 
 use unicron_orchestrator::TranscriptMirror;
-use unicron_server::state::{AppServices, SessionRegistry};
+use unicron_server::state::{AppServices, ProjectHandle, SessionRegistry};
 use unicron_server::{events::InMemoryFanout, serve::build_router};
 
 /// A router + the typed stores the tests need to seed/inspect.
@@ -39,26 +40,49 @@ fn test_app(project: &Path) -> TestApp {
 }
 
 fn test_app_with_client(project: &Path, base_url: &str) -> TestApp {
+    project_app(Some(project.to_path_buf()), None, base_url).0
+}
+
+/// The harness with explicit project wiring (create-projects-on-volume):
+/// `binding` is the live project handle's initial value (`None` = unbound,
+/// the create-project flow's starting state), `projects_root` where
+/// `create_project` builds. Returns the factory-state store so tests can
+/// assert the persisted binding.
+fn project_app(
+    binding: Option<PathBuf>,
+    projects_root: Option<PathBuf>,
+    base_url: &str,
+) -> (TestApp, Arc<InMemoryFactoryStateStore>) {
     let transcripts = Arc::new(InMemoryTranscriptStore::new());
+    let factory_state = Arc::new(InMemoryFactoryStateStore::new());
     let services = AppServices {
         tickets: Arc::new(InMemoryTicketRepository::new()),
         sessions: Arc::new(InMemorySessionGateway::new()),
         session_store: Arc::new(InMemorySessionStore::new()),
         transcripts: transcripts.clone(),
         escalations: Arc::new(InMemoryEscalationStore::new()),
+        factory_state: factory_state.clone(),
         fanout: InMemoryFanout::shared(64),
         client: Arc::new(OpenCodeClient::new(base_url).expect("client with unreachable endpoint")),
         registry: unicron_server::state::SessionRegistry::new(),
-        project_path: project.to_path_buf(),
+        project: ProjectHandle::new(binding.clone()),
+        // The boot binding is the same resolved value: the harness boots
+        // bound exactly as `real::start` would (design D4).
+        boot_binding: binding.clone(),
+        binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+        projects_root,
         openchamber: None,
         triggers: None,
     };
     let router = build_router(services.clone());
-    TestApp {
-        router,
-        services,
-        transcripts,
-    }
+    (
+        TestApp {
+            router,
+            services,
+            transcripts,
+        },
+        factory_state,
+    )
 }
 
 /// A factory project fixture: one OpenSpec change with a proposal and a
@@ -1162,12 +1186,16 @@ async fn a_storage_failure_between_read_and_publish_emits_no_trigger() {
         session_store: Arc::new(InMemorySessionStore::new()),
         transcripts: Arc::new(InMemoryTranscriptStore::new()),
         escalations: Arc::new(InMemoryEscalationStore::new()),
+        factory_state: Arc::new(InMemoryFactoryStateStore::new()),
         fanout: InMemoryFanout::shared(64),
         client: Arc::new(
             OpenCodeClient::new("http://127.0.0.1:1").expect("client with unreachable endpoint"),
         ),
         registry: SessionRegistry::new(),
-        project_path: project.clone(),
+        project: ProjectHandle::new(Some(project.clone())),
+        boot_binding: Some(project.clone()),
+        binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+        projects_root: None,
         openchamber: None,
         triggers: Some(sink.clone()),
     };
@@ -1199,4 +1227,354 @@ async fn a_storage_failure_between_read_and_publish_emits_no_trigger() {
     let stored = repo.inner.get(ticket.id).await.unwrap().unwrap();
     assert_eq!(stored.status, unicron_core::Status::Idea, "{stored:?}");
     assert!(stored.blocked.is_none(), "the escalation did not land");
+}
+
+// --- projects (create-projects-on-volume) -----------------------------------
+
+/// A create-project round trip over the API: the folder is created under the
+/// configured root with only the factory machinery inside (design D9), the
+/// live binding swaps, the board shows the project (design D7), and the
+/// persisted store carries it (design D6).
+#[tokio::test]
+async fn create_project_creates_the_folder_binds_and_persists() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+
+    // Unbound: ticket creation is refused with guidance (design D7).
+    let (status, refusal) = post(&app, "/api/tickets", json!({"title": "too early"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["code"], "no_project");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("create a project first")),
+        "{refusal}"
+    );
+
+    // The board reports no project while unbound.
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(board["project"].is_null(), "{board}");
+
+    // Create: the folder appears with exactly the factory machinery.
+    let (status, project) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    let expected = root.path().join("alpha");
+    assert_eq!(project["name"], "alpha");
+    assert_eq!(project["path"], expected.to_string_lossy().as_ref());
+
+    assert!(expected.is_dir());
+    assert!(expected.join("openspec").is_dir());
+    assert!(
+        expected.join(".opencode/agents").is_dir(),
+        "role agent definitions installed"
+    );
+    let mut entries: Vec<String> = std::fs::read_dir(&expected)
+        .unwrap()
+        .filter_map(|entry| {
+            entry
+                .ok()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+        })
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec![".opencode".to_string(), "openspec".to_string()],
+        "nothing unicron-specific lands in a created project"
+    );
+
+    // The handle swapped, and the board + persisted store agree.
+    assert_eq!(app.services.project.get(), Some(expected.clone()));
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(board["project"], expected.to_string_lossy().as_ref());
+    assert_eq!(
+        factory_state.get_active().await.unwrap(),
+        Some(expected.to_string_lossy().into_owned())
+    );
+
+    // With the binding in place, ticket creation works again.
+    let (status, ticket) = post(&app, "/api/tickets", json!({"title": "now it flows"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+}
+
+/// The name contract (design D5): empties, separators-first, leading dots,
+/// spaces, traversal, and over-length names are all refused with
+/// `invalid_name` — and nothing is created for any of them.
+#[tokio::test]
+async fn invalid_project_names_are_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+
+    for name in [
+        "",              // empty
+        "-leading-dash", // separator first
+        "_under",        // separator first
+        ".hidden",       // leading dot
+        "has space",     // not in the contract
+        "a/b",           // path separator: would escape the root
+        "../up",         // traversal
+        &"a".repeat(65), // one over the cap
+    ] {
+        let (status, refusal) = post(&app, "/api/projects", json!({ "name": name })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {refusal}");
+        assert_eq!(refusal["code"], "invalid_name", "{name}: {refusal}");
+    }
+    // Nothing was created for any refused name.
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+/// The name boundary is inclusive: 64 characters pass, separators and dots
+/// inside the name are legal once the first character is alphanumeric.
+#[tokio::test]
+async fn the_name_boundaries_are_enforced() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+
+    let max = "a".repeat(64);
+    let (status, project) = post(&app, "/api/projects", json!({ "name": max })).await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+
+    let (status, project) = post(&app, "/api/projects", json!({ "name": "my_app-2.x" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    assert_eq!(project["name"], "my_app-2.x");
+}
+
+/// An existing target folder is refused (`project_exists`) and the binding
+/// stays where it was.
+#[tokio::test]
+async fn an_existing_folder_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("taken")).unwrap();
+    let (app, _factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+
+    let (status, refusal) = post(&app, "/api/projects", json!({"name": "taken"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["code"], "project_exists");
+    assert!(app.services.project.get().is_none(), "still unbound");
+}
+
+/// No configured projects root, no creation — the refusal names the
+/// configuration surfaces.
+#[tokio::test]
+async fn creating_without_a_projects_root_is_refused() {
+    let (app, _factory_state) = project_app(None, None, "http://127.0.0.1:1");
+
+    let (status, refusal) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refusal}");
+    assert_eq!(refusal["code"], "no_projects_root");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("UNICRON_PROJECTS_ROOT") && m.contains("[projects] root")),
+        "{refusal}"
+    );
+}
+
+/// Creating a second project switches the binding; a ticket created under
+/// the first keeps reading its OpenSpec change from the first folder and
+/// reports its own stamp (design D4: per-ticket addressing follows the
+/// ticket, not the live binding).
+#[tokio::test]
+async fn switching_projects_keeps_old_tickets_addressing_their_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+
+    // Project one, with a proposal-on-disk change inside it.
+    let (status, first) = post(&app, "/api/projects", json!({"name": "first"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let first_dir = root.path().join("first");
+    let change = first_dir.join("openspec/changes/solo");
+    std::fs::create_dir_all(&change).unwrap();
+    std::fs::write(change.join("proposal.md"), "# Proposal\n\nin project one\n").unwrap();
+
+    // The ticket is stamped with project one.
+    let (_, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "solo work", "change_id": "solo"}),
+    )
+    .await;
+    assert_eq!(ticket["status"], "proposed", "{ticket}");
+    let id = ticket["id"].as_str().unwrap().to_string();
+
+    // Project two: the binding switches.
+    let (status, second) = post(&app, "/api/projects", json!({"name": "second"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let second_dir = root.path().join("second");
+    assert_eq!(app.services.project.get(), Some(second_dir.clone()));
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(board["project"], second_dir.to_string_lossy().as_ref());
+    assert_eq!(
+        factory_state.get_active().await.unwrap(),
+        Some(second_dir.to_string_lossy().into_owned())
+    );
+
+    // The old ticket still reads its proposal from project one and reports
+    // its own stamp.
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["proposal"]["content"].as_str().unwrap(),
+        "# Proposal\n\nin project one\n"
+    );
+    assert_eq!(detail["project"], first_dir.to_string_lossy().as_ref());
+}
+
+/// A legacy ticket (no project stamp — a row predating
+/// create-projects-on-volume) reads its change directory from the BOOT
+/// binding, not the live one: the runner and the session gateway fall back
+/// to the boot-time binding (design D4), so the server's own reads must
+/// agree with them — after a switch A→B the live handle says B while the
+/// legacy ticket's documents live in A, and a live-binding fallback would
+/// attach project B's documents to the ticket.
+#[tokio::test]
+async fn a_legacy_ticket_reads_the_boot_binding_not_the_live_one() {
+    let boot = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    // The boot project carries the legacy change with its proposal.
+    let change = boot.path().join("openspec/changes/legacy-change");
+    std::fs::create_dir_all(&change).unwrap();
+    std::fs::write(
+        change.join("proposal.md"),
+        "# Proposal\n\nin the boot project\n",
+    )
+    .unwrap();
+    // The switched-to project carries the same change id with a different
+    // proposal — a read through the live binding would attach the wrong
+    // project's document.
+    let other_change = other.path().join("openspec/changes/legacy-change");
+    std::fs::create_dir_all(&other_change).unwrap();
+    std::fs::write(
+        other_change.join("proposal.md"),
+        "# Proposal\n\nin the other project\n",
+    )
+    .unwrap();
+
+    // Booted bound to `boot`, then switched to `other` (the live handle).
+    let (app, _factory_state) =
+        project_app(Some(boot.path().to_path_buf()), None, "http://127.0.0.1:1");
+    app.services.project.set(Some(other.path().to_path_buf()));
+
+    // Seed the legacy row: no project stamp, linking the change id.
+    let mut ticket = unicron_core::Ticket::new("legacy work");
+    ticket.openspec = Some(unicron_core::OpenSpecLink {
+        change_id: "legacy-change".to_string(),
+        proposal: None,
+        supplemental_docs: Vec::new(),
+    });
+    ticket.project = None;
+    app.services.tickets.save(&mut ticket).await.unwrap();
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{}", ticket.id)).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    // The drill-down reads the boot project's proposal, not the live one's.
+    assert_eq!(
+        detail["proposal"]["content"].as_str().unwrap(),
+        "# Proposal\n\nin the boot project\n"
+    );
+    // And reports the boot binding as its project — the same fallback the
+    // runner and the gateway hold.
+    assert_eq!(detail["project"], boot.path().to_string_lossy().as_ref());
+}
+
+struct FailingSetActive {
+    inner: InMemoryFactoryStateStore,
+    fail: std::sync::atomic::AtomicBool,
+    commit_before_error: bool,
+}
+
+impl unicron_server::state::FactoryStateRecords for FailingSetActive {
+    fn get_active(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<Option<String>, unicron_core::StorageError>>
+    {
+        Box::pin(unicron_core::ports::FactoryStateStore::get_active(
+            &self.inner,
+        ))
+    }
+
+    fn set_active<'a>(
+        &'a self,
+        path: Option<&'a str>,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(async move {
+            if self.fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                if self.commit_before_error {
+                    unicron_core::ports::FactoryStateStore::set_active(&self.inner, path).await?;
+                }
+                Err(unicron_core::StorageError::Backend(
+                    "injected set_active failure".into(),
+                ))
+            } else {
+                unicron_core::ports::FactoryStateStore::set_active(&self.inner, path).await
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_failed_persistence_can_be_retried_even_if_it_committed() {
+    for committed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(FailingSetActive {
+            inner: InMemoryFactoryStateStore::new(),
+            fail: std::sync::atomic::AtomicBool::new(true),
+            commit_before_error: committed,
+        });
+        let services = AppServices {
+            tickets: Arc::new(InMemoryTicketRepository::new()),
+            sessions: Arc::new(InMemorySessionGateway::new()),
+            session_store: Arc::new(InMemorySessionStore::new()),
+            transcripts: Arc::new(InMemoryTranscriptStore::new()),
+            escalations: Arc::new(InMemoryEscalationStore::new()),
+            factory_state: store.clone(),
+            fanout: InMemoryFanout::shared(64),
+            client: Arc::new(OpenCodeClient::new("http://127.0.0.1:1").expect("client")),
+            registry: SessionRegistry::new(),
+            project: ProjectHandle::new(None),
+            boot_binding: None,
+            binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+            projects_root: Some(root.path().to_path_buf()),
+            openchamber: None,
+            triggers: None,
+        };
+        let app = TestApp {
+            router: build_router(services.clone()),
+            services,
+            transcripts: Arc::new(InMemoryTranscriptStore::new()),
+        };
+
+        // The create fails at the persisted-binding write.
+        let (status, refusal) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refusal}");
+        assert_eq!(refusal["code"], "storage", "{refusal}");
+
+        let project_dir = root.path().join("alpha");
+        assert!(project_dir.join("openspec").is_dir());
+        if committed {
+            assert_eq!(
+                store.inner.get_active().await.unwrap(),
+                Some(project_dir.to_string_lossy().into_owned())
+            );
+        }
+
+        let (status, project) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+        assert_eq!(status, StatusCode::CREATED, "{project}");
+        assert!(!project_dir.join(".unicron-creation-pending").exists());
+        assert_eq!(app.services.project.get(), Some(project_dir.clone()));
+        assert_eq!(
+            store.inner.get_active().await.unwrap(),
+            Some(project_dir.to_string_lossy().into_owned())
+        );
+        let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
 }

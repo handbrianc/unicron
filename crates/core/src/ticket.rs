@@ -142,6 +142,15 @@ pub struct Ticket {
     pub approval: Option<HumanApproval>,
     pub atomicity: Option<AtomicityVerdict>,
     pub current_state_doc: Option<String>,
+    /// The absolute path of the factory project the ticket was created under
+    /// (design D4): every per-ticket filesystem and session address follows
+    /// the stamp, so a ticket keeps working against its own folder after the
+    /// instance switches projects. `None` = legacy/unstamped — rows written
+    /// before the stamp fall back to the boot-time binding. Constructors
+    /// leave it unset; the server stamps it from the then-active binding at
+    /// creation.
+    #[serde(default)]
+    pub project: Option<String>,
     /// The creator's guided intake (design D1); `None` when the creator
     /// supplied nothing (all-empty intake stores as no intake).
     pub intake: Option<Intake>,
@@ -178,6 +187,7 @@ impl Ticket {
             approval: None,
             atomicity: None,
             current_state_doc: None,
+            project: None,
             intake: None,
             dashboard_facing: false,
             test_results: None,
@@ -342,6 +352,7 @@ impl Ticket {
         approval: Option<HumanApproval>,
         atomicity: Option<AtomicityVerdict>,
         current_state_doc: Option<String>,
+        project: Option<String>,
         intake: Option<Intake>,
         dashboard_facing: bool,
         test_results: Option<TestResults>,
@@ -370,6 +381,7 @@ impl Ticket {
             approval,
             atomicity,
             current_state_doc,
+            project,
             intake,
             dashboard_facing,
             test_results,
@@ -435,6 +447,26 @@ mod tests {
         assert!(Ticket::new("raw idea").intake.is_none());
     }
 
+    /// The project stamp survives serialization, and payloads written before
+    /// the stamp (design D4, no `project` key) deserialize as legacy
+    /// unstamped rows (`project = None`).
+    #[test]
+    fn ticket_project_round_trips_and_defaults_for_legacy_payloads() {
+        let mut stamped = Ticket::new("stamped");
+        stamped.project = Some("/projects/cookie-shop".to_string());
+        let round_tripped: Ticket =
+            serde_json::from_str(&serde_json::to_string(&stamped).unwrap()).unwrap();
+        assert_eq!(round_tripped, stamped, "the stamp survives the round trip");
+
+        let mut legacy = serde_json::to_value(Ticket::new("legacy")).unwrap();
+        legacy
+            .as_object_mut()
+            .expect("a ticket serializes as an object")
+            .remove("project");
+        let unstamped: Ticket = serde_json::from_value(legacy).unwrap();
+        assert_eq!(unstamped.project, None, "no key reads as unstamped");
+    }
+
     #[test]
     fn from_parts_drops_an_all_empty_intake() {
         assert!(Intake::from_parts(None, Vec::new(), Vec::new()).is_none());
@@ -464,7 +496,8 @@ mod tests {
     }
 
     /// `reassemble` is the persistence path (the sqlx repository rebuilds
-    /// the aggregate from the row's parts); intake must survive it.
+    /// the aggregate from the row's parts); intake and the project stamp
+    /// must survive it.
     #[cfg(feature = "postgres")]
     #[test]
     fn intake_survives_a_reassemble_round_trip() {
@@ -474,6 +507,7 @@ mod tests {
             vec!["keep the old URL working".to_string()],
             Vec::new(),
         );
+        ticket.project = Some("/projects/cookie-shop".to_string());
         let rebuilt = Ticket::reassemble(
             ticket.id,
             ticket.title.clone(),
@@ -484,6 +518,7 @@ mod tests {
             ticket.approval.clone(),
             ticket.atomicity.clone(),
             ticket.current_state_doc.clone(),
+            ticket.project.clone(),
             ticket.intake.clone(),
             ticket.dashboard_facing,
             ticket.test_results.clone(),

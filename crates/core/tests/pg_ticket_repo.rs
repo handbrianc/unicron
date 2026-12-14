@@ -135,6 +135,9 @@ async fn saved_ticket_round_trips_every_field() {
 
     let mut ticket = verifying_ticket("Ship cookie login");
     ticket.dashboard_facing = true;
+    // The project stamp (design D4): set at creation by the server, it
+    // persists with the aggregate.
+    ticket.project = Some("/projects/cookie-shop".to_string());
     ticket.attach_test_results(TestResults {
         integration: Some(SuiteResult {
             passed: false,

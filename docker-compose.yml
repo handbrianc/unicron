@@ -33,9 +33,13 @@ services:
     build: .
     environment:
       UNICRON_BIND: 0.0.0.0:8080
-      # Use the caller's project path unchanged so the OpenCode sessions and
-      # the host address the same files.
-      UNICRON_PROJECT_PATH: ${PWD}
+      # Projects are created by unicron (from the dashboard, by name) under
+      # this root, which the named volume below mounts into the container.
+      # The unicron checkout itself is NOT mounted: nothing unicron-specific
+      # leaks into the projects the factory builds. To pin one existing
+      # directory as the factory project instead, set UNICRON_PROJECT_PATH
+      # and mount it (the e2e services below do exactly that).
+      UNICRON_PROJECTS_ROOT: /projects
       DATABASE_URL: postgres://unicron:unicron@postgres:5432/unicron
       NATS_URL: nats://nats:4222
       # OpenCode runs in this container: the image ships the v2 CLI and
@@ -57,7 +61,11 @@ services:
       # unicron.toml without rebuilding. Unset or empty keeps the file value.
       UNICRON_DEFAULT_MODEL: ${UNICRON_DEFAULT_MODEL:-}
     volumes:
-      - "${PWD}:${PWD}"
+      # The projects root (UNICRON_PROJECTS_ROOT): dashboard-created projects
+      # live here as <root>/<name>, one folder per project, durable across
+      # restarts. To inspect the built projects on the host instead, replace
+      # this with a bind mount such as `./projects:/projects`.
+      - projects:/projects
     ports:
       # The board's OpenCode deep links are same-origin: the dashboard
       # reverse-proxies its OpenCode server, so only the dashboard's port is
@@ -135,3 +143,4 @@ services:
 volumes:
   pgdata:
   natsdata:
+  projects:

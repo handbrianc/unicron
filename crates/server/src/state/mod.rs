@@ -15,7 +15,8 @@ mod registry;
 
 pub use mapping::{case_slug, gate_slug, parse_case, parse_role, parse_status_slug, role_slug};
 pub use ports::{
-    AgentSessions, BoardTickets, EscalationRecords, SessionRecords, TranscriptRecords, TriggerSink,
+    AgentSessions, BoardTickets, EscalationRecords, FactoryStateRecords, SessionRecords,
+    TranscriptRecords, TriggerSink,
 };
 pub use registry::{SessionEntry, SessionRegistry};
 
@@ -29,8 +30,8 @@ use unicron_config::{
     ENV_OPENCODE_USERNAME,
 };
 use unicron_core::memory::{
-    InMemoryEscalationStore, InMemorySessionGateway, InMemorySessionStore,
-    InMemoryTicketRepository, InMemoryTranscriptStore,
+    InMemoryEscalationStore, InMemoryFactoryStateStore, InMemorySessionGateway,
+    InMemorySessionStore, InMemoryTicketRepository, InMemoryTranscriptStore,
 };
 use unicron_core::{
     Actor, ActorRole, Escalation, Intake, RuleBasedGateDecider, SessionRequest, Status, Ticket,
@@ -39,8 +40,8 @@ use unicron_core::{
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
 use crate::dto::{
-    BoardData, BoardEvent, Doc, MutationError, SessionInfo, TestResultsDto, TicketDetail,
-    TicketSummary, TranscriptData,
+    BoardData, BoardEvent, Doc, MutationError, ProjectData, SessionInfo, TestResultsDto,
+    TicketDetail, TicketSummary, TranscriptData,
 };
 use crate::events::{EventFanout, InMemoryFanout};
 use mapping::{
@@ -61,6 +62,33 @@ pub const DASHBOARD_ACTOR: &str = "dashboard";
 /// Reconnect backoff for the OpenCode relay.
 pub const RELAY_BACKOFF: Duration = Duration::from_secs(5);
 
+/// The live factory-project binding: `None` until a project is bound.
+/// Shared by every holder; reads snapshot, the swap is one assignment.
+///
+/// Design D3: the binding is a shared handle, not a start-time clone —
+/// every holder (fanout bridge, reconcile loop, relay, proxy, file routes)
+/// clones this and reads the current value per request, while the
+/// create-project action swaps it with a single assignment (readers see the
+/// old or the new binding, never a half-applied one).
+#[derive(Clone)]
+pub struct ProjectHandle(Arc<std::sync::RwLock<Option<PathBuf>>>);
+
+impl ProjectHandle {
+    pub fn new(initial: Option<PathBuf>) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(initial)))
+    }
+
+    /// Snapshots the current binding.
+    pub fn get(&self) -> Option<PathBuf> {
+        self.0.read().expect("project handle poisoned").clone()
+    }
+
+    /// Swaps the binding.
+    pub fn set(&self, value: Option<PathBuf>) {
+        *self.0.write().expect("project handle poisoned") = value;
+    }
+}
+
 /// Everything the board needs, behind ports. Cloned freely.
 #[derive(Clone)]
 pub struct AppServices {
@@ -69,11 +97,35 @@ pub struct AppServices {
     pub session_store: Arc<dyn SessionRecords>,
     pub transcripts: Arc<dyn TranscriptRecords>,
     pub escalations: Arc<dyn EscalationRecords>,
+    /// The persisted active-project binding (single-row `factory_state`,
+    /// design D6): read at boot (the `persisted` tier, design D2), written
+    /// by [`Self::create_project`].
+    pub factory_state: Arc<dyn FactoryStateRecords>,
     pub fanout: Arc<dyn EventFanout>,
     pub client: Arc<OpenCodeClient>,
     pub registry: SessionRegistry,
-    /// The factory project directory (OpenSpec docs are read from here).
-    pub project_path: PathBuf,
+    /// The live factory-project binding (design D3): `None` until a project
+    /// is bound, swapped by [`Self::create_project`], snapshotted by readers.
+    pub project: ProjectHandle,
+    /// The boot-time binding (design D4): the binding resolved at start, the
+    /// legacy fallback for tickets predating the project stamp. Not the live
+    /// handle — the runner and the session gateway hold the boot-time value
+    /// too (`RunnerOptions.factory_root`, the gateway's constructor
+    /// directory), so the server's per-ticket fallbacks must agree with them
+    /// across a switch: a live-binding fallback would address another
+    /// project's documents. `None` when the instance booted unbound; never
+    /// rewritten after boot.
+    pub boot_binding: Option<PathBuf>,
+    /// Serializes the persist+swap tail of [`Self::create_project`] (design
+    /// D5): the atomic `create_dir` only makes same-name races produce one
+    /// winner, so two creates with different names could otherwise
+    /// interleave persist A, persist B, swap B, swap A — the live binding
+    /// disagreeing with the persisted one until the next restart re-binds
+    /// (design D2's `persisted` tier).
+    pub binding_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The configured projects root (design D1) — where
+    /// [`Self::create_project`] builds new projects. Static per boot.
+    pub projects_root: Option<PathBuf>,
     /// OpenChamber base URL when configured.
     pub openchamber: Option<String>,
     /// The orchestrator's trigger sink (`None` on the in-memory stack).
@@ -98,10 +150,21 @@ impl AppServices {
             session_store: Arc::new(InMemorySessionStore::new()),
             transcripts: Arc::new(InMemoryTranscriptStore::new()),
             escalations: Arc::new(InMemoryEscalationStore::new()),
+            factory_state: Arc::new(InMemoryFactoryStateStore::new()),
             fanout: InMemoryFanout::shared(FANOUT_CAPACITY),
             client: Arc::new(apply_opencode_auth(client, opencode_password)),
             registry: SessionRegistry::new(),
-            project_path: config.project_path(),
+            // The harness binds the configured `[project] path` (resolved);
+            // a config that binds no path starts unbound — the
+            // create-project flow covers that case (design D2).
+            project: ProjectHandle::new(
+                config.project.path.as_ref().map(|_| config.project_path()),
+            ),
+            // The boot binding is the same resolved value (design D4): the
+            // harness boots bound exactly as `real::start` would.
+            boot_binding: config.project.path.as_ref().map(|_| config.project_path()),
+            binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+            projects_root: config.projects_root(),
             openchamber: config.openchamber_url().map(str::to_string),
             triggers: None,
         })
@@ -119,7 +182,15 @@ impl AppServices {
         let mut summaries: Vec<TicketSummary> =
             tickets.iter().map(|ticket| self.summary(ticket)).collect();
         summaries.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)));
-        Ok(BoardData { tickets: summaries })
+        Ok(BoardData {
+            // The active binding's path; `None` while unbound — the board
+            // renders the create-project form then (design D7).
+            project: self
+                .project
+                .get()
+                .map(|project| project.to_string_lossy().into_owned()),
+            tickets: summaries,
+        })
     }
 
     /// Drill-down data for one ticket: proposal and supplemental docs are
@@ -178,7 +249,9 @@ impl AppServices {
         let change_id = ticket.openspec.as_ref().map(|o| o.change_id.clone());
         let (proposal, supplemental_docs) = match &change_id {
             Some(change_id) => {
-                let dir = self.change_dir(change_id);
+                // Per-ticket addressing (design D4): the ticket's own project
+                // stamp, falling back to the live binding for legacy rows.
+                let dir = self.change_dir_for(&ticket, change_id)?;
                 let proposal = match self.read_change_doc(&dir, "proposal.md").await {
                     Some(doc) => Some(doc),
                     None => ticket.openspec.as_ref().and_then(|o| {
@@ -229,7 +302,19 @@ impl AppServices {
             proposal,
             supplemental_docs,
             proposal_missing,
-            project: self.project_path.display().to_string(),
+            // The ticket's own project stamp (design D4), falling back to
+            // the boot binding for legacy rows — the same fallback the
+            // reads above used (the runner and gateway hold the boot-time
+            // value too); empty when neither exists.
+            project: ticket
+                .project
+                .clone()
+                .or_else(|| {
+                    self.boot_binding
+                        .as_ref()
+                        .map(|project| project.to_string_lossy().into_owned())
+                })
+                .unwrap_or_default(),
             sessions,
             openchamber: self.openchamber.clone(),
             opencode_base: self.client.base_url().to_string(),
@@ -344,15 +429,26 @@ impl AppServices {
                 "ticket title must not be empty",
             ));
         }
+        // A ticket's OpenSpec change and its sessions live inside the bound
+        // project — refusing before anything is stamped beats creating a
+        // ticket into nowhere (design D7).
+        let binding = self.project.get().ok_or_else(|| {
+            MutationError::new(
+                "no_project",
+                "no factory project bound — create a project first",
+            )
+        })?;
         // An explicit id keeps today's behavior byte-for-byte (validation and
         // the proposal-on-disk → proposed path); only a missing id is derived.
         let change_id = match change_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(explicit) => valid_change_id(explicit)?,
-            None => self.derive_change_id(title).await?,
+            None => self.derive_change_id(&binding, title).await?,
         };
 
         let mut ticket = {
-            let dir = self.change_dir(&change_id);
+            // The ticket is stamped with this binding below, so the proposal
+            // lookup addresses the directory the ticket will carry.
+            let dir = binding.join("openspec").join("changes").join(&change_id);
             match tokio::fs::read_to_string(dir.join("proposal.md")).await {
                 Ok(proposal) => {
                     let mut ticket = Ticket::for_openspec_change(title, &change_id, proposal);
@@ -377,6 +473,14 @@ impl AppServices {
                 }
             }
         };
+        // Stamp the ticket with the binding captured above (design D4):
+        // every per-ticket filesystem and session addressing follows the
+        // stamp, so a later project switch never drags this ticket into the
+        // new project. The captured binding — not a fresh read of the live
+        // handle — keeps the proposal lookup, the derived-id reservation,
+        // and this stamp inside one project even when a concurrent
+        // create_project swaps the live binding mid-flight.
+        ticket.project = Some(binding.to_string_lossy().into_owned());
         ticket.intake = Intake::from_parts(goal, constraints, acceptance);
 
         // Derive the Definition-of-Ready inputs from the linked change at
@@ -407,15 +511,23 @@ impl AppServices {
 
     /// Derive and reserve the change id for a raw idea (design D2): the
     /// title, slugified, de-collided with `-2`, `-3`, … suffixes against
-    /// everything that already holds a change id — the directories under
-    /// `openspec/changes/` and the ids tickets link. A derived id must never
-    /// adopt an existing change's directory (its proposal would be silently
-    /// attached) or another ticket's link (the link-back would attach that
-    /// ticket's draft) — the design's collision risk note.
-    async fn derive_change_id(&self, title: &str) -> Result<String, MutationError> {
+    /// everything that already holds a change id — the directories under the
+    /// project's `openspec/changes/` and the ids tickets link. A derived id
+    /// must never adopt an existing change's directory (its proposal would be
+    /// silently attached) or another ticket's link (the link-back would attach
+    /// that ticket's draft) — the design's collision risk note.
+    ///
+    /// `project` is the caller's captured binding, not a fresh read of the
+    /// live handle: `create_ticket` reads the proposal from the binding it
+    /// captured and stamps the ticket with it, so the reservation must happen
+    /// in that same directory — rereading the handle here could reserve into
+    /// a different project when a concurrent create swaps the binding
+    /// mid-flight. Only called from `create_ticket`, which refuses an
+    /// unbound instance first, so the binding is always present here.
+    async fn derive_change_id(&self, project: &Path, title: &str) -> Result<String, MutationError> {
         let base = slugify_title(title);
         let mut taken = self.linked_change_ids().await?;
-        let changes = self.project_path.join("openspec").join("changes");
+        let changes = project.join("openspec").join("changes");
         tokio::fs::create_dir_all(&changes)
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?;
@@ -478,7 +590,9 @@ impl AppServices {
             return Ok(false);
         };
         let change_id = link.change_id.clone();
-        let dir = self.change_dir(&change_id);
+        // Per-ticket addressing (design D4): the ticket's own stamp, falling
+        // back to the boot binding for legacy rows.
+        let dir = self.change_dir_for(&ticket, &change_id)?;
         // The planner was told (prompt + agent definition) to draft into
         // `<changes>/<id>/proposal.md`; a misplaced draft simply never links
         // — the ticket waits visibly instead of linking the wrong file (the
@@ -637,6 +751,104 @@ impl AppServices {
         Ok(self.summary(&ticket))
     }
 
+    /// Create a factory project under the configured projects root (design
+    /// D5) and bind the instance to it. The name is the top-level folder
+    /// name — the directory every session, draft, and spec lookup for that
+    /// project addresses — so it is validated strictly (see
+    /// [`valid_project_name`]); the created folder receives exactly the
+    /// factory machinery (design D9): an empty `openspec/` root (parity with
+    /// `unicron init`) and the role agent definitions.
+    ///
+    /// No ticket/board precondition (the operator chose always-allowed
+    /// switching): creating a project rebinds the instance, and old tickets
+    /// keep working against their own stamped folder (design D4).
+    ///
+    /// Order matters: the folder is created first (`create_dir`, not
+    /// `create_dir_all` — an existing target refuses, and the atomic mkdir
+    /// makes racing creators produce exactly one winner), then scaffolded,
+    /// persisted, and the handle swaps — a reader between persist and swap
+    /// still sees the old binding, and a crash after the persist re-binds at
+    /// boot (design D2's `persisted` tier).
+    ///
+    /// The atomic `create_dir` only covers same-name races: two creates with
+    /// different names could interleave. Creation therefore runs under
+    /// [`Self::binding_lock`] — without it, two concurrent
+    /// creates could persist A, persist B, then swap B, then swap A, leaving
+    /// the live binding pointing at a project other than the persisted one
+    /// until the next restart re-binds.
+    ///
+    /// Scaffolding failures roll back the new folder before persistence.
+    /// Once persistence is attempted its outcome may be unknown, so a
+    /// marker allows a retry to resume without deleting a committed project.
+    pub async fn create_project(&self, name: &str) -> Result<ProjectData, MutationError> {
+        if !valid_project_name(name) {
+            return Err(MutationError::new(
+                "invalid_name",
+                "project names are 1..=64 characters: they start with an ASCII letter or digit \
+                 and continue with letters, digits, `.`, `_`, or `-`",
+            ));
+        }
+        let root = self.projects_root.as_ref().ok_or_else(|| {
+            MutationError::new(
+                "no_projects_root",
+                "no projects root configured — set UNICRON_PROJECTS_ROOT or [projects] root in unicron.toml",
+            )
+        })?;
+        let target = root.join(name);
+        let marker = target.join(".unicron-creation-pending");
+        let _guard = self.binding_lock.lock().await;
+        let created = match tokio::fs::create_dir(&target).await {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let directory = tokio::fs::symlink_metadata(&target).await;
+                let pending = tokio::fs::symlink_metadata(&marker).await;
+                if directory.is_ok_and(|m| m.is_dir()) && pending.is_ok_and(|m| m.is_file()) {
+                    false
+                } else {
+                    return Err(MutationError::new(
+                        "project_exists",
+                        format!("a project named `{name}` already exists"),
+                    ));
+                }
+            }
+            Err(error) => return Err(MutationError::new("storage", error.to_string())),
+        };
+        if created {
+            let scaffold = async {
+                tokio::fs::create_dir_all(target.join("openspec"))
+                    .await
+                    .map_err(|error| MutationError::new("storage", error.to_string()))?;
+                unicron_config::install_agent_definitions(&target, false)
+                    .map_err(|error| MutationError::new("storage", error.to_string()))?;
+                tokio::fs::write(&marker, "")
+                    .await
+                    .map_err(|error| MutationError::new("storage", error.to_string()))
+            }
+            .await;
+            if let Err(error) = scaffold {
+                if let Err(rollback) = tokio::fs::remove_dir_all(&target).await {
+                    tracing::warn!(
+                        project = %target.display(),
+                        "rolling back the failed project creation failed: {rollback}"
+                    );
+                }
+                return Err(error);
+            }
+        }
+        self.factory_state
+            .set_active(Some(target.to_string_lossy().as_ref()))
+            .await
+            .map_err(|e| MutationError::new("storage", e.to_string()))?;
+        self.project.set(Some(target.clone()));
+        tokio::fs::remove_file(&marker)
+            .await
+            .map_err(|error| MutationError::new("storage", error.to_string()))?;
+        Ok(ProjectData {
+            name: name.to_string(),
+            path: target.to_string_lossy().into_owned(),
+        })
+    }
+
     /// Open an agent session for a ticket (bound + recorded + announced).
     pub async fn open_session(
         &self,
@@ -658,6 +870,9 @@ impl AppServices {
                 ticket_id: id,
                 role,
                 model,
+                // Per-ticket addressing (design D4): the session opens in the
+                // ticket's own project, not wherever the boot binding points.
+                directory: ticket.project.clone(),
             })
             .await
             .map_err(|e| MutationError::new("gateway", e.to_string()))?;
@@ -826,11 +1041,32 @@ impl AppServices {
         }
     }
 
-    fn change_dir(&self, change_id: &str) -> PathBuf {
-        self.project_path
+    /// The project directory a ticket addresses (design D4): its own stamped
+    /// project when it carries one, else the boot binding (legacy rows that
+    /// predate the stamp — exactly where they lived before). The boot
+    /// binding, not the live handle: the runner and the session gateway fall
+    /// back to the boot-time value too (`RunnerOptions.factory_root`, the
+    /// gateway's constructor directory), so the server's own reads must
+    /// agree with them — after a switch A→B a live-binding fallback would
+    /// attach project B's documents to a legacy ticket that works in A.
+    /// `no_project` when neither: there is nowhere to look.
+    fn project_dir_for(&self, ticket: &Ticket) -> Result<PathBuf, MutationError> {
+        ticket
+            .project
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| self.boot_binding.clone())
+            .ok_or_else(|| MutationError::new("no_project", "no factory project bound"))
+    }
+
+    /// The OpenSpec change directory a ticket addresses: its project (stamp
+    /// first, boot binding as the legacy fallback) plus the change id.
+    fn change_dir_for(&self, ticket: &Ticket, change_id: &str) -> Result<PathBuf, MutationError> {
+        Ok(self
+            .project_dir_for(ticket)?
             .join("openspec")
             .join("changes")
-            .join(change_id)
+            .join(change_id))
     }
 
     /// Derives the Definition-of-Ready gate inputs from the OpenSpec change
@@ -843,7 +1079,13 @@ impl AppServices {
         let Some(change_id) = ticket.openspec.as_ref().map(|link| link.change_id.clone()) else {
             return;
         };
-        let dir = self.change_dir(&change_id);
+        let dir = match self.change_dir_for(ticket, &change_id) {
+            Ok(dir) => dir,
+            // No project anywhere (an unbound legacy row): there is no change
+            // directory to read — the gate then reports the missing inputs
+            // instead of guessing.
+            Err(_) => return,
+        };
         let breakdown = match self.read_change_doc(&dir, "checklist.md").await {
             Some(checklist) => Some(checklist),
             None => self.read_change_doc(&dir, "tasks.md").await,
@@ -871,6 +1113,29 @@ impl AppServices {
             content,
         })
     }
+}
+
+// --- project names ----------------------------------------------------------
+
+/// The project-name contract (design D5): 1..=64 characters, the first an
+/// ASCII letter or digit, the rest letters, digits, `.`, `_`, `-`. The name
+/// becomes a folder name under the projects root, so path separators and
+/// leading dots/separators must never pass (no traversal, no hidden folders,
+/// no `-flag`-style names). Hand-rolled char checks — no new dependency.
+fn valid_project_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    let mut count = 1usize;
+    for c in chars {
+        count += 1;
+        if count > 64 || !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+            return false;
+        }
+    }
+    true
 }
 
 // --- OpenCode auth ----------------------------------------------------------

@@ -26,13 +26,14 @@ async fn migrations_create_the_baseline_schema() {
         "sessions",
         "escalations",
         "transcripts",
+        "factory_state",
     ] {
         assert!(table_exists(&pool, table).await, "table {table} missing");
     }
 
     // Column spot checks against the domain contract (crate::ticket::Ticket
-    // and friends): gate state, blocked case/reason, failure counters, and
-    // the audit columns.
+    // and friends): gate state, blocked case/reason, failure counters, the
+    // audit columns, and the project stamp.
     let ticket_columns = columns(&pool, "tickets").await;
     for column in [
         "id",
@@ -46,6 +47,7 @@ async fn migrations_create_the_baseline_schema() {
         "approval",
         "atomicity",
         "current_state_doc",
+        "project",
         "dashboard_facing",
         "test_results",
         "blocked",

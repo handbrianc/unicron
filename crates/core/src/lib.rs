@@ -14,8 +14,8 @@
 //! - [`escalation`] — the eight human-in-the-loop cases: escalate, resume,
 //!   failure counters, and the pure rule detectors.
 //! - [`ports`] — ticket repository, work queue, session gateway, session and
-//!   transcript stores, and escalation store ports (the sqlx and NATS lanes
-//!   implement these).
+//!   transcript stores, escalation store, and factory-state store ports (the
+//!   sqlx and NATS lanes implement these).
 //! - [`memory`] — in-memory implementations of the ports.
 //! - [`pg`] — PostgreSQL implementations with embedded migrations (design
 //!   D8), behind the `postgres` feature.
@@ -63,9 +63,9 @@ pub use openspec_fs::{
     read_test_results, valid_change_id,
 };
 pub use ports::{
-    EscalationRecord, EscalationStore, GatewayError, QueueError, SessionGateway, SessionHandle,
-    SessionRequest, SessionStore, StorageError, TicketRepository, TranscriptEntry, TranscriptStore,
-    USER_SPEAKER, WorkQueue, WorkTrigger,
+    EscalationRecord, EscalationStore, FactoryStateStore, GatewayError, QueueError, SessionGateway,
+    SessionHandle, SessionRequest, SessionStore, StorageError, TicketRepository, TranscriptEntry,
+    TranscriptStore, USER_SPEAKER, WorkQueue, WorkTrigger,
 };
 pub use status::Status;
 pub use ticket::{

@@ -24,10 +24,20 @@ CLI), and reuses an already-running one otherwise.
    docker compose up -d
    ```
 
-   Run Compose from the root of the project you want the factory to work on.
-   The project is mounted at the same absolute path inside the app container;
-   the container runs its own OpenCode server (spawned by `unicron serve`),
-   whose sessions address the project through that path. Set
+   The app mounts a dedicated projects volume at `/projects`
+   (`UNICRON_PROJECTS_ROOT`); the unicron checkout itself is not mounted, so
+   nothing unicron-specific leaks into the projects the factory builds. Open
+   the board at <http://localhost:8080> and create the first project from the
+   create-project form: the name you type becomes the top-level folder
+   (`/projects/<name>`) that unicron works on, seeded only with an empty
+   OpenSpec root and the role agent definitions. The active project persists
+   across restarts; creating another project rebinds the factory at run time
+   (old tickets stay on the board and keep working against their own folder).
+   To pin an existing directory as the factory project instead, set
+   `UNICRON_PROJECT_PATH` and mount it into the `app` service.
+
+   The container runs its own OpenCode server (spawned by `unicron serve`),
+   whose sessions address the project through its volume path. Set
    `OPENCODE_PASSWORD` in a `.env` file to choose its browser password;
    when unset, unicron generates one and prints it once at startup. The
    factory ships a default model the bundled OpenCode catalog serves without
@@ -71,6 +81,19 @@ environment model configured) needs the `litellm` provider configured in
 OpenCode, while the Compose stack's baked configuration keeps a
 credential-free model so it runs out of the box.
 
+The factory project binding resolves at startup in this order: an explicit
+`UNICRON_PROJECT_PATH` (pin), the persisted active project (a project created
+from the dashboard, stored in Postgres), `[project] path` in `unicron.toml`,
+and none — unbound is legal when a projects root is configured
+(`[projects] root`, overridden by `UNICRON_PROJECTS_ROOT`): the board then
+offers project creation. With neither a binding nor a root, startup is
+refused naming both surfaces. Projects are created with the dashboard's
+create-project form or `unicron project create <name>`: the name is the
+top-level folder under the root, validated (`A-Za-z0-9._-`, no leading
+separator) and refused when the folder exists. Each created project holds
+only an empty `openspec/` root and the role agent definitions — no
+unicron-specific markdown, specs, or repo files ever enter it.
+
 OpenCode v2 always answers behind HTTP basic auth. A spawned server runs
 with the environment's `OPENCODE_PASSWORD` when one is set, and otherwise
 with a generated one that unicron prints once at startup. Browser-facing
@@ -103,6 +126,7 @@ endpoints) and the role agent definitions into the project's
 the board shows:
 
 ```bash
+cargo run -- project create my-app   # create a project on the projects root
 cargo run -- ticket create "Add a sleep timer" --change add-sleep-timer
 cargo run -- ticket list
 cargo run -- status        # config summary + ticket counts and blocked reasons

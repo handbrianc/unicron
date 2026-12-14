@@ -26,7 +26,12 @@ pub async fn openspec_file(
     State(services): State<AppServices>,
     Path(path): Path<String>,
 ) -> Response {
-    let root = services.project_path.join(OPENSPEC_DIR);
+    // No binding, no `openspec/` tree to serve (design D7): the same 404
+    // style as a missing root, with the reason spelled out.
+    let Some(project) = services.project.get() else {
+        return not_bound();
+    };
+    let root = project.join(OPENSPEC_DIR);
     let target = root.join(&path);
 
     // `canonicalize` resolves symlinks and `..`; the target must stay inside
@@ -75,6 +80,16 @@ fn not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
         "no such file under the factory project's openspec/ directory",
+    )
+        .into_response()
+}
+
+/// The unbound answer: same style as [`not_found`], with the reason the
+/// subtree does not exist (design D7 — the instance has no project yet).
+fn not_bound() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        "no factory project bound — create a project first",
     )
         .into_response()
 }

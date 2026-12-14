@@ -47,7 +47,8 @@ async fn live_gateway_opens_prompts_transcribes_and_closes() {
     let request = SessionRequest {
         ticket_id: uuid::Uuid::new_v4(),
         role: ActorRole::Planner,
-        model: None, // the server's default model
+        model: None,     // the server's default model
+        directory: None, // the gateway's constructor directory
     };
     let handle = tokio::time::timeout(TIMEOUT, gateway.open(request))
         .await

@@ -150,8 +150,10 @@ pub struct TicketDetail {
     /// gate consumed (record-test-results D1); `None` until a verifier
     /// records them.
     pub test_results: Option<TestResultsDto>,
-    /// The factory project directory (informational; its `openspec/` docs
-    /// are served by the dashboard at `/api/files/openspec/{path}`).
+    /// The project the ticket is stamped with (design D4 — the folder its
+    /// OpenSpec change lives in), falling back to the active binding for
+    /// legacy rows; empty when neither. Informational: its `openspec/` docs
+    /// are served by the dashboard at `/api/files/openspec/{path}`.
     pub project: String,
     pub sessions: Vec<SessionInfo>,
     /// OpenChamber base URL when configured; deep links fall back to the
@@ -187,7 +189,20 @@ pub struct TranscriptData {
 /// The whole board payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct BoardData {
+    /// The active factory-project binding (design D7) — its path; `None`
+    /// while unbound, when the board renders the create-project form.
+    #[serde(default)]
+    pub project: Option<String>,
     pub tickets: Vec<TicketSummary>,
+}
+
+/// A created factory project (design D5): the name is the top-level folder
+/// name on the projects root, the path its absolute location — the create
+/// response the UI refetches the board from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProjectData {
+    pub name: String,
+    pub path: String,
 }
 
 /// Events fanned out over `GET /api/events` (SSE) and fed by every source
@@ -232,7 +247,8 @@ pub struct MutationError(Box<MutationErrorInner>);
 pub struct MutationErrorInner {
     /// `ticket_not_found` | `gate_refused` | `illegal_transition` |
     /// `invalid_state` | `invalid_status` | `invalid_case` | `invalid_input`
-    /// | `storage` | `gateway` | `internal`.
+    /// | `no_project` | `invalid_name` | `project_exists` |
+    /// `no_projects_root` | `storage` | `gateway` | `internal`.
     pub code: String,
     pub message: String,
     /// Gate slug for `gate_refused` (`proposal`, `definition_of_ready`,

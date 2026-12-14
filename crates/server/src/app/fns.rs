@@ -12,7 +12,7 @@ use leptos::prelude::*;
 use unicron_core::TicketId;
 
 use crate::dto::{
-    BoardData, MutationError, SessionInfo, TicketDetail, TicketSummary, TranscriptData,
+    BoardData, MutationError, ProjectData, SessionInfo, TicketDetail, TicketSummary, TranscriptData,
 };
 #[cfg(feature = "ssr")]
 use crate::state::{AppServices, DASHBOARD_ACTOR};
@@ -72,6 +72,15 @@ pub async fn create_ticket(
 #[cfg(feature = "ssr")]
 fn intake_lines(text: &str) -> Vec<String> {
     text.lines().map(str::to_string).collect()
+}
+
+/// Create a factory project under the configured projects root and bind the
+/// instance to it (design D5). The response carries the answer — the board
+/// island refetches the board instead of waiting for an SSE event (design
+/// D7).
+#[server(prefix = "/fn", endpoint = "create_project")]
+pub async fn create_project(name: String) -> Result<ProjectData, MutationError> {
+    services()?.create_project(&name).await
 }
 
 /// Advance a ticket to the next pipeline column (gate refusals come back as

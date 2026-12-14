@@ -99,6 +99,8 @@ impl TicketRepository for PgTicketRepository {
         // The binds follow the column list: $6 is the expected version (the
         // WHERE clause) and $21 the bumped version (the VALUES list) — they
         // sit out of line so every other bind matches its column position.
+        // `project` is the last column ($22), appended so the pre-existing
+        // binds keep their positions.
         let result = sqlx::query!(
             r#"
             INSERT INTO tickets (
@@ -106,8 +108,8 @@ impl TicketRepository for PgTicketRepository {
                 openspec, openspec_change, approval, atomicity,
                 current_state_doc, intake, dashboard_facing, test_results,
                 blocked, blocked_case, blocked_reason, consecutive_failures,
-                failure_history, gate_results
-            ) VALUES ($1, $2, $3, $4, $5, $21, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+                failure_history, gate_results, project
+            ) VALUES ($1, $2, $3, $4, $5, $21, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $22)
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 status = EXCLUDED.status,
@@ -126,6 +128,7 @@ impl TicketRepository for PgTicketRepository {
                 consecutive_failures = EXCLUDED.consecutive_failures,
                 failure_history = EXCLUDED.failure_history,
                 gate_results = EXCLUDED.gate_results,
+                project = EXCLUDED.project,
                 version = tickets.version + 1
             WHERE tickets.version = $6
             "#,
@@ -150,6 +153,7 @@ impl TicketRepository for PgTicketRepository {
             failure_history,
             gate_results,
             next_version,
+            ticket.project,
         )
         .execute(&mut *tx)
         .await
@@ -248,7 +252,7 @@ impl TicketRepository for PgTicketRepository {
             r#"
             SELECT id, title, status, created_at, updated_at, version,
                    openspec, openspec_change, approval, atomicity,
-                   current_state_doc, intake, dashboard_facing, test_results,
+                   current_state_doc, project, intake, dashboard_facing, test_results,
                    blocked, blocked_case, blocked_reason, consecutive_failures,
                    failure_history, gate_results
             FROM tickets WHERE id = $1
@@ -272,7 +276,7 @@ impl TicketRepository for PgTicketRepository {
             r#"
             SELECT id, title, status, created_at, updated_at, version,
                    openspec, openspec_change, approval, atomicity,
-                   current_state_doc, intake, dashboard_facing, test_results,
+                   current_state_doc, project, intake, dashboard_facing, test_results,
                    blocked, blocked_case, blocked_reason, consecutive_failures,
                    failure_history, gate_results
             FROM tickets ORDER BY id
@@ -342,6 +346,7 @@ struct TicketRow {
     approval: Option<Value>,
     atomicity: Option<Value>,
     current_state_doc: Option<String>,
+    project: Option<String>,
     intake: Option<Value>,
     dashboard_facing: bool,
     test_results: Option<Value>,
@@ -403,6 +408,7 @@ impl TicketRow {
             approval,
             atomicity,
             self.current_state_doc,
+            self.project,
             intake,
             self.dashboard_facing,
             test_results,
