@@ -11,3 +11,4 @@ e2e/.browser-libs/
 e2e/.browser-libs
 e2e/.compose-factory/
 unicron.toml
+.env
