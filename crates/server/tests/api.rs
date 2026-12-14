@@ -1485,81 +1485,96 @@ async fn a_legacy_ticket_reads_the_boot_binding_not_the_live_one() {
     assert_eq!(detail["project"], boot.path().to_string_lossy().as_ref());
 }
 
-/// A factory-state store whose `set_active` always fails: the persisted
-/// write is the deepest fallible step of `create_project`, so a failure
-/// there exercises the whole rollback path.
-struct FailingSetActive(InMemoryFactoryStateStore);
+struct FailingSetActive {
+    inner: InMemoryFactoryStateStore,
+    fail: std::sync::atomic::AtomicBool,
+    commit_before_error: bool,
+}
 
 impl unicron_server::state::FactoryStateRecords for FailingSetActive {
     fn get_active(
         &self,
     ) -> futures_util::future::BoxFuture<'_, Result<Option<String>, unicron_core::StorageError>>
     {
-        Box::pin(unicron_core::ports::FactoryStateStore::get_active(&self.0))
+        Box::pin(unicron_core::ports::FactoryStateStore::get_active(
+            &self.inner,
+        ))
     }
 
     fn set_active<'a>(
         &'a self,
-        _path: Option<&'a str>,
+        path: Option<&'a str>,
     ) -> futures_util::future::BoxFuture<'a, Result<(), unicron_core::StorageError>> {
-        Box::pin(async {
-            Err(unicron_core::StorageError::Backend(
-                "injected set_active failure".into(),
-            ))
+        Box::pin(async move {
+            if self.fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                if self.commit_before_error {
+                    unicron_core::ports::FactoryStateStore::set_active(&self.inner, path).await?;
+                }
+                Err(unicron_core::StorageError::Backend(
+                    "injected set_active failure".into(),
+                ))
+            } else {
+                unicron_core::ports::FactoryStateStore::set_active(&self.inner, path).await
+            }
         })
     }
 }
 
-/// A failed create rolls the created folder back: a storage failure after
-/// `create_dir` succeeded (here: the persisted-binding write) must not
-/// leave an orphan folder — the retry with the same name would otherwise be
-/// refused `project_exists` forever, with no way to bind the folder.
 #[tokio::test]
-async fn a_failed_create_rolls_the_folder_back() {
-    let root = tempfile::tempdir().unwrap();
-    let services = AppServices {
-        tickets: Arc::new(InMemoryTicketRepository::new()),
-        sessions: Arc::new(InMemorySessionGateway::new()),
-        session_store: Arc::new(InMemorySessionStore::new()),
-        transcripts: Arc::new(InMemoryTranscriptStore::new()),
-        escalations: Arc::new(InMemoryEscalationStore::new()),
-        factory_state: Arc::new(FailingSetActive(InMemoryFactoryStateStore::new())),
-        fanout: InMemoryFanout::shared(64),
-        client: Arc::new(OpenCodeClient::new("http://127.0.0.1:1").expect("client")),
-        registry: SessionRegistry::new(),
-        project: ProjectHandle::new(None),
-        boot_binding: None,
-        binding_lock: Arc::new(tokio::sync::Mutex::new(())),
-        projects_root: Some(root.path().to_path_buf()),
-        openchamber: None,
-        triggers: None,
-    };
-    let app = TestApp {
-        router: build_router(services.clone()),
-        services,
-        transcripts: Arc::new(InMemoryTranscriptStore::new()),
-    };
+async fn a_failed_persistence_can_be_retried_even_if_it_committed() {
+    for committed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(FailingSetActive {
+            inner: InMemoryFactoryStateStore::new(),
+            fail: std::sync::atomic::AtomicBool::new(true),
+            commit_before_error: committed,
+        });
+        let services = AppServices {
+            tickets: Arc::new(InMemoryTicketRepository::new()),
+            sessions: Arc::new(InMemorySessionGateway::new()),
+            session_store: Arc::new(InMemorySessionStore::new()),
+            transcripts: Arc::new(InMemoryTranscriptStore::new()),
+            escalations: Arc::new(InMemoryEscalationStore::new()),
+            factory_state: store.clone(),
+            fanout: InMemoryFanout::shared(64),
+            client: Arc::new(OpenCodeClient::new("http://127.0.0.1:1").expect("client")),
+            registry: SessionRegistry::new(),
+            project: ProjectHandle::new(None),
+            boot_binding: None,
+            binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+            projects_root: Some(root.path().to_path_buf()),
+            openchamber: None,
+            triggers: None,
+        };
+        let app = TestApp {
+            router: build_router(services.clone()),
+            services,
+            transcripts: Arc::new(InMemoryTranscriptStore::new()),
+        };
 
-    // The create fails at the persisted-binding write.
-    let (status, refusal) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refusal}");
-    assert_eq!(refusal["code"], "storage", "{refusal}");
+        // The create fails at the persisted-binding write.
+        let (status, refusal) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refusal}");
+        assert_eq!(refusal["code"], "storage", "{refusal}");
 
-    // ...and the folder is gone: the retry with the same name behaves like
-    // a fresh create instead of a permanent `project_exists`.
-    assert!(
-        !root.path().join("alpha").exists(),
-        "the orphan folder was rolled back"
-    );
+        let project_dir = root.path().join("alpha");
+        assert!(project_dir.join("openspec").is_dir());
+        if committed {
+            assert_eq!(
+                store.inner.get_active().await.unwrap(),
+                Some(project_dir.to_string_lossy().into_owned())
+            );
+        }
 
-    let (retry_app, retry_state) =
-        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
-    let (status, project) = post(&retry_app, "/api/projects", json!({"name": "alpha"})).await;
-    assert_eq!(status, StatusCode::CREATED, "{project}");
-    assert!(root.path().join("alpha").is_dir());
-    assert!(root.path().join("alpha").join("openspec").is_dir());
-    assert_eq!(
-        retry_state.get_active().await.unwrap(),
-        Some(root.path().join("alpha").to_string_lossy().into_owned())
-    );
+        let (status, project) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+        assert_eq!(status, StatusCode::CREATED, "{project}");
+        assert!(!project_dir.join(".unicron-creation-pending").exists());
+        assert_eq!(app.services.project.get(), Some(project_dir.clone()));
+        assert_eq!(
+            store.inner.get_active().await.unwrap(),
+            Some(project_dir.to_string_lossy().into_owned())
+        );
+        let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
 }

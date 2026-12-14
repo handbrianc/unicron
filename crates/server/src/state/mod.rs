@@ -771,21 +771,15 @@ impl AppServices {
     /// boot (design D2's `persisted` tier).
     ///
     /// The atomic `create_dir` only covers same-name races: two creates with
-    /// different names interleave freely. The persist+swap tail therefore
-    /// runs under [`Self::binding_lock`] — without it, two concurrent
+    /// different names could interleave. Creation therefore runs under
+    /// [`Self::binding_lock`] — without it, two concurrent
     /// creates could persist A, persist B, then swap B, then swap A, leaving
     /// the live binding pointing at a project other than the persisted one
     /// until the next restart re-binds.
     ///
-    /// Rollback contract: every fallible step after the `create_dir`
-    /// succeeded (scaffolding, persistence) removes the created folder on
-    /// the way out — best-effort: a failed rollback warns and the ORIGINAL
-    /// error is returned, never masked. Safe because the directory was
-    /// created by this call (an existing one returned `project_exists`
-    /// above) and nothing else can know about it yet, so a retry with the
-    /// same name behaves like a fresh create instead of hitting a permanent
-    /// `project_exists` with no way to bind the orphan. Nothing is published
-    /// on the fanout: the UI refetches from the response (design D7).
+    /// Scaffolding failures roll back the new folder before persistence.
+    /// Once persistence is attempted its outcome may be unknown, so a
+    /// marker allows a retry to resume without deleting a committed project.
     pub async fn create_project(&self, name: &str) -> Result<ProjectData, MutationError> {
         if !valid_project_name(name) {
             return Err(MutationError::new(
@@ -801,58 +795,54 @@ impl AppServices {
             )
         })?;
         let target = root.join(name);
-        if let Err(error) = tokio::fs::create_dir(&target).await {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                return Err(MutationError::new(
-                    "project_exists",
-                    format!("a project named `{name}` already exists"),
-                ));
+        let marker = target.join(".unicron-creation-pending");
+        let _guard = self.binding_lock.lock().await;
+        let created = match tokio::fs::create_dir(&target).await {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let directory = tokio::fs::symlink_metadata(&target).await;
+                let pending = tokio::fs::symlink_metadata(&marker).await;
+                if directory.is_ok_and(|m| m.is_dir()) && pending.is_ok_and(|m| m.is_file()) {
+                    false
+                } else {
+                    return Err(MutationError::new(
+                        "project_exists",
+                        format!("a project named `{name}` already exists"),
+                    ));
+                }
             }
-            return Err(MutationError::new("storage", error.to_string()));
-        }
-        // The folder exists from here on — every failure below rolls it back
-        // (the rollback contract above).
-        match self.scaffold_and_bind(&target, name).await {
-            Ok(data) => Ok(data),
-            Err(error) => {
+            Err(error) => return Err(MutationError::new("storage", error.to_string())),
+        };
+        if created {
+            let scaffold = async {
+                tokio::fs::create_dir_all(target.join("openspec"))
+                    .await
+                    .map_err(|error| MutationError::new("storage", error.to_string()))?;
+                unicron_config::install_agent_definitions(&target, false)
+                    .map_err(|error| MutationError::new("storage", error.to_string()))?;
+                tokio::fs::write(&marker, "")
+                    .await
+                    .map_err(|error| MutationError::new("storage", error.to_string()))
+            }
+            .await;
+            if let Err(error) = scaffold {
                 if let Err(rollback) = tokio::fs::remove_dir_all(&target).await {
                     tracing::warn!(
                         project = %target.display(),
                         "rolling back the failed project creation failed: {rollback}"
                     );
                 }
-                Err(error)
+                return Err(error);
             }
         }
-    }
-
-    /// The scaffold → persist → swap tail of [`Self::create_project`], after
-    /// the target directory exists: the empty OpenSpec root, the agent
-    /// definitions the sessions resolve their roles with, the persisted
-    /// binding, then the live swap. Every fallible step returns through the
-    /// caller, which rolls the folder back on any of them.
-    async fn scaffold_and_bind(
-        &self,
-        target: &Path,
-        name: &str,
-    ) -> Result<ProjectData, MutationError> {
-        // Scaffold: the empty OpenSpec root, then the agent definitions the
-        // sessions resolve their roles with.
-        let openspec = target.join("openspec");
-        tokio::fs::create_dir_all(&openspec)
-            .await
-            .map_err(|error| MutationError::new("storage", error.to_string()))?;
-        unicron_config::install_agent_definitions(target, false)
-            .map_err(|error| MutationError::new("storage", error.to_string()))?;
-        // The persist+swap tail runs under the binding lock (see
-        // [`Self::create_project`] for why): persisted and live stay in
-        // agreement.
-        let _guard = self.binding_lock.lock().await;
         self.factory_state
             .set_active(Some(target.to_string_lossy().as_ref()))
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?;
-        self.project.set(Some(target.to_path_buf()));
+        self.project.set(Some(target.clone()));
+        tokio::fs::remove_file(&marker)
+            .await
+            .map_err(|error| MutationError::new("storage", error.to_string()))?;
         Ok(ProjectData {
             name: name.to_string(),
             path: target.to_string_lossy().into_owned(),
