@@ -346,9 +346,12 @@ fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) ->
             "\nAs the verifier, record what you ran: write `test-results.json` into the OpenSpec \
              change directory, in the test-results shape — \
              `{{\"unit\": {{\"passed\": true, \"summary\": \"…\"}}, \"integration\": {{…}}}}`, \
-             plus `\"e2e\"` when the ticket is dashboard-facing{}. Report \
+             plus `\"e2e\"` when the ticket is dashboard-facing{}. For a docs-only change, \
+             record each required inapplicable suite with \
+             `\"passed\": true` and a summary explaining why it does not apply. Run any \
+             applicable suites. Report \
              `{VERDICT_PREFIX} failing-tests: <summary>` when suites fail and \
-             `{VERDICT_PREFIX} failed: <summary>` when you cannot run them.\n",
+             `{VERDICT_PREFIX} failed: <summary>` when an applicable suite cannot run.\n",
             if ticket.dashboard_facing {
                 " (this ticket is dashboard-facing)"
             } else {
@@ -922,15 +925,16 @@ where
         // the escalation engine and the advance attempt — failing recorded
         // suites then escalate through the engine's completed-step branch,
         // and the DoD gate evaluates recorded results on the same completion
-        // flow that records the verdict. Only verifier completions attach
-        // results (gate inputs come from the role that produced them); a
-        // missing or malformed file attaches nothing.
+        // flow that records the verdict. A missing or malformed file clears
+        // previously attached results rather than leaving stale gate inputs.
         if role == ActorRole::Verifier
             && let Some(link) = ticket.openspec.clone()
             && let Some(root) = &self.factory_root
-            && let Some(results) = read_test_results(root, &link.change_id)
         {
-            ticket.attach_test_results(results);
+            match read_test_results(root, &link.change_id) {
+                Some(results) => ticket.attach_test_results(results),
+                None => ticket.test_results = None,
+            }
         }
 
         // Escalation engine: failures, failing tests, and contradictions move
@@ -2300,6 +2304,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retry_with_missing_or_malformed_results_clears_previous_results() {
+        for malformed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let change = dir.path().join("openspec/changes/add-login");
+            std::fs::create_dir_all(&change).unwrap();
+            let results = change.join("test-results.json");
+            std::fs::write(
+                &results,
+                r#"{"unit":{"passed":true,"summary":"passed"},"integration":{"passed":true,"summary":"passed"}}"#,
+            )
+            .unwrap();
+            let runner = drafting_runner(dir.path(), Vec::new());
+            runner.gateway().set_transcript(vec![assistant_entry(
+                "incomplete verification\nunicron-verdict: failed: incomplete",
+            )]);
+            let mut ticket = ticket_in(Status::Verifying);
+            let ticket_id = ticket.id;
+            runner.repo().save(&mut ticket).await.unwrap();
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+                .await
+                .unwrap();
+            runner.run_until_idle(4).await.unwrap();
+            let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+            assert!(saved.test_results.is_some());
+            assert_eq!(saved.status, Status::Verifying);
+
+            if malformed {
+                std::fs::write(&results, "{not json").unwrap();
+            } else {
+                std::fs::remove_file(&results).unwrap();
+            }
+            runner
+                .gateway()
+                .set_transcript(vec![assistant_entry("unicron-verdict: ok")]);
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+                .await
+                .unwrap();
+            runner.run_until_idle(4).await.unwrap();
+
+            let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+            assert!(saved.test_results.is_none(), "malformed: {malformed}");
+            assert_eq!(saved.status, Status::Verifying);
+            let refusal = saved
+                .latest_gate_result(GateKind::DefinitionOfDone)
+                .expect("gate refusal");
+            assert!(!refusal.approved);
+            assert!(
+                saved
+                    .failure_history
+                    .iter()
+                    .any(|failure| failure.summary.contains("definition-of-done gate refused"))
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_planners_completion_never_attaches_test_results() {
         let dir = tempfile::tempdir().expect("tempdir");
         // The draft carries a results file, but the planner's step must not
@@ -3051,6 +3115,35 @@ mod tests {
         let proposed = ticket_in(Status::Proposed);
         let prompt = build_prompt(&proposed, ActorRole::Gatekeeper, None);
         assert!(prompt.contains("not yours to enforce"), "{prompt}");
+    }
+
+    #[test]
+    fn verifier_prompt_distinguishes_inapplicable_and_unrunnable_suites() {
+        for dashboard_facing in [false, true] {
+            let mut ticket = ticket_in(Status::Verifying);
+            ticket.dashboard_facing = dashboard_facing;
+            let prompt = build_prompt(&ticket, ActorRole::Verifier, None);
+            assert!(prompt.contains("docs-only change"), "{prompt}");
+            assert!(
+                prompt.contains("each required inapplicable suite"),
+                "{prompt}"
+            );
+            assert!(prompt.contains("\"passed\": true"), "{prompt}");
+            assert!(
+                prompt.contains("summary explaining why it does not apply"),
+                "{prompt}"
+            );
+            assert!(prompt.contains("Run any applicable suites"), "{prompt}");
+            assert!(
+                prompt.contains("when an applicable suite cannot run"),
+                "{prompt}"
+            );
+            assert!(prompt.contains("failing-tests: <summary>"), "{prompt}");
+            assert_eq!(
+                prompt.contains("(this ticket is dashboard-facing)"),
+                dashboard_facing
+            );
+        }
     }
 
     #[test]
