@@ -76,9 +76,11 @@ updated to reference `DEFAULT_MODEL` or the new value.
 
 ## Migration Plan
 
-Rebuild nothing: the constant is compile-time. Deploy by merging and, for
-Compose, rebuilding the image at leisure (its behavior is unchanged — the bake
-keeps deepseek). Rollback is reverting the constant.
+The constant is compiled into the binary, so merging alone does not change an
+installed native instance. To adopt the new default, build and deploy a new
+binary. To roll it back, revert the constant, then rebuild and deploy the
+binary. No migration is needed for Compose's model behavior: the image bake
+keeps deepseek.
 
 ## Open Questions
 
