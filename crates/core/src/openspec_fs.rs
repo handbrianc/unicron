@@ -30,9 +30,10 @@ pub struct ChangeArtifacts {
     pub proposal: Option<String>,
     /// The other markdown docs next to the proposal, sorted.
     pub supplemental_docs: Vec<String>,
-    /// The checklist's line count when `checklist.md` exists — the
-    /// atomicity gate's breakdown evidence.
-    pub checklist_lines: Option<usize>,
+    /// The task-breakdown doc's name and line count — `checklist.md`,
+    /// falling back to `tasks.md` — the atomicity gate's breakdown
+    /// evidence.
+    pub breakdown: Option<(String, usize)>,
     /// The design doc's text (`design.md`), when the change has one.
     pub design: Option<String>,
 }
@@ -104,12 +105,19 @@ pub fn read_change_artifacts(project_root: &Path, change_id: &str) -> ChangeArti
     } else {
         Vec::new()
     };
-    let checklist_lines = read("checklist.md").map(|content| content.lines().count());
+    // The spec's evidence sentence (ticket-management): either file counts.
+    // checklist.md first, falling back to tasks.md — the same preference the
+    // server's derive_ready_inputs implements.
+    let breakdown = read("checklist.md")
+        .map(|content| ("checklist.md".to_string(), content.lines().count()))
+        .or_else(|| {
+            read("tasks.md").map(|content| ("tasks.md".to_string(), content.lines().count()))
+        });
     let design = read("design.md");
     ChangeArtifacts {
         proposal,
         supplemental_docs,
-        checklist_lines,
+        breakdown,
         design,
     }
 }
@@ -129,10 +137,10 @@ pub fn apply_change_artifacts(ticket: &mut Ticket, change_id: &str, artifacts: &
         proposal.clone(),
         artifacts.supplemental_docs.clone(),
     );
-    if let Some(lines) = artifacts.checklist_lines {
+    if let Some((name, lines)) = &artifacts.breakdown {
         ticket.record_atomicity(
             true,
-            format!("the change's checklist.md is present ({lines} lines of task breakdown)"),
+            format!("the change's {name} is present ({lines} lines of task breakdown)"),
             Actor::system(),
         );
     }
@@ -228,7 +236,7 @@ mod tests {
             artifacts.supplemental_docs,
             vec!["checklist.md", "design.md", "notes.md"]
         );
-        assert_eq!(artifacts.checklist_lines, Some(2));
+        assert_eq!(artifacts.breakdown, Some(("checklist.md".to_string(), 2)));
         assert_eq!(
             artifacts.design.as_deref(),
             Some("# Design\n\nCurrent state.")
@@ -303,5 +311,55 @@ mod tests {
         apply_change_artifacts(&mut untouched, "draft", &ChangeArtifacts::default());
         assert!(untouched.openspec.is_none());
         assert!(untouched.atomicity.is_none());
+    }
+
+    #[test]
+    fn tasks_md_is_breakdown_evidence_when_no_checklist_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        temp_change(
+            dir.path(),
+            "draft",
+            &[
+                ("proposal.md", "INVEST: one deliverable"),
+                ("tasks.md", "## 1. A\n\n- [ ] 1.1 one\n- [ ] 1.2 two\n"),
+            ],
+        );
+
+        let artifacts = read_change_artifacts(dir.path(), "draft");
+        assert_eq!(
+            artifacts.breakdown,
+            Some(("tasks.md".to_string(), 4)),
+            "the spec's evidence sentence: tasks.md counts when no checklist.md exists"
+        );
+
+        let mut ticket = Ticket::new("an idea");
+        apply_change_artifacts(&mut ticket, "draft", &artifacts);
+        let atomicity = ticket.atomicity.as_ref().expect("atomicity derived");
+        assert!(atomicity.atomic);
+        assert!(
+            atomicity.rationale.contains("tasks.md is present (4 lines"),
+            "the rationale names the file actually used: {atomicity:?}"
+        );
+    }
+
+    #[test]
+    fn checklist_md_is_preferred_when_both_breakdown_docs_exist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        temp_change(
+            dir.path(),
+            "draft",
+            &[
+                ("proposal.md", "INVEST: one deliverable"),
+                ("checklist.md", "- [ ] one\n- [ ] two\n"),
+                ("tasks.md", "## 1. A\n\n- [ ] 1.1 one\n- [ ] 1.2 two\n"),
+            ],
+        );
+
+        let artifacts = read_change_artifacts(dir.path(), "draft");
+        assert_eq!(
+            artifacts.breakdown,
+            Some(("checklist.md".to_string(), 2)),
+            "the same preference order the server's derive_ready_inputs implements"
+        );
     }
 }
