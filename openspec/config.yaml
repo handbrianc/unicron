@@ -72,9 +72,10 @@ context: |
     env overrides beat file values. The instance default model is also an env
     override — `UNICRON_DEFAULT_MODEL` beats `[defaults] model` (empty =
     unset). The built-in default (`DEFAULT_MODEL`, and with it the `unicron
-    init` template) is `litellm/GLM-5.3-Flash`, the factory's LiteLLM gateway
-    model — instances relying on it require the `litellm` provider configured
-    in OpenCode. The Dockerfile bake keeps `opencode/deepseek-v4.1-flash-free`
+    init` template) is `litellm/deepseek-ai/DeepSeek-V4-Flash`, the factory's
+    LiteLLM gateway model — instances relying on it require the `litellm`
+    provider configured in OpenCode. The Dockerfile bake keeps
+    `opencode/deepseek-v4.1-flash-free`
     (a free-tier model the bundled OpenCode catalog serves without
     credentials), so the Compose stack runs the planner out of the box.
     `config check` reports the model's provenance (environment / file /

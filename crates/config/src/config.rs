@@ -33,7 +33,7 @@ pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 /// provider. The Compose deployment instead keeps naming a credential-free
 /// model in its baked `unicron.toml`, so it runs agent sessions out of the
 /// box.
-pub const DEFAULT_MODEL: &str = "litellm/GLM-5.3-Flash";
+pub const DEFAULT_MODEL: &str = "litellm/deepseek-ai/DeepSeek-V4-Flash";
 /// Postgres URL written by `unicron init`; matches the Compose stack's
 /// published ports as seen from the host.
 pub const DEFAULT_POSTGRES_URL: &str = "postgres://unicron:unicron@localhost:5432/unicron";
@@ -1620,6 +1620,10 @@ source = \"/tmp/bestpractices\"
         );
         let config = Config::load_from_with(&dir, &StaticEnv(&[])).expect("load");
         assert_eq!(config.sources.default_model, ValueSource::Builtin);
+        assert!(
+            validate_model(DEFAULT_MODEL, "defaults.model").is_ok(),
+            "built-in default `{DEFAULT_MODEL}` must be a valid model"
+        );
         for role in ROLES {
             assert_eq!(
                 config.effective_model_with_source(role).expect("model"),

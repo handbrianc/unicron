@@ -430,6 +430,12 @@ mod tests {
         assert_eq!(model.provider_id, "provider");
         assert_eq!(model.id, "some/nested/id");
 
+        // The factory's built-in default: provider `litellm`, model id
+        // `deepseek-ai/DeepSeek-V4-Flash` (itself contains a slash).
+        let model = model_ref("litellm/deepseek-ai/DeepSeek-V4-Flash").expect("valid model");
+        assert_eq!(model.provider_id, "litellm");
+        assert_eq!(model.id, "deepseek-ai/DeepSeek-V4-Flash");
+
         for bad in ["", "no-slash", "/leading", "trailing/"] {
             assert!(model_ref(bad).is_err(), "`{bad}` must not parse as a model");
         }

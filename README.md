@@ -75,11 +75,11 @@ value refuses startup with an error naming the variable. The instance
 default model is a third: `UNICRON_DEFAULT_MODEL` overrides `[defaults]`
 `model` in `unicron.toml` (an empty value means unset); `unicron config
 check` reports which layer — environment, file, or built-in default —
-supplied the effective model. The built-in default is `litellm/GLM-5.3-Flash`,
-the factory's LiteLLM gateway model: an instance that runs on it (no file or
-environment model configured) needs the `litellm` provider configured in
-OpenCode, while the Compose stack's baked configuration keeps a
-credential-free model so it runs out of the box.
+supplied the effective model. The built-in default is
+`litellm/deepseek-ai/DeepSeek-V4-Flash`, the factory's LiteLLM gateway model:
+an instance that runs on it (no file or environment model configured) needs
+the `litellm` provider configured in OpenCode, while the Compose stack's baked
+configuration keeps a credential-free model so it runs out of the box.
 
 The factory project binding resolves at startup in this order: an explicit
 `UNICRON_PROJECT_PATH` (pin), the persisted active project (a project created
