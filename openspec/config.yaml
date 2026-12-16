@@ -7,7 +7,7 @@ context: |
   # Unicron — "Dark Factory" AI harness
 
   Unicron automates a complete software factory pipeline from idea to production
-  using OpenCode (and OpenChamber when able). The entire value chain is implemented
+  using OpenCode. The entire value chain is implemented
   by agents that observe state and delegate work to each other (observer pattern).
   Work flows left to right across a Kanban board; any need for human interaction
   moves the ticket to a blocked column.
@@ -49,7 +49,7 @@ context: |
 
   ## Integrations
   - OpenCode: sessions drive implementation; the board shows live inline transcripts
-    (via the OpenCode HTTP API) plus deep links; OpenChamber panels linked where able.
+    (via the OpenCode HTTP API) plus deep links.
   - LLMs: per-role model configuration managed by unicron (planner, coder, reviewer,
     gatekeeper, ...). Will move decision gates to system-1 models later.
   - Git platform: GitHub (PRs, high-risk PR human review).
@@ -60,7 +60,7 @@ context: |
   ## v0 scope
   - The Kanban board (web) with columns that invoke the appropriate agent per status.
   - Story drill-down: OpenSpec proposal (INVEST) + supplemental documentation.
-  - Underlying linkage to OpenChamber/OpenCode sessions (live transcripts + links).
+  - Underlying linkage to OpenCode sessions (live transcripts + links).
   - The agents, skills, and tools that drive the harness.
 
   ## Implemented baseline (establish-factory-baseline)
@@ -150,7 +150,7 @@ context: |
     dashboard holds, SSE streams through; WebSocket tunneling refused with
     501, unreachable upstream 502). Deep links are same-origin at the SPA's
     `/server/{key}/session/{id}` route (the key is the base64url of the
-    board's own origin) unless OpenChamber is configured. The factory
+    board's own origin). The factory
     project's
     OpenSpec documents are served read-only at `/api/files/openspec/{path}`
     (traversal-proof). The CLI's OpenCode health check (`init`, `status`)

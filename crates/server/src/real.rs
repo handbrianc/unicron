@@ -193,7 +193,6 @@ pub async fn start(
         boot_binding: binding.clone(),
         binding_lock: Arc::new(tokio::sync::Mutex::new(())),
         projects_root: config.projects_root(),
-        openchamber: config.openchamber_url().map(str::to_string),
         triggers: Some(Arc::new(NatsTriggerSink::new(nats.clone()))),
     };
 

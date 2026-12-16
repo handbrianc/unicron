@@ -10,7 +10,7 @@
 //! - `OPENCODE_BASE_URL` — server base URL (default `http://localhost:4096`)
 //! - `OPENCODE_USERNAME` — basic-auth user (default `opencode`)
 //! - `OPENCODE_PASSWORD` / `OPENCODE_SERVER_PASSWORD` — basic-auth password
-//!   (needed when the server was started with a password, e.g. by OpenChamber)
+//!   (needed when the server was started with a password)
 //!
 //! `live_read_only_smoke` only issues GETs and one event-stream subscription.
 //! `live_session_create_delete_smoke` creates exactly ONE clearly-named

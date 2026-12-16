@@ -6,9 +6,9 @@ use clap::{Parser, Subcommand};
 use unicron_config::{
     CONFIG_FILE_NAME, Config, DEFAULT_BIND, DEFAULT_MODEL, DEFAULT_NATS_URL,
     DEFAULT_OPENCODE_BASE_URL, DEFAULT_POSTGRES_URL, DEFAULT_SIDECAR_SOURCE, DefaultsConfig,
-    ENV_BIND, ENV_OPENCHAMBER_URL, ENV_OPENCODE_BASE_URL, EndpointsConfig, ProjectConfig, ROLES,
-    RolesConfig, ServerConfig, SidecarConfig, ValueSource, check_opencode,
-    check_opencode_via_dashboard, check_sidecar, install_agent_definitions,
+    ENV_BIND, ENV_OPENCODE_BASE_URL, EndpointsConfig, ProjectConfig, ROLES, RolesConfig,
+    ServerConfig, SidecarConfig, ValueSource, check_opencode, check_opencode_via_dashboard,
+    check_sidecar, install_agent_definitions,
 };
 
 // The commands that talk to the running instance (design D3) live in cli.rs.
@@ -156,7 +156,7 @@ const INIT_FILE_HEADER: &str = "\
 # This file configures the unicron instance (the directory it lives in); the
 # factory project it drives is [project] path. Environment variables override
 # these values: DATABASE_URL, NATS_URL, OPENCODE_BASE_URL,
-# UNICRON_OPENCHAMBER_URL, UNICRON_BIND, UNICRON_DEFAULT_MODEL,
+# UNICRON_BIND, UNICRON_DEFAULT_MODEL,
 # UNICRON_PROJECTS_ROOT (where dashboard-created projects live; a configured
 # root also allows starting without a [project] binding). Re-run
 # `unicron init --force` to regenerate it.
@@ -239,7 +239,6 @@ fn init(args: &InitArgs) -> anyhow::Result<()> {
             postgres: Some(DEFAULT_POSTGRES_URL.to_string()),
             nats: Some(DEFAULT_NATS_URL.to_string()),
             opencode: Some(opencode_url),
-            openchamber: env_opt(ENV_OPENCHAMBER_URL),
         },
         sidecar: SidecarConfig {
             source: Some(args.sidecar.clone()),
@@ -409,12 +408,6 @@ fn print_config_summary(config: &Config) -> Vec<String> {
         config.sources.opencode,
         false,
     );
-    print_endpoint(
-        "openchamber",
-        config.openchamber_url(),
-        config.sources.openchamber,
-        false,
-    );
     println!(
         "bind:         {} ({})",
         config.bind_addr(),
@@ -462,8 +455,8 @@ fn format_default_model(config: &Config) -> String {
 
 /// Runs the dashboard + API server (task 7.1). Configuration comes from
 /// `unicron.toml` when present; without one (fresh checkout, quick demo) the
-/// server starts with the in-memory defaults, honoring `UNICRON_BIND` and
-/// `UNICRON_OPENCHAMBER_URL` from the environment.
+/// server starts with the in-memory defaults, honoring `UNICRON_BIND` from
+/// the environment.
 async fn serve() -> anyhow::Result<()> {
     let config = match Config::load() {
         Ok(config) => config,

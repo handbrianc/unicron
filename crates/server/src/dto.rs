@@ -156,9 +156,6 @@ pub struct TicketDetail {
     /// are served by the dashboard at `/api/files/openspec/{path}`.
     pub project: String,
     pub sessions: Vec<SessionInfo>,
-    /// OpenChamber base URL when configured; deep links fall back to the
-    /// dashboard's own OpenCode proxy otherwise, with a "not connected" note.
-    pub openchamber: Option<String>,
     /// OpenCode base URL — where the dashboard's OpenCode proxy forwards.
     /// Informational: deep links are same-origin, at the SPA's
     /// `/server/{key}/session/{id}` route.

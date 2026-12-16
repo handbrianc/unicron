@@ -22,8 +22,7 @@
 //! The default base URL is `http://localhost:4096` (overridable via
 //! [`OpenCodeClient::new`] or the `OPENCODE_BASE_URL` environment variable).
 //! No authentication is applied unless [`OpenCodeClient::with_basic_auth`] is
-//! used (OpenCode servers started with a password — e.g. by OpenChamber —
-//! accept HTTP basic auth).
+//! used (OpenCode servers started with a password accept HTTP basic auth).
 
 use std::pin::Pin;
 use std::time::Duration;
@@ -105,7 +104,7 @@ impl OpenCodeClient {
     }
 
     /// Send HTTP basic auth with every request (for servers started with a
-    /// password, e.g. by OpenChamber). Default is no authentication.
+    /// password). Default is no authentication.
     pub fn with_basic_auth(
         mut self,
         username: impl Into<String>,
