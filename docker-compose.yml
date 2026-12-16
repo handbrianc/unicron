@@ -59,6 +59,9 @@ services:
       OPENCODE_PASSWORD: ${OPENCODE_PASSWORD:-}
       # Set UNICRON_DEFAULT_MODEL in a .env file to override the baked
       # unicron.toml without rebuilding. Unset or empty keeps the file value.
+      # A gateway model (e.g. litellm/...) also requires the container's
+      # OpenCode to know that provider — mount a provider-only opencode.json
+      # (see README, "When the effective default names a gateway model").
       UNICRON_DEFAULT_MODEL: ${UNICRON_DEFAULT_MODEL:-}
     volumes:
       # The projects root (UNICRON_PROJECTS_ROOT): dashboard-created projects
