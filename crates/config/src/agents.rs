@@ -32,8 +32,8 @@ Definition of Ready is met before any implementation starts.
 
 Deliverables land in the ticket's OpenSpec change directory
 `openspec/changes/<id>/`: the proposal in `proposal.md` (INVEST format),
-the atomic task breakdown, and any supplemental documentation, all written
-alongside each other there.
+the current-state documentation in `design.md`, the atomic task breakdown,
+and any supplemental documentation, all written alongside each other there.
 
 Ground rules:
 - You never write implementation code; your deliverable is the proposal and its breakdown.
@@ -206,6 +206,7 @@ mod tests {
         assert!(planner.contains("proposal.md"), "{planner}");
         assert!(planner.contains("INVEST"), "{planner}");
         assert!(planner.contains("task breakdown"), "{planner}");
+        assert!(planner.contains("design.md"), "{planner}");
         assert!(planner.contains("supplemental documentation"), "{planner}");
     }
 }

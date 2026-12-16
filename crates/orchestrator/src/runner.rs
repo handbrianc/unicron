@@ -218,9 +218,9 @@ fn step_ask(status: Status, role: ActorRole, change_id: Option<&str>) -> String 
             Some(change_id) => format!(
                 "Draft the OpenSpec proposal for this idea in INVEST format and break it down \
                  atomically so the Definition of Ready can be met. Write the proposal to \
-                 openspec/changes/{change_id}/proposal.md and keep the atomic task breakdown \
-                 (tasks.md) and any supplemental documentation alongside it in that change \
-                 directory."
+                 openspec/changes/{change_id}/proposal.md and the current-state documentation \
+                 to design.md, keeping the atomic task breakdown (tasks.md) and any supplemental \
+                 documentation alongside them in that change directory."
             ),
             None => "Draft the OpenSpec proposal for this idea in INVEST format and break it down \
                      atomically so the Definition of Ready can be met."
@@ -3474,6 +3474,7 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("tasks.md"), "{prompt}");
+        assert!(prompt.contains("design.md"), "{prompt}");
         assert!(prompt.contains("Draft the OpenSpec proposal"), "{prompt}");
     }
 

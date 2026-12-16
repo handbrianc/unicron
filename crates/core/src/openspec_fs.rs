@@ -1,9 +1,9 @@
 //! Reading an OpenSpec change's on-disk artifacts and deriving a ticket's
 //! gate inputs from them — the single derivation the server's create path
 //! and the runner's draft attach share (honest-step-completion design D5):
-//! the proposal becomes the ticket's link, a present `checklist.md` is the
-//! atomicity breakdown evidence, and `design.md` seeds the current-state
-//! doc.
+//! the proposal becomes the ticket's link, a present `checklist.md` (falling
+//! back to `tasks.md`) is the atomicity breakdown evidence, and `design.md`
+//! (falling back to `design-notes.md`) seeds the current-state doc.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -34,8 +34,9 @@ pub struct ChangeArtifacts {
     /// falling back to `tasks.md` — the atomicity gate's breakdown
     /// evidence.
     pub breakdown: Option<(String, usize)>,
-    /// The design doc's text (`design.md`), when the change has one.
-    pub design: Option<String>,
+    /// The current-state documentation's text — `design.md`, falling back
+    /// to `design-notes.md` — when the change has one.
+    pub current_state_doc: Option<String>,
 }
 
 impl ChangeArtifacts {
@@ -113,21 +114,24 @@ pub fn read_change_artifacts(project_root: &Path, change_id: &str) -> ChangeArti
         .or_else(|| {
             read("tasks.md").map(|content| ("tasks.md".to_string(), content.lines().count()))
         });
-    let design = read("design.md");
+    // Current-state documentation evidence: prefer design.md, falling back to
+    // design-notes.md — the same preference order the server's
+    // derive_ready_inputs implements.
+    let current_state_doc = read("design.md").or_else(|| read("design-notes.md"));
     ChangeArtifacts {
         proposal,
         supplemental_docs,
         breakdown,
-        design,
+        current_state_doc,
     }
 }
 
 /// Attaches the change to the ticket and derives the ready inputs from its
 /// artifacts: the link (id, proposal text, supplemental docs), the
-/// atomicity verdict (a present checklist is the breakdown evidence), and
-/// the current-state doc (the design content). A change without a proposal
-/// attaches nothing — there is nothing to gate on — and the ticket keeps
-/// its existing link state.
+/// atomicity verdict (a present checklist or tasks file is the breakdown
+/// evidence), and the current-state doc (`design.md`, falling back to
+/// `design-notes.md`). A change without a proposal attaches nothing — there
+/// is nothing to gate on — and the ticket keeps its existing link state.
 pub fn apply_change_artifacts(ticket: &mut Ticket, change_id: &str, artifacts: &ChangeArtifacts) {
     let Some(proposal) = &artifacts.proposal else {
         return;
@@ -144,8 +148,8 @@ pub fn apply_change_artifacts(ticket: &mut Ticket, change_id: &str, artifacts: &
             Actor::system(),
         );
     }
-    if let Some(design) = &artifacts.design {
-        ticket.write_current_state_doc(design.clone());
+    if let Some(doc) = &artifacts.current_state_doc {
+        ticket.write_current_state_doc(doc.clone());
     }
 }
 
@@ -238,7 +242,7 @@ mod tests {
         );
         assert_eq!(artifacts.breakdown, Some(("checklist.md".to_string(), 2)));
         assert_eq!(
-            artifacts.design.as_deref(),
+            artifacts.current_state_doc.as_deref(),
             Some("# Design\n\nCurrent state.")
         );
         assert!(artifacts.has_proposal());
@@ -360,6 +364,55 @@ mod tests {
             artifacts.breakdown,
             Some(("checklist.md".to_string(), 2)),
             "the same preference order the server's derive_ready_inputs implements"
+        );
+    }
+
+    #[test]
+    fn design_notes_md_is_current_state_doc_when_no_design_md_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        temp_change(
+            dir.path(),
+            "draft",
+            &[
+                ("proposal.md", "INVEST: one deliverable"),
+                ("tasks.md", "- [ ] 1.1 one\n"),
+                ("design-notes.md", "# Design notes\n\nCurrent state."),
+            ],
+        );
+
+        let artifacts = read_change_artifacts(dir.path(), "draft");
+        assert_eq!(
+            artifacts.current_state_doc.as_deref(),
+            Some("# Design notes\n\nCurrent state.")
+        );
+
+        let mut ticket = Ticket::new("an idea");
+        apply_change_artifacts(&mut ticket, "draft", &artifacts);
+        assert_eq!(
+            ticket.current_state_doc.as_deref(),
+            Some("# Design notes\n\nCurrent state."),
+            "apply_change_artifacts seeds the ticket's current-state doc from the fallback"
+        );
+    }
+
+    #[test]
+    fn design_md_is_preferred_when_both_current_state_docs_exist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        temp_change(
+            dir.path(),
+            "draft",
+            &[
+                ("proposal.md", "INVEST: one deliverable"),
+                ("design.md", "# Design\n\nPreferred."),
+                ("design-notes.md", "# Design notes\n\nFallback."),
+            ],
+        );
+
+        let artifacts = read_change_artifacts(dir.path(), "draft");
+        assert_eq!(
+            artifacts.current_state_doc.as_deref(),
+            Some("# Design\n\nPreferred."),
+            "design.md wins when both current-state docs exist"
         );
     }
 }
