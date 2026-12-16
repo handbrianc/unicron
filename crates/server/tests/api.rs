@@ -71,7 +71,6 @@ fn project_app(
         boot_binding: binding.clone(),
         binding_lock: Arc::new(tokio::sync::Mutex::new(())),
         projects_root,
-        openchamber: None,
         triggers: None,
     };
     let router = build_router(services.clone());
@@ -1196,7 +1195,6 @@ async fn a_storage_failure_between_read_and_publish_emits_no_trigger() {
         boot_binding: Some(project.clone()),
         binding_lock: Arc::new(tokio::sync::Mutex::new(())),
         projects_root: None,
-        openchamber: None,
         triggers: Some(sink.clone()),
     };
     let app = TestApp {
@@ -1543,7 +1541,6 @@ async fn a_failed_persistence_can_be_retried_even_if_it_committed() {
             boot_binding: None,
             binding_lock: Arc::new(tokio::sync::Mutex::new(())),
             projects_root: Some(root.path().to_path_buf()),
-            openchamber: None,
             triggers: None,
         };
         let app = TestApp {

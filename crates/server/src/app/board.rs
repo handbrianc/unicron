@@ -729,22 +729,14 @@ fn detail_view(
     // The detail's id is the ticket's — the session-open action targets the
     // ticket (the server picks the role).
     let ticket_id = data.id.clone();
-    let deep_link_label = if data.openchamber.is_some() {
-        "OpenChamber"
-    } else {
-        "OpenCode"
-    };
-    // Same-origin deep links: without OpenChamber, the OpenCode session page
-    // is reached through this dashboard's own reverse proxy, from any browser
-    // that can reach the board, with no published OpenCode port and no
-    // basic-auth prompt (the proxy carries the credentials). The SPA routes
-    // the session as `/server/{key}/session/{id}`, keying its (only) server
-    // entry — the URL it is served from — as base64url; through the proxy
-    // that URL is this page's own origin, which only the browser knows (the
-    // drill-down renders on click, so the link is built client-side).
-    // OpenChamber keeps its absolute URL: it is an operator-run service with
-    // its own deployment, not proxied here.
-    let openchamber_base = data.openchamber.clone();
+    // Same-origin deep links: the OpenCode session page is reached through
+    // this dashboard's own reverse proxy, from any browser that can reach the
+    // board, with no published OpenCode port and no basic-auth prompt (the
+    // proxy carries the credentials). The SPA routes the session as
+    // `/server/{key}/session/{id}`, keying its (only) server entry — the URL
+    // it is served from — as base64url; through the proxy that URL is this
+    // page's own origin, which only the browser knows (the drill-down renders
+    // on click, so the link is built client-side).
 
     view! {
         <div class="detail">
@@ -946,19 +938,12 @@ fn detail_view(
 
             <section class="detail-section">
                 <h3>"Sessions"</h3>
-                {data
-                    .openchamber
-                    .is_none()
-                    .then(|| view! { <p class="badge warn">"OpenChamber not connected"</p> })}
                 <ul class="sessions">
                     {data
                         .sessions
                         .iter()
                         .map(|session| {
-                            let link = match openchamber_base.as_deref() {
-                                Some(base) => format!("{base}/session/{}", session.session_id),
-                                None => opencode_session_link(&session.session_id),
-                            };
+                            let link = opencode_session_link(&session.session_id);
                             let ticket = data.id.clone();
                             let sid = session.session_id.clone();
                             view! {
@@ -972,7 +957,7 @@ fn detail_view(
                                         .closed
                                         .then(|| view! { <span class="muted">"closed"</span> })}
                                     <a class="link" href=link target="_blank" rel="noopener">
-                                        {format!("open in {deep_link_label}")}
+                                        "open in OpenCode"
                                     </a>
                                     <button
                                         class="button"

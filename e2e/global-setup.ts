@@ -5,7 +5,7 @@
  *  1. builds the binaries + the WASM islands bundle (trunk),
  *  2. starts the stub OpenCode server (SSE feed + transcripts),
  *  3. starts the unicron dashboard against it (ephemeral port, tmp project
- *     = e2e/fixtures/factory, OPENCODE_BASE_URL -> stub, no OpenChamber),
+ *     = e2e/fixtures/factory, OPENCODE_BASE_URL -> stub),
  *  4. writes the discovered ports to e2e/.state.json for the tests.
  */
 

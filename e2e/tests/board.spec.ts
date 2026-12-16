@@ -210,10 +210,6 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
       "filters cards by title",
     );
 
-    // OpenChamber is not configured: the badge shows and the deep link
-    // points at OpenCode instead.
-    await expect(detail.locator(".badge.warn")).toContainText("OpenChamber not connected");
-
     // Start a session from the UI; it shows up with its role.
     await detail.getByRole("button", { name: "Start session" }).click();
     const sessionRow = detail.locator(".session");

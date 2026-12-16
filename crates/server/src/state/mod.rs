@@ -126,8 +126,6 @@ pub struct AppServices {
     /// The configured projects root (design D1) — where
     /// [`Self::create_project`] builds new projects. Static per boot.
     pub projects_root: Option<PathBuf>,
-    /// OpenChamber base URL when configured.
-    pub openchamber: Option<String>,
     /// The orchestrator's trigger sink (`None` on the in-memory stack).
     pub triggers: Option<Arc<dyn TriggerSink>>,
 }
@@ -165,7 +163,6 @@ impl AppServices {
             boot_binding: config.project.path.as_ref().map(|_| config.project_path()),
             binding_lock: Arc::new(tokio::sync::Mutex::new(())),
             projects_root: config.projects_root(),
-            openchamber: config.openchamber_url().map(str::to_string),
             triggers: None,
         })
     }
@@ -316,7 +313,6 @@ impl AppServices {
                 })
                 .unwrap_or_default(),
             sessions,
-            openchamber: self.openchamber.clone(),
             opencode_base: self.client.base_url().to_string(),
         })
     }

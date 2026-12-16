@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Factory tickets are executed by OpenCode agent sessions; this capability binds those sessions to tickets so any human can watch the work as it happens, inline on the board, and jump into the full OpenChamber/OpenCode panels when needed.
+Factory tickets are executed by OpenCode agent sessions; this capability binds those sessions to tickets so any human can watch the work as it happens, inline on the board, and jump into the full OpenCode panels when needed.
 
 ## Requirements
 
@@ -49,26 +49,6 @@ long as the session is live.
 - **WHEN** a session-close event cannot be recorded in the store (for example a transient database error)
 - **THEN** the session stays watched and its subsequent events continue to be mirrored
 
-### Requirement: Deep links to OpenChamber and OpenCode
-
-Each linked session SHALL offer a deep link that opens that session in
-OpenChamber when OpenChamber is configured, and in OpenCode otherwise. The
-OpenCode deep link SHALL be a same-origin URL on the dashboard's own origin
-— served by the dashboard's OpenCode proxy — so it works from any browser
-location and without the browser holding OpenCode's basic-auth credentials.
-
-#### Scenario: OpenChamber configured
-- **WHEN** OpenChamber is configured and reachable
-- **THEN** every linked session shows a working deep link to that session in OpenChamber
-
-#### Scenario: OpenChamber not configured
-- **WHEN** OpenChamber is not configured
-- **THEN** deep links to OpenChamber are hidden, the board states it is not connected, and each session's OpenCode deep link opens that session on the dashboard's own origin while inline transcripts still work
-
-#### Scenario: Deep link works from any browser location
-- **WHEN** a user opens the board from a machine other than the one running the OpenCode server and follows a session's OpenCode deep link
-- **THEN** the session opens through the dashboard's proxy, without a basic-auth prompt for OpenCode's password
-
 ### Requirement: Transcript viewing is passive
 
 Viewing transcripts SHALL NOT send messages into, restart, or otherwise disturb the linked session.
@@ -76,3 +56,19 @@ Viewing transcripts SHALL NOT send messages into, restart, or otherwise disturb 
 #### Scenario: Viewer does not disturb the session
 - **WHEN** a user opens and reads a generating session's transcript
 - **THEN** the session continues uninterrupted and no viewer action is written to the session
+
+### Requirement: Deep links to OpenCode
+
+Each linked session SHALL offer a deep link that opens that session in
+OpenCode. The OpenCode deep link SHALL be a same-origin URL on the dashboard's
+own origin — served by the dashboard's OpenCode proxy — so it works from any
+browser location and without the browser holding OpenCode's basic-auth
+credentials.
+
+#### Scenario: Session deep link is shown
+- **WHEN** a linked session appears on the ticket drill-down
+- **THEN** it shows an OpenCode deep link to that session
+
+#### Scenario: Deep link works from any browser location
+- **WHEN** a user opens the board from a machine other than the one running the OpenCode server and follows a session's OpenCode deep link
+- **THEN** the session opens through the dashboard's proxy, without a basic-auth prompt for OpenCode's password

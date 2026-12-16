@@ -5,7 +5,7 @@
 //! names the directory dashboard-created factory projects live under — one of
 //! the two bindings is required. Environment variables override file values:
 //! `UNICRON_PROJECT_PATH`, `UNICRON_PROJECTS_ROOT`, `DATABASE_URL`, `NATS_URL`,
-//! `OPENCODE_BASE_URL`, `UNICRON_OPENCHAMBER_URL`, `UNICRON_BIND`.
+//! `OPENCODE_BASE_URL`, `UNICRON_BIND`.
 //! Two deployment knobs are environment-only (there is no file section for
 //! them, like `UNICRON_RECONCILE_MS`): `UNICRON_PG_MAX_CONNECTIONS` (Postgres
 //! pool size) and `UNICRON_RUNNER_POLL_MS` (role-runner poll interval); an
@@ -49,7 +49,6 @@ pub const ENV_PROJECT_PATH: &str = "UNICRON_PROJECT_PATH";
 pub const ENV_PROJECTS_ROOT: &str = "UNICRON_PROJECTS_ROOT";
 pub const ENV_NATS_URL: &str = "NATS_URL";
 pub const ENV_OPENCODE_BASE_URL: &str = "OPENCODE_BASE_URL";
-pub const ENV_OPENCHAMBER_URL: &str = "UNICRON_OPENCHAMBER_URL";
 pub const ENV_BIND: &str = "UNICRON_BIND";
 /// Instance default model override: beats `[defaults]` `model` in
 /// `unicron.toml`, which beats [`DEFAULT_MODEL`].
@@ -104,7 +103,6 @@ pub struct ConfigSources {
     pub postgres: ValueSource,
     pub nats: ValueSource,
     pub opencode: ValueSource,
-    pub openchamber: ValueSource,
     pub bind: ValueSource,
     /// Provenance of the effective instance default model.
     pub default_model: ValueSource,
@@ -236,7 +234,7 @@ pub struct RoleConfig {
     pub model: Option<String>,
 }
 
-/// Postgres, NATS, OpenCode, and OpenChamber endpoints.
+/// Postgres, NATS, and OpenCode endpoints.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointsConfig {
@@ -246,9 +244,6 @@ pub struct EndpointsConfig {
     pub nats: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opencode: Option<String>,
-    /// Optional; its presence enables OpenChamber deep links.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub openchamber: Option<String>,
 }
 
 /// The bestpractices sidecar: the single source of agent guidance and
@@ -355,12 +350,6 @@ impl Config {
         // the status check — sees an explicit port, so an endpoint written
         // without one (say `http://localhost`) cannot mean port 80 to one
         // caller and 4096 to another.
-        //
-        // OpenChamber is deliberately NOT normalized (design D3): unicron
-        // never spawns it and there is no canonical OpenChamber port, so a
-        // synthesized one would be wrong rather than convenient — the
-        // operator writes the full URL. It gets the same authority
-        // validation as OpenCode below, just no port rewrite.
         self.endpoints.opencode = self
             .endpoints
             .opencode
@@ -386,7 +375,6 @@ impl Config {
             postgres: file_source(self.endpoints.postgres.is_some()),
             nats: file_source(self.endpoints.nats.is_some()),
             opencode: file_source(self.endpoints.opencode.is_some()),
-            openchamber: file_source(self.endpoints.openchamber.is_some()),
             bind: file_source(self.server.bind.is_some()),
             default_model: file_source(self.defaults.model.is_some()),
         };
@@ -411,10 +399,6 @@ impl Config {
         if let Some(value) = env.get(ENV_OPENCODE_BASE_URL) {
             self.endpoints.opencode = Some(value);
             self.sources.opencode = ValueSource::Env;
-        }
-        if let Some(value) = env.get(ENV_OPENCHAMBER_URL) {
-            self.endpoints.openchamber = Some(value);
-            self.sources.openchamber = ValueSource::Env;
         }
         if let Some(value) = env.get(ENV_BIND) {
             self.server.bind = Some(value);
@@ -477,10 +461,6 @@ impl Config {
             ("endpoints.postgres", self.endpoints.postgres.as_deref()),
             ("endpoints.nats", self.endpoints.nats.as_deref()),
             ("endpoints.opencode", self.endpoints.opencode.as_deref()),
-            (
-                "endpoints.openchamber",
-                self.endpoints.openchamber.as_deref(),
-            ),
         ] {
             if value.is_some_and(|value| value.trim().is_empty()) {
                 return Err(ConfigError::Invalid(format!("`{key}` must not be empty")));
@@ -590,11 +570,6 @@ impl Config {
             .opencode
             .as_deref()
             .unwrap_or(DEFAULT_OPENCODE_BASE_URL)
-    }
-
-    /// OpenChamber base URL; `None` means deep links stay disabled.
-    pub fn openchamber_url(&self) -> Option<&str> {
-        self.endpoints.openchamber.as_deref()
     }
 
     /// Dashboard bind address; built-in loopback default applies when neither
@@ -798,7 +773,6 @@ model = \"opencode/deepseek-v4.1-flash-free\"
 postgres = \"postgres://file/db\"
 nats = \"nats://file:4222\"
 opencode = \"http://file:4096\"
-openchamber = \"http://file:4099\"
 
 [server]
 bind = \"127.0.0.1:9000\"
@@ -845,7 +819,6 @@ source = \"/tmp/bestpractices\"
 
         assert_eq!(config.opencode_base_url(), DEFAULT_OPENCODE_BASE_URL);
         assert_eq!(config.bind_addr(), DEFAULT_BIND);
-        assert_eq!(config.openchamber_url(), None);
         assert_eq!(config.postgres_url(), None);
         assert_eq!(config.nats_url(), None);
         assert_eq!(config.failure_threshold(), None);
@@ -973,7 +946,6 @@ source = \"/tmp/bestpractices\"
             (ENV_DATABASE_URL, "postgres://env/db"),
             (ENV_NATS_URL, "nats://env:4222"),
             (ENV_OPENCODE_BASE_URL, "http://env:4096"),
-            (ENV_OPENCHAMBER_URL, "http://env:4099"),
             (ENV_BIND, "0.0.0.0:9000"),
         ]);
         let config = Config::load_from_with(&dir, &env).expect("load");
@@ -982,12 +954,10 @@ source = \"/tmp/bestpractices\"
         assert_eq!(config.postgres_url(), Some("postgres://env/db"));
         assert_eq!(config.nats_url(), Some("nats://env:4222"));
         assert_eq!(config.opencode_base_url(), "http://env:4096");
-        assert_eq!(config.openchamber_url(), Some("http://env:4099"));
         assert_eq!(config.bind_addr(), "0.0.0.0:9000");
         assert_eq!(config.sources.postgres, ValueSource::Env);
         assert_eq!(config.sources.nats, ValueSource::Env);
         assert_eq!(config.sources.opencode, ValueSource::Env);
-        assert_eq!(config.sources.openchamber, ValueSource::Env);
         assert_eq!(config.sources.bind, ValueSource::Env);
     }
 
@@ -1000,7 +970,6 @@ source = \"/tmp/bestpractices\"
             (ENV_DATABASE_URL, ""),
             (ENV_NATS_URL, ""),
             (ENV_OPENCODE_BASE_URL, ""),
-            (ENV_OPENCHAMBER_URL, ""),
             (ENV_BIND, ""),
         ]);
         let config = Config::load_from_with(&dir, &env).expect("load");
@@ -1010,7 +979,6 @@ source = \"/tmp/bestpractices\"
         assert_eq!(config.postgres_url(), Some("postgres://file/db"));
         assert_eq!(config.nats_url(), Some("nats://file:4222"));
         assert_eq!(config.opencode_base_url(), "http://file:4096");
-        assert_eq!(config.openchamber_url(), Some("http://file:4099"));
         assert_eq!(config.bind_addr(), "127.0.0.1:9000");
         assert_eq!(config.sources.postgres, ValueSource::File);
         assert_eq!(config.sources.bind, ValueSource::File);
@@ -1085,7 +1053,6 @@ source = \"/tmp/bestpractices\"
             ("opencode", "http://"),
             ("opencode", "http://:4096"),
             ("opencode", "http://user@:4096"),
-            ("openchamber", "http://"),
             ("postgres", "postgres://"),
             ("nats", "nats://"),
         ] {
@@ -1121,47 +1088,6 @@ source = \"/tmp/bestpractices\"
             Some("2001:db8::1")
         );
         assert_eq!(url_host("http://:4096"), Some(""));
-    }
-
-    #[test]
-    fn openchamber_is_validated_but_never_port_normalized() {
-        // A host without a port: legal (validated), and no port is
-        // synthesized — no canonical OpenChamber port exists, the operator
-        // writes the full URL (design D3).
-        let dir = temp_dir("openchamber-no-port");
-        write_config(
-            &dir,
-            "\
-[project]
-path = \"/tmp/factory\"
-
-[endpoints]
-openchamber = \"http://file\"
-
-[sidecar]
-source = \"/tmp/bestpractices\"
-",
-        );
-        let config = Config::load_from(&dir).expect("load");
-        assert_eq!(config.openchamber_url(), Some("http://file"));
-
-        // An authority-less OpenChamber URL is rejected like OpenCode's.
-        let dir = temp_dir("openchamber-authority-less");
-        write_config(
-            &dir,
-            "\
-[project]
-path = \"/tmp/factory\"
-
-[endpoints]
-openchamber = \"http://\"
-
-[sidecar]
-source = \"/tmp/bestpractices\"
-",
-        );
-        let error = Config::load_from(&dir).expect_err("authority-less openchamber");
-        assert!(error.to_string().contains("openchamber"), "{error}");
     }
 
     #[test]
@@ -1661,7 +1587,6 @@ source = \"/tmp/bestpractices\"
                 postgres: Some(DEFAULT_POSTGRES_URL.to_string()),
                 nats: Some(DEFAULT_NATS_URL.to_string()),
                 opencode: Some(DEFAULT_OPENCODE_BASE_URL.to_string()),
-                openchamber: None,
             },
             sidecar: SidecarConfig {
                 source: Some("https://github.com/handbrianc/bestpractices".to_string()),
@@ -1689,7 +1614,6 @@ source = \"/tmp/bestpractices\"
         assert_eq!(loaded.postgres_url(), Some(DEFAULT_POSTGRES_URL));
         assert_eq!(loaded.nats_url(), Some(DEFAULT_NATS_URL));
         assert_eq!(loaded.opencode_base_url(), DEFAULT_OPENCODE_BASE_URL);
-        assert_eq!(loaded.openchamber_url(), None);
         assert_eq!(
             loaded.sidecar_source(),
             "https://github.com/handbrianc/bestpractices"

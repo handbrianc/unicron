@@ -154,10 +154,7 @@ startup with the variable named, not silently ignored.
 `unicron config check` SHALL reject an endpoint URL that has no host, and
 SHALL report where each configured value came from (file, environment, or
 built-in default), including the project path. The OpenCode endpoint SHALL
-be normalized to an explicit port on the single load path, as today. An
-OpenChamber URL SHALL be validated the same way but SHALL NOT have a port
-synthesized (no canonical OpenChamber port exists; the operator writes the
-full URL).
+be normalized to an explicit port on the single load path, as today.
 
 #### Scenario: Authority-less URL is rejected
 - **WHEN** `unicron config check` runs with `opencode = "http://"`

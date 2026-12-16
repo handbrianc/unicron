@@ -133,7 +133,6 @@ fn services_with(
         boot_binding: Some(project.to_path_buf()),
         binding_lock: Arc::new(tokio::sync::Mutex::new(())),
         projects_root: None,
-        openchamber: None,
         triggers,
     }
 }
