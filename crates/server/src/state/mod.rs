@@ -1072,9 +1072,9 @@ impl AppServices {
     /// Derives the Definition-of-Ready gate inputs from the OpenSpec change
     /// on disk (resolved ambiguity R1): the atomicity review reads the
     /// change's `checklist.md` or `tasks.md` — its presence is the breakdown evidence —
-    /// and the current-state doc is seeded from `design.md`. A change
-    /// without those docs skips the input; the gate then reports it as an
-    /// unmet criterion instead of guessing.
+    /// and the current-state doc is seeded from `design.md`, falling back to
+    /// `design-notes.md`. A change without those docs skips the input; the
+    /// gate then reports it as an unmet criterion instead of guessing.
     async fn derive_ready_inputs(&self, ticket: &mut Ticket) {
         let Some(change_id) = ticket.openspec.as_ref().map(|link| link.change_id.clone()) else {
             return;
@@ -1101,8 +1101,12 @@ impl AppServices {
                 Actor::system(),
             );
         }
-        if let Some(design) = self.read_change_doc(&dir, "design.md").await {
-            ticket.write_current_state_doc(design.content);
+        let current_state_doc = match self.read_change_doc(&dir, "design.md").await {
+            Some(design) => Some(design),
+            None => self.read_change_doc(&dir, "design-notes.md").await,
+        };
+        if let Some(doc) = current_state_doc {
+            ticket.write_current_state_doc(doc.content);
         }
     }
 

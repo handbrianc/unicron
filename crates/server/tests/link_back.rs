@@ -607,6 +607,82 @@ async fn checklist_still_provides_task_breakdown_evidence() {
 }
 
 #[tokio::test]
+async fn design_notes_md_seeds_current_state_and_advances_to_implementing() {
+    let dir = tempfile::tempdir().unwrap();
+    let change = dir.path().join("openspec/changes/notes-only");
+    std::fs::create_dir_all(&change).unwrap();
+    std::fs::write(change.join("proposal.md"), DRAFTED_PROPOSAL).unwrap();
+    std::fs::write(change.join("tasks.md"), "- [ ] Task\n").unwrap();
+    std::fs::write(
+        change.join("design-notes.md"),
+        "# Design notes\n\nCurrent state.\n",
+    )
+    .unwrap();
+
+    let services = services_with(
+        dir.path(),
+        SharedRepo(Arc::new(InMemoryTicketRepository::new())),
+        None,
+    );
+    let summary = services
+        .create_ticket("notes only", Some("notes-only"), None, vec![], vec![])
+        .await
+        .unwrap();
+    assert_eq!(summary.status, "proposed");
+    let id: TicketId = summary.id.parse().unwrap();
+    let ticket = services.tickets.get(id).await.unwrap().unwrap();
+    assert_eq!(
+        ticket.current_state_doc.as_deref(),
+        Some("# Design notes\n\nCurrent state.\n"),
+        "the server derivation falls back to design-notes.md"
+    );
+    assert!(ticket.atomicity.unwrap().rationale.contains("tasks.md"));
+
+    services.advance(id, Status::Ready).await.expect("ready");
+    assert!(
+        services.advance(id, Status::Implementing).await.is_err(),
+        "the proposal is not yet human-approved"
+    );
+    services.approve(id, "reviewer").await.expect("approve");
+    services
+        .advance(id, Status::Implementing)
+        .await
+        .expect("current-state documentation from design-notes.md meets Definition of Ready");
+}
+
+#[tokio::test]
+async fn design_md_is_preferred_over_design_notes_when_both_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let change = dir.path().join("openspec/changes/both");
+    std::fs::create_dir_all(&change).unwrap();
+    std::fs::write(change.join("proposal.md"), DRAFTED_PROPOSAL).unwrap();
+    std::fs::write(change.join("tasks.md"), "- [ ] Task\n").unwrap();
+    std::fs::write(change.join("design.md"), "# Design\n\nPreferred.\n").unwrap();
+    std::fs::write(
+        change.join("design-notes.md"),
+        "# Design notes\n\nFallback.\n",
+    )
+    .unwrap();
+
+    let services = services_with(
+        dir.path(),
+        SharedRepo(Arc::new(InMemoryTicketRepository::new())),
+        None,
+    );
+    let summary = services
+        .create_ticket("both", Some("both"), None, vec![], vec![])
+        .await
+        .unwrap();
+    let id: TicketId = summary.id.parse().unwrap();
+    let ticket = services.tickets.get(id).await.unwrap().unwrap();
+    assert_eq!(
+        ticket.current_state_doc.as_deref(),
+        Some("# Design\n\nPreferred.\n"),
+        "design.md wins when both current-state docs exist"
+    );
+}
+
+#[tokio::test]
 async fn concurrent_generated_ids_claim_distinct_directories() {
     let dir = tempfile::tempdir().unwrap();
     let services = services_with(
