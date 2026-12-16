@@ -88,8 +88,9 @@ repo's job is to document it where operators will look.
 Docs-only: merge and read. Operators with the failing deployment apply the
 README recipe (write the config file, add the override, `docker compose up -d`)
 — no rebuild needed (`docker compose up -d` reuses the built image; the bind
-mount lands on container recreate). Rollback: delete the override and the
-mounted file.
+mount lands on container recreate). Rollback: delete the override, run
+`docker compose up -d app` to recreate the container without the mount, then
+delete the mounted file.
 
 ## Open Questions
 
