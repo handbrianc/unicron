@@ -159,8 +159,6 @@ context, never written into the project).
   falls through to unbound (D2), the same honesty the file binding has today.
 - **Concurrent creates** racing on the same name → `create_dir` is atomic;
   the loser of the mkdir gets `project_exists`.
-- **`create-a-hello-world-application-in-java` change dir** sits in the
-  repo's own openspec — irrelevant to created projects (D8 unmounts the repo).
 
 ## Open Questions
 
