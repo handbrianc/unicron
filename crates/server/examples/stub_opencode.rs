@@ -592,6 +592,7 @@ import UnicronGenerated
 namespace UnicronProofs
 open Unicron.Intent
 theorem {theorem} :
+  (UnicronGenerated.claim_demo_outcome).id = "{claim_id}" ∧
   (UnicronGenerated.claim_demo_outcome).outcomeId = "{outcome_id}" ∧
   (UnicronGenerated.claim_demo_outcome).statement = "{statement}" ∧
   (UnicronGenerated.claim_demo_outcome).holds UnicronGenerated.evidence := by decide

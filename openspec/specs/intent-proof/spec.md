@@ -85,9 +85,10 @@ content.
 Intent proof verification SHALL compile the shared `Unicron.Intent` Lean
 library, the generated evidence and claim definitions, the authored proof
 module, and a generated checker with the Lean binary. For every claim the
-checker SHALL verify that the generated claim's outcome id and statement
-match the manifest, that the authored theorem has the claimed proposition
-over the generated evidence, and that no theorem in the proof depends on an
+checker SHALL verify that the authored theorem proves that the generated
+claim's literal id, outcome id, and statement match the manifest, that it
+has the claimed proposition over the generated evidence, and that no theorem
+in the proof depends on an
 axiom outside the Lean standard axioms (`propext`, `Quot.sound`,
 `Classical.choice`). A missing or failing Lean toolchain SHALL fail closed
 with a named reason.

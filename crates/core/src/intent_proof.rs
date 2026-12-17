@@ -487,6 +487,7 @@ fn generate_evidence_module(
             })
             .collect();
         let _ = writeln!(module, "def claim_{safe} : Claim := {{");
+        let _ = writeln!(module, "  id := {},", lean_string(&claim.id));
         let _ = writeln!(module, "  outcomeId := {},", lean_string(&claim.outcome_id));
         let _ = writeln!(module, "  statement := {},", lean_string(&claim.statement));
         module.push_str("  proposition := fun e =>\n");
@@ -527,6 +528,11 @@ fn generate_check_module(change_id: &str, claims: &[IntentClaim]) -> String {
         let safe = safe_claim_id(&claim.id);
         let _ = writeln!(
             module,
+            "theorem claim_{safe}_id : (UnicronGenerated.claim_{safe}).id = {} := by decide",
+            lean_string(&claim.id)
+        );
+        let _ = writeln!(
+            module,
             "theorem claim_{safe}_outcome_id : (UnicronGenerated.claim_{safe}).outcomeId = {} := by decide",
             lean_string(&claim.outcome_id)
         );
@@ -537,11 +543,13 @@ fn generate_check_module(change_id: &str, claims: &[IntentClaim]) -> String {
         );
         let _ = writeln!(
             module,
-            "theorem claim_{safe}_holds :\n  (UnicronGenerated.claim_{safe}).outcomeId = {} ∧\n  (UnicronGenerated.claim_{safe}).statement = {} ∧\n  (UnicronGenerated.claim_{safe}).holds UnicronGenerated.evidence := UnicronProofs.{}",
+            "theorem claim_{safe}_holds :\n  (UnicronGenerated.claim_{safe}).id = {} ∧\n  (UnicronGenerated.claim_{safe}).outcomeId = {} ∧\n  (UnicronGenerated.claim_{safe}).statement = {} ∧\n  (UnicronGenerated.claim_{safe}).holds UnicronGenerated.evidence := UnicronProofs.{}",
+            lean_string(&claim.id),
             lean_string(&claim.outcome_id),
             lean_string(&claim.statement),
             claim.theorem
         );
+        theorem_names.push(format!("`UnicronCheck.claim_{safe}_id"));
         theorem_names.push(format!("`UnicronCheck.claim_{safe}_outcome_id"));
         theorem_names.push(format!("`UnicronCheck.claim_{safe}_statement"));
         theorem_names.push(format!("`UnicronCheck.claim_{safe}_holds"));
@@ -914,6 +922,7 @@ mod tests {
 
     fn demo_theorem_type() -> String {
         [
+            "(UnicronGenerated.claim_demo_outcome).id = \"demo-outcome\" ∧",
             "(UnicronGenerated.claim_demo_outcome).outcomeId = \"outcome-1\" ∧",
             "  (UnicronGenerated.claim_demo_outcome).statement = \"The built code and test code realize outcome 1.\" ∧",
             "  (UnicronGenerated.claim_demo_outcome).holds UnicronGenerated.evidence",
@@ -1139,6 +1148,31 @@ end UnicronProofs
     }
 
     #[test]
+    fn generated_contract_binds_literal_claim_id() {
+        let manifest = sample_manifest();
+        let claim = &manifest.claims[0];
+        let bindings: Vec<_> = claim
+            .artifacts
+            .iter()
+            .cloned()
+            .map(|artifact| (artifact, "digest".to_string()))
+            .collect();
+        let evidence =
+            generate_evidence_module("demo-change", "digest", &bindings, &manifest.claims, &[]);
+        let checker = generate_check_module("demo-change", &manifest.claims);
+        assert!(evidence.contains("id := \"demo-outcome\""));
+        assert!(checker.contains("(UnicronGenerated.claim_demo_outcome).id = \"demo-outcome\" ∧"));
+
+        let mut renamed = manifest.clone();
+        renamed.claims[0].id = "demo_outcome".to_string();
+        let evidence =
+            generate_evidence_module("demo-change", "digest", &bindings, &renamed.claims, &[]);
+        let checker = generate_check_module("demo-change", &renamed.claims);
+        assert!(evidence.contains("id := \"demo_outcome\""));
+        assert!(checker.contains("(UnicronGenerated.claim_demo_outcome).id = \"demo_outcome\" ∧"));
+    }
+
+    #[test]
     fn real_lean_verifies_valid_proof_and_rejects_bad_proofs() {
         let Some(lean) = lean_bin() else {
             eprintln!("skipping real-Lean intent proof test: no Lean binary available");
@@ -1181,6 +1215,14 @@ end UnicronProofs
         let result = verify_intent_proof(dir.path(), "demo-change", &lean);
         assert!(!result.verified);
         assert!(result.error.as_deref().unwrap().contains("forbidden axiom"));
+
+        // A normalization-equivalent claim id must still match the authored proof.
+        let mut renamed_claim = manifest.clone();
+        renamed_claim.claims[0].id = "demo_outcome".to_string();
+        write_sample_change(dir.path(), &renamed_claim, &proof_source());
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(!result.verified);
+        assert!(result.error.is_some());
 
         // A mismatched claim outcome id is rejected by the ids/statement check.
         let mut wrong_id = manifest.clone();

@@ -361,6 +361,7 @@ fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) ->
              `proofs/IntentProofs.lean` importing `Unicron.Intent` and \
              `UnicronGenerated`, opening `Unicron.Intent` in namespace `UnicronProofs`; \
              for each claim define its `theorem` with the conjunction of \
+             `(UnicronGenerated.claim_<safe>).id = \"<id>\"`, \
              `(UnicronGenerated.claim_<safe>).outcomeId = \"<outcome_id>\"`, \
              `(UnicronGenerated.claim_<safe>).statement = \"<statement>\"`, and \
              `(UnicronGenerated.claim_<safe>).holds UnicronGenerated.evidence`, proved by \
@@ -3660,6 +3661,10 @@ mod tests {
             assert!(prompt.contains("failing-tests: <summary>"), "{prompt}");
             assert!(prompt.contains("intent-proof.json"), "{prompt}");
             assert!(prompt.contains("proofs/IntentProofs.lean"), "{prompt}");
+            assert!(
+                prompt.contains("(UnicronGenerated.claim_<safe>).id = \"<id>\""),
+                "{prompt}"
+            );
             assert!(prompt.contains("built_code"), "{prompt}");
             assert!(prompt.contains("test_code"), "{prompt}");
             assert!(prompt.contains("by decide"), "{prompt}");

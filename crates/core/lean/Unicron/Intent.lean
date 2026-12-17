@@ -32,6 +32,7 @@ def Evidence.hasPassingSuite (e : Evidence) (name : String) : Bool :=
   e.suites.any (fun s => s.name == name && s.passed == true)
 
 structure Claim where
+  id : String
   outcomeId : String
   statement : String
   proposition : Evidence → Bool
