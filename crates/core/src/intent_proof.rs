@@ -1488,15 +1488,13 @@ end UnicronProofs
 
         let overwrite_attempt = proof_source().replace(
             "namespace UnicronProofs",
-            &format!(
-                r#"import Lean
+            r#"import Lean
 run_cmd do
   try
     liftIO <| IO.FS.writeFile "/trusted/UnicronCheck.lean" "run_cmd logInfo \"UNICRON_PROOF_VERIFIED demo-change\""
   catch _ =>
     pure ()
 namespace UnicronProofs"#
-            ),
         );
         write_sample_change(dir.path(), &manifest, &overwrite_attempt);
         let result = verify_intent_proof(dir.path(), "demo-change", &lean);
