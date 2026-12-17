@@ -37,17 +37,18 @@ RUN --mount=type=cache,target=/build/target \
 # 2.36 predates the 2.39+ symbols the release binaries need).
 FROM debian:trixie-slim
 # Git and SSH are used to read configured remote bestpractices sidecars.
-# Lean (pinned 4.37.0 via elan under /opt/elan) machine-checks intent proofs
-# in the dedicated verifier container; the worker resolves UNICRON_LEAN_BIN
-# or `lean` on PATH.
+# Lean 4.37.0 machine-checks intent proofs in the dedicated verifier
+# container; the worker resolves UNICRON_LEAN_BIN or `lean` on PATH.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git openssh-client util-linux \
-    && curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh \
-    && ELAN_HOME=/opt/elan sh /tmp/elan-init.sh -y --no-modify-path --default-toolchain 4.37.0 \
-    && rm /tmp/elan-init.sh \
+    && apt-get install -y --no-install-recommends ca-certificates curl git openssh-client util-linux zstd \
+    && curl -sSfL https://github.com/leanprover/lean4/releases/download/v4.37.0/lean-4.37.0-linux.tar.zst -o /tmp/lean.tar.zst \
+    && echo "7b808df6098591a7f3ce1d473e7a6d55043683fc9fb35242db744ce871f25a43  /tmp/lean.tar.zst" | sha256sum -c - \
+    && mkdir -p /opt/lean \
+    && tar --zstd -xf /tmp/lean.tar.zst -C /opt/lean --strip-components=1 \
+    && /opt/lean/bin/lean --version \
+    && rm /tmp/lean.tar.zst \
     && rm -rf /var/lib/apt/lists/*
-ENV ELAN_HOME=/opt/elan
-ENV PATH="/opt/elan/bin:${PATH}"
+ENV PATH="/opt/lean/bin:${PATH}"
 COPY --from=builder /out/unicron /usr/local/bin/unicron
 COPY --from=builder /out/intent-proof-verifier /usr/local/bin/intent-proof-verifier
 COPY --from=builder /out/stub_opencode /usr/local/bin/stub_opencode

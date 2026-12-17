@@ -75,7 +75,7 @@ value refuses startup with an error naming the variable.
 `UNICRON_LEAN_VERIFIER_SOCKET` points the app to the verifier's private Unix
 socket; it is required to accept intent proofs. The worker's
 `UNICRON_LEAN_BIN` selects the Lean binary (the Compose image pins Lean 4.37.0
-under `/opt/elan`). Proofs run in the dedicated
+under `/opt/lean`). Proofs run in the dedicated
 `lean-verifier` container, which has no network, a read-only project mount,
 and bounded CPU, memory, process, and scratch resources. Authored Lean runs
 as a separate unprivileged user and cannot modify the root-owned checker

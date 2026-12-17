@@ -96,8 +96,7 @@ services:
       UNICRON_LEAN_VERIFIER_SOCKET: /run/lean-verifier/verify.sock
       UNICRON_LEAN_VERIFIER_ROOTS: /projects
       UNICRON_LEAN_VERIFIER_WORKER: "1"
-      UNICRON_LEAN_BIN: /opt/elan/bin/lean
-      ELAN_HOME: /opt/elan
+      UNICRON_LEAN_BIN: /opt/lean/bin/lean
     volumes:
       - projects:/projects:ro
       - lean-verifier-socket:/run/lean-verifier
@@ -193,8 +192,7 @@ services:
       UNICRON_LEAN_VERIFIER_SOCKET: /run/lean-verifier/verify.sock
       UNICRON_LEAN_VERIFIER_ROOTS: /app/factory
       UNICRON_LEAN_VERIFIER_WORKER: "1"
-      UNICRON_LEAN_BIN: /opt/elan/bin/lean
-      ELAN_HOME: /opt/elan
+      UNICRON_LEAN_BIN: /opt/lean/bin/lean
     volumes:
       - ./e2e/.compose-factory:/app/factory:ro
       - e2e-lean-verifier-socket:/run/lean-verifier
