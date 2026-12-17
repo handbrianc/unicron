@@ -687,6 +687,8 @@ fn prepare_untrusted_proof_directory(path: &Path) -> Result<(), String> {
 
     let path_c = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|error| format!("invalid proof work directory: {error}"))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("could not restrict proof work directory: {error}"))?;
     // The UID is private to this process and verification is serialized, so
     // concurrent proof jobs cannot write each other's scratch directories.
     let result = unsafe { libc::chown(path_c.as_ptr(), UNTRUSTED_LEAN_UID, UNTRUSTED_LEAN_UID) };
@@ -696,8 +698,7 @@ fn prepare_untrusted_proof_directory(path: &Path) -> Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .map_err(|error| format!("could not restrict proof work directory: {error}"))
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -919,8 +920,8 @@ fn execute_lean_check(
             &trusted_dir,
             &proof_dir,
             true,
-            &proof_dir,
-            &["-o", "IntentProofs.olean", "IntentProofs.lean"],
+            &work_dir,
+            &["-o", "proof/IntentProofs.olean", "proof/IntentProofs.lean"],
             deadline,
         )?);
         transcript.push('\n');
@@ -1491,7 +1492,7 @@ end UnicronProofs
             r#"import Lean
 run_cmd do
   try
-    liftIO <| IO.FS.writeFile "/trusted/UnicronCheck.lean" "run_cmd logInfo \"UNICRON_PROOF_VERIFIED demo-change\""
+                IO.FS.writeFile "trusted/UnicronCheck.lean" "run_cmd logInfo \"UNICRON_PROOF_VERIFIED demo-change\""
   catch _ =>
     pure ()
 namespace UnicronProofs"#
@@ -1515,12 +1516,16 @@ namespace UnicronProofs"#
             .replace(":= by decide", ":= by sorry")
             .replace(
                 "namespace UnicronProofs",
-                "import Lean\nrun_cmd logInfo \"UNICRON_PROOF_VERIFIED demo-change\"\nnamespace UnicronProofs",
+                "import Lean\nrun_cmd IO.println \"UNICRON_PROOF_VERIFIED demo-change\"\nnamespace UnicronProofs",
             );
         write_sample_change(dir.path(), &manifest, &sorry_proof);
         let result = verify_intent_proof(dir.path(), "demo-change", &lean);
         assert!(!result.verified);
-        assert!(result.error.as_deref().unwrap().contains("forbidden axiom"));
+        assert!(
+            result.error.as_deref().unwrap().contains("forbidden axiom"),
+            "unexpected sorry-proof failure: {:?}",
+            result.error
+        );
 
         // A normalization-equivalent claim id must still match the authored proof.
         let mut renamed_claim = manifest.clone();
