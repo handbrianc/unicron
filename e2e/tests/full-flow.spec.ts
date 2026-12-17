@@ -43,6 +43,22 @@ interface TicketDetail {
     integration?: { passed: boolean; summary: string };
     e2e?: { passed: boolean; summary: string } | null;
   } | null;
+  intent_proof: {
+    verified: boolean;
+    change_id: string;
+    claims: Array<{
+      id: string;
+      outcome_id: string;
+      statement: string;
+      theorem: string;
+      artifacts: Array<{ path: string; kind: string; sha256: string }>;
+      required_suites: string[];
+    }>;
+    proposal_sha256: string | null;
+    error: string | null;
+    lean_version: string | null;
+    output: string | null;
+  } | null;
 }
 
 /** Poll the drill-down until the ticket reaches `status`. */
@@ -176,9 +192,49 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     // recorded.
     expect(results?.e2e ?? null).toBeNull();
 
-    // The board agrees: the card sits in the Done column.
+    // The stub verifier formalized the change's intent; the runner verified
+    // the Lean proof against the actual proposal/built-code/test-code bytes
+    // before the Definition-of-done gate passed.
+    const proof = doneDetail.intent_proof;
+    expect(proof?.verified).toBe(true);
+    expect(proof?.change_id).toBe("demo-change");
+    expect(proof?.error ?? null).toBeNull();
+    expect(proof?.proposal_sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(proof?.lean_version).toContain("4.37.0");
+    expect(proof?.claims.length).toBe(1);
+    const claim = proof!.claims[0];
+    expect(claim.outcome_id).toBe("outcome-1");
+    expect(claim.theorem).toBe("demo_outcome_holds");
+    expect(claim.required_suites).toEqual(["unit", "integration"]);
+    const kinds = claim.artifacts.map((artifact) => artifact.kind);
+    expect(kinds).toEqual(["proposal", "built_code", "test_code"]);
+    expect(claim.artifacts.map((artifact) => artifact.path)).toEqual([
+      "openspec/changes/demo-change/proposal.md",
+      "openspec/changes/demo-change/evidence/built_code.rs",
+      "openspec/changes/demo-change/evidence/test_code.rs",
+    ]);
+    for (const artifact of claim.artifacts) {
+      expect(artifact.sha256).toMatch(/^[0-9a-f]{64}$/);
+    }
+
+    // The board agrees: the card sits in the Done column, and the drill-down
+    // renders the verified intent proof with its claims and artifact digests.
     await page.goto(boardUrl());
-    await expect(cardInColumn(page, ticket.id, "done")).toBeVisible();
+    const doneCard = cardInColumn(page, ticket.id, "done");
+    await expect(doneCard).toBeVisible();
+    await doneCard.locator(".card-title").click();
+    const doneDetailPane = page.locator(".detail");
+    await expect(doneDetailPane).toContainText("Intent proof");
+    await expect(doneDetailPane).toContainText("verified");
+    await expect(doneDetailPane).toContainText("demo-change");
+    await expect(doneDetailPane).toContainText(claim.theorem);
+    await expect(doneDetailPane).toContainText(claim.statement);
+    await expect(doneDetailPane).toContainText("outcome-1");
+    await expect(doneDetailPane).toContainText(
+      "openspec/changes/demo-change/evidence/built_code.rs",
+    );
+    await expect(doneDetailPane).toContainText(claim.artifacts[1].sha256);
+    await expect(doneDetailPane).toContainText("unit, integration");
   });
 
   test("a verifier ok without recorded results fails the step and blocks at the threshold", async ({
@@ -225,8 +281,16 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     // blocked card names what the gate found missing.
     expect(blocked.blocked?.evidence).toContain("unit test results are recorded");
     expect(blocked.blocked?.evidence).toContain("integration test results are recorded");
-    // Nothing was ever attached: no recorded results on the ticket.
+    expect(
+      blocked.blocked?.evidence.some((criterion) =>
+        criterion.startsWith("the Lean intent proof verifies"),
+      ),
+    ).toBe(true);
+    // Nothing was ever attached: no recorded results on the ticket, and the
+    // failed proof result names the missing intent-proof manifest.
     expect(blocked.test_results).toBeNull();
+    expect(blocked.intent_proof?.verified).toBe(false);
+    expect(blocked.intent_proof?.error).toContain("intent-proof.json");
 
     // The board shows the blocked card with the escalation.
     await page.goto(boardUrl());

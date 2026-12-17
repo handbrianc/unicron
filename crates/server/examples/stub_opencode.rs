@@ -494,12 +494,16 @@ fn parse_session_title(title: &str) -> Option<(String, String)> {
 }
 
 /// The verifier records the suite results it observed into the linked change
-/// directory (record-test-results D1): `openspec/changes/<id>/test-results.json`
-/// in the ticket's `TestResults` shape — the file the runner reads back and
-/// attaches before the advance attempt. The change id comes from the prompt
-/// (`OpenSpec change: <id>`), the factory root from the session's location
-/// directory. A ticket titled `(no recorded results)` skips the write: the
-/// verifier's `ok` then cannot clear the gate, and the refusal escalates.
+/// directory (record-test-results D1) and formalizes the change's intent proof
+/// (validate-intent-with-lean-proofs): `openspec/changes/<id>/test-results.json`
+/// in the ticket's `TestResults` shape, `intent-proof.json` naming the
+/// proposal/built-code/test-code evidence and required suites, and
+/// `proofs/IntentProofs.lean` proving the generated claim by `by decide`. The
+/// runner reads all three back and verifies the proof with Lean before the
+/// advance attempt. The change id comes from the prompt (`OpenSpec change:
+/// <id>`), the factory root from the session's location directory. A ticket
+/// titled `(no recorded results)` skips every write: the verifier's `ok` then
+/// cannot clear the gate, and the refusal escalates.
 ///
 /// Best-effort: a failed write leaves no file, which is exactly the failure
 /// path the runner must handle.
@@ -525,14 +529,13 @@ fn verifier_records_results(binding: &SessionBinding, prompt: &str) {
     }
     // Browser e2e when the ticket is dashboard-facing (the prompt carries
     // the parenthetical only then); the gate requires it then.
-    let e2e = prompt
-        .contains("(this ticket is dashboard-facing)")
-        .then(|| {
-            json!({
-                "passed": true,
-                "summary": "stub browser e2e: 6 passed",
-            })
-        });
+    let dashboard_facing = prompt.contains("(this ticket is dashboard-facing)");
+    let e2e = dashboard_facing.then(|| {
+        json!({
+            "passed": true,
+            "summary": "stub browser e2e: 6 passed",
+        })
+    });
     let results = json!({
         "unit": {
             "passed": true,
@@ -548,6 +551,54 @@ fn verifier_records_results(binding: &SessionBinding, prompt: &str) {
         change_dir.join("test-results.json"),
         serde_json::to_vec_pretty(&results).unwrap_or_default(),
     );
+
+    let claim_id = "demo-outcome";
+    let outcome_id = "outcome-1";
+    let statement = "The demo change's built code and test code satisfy the proposal's outcomes.";
+    let theorem = "demo_outcome_holds";
+    let proposal_path = format!("openspec/changes/{change_id}/proposal.md");
+    let built_path = format!("openspec/changes/{change_id}/evidence/built_code.rs");
+    let test_path = format!("openspec/changes/{change_id}/evidence/test_code.rs");
+    let mut required_suites = vec!["unit", "integration"];
+    if dashboard_facing {
+        required_suites.push("e2e");
+    }
+    let manifest = json!({
+        "change_id": change_id,
+        "claims": [{
+            "id": claim_id,
+            "outcome_id": outcome_id,
+            "statement": statement,
+            "theorem": theorem,
+            "artifacts": [
+                { "path": proposal_path, "kind": "proposal" },
+                { "path": built_path, "kind": "built_code" },
+                { "path": test_path, "kind": "test_code" },
+            ],
+            "required_suites": required_suites,
+        }],
+    });
+    let _ = std::fs::write(
+        change_dir.join("intent-proof.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
+    );
+    let proof_dir = change_dir.join("proofs");
+    if std::fs::create_dir_all(&proof_dir).is_err() {
+        return;
+    }
+    let proof = format!(
+        r#"import Unicron.Intent
+import UnicronGenerated
+namespace UnicronProofs
+open Unicron.Intent
+theorem {theorem} :
+  (UnicronGenerated.claim_demo_outcome).outcomeId = "{outcome_id}" ∧
+  (UnicronGenerated.claim_demo_outcome).statement = "{statement}" ∧
+  (UnicronGenerated.claim_demo_outcome).holds UnicronGenerated.evidence := by decide
+end UnicronProofs
+"#
+    );
+    let _ = std::fs::write(proof_dir.join("IntentProofs.lean"), proof);
 }
 
 /// Optional pause before a successful verdict (`STUB_OK_DELAY_MS`): the

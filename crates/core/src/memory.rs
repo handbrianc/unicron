@@ -405,7 +405,10 @@ mod tests {
         TranscriptStore, WorkQueue,
     };
     use crate::status::Status;
-    use crate::test_support::{PROPOSAL_TEXT, failing_suite, passing_results, passing_suite};
+    use crate::test_support::{
+        CHANGE_ID, PROPOSAL_TEXT, failing_suite, passing_intent_proof, passing_results,
+        passing_suite,
+    };
     use crate::ticket::TestResults;
 
     struct Stack {
@@ -572,6 +575,7 @@ mod tests {
                         .unwrap();
                     sessions.push(session.clone());
                     ticket.attach_test_results(passing_results(false));
+                    ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
                     ticket.record_agent_action(
                         Actor::agent(ActorRole::Verifier, &session.session_id),
                         "run test suites",
@@ -714,6 +718,7 @@ mod tests {
 
         // Re-verification passes and the ticket completes.
         ticket.attach_test_results(passing_results(false));
+        ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
         advance(
             &mut ticket,
             Status::Done,

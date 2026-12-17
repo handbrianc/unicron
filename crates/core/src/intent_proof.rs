@@ -1,0 +1,1261 @@
+//! Deterministic Lean-backed intent proof verification.
+//!
+//! A change formalizes its proposal's outcomes in
+//! `openspec/changes/<change-id>/intent-proof.json` and proves each claim in
+//! `openspec/changes/<change-id>/proofs/IntentProofs.lean`. Verification
+//! never trusts a checked-in evidence module: it recomputes the SHA-256 digest
+//! of every declared project artifact, reads the verifier's recorded
+//! `test-results.json`, generates a Lean evidence/claims module from those
+//! actual values, and asks the Lean kernel to check each authored theorem and
+//! reject forbidden axioms (`sorryAx`, custom axioms).
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::openspec_fs::{read_test_results, valid_change_id};
+use crate::ticket::TestResults;
+
+/// The manifest filename inside `openspec/changes/<change-id>/`.
+pub const INTENT_PROOF_MANIFEST: &str = "intent-proof.json";
+/// The proof module directory inside the change directory.
+pub const INTENT_PROOF_DIR: &str = "proofs";
+/// The proof module filename inside [`INTENT_PROOF_DIR`].
+pub const INTENT_PROOF_LEAN_FILE: &str = "IntentProofs.lean";
+/// The canonical Lean library embedded in this binary so verification is
+/// independent of whatever files happen to exist in the project.
+const LEAN_LIBRARY_SOURCE: &str = include_str!("../lean/Unicron/Intent.lean");
+/// Lean standard axioms allowed in a verified proof. Anything else — notably
+/// `sorryAx` or a user-declared axiom — is rejected by the checker.
+const ALLOWED_LEAN_AXIOMS: &[&str] = &["propext", "Quot.sound", "Classical.choice"];
+
+/// The kind of project artifact a claim binds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    Proposal,
+    BuiltCode,
+    TestCode,
+}
+
+impl ArtifactKind {
+    /// The wire/manifest spelling (`proposal`, `built_code`, `test_code`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ArtifactKind::Proposal => "proposal",
+            ArtifactKind::BuiltCode => "built_code",
+            ArtifactKind::TestCode => "test_code",
+        }
+    }
+
+    fn lean_constructor(self) -> &'static str {
+        match self {
+            ArtifactKind::Proposal => ".proposal",
+            ArtifactKind::BuiltCode => ".builtCode",
+            ArtifactKind::TestCode => ".testCode",
+        }
+    }
+}
+
+/// One declared artifact inside a claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimArtifact {
+    pub path: String,
+    pub kind: ArtifactKind,
+}
+
+/// One claim in `intent-proof.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentClaim {
+    pub id: String,
+    pub outcome_id: String,
+    pub statement: String,
+    pub theorem: String,
+    pub artifacts: Vec<ClaimArtifact>,
+    pub required_suites: Vec<String>,
+}
+
+/// The claims manifest written by the verifier into the change directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentProofManifest {
+    pub change_id: String,
+    pub claims: Vec<IntentClaim>,
+}
+
+/// One artifact digest bound into the verified result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProofArtifactBinding {
+    pub path: String,
+    pub kind: ArtifactKind,
+    pub sha256: String,
+}
+
+/// One claim recorded in the verification result (the drill-down/audit
+/// surface).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedClaim {
+    pub id: String,
+    pub outcome_id: String,
+    pub statement: String,
+    pub theorem: String,
+    pub artifacts: Vec<ProofArtifactBinding>,
+    pub required_suites: Vec<String>,
+}
+
+/// The deterministic result of verifying one change's intent proof. Persisted
+/// on the ticket as a Definition of Done gate input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct IntentProofResult {
+    pub verified: bool,
+    pub change_id: String,
+    pub claims: Vec<VerifiedClaim>,
+    pub proposal_sha256: Option<String>,
+    pub error: Option<String>,
+    pub lean_version: Option<String>,
+    /// A concise tail of the checker output (kept for auditing failures).
+    pub output: Option<String>,
+}
+
+impl IntentProofResult {
+    /// A failed verification carrying the named reason.
+    pub fn failed(change_id: impl Into<String>, error: impl Into<String>) -> Self {
+        Self {
+            verified: false,
+            change_id: change_id.into(),
+            claims: Vec::new(),
+            proposal_sha256: None,
+            error: Some(error.into()),
+            lean_version: None,
+            output: None,
+        }
+    }
+
+    /// A verified result with its claims and bound metadata.
+    pub fn verified(
+        change_id: impl Into<String>,
+        claims: Vec<VerifiedClaim>,
+        proposal_sha256: Option<String>,
+        lean_version: Option<String>,
+        output: Option<String>,
+    ) -> Self {
+        Self {
+            verified: true,
+            change_id: change_id.into(),
+            claims,
+            proposal_sha256,
+            error: None,
+            lean_version,
+            output,
+        }
+    }
+}
+
+/// Validates a manifest against the change id being verified and the schema
+/// contract (paths checked later against the project root).
+fn validate_manifest(
+    manifest: &IntentProofManifest,
+    expected_change_id: &str,
+) -> Result<(), String> {
+    if manifest.change_id.trim().is_empty() {
+        return Err("manifest change_id is empty".to_string());
+    }
+    if manifest.change_id != expected_change_id {
+        return Err(format!(
+            "manifest change_id `{}` does not match the linked change id `{expected_change_id}`",
+            manifest.change_id
+        ));
+    }
+    if manifest.claims.is_empty() {
+        return Err("manifest declares no claims".to_string());
+    }
+    let mut ids = HashSet::new();
+    let mut outcomes = HashSet::new();
+    let mut theorems = HashSet::new();
+    let mut safe_ids = HashSet::new();
+    for claim in &manifest.claims {
+        let label = if claim.id.trim().is_empty() {
+            "<unnamed>"
+        } else {
+            claim.id.trim()
+        };
+        if claim.id.trim().is_empty() {
+            return Err("a claim has an empty id".to_string());
+        }
+        if claim.outcome_id.trim().is_empty() {
+            return Err(format!("claim `{label}` has an empty outcome_id"));
+        }
+        if claim.statement.trim().is_empty() {
+            return Err(format!("claim `{label}` has an empty statement"));
+        }
+        if claim.theorem.trim().is_empty() {
+            return Err(format!("claim `{label}` has an empty theorem name"));
+        }
+        if !valid_lean_identifier(&claim.theorem) {
+            return Err(format!(
+                "claim `{label}` theorem `{}` is not a valid Lean identifier",
+                claim.theorem
+            ));
+        }
+        if !ids.insert(claim.id.clone()) {
+            return Err(format!("duplicate claim id `{}`", claim.id));
+        }
+        if !outcomes.insert(claim.outcome_id.clone()) {
+            return Err(format!(
+                "duplicate outcome_id `{}` in claim `{label}`",
+                claim.outcome_id
+            ));
+        }
+        if !theorems.insert(claim.theorem.clone()) {
+            return Err(format!(
+                "duplicate theorem name `{}` in claim `{label}`",
+                claim.theorem
+            ));
+        }
+        let safe = safe_claim_id(&claim.id);
+        if !safe_ids.insert(safe.clone()) {
+            return Err(format!(
+                "claim ids collide after Lean identifier normalization (`{}` -> `{safe}`)",
+                claim.id
+            ));
+        }
+
+        let mut kinds = HashSet::new();
+        let mut seen_paths = HashSet::new();
+        for artifact in &claim.artifacts {
+            validate_relative_artifact_path(&artifact.path, label)?;
+            if !seen_paths.insert((artifact.path.as_str(), artifact.kind)) {
+                return Err(format!(
+                    "claim `{label}` declares duplicate artifact `{}` ({})",
+                    artifact.path,
+                    artifact.kind.as_str()
+                ));
+            }
+            kinds.insert(artifact.kind);
+        }
+        if !kinds.contains(&ArtifactKind::Proposal) {
+            return Err(format!(
+                "claim `{label}` must declare at least one proposal artifact"
+            ));
+        }
+        if !kinds.contains(&ArtifactKind::BuiltCode) {
+            return Err(format!(
+                "claim `{label}` must declare at least one built_code artifact"
+            ));
+        }
+        if !kinds.contains(&ArtifactKind::TestCode) {
+            return Err(format!(
+                "claim `{label}` must declare at least one test_code artifact"
+            ));
+        }
+
+        if claim.required_suites.is_empty() {
+            return Err(format!("claim `{label}` declares no required suites"));
+        }
+        let mut suites = HashSet::new();
+        for suite in &claim.required_suites {
+            if !matches!(suite.as_str(), "unit" | "integration" | "e2e") {
+                return Err(format!(
+                    "claim `{label}` names unknown required suite `{suite}` (expected unit, integration, or e2e)"
+                ));
+            }
+            if !suites.insert(suite.as_str()) {
+                return Err(format!("claim `{label}` repeats required suite `{suite}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates the syntax of a relative artifact path; project containment and
+/// existence are checked when the file is read.
+fn validate_relative_artifact_path(path: &str, claim_label: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err(format!(
+            "claim `{claim_label}` declares an empty artifact path"
+        ));
+    }
+    if path.contains('\\') {
+        return Err(format!(
+            "claim `{claim_label}` artifact path `{path}` uses a separator this verifier does not accept"
+        ));
+    }
+    let parsed = Path::new(path);
+    if parsed.is_absolute() {
+        return Err(format!(
+            "claim `{claim_label}` artifact path `{path}` must be relative to the project"
+        ));
+    }
+    for component in parsed.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "claim `{claim_label}` artifact path `{path}` escapes the project"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn valid_lean_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '\'')
+}
+
+/// The deterministic Lean identifier segment for a claim id.
+pub fn safe_claim_id(id: &str) -> String {
+    let mut safe = String::new();
+    for ch in id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            safe.push(ch);
+        } else {
+            safe.push('_');
+        }
+    }
+    if safe.is_empty() {
+        safe.push_str("claim");
+    } else if safe.as_bytes()[0].is_ascii_digit() {
+        safe.insert_str(0, "c_");
+    }
+    safe
+}
+
+fn claims_without_digests(manifest: &IntentProofManifest) -> Vec<VerifiedClaim> {
+    manifest
+        .claims
+        .iter()
+        .map(|claim| VerifiedClaim {
+            id: claim.id.clone(),
+            outcome_id: claim.outcome_id.clone(),
+            statement: claim.statement.clone(),
+            theorem: claim.theorem.clone(),
+            artifacts: claim
+                .artifacts
+                .iter()
+                .map(|artifact| ProofArtifactBinding {
+                    path: artifact.path.clone(),
+                    kind: artifact.kind,
+                    sha256: String::new(),
+                })
+                .collect(),
+            required_suites: claim.required_suites.clone(),
+        })
+        .collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Reads a project-relative artifact while refusing path escapes and symlink
+/// escapes outside the project root.
+fn read_project_artifact(project_root: &Path, relative: &str) -> Result<Vec<u8>, String> {
+    let root = std::fs::canonicalize(project_root).map_err(|error| {
+        format!(
+            "cannot resolve project root `{}`: {error}",
+            project_root.display()
+        )
+    })?;
+    let candidate = root.join(relative);
+    let resolved = std::fs::canonicalize(&candidate)
+        .map_err(|error| format!("artifact `{relative}` cannot be read: {error}"))?;
+    if !resolved.starts_with(&root) {
+        return Err(format!(
+            "artifact `{relative}` resolves outside the project root"
+        ));
+    }
+    let metadata = std::fs::metadata(&resolved)
+        .map_err(|error| format!("artifact `{relative}` cannot be inspected: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("artifact `{relative}` is not a regular file"));
+    }
+    std::fs::read(&resolved)
+        .map_err(|error| format!("artifact `{relative}` cannot be read: {error}"))
+}
+
+/// Escapes a Rust string into a Lean string literal.
+fn lean_string(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len() + 2);
+    escaped.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xFFFF {
+                    let _ = write!(escaped, "\\u{code:04x}");
+                } else {
+                    let adjusted = code - 0x10000;
+                    let high = 0xD800 + (adjusted >> 10);
+                    let low = 0xDC00 + (adjusted & 0x3FF);
+                    let _ = write!(escaped, "\\u{high:04x}\\u{low:04x}");
+                }
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn truncate_output(output: &str) -> String {
+    const LIMIT: usize = 4000;
+    if output.chars().count() <= LIMIT {
+        output.to_string()
+    } else {
+        let tail: String = output
+            .chars()
+            .rev()
+            .take(LIMIT)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("…{tail}")
+    }
+}
+
+fn generate_evidence_module(
+    change_id: &str,
+    proposal_sha256: &str,
+    bindings: &[(ClaimArtifact, String)],
+    claims: &[IntentClaim],
+    suites: &[(String, crate::ticket::SuiteResult)],
+) -> String {
+    let mut module = String::new();
+    module.push_str("import Unicron.Intent\n\nnamespace UnicronGenerated\nopen Unicron.Intent\n\n");
+    module.push_str("def evidence : Evidence := {\n");
+    let _ = writeln!(module, "  changeId := {},", lean_string(change_id));
+    let _ = writeln!(
+        module,
+        "  proposalSha256 := {},",
+        lean_string(proposal_sha256)
+    );
+    module.push_str("  bindings := [\n");
+    for (index, (artifact, digest)) in bindings.iter().enumerate() {
+        let comma = if index + 1 == bindings.len() { "" } else { "," };
+        let _ = writeln!(
+            module,
+            "    {{ path := {}, kind := {}, sha256 := {} }}{comma}",
+            lean_string(&artifact.path),
+            artifact.kind.lean_constructor(),
+            lean_string(digest)
+        );
+    }
+    module.push_str("  ],\n  suites := [\n");
+    for (index, (name, suite)) in suites.iter().enumerate() {
+        let comma = if index + 1 == suites.len() { "" } else { "," };
+        let _ = writeln!(
+            module,
+            "    {{ name := {}, passed := {}, summary := {} }}{comma}",
+            lean_string(name),
+            if suite.passed { "true" } else { "false" },
+            lean_string(&suite.summary)
+        );
+    }
+    module.push_str("  ]\n}\n\n");
+
+    for claim in claims {
+        let safe = safe_claim_id(&claim.id);
+        let bindings_for_claim: Vec<(&ClaimArtifact, &String)> = claim
+            .artifacts
+            .iter()
+            .map(|artifact| {
+                let key = (artifact.path.clone(), artifact.kind);
+                let digest = bindings
+                    .iter()
+                    .find(|(candidate, _)| candidate.path == key.0 && candidate.kind == key.1)
+                    .map(|(_, digest)| digest)
+                    .expect("every claim artifact was digested");
+                (artifact, digest)
+            })
+            .collect();
+        let _ = writeln!(module, "def claim_{safe} : Claim := {{");
+        let _ = writeln!(module, "  outcomeId := {},", lean_string(&claim.outcome_id));
+        let _ = writeln!(module, "  statement := {},", lean_string(&claim.statement));
+        module.push_str("  proposition := fun e =>\n");
+        let mut predicates: Vec<String> = bindings_for_claim
+            .iter()
+            .map(|(artifact, digest)| {
+                format!(
+                    "e.hasBinding {} {} {}",
+                    lean_string(&artifact.path),
+                    artifact.kind.lean_constructor(),
+                    lean_string(digest)
+                )
+            })
+            .collect();
+        predicates.extend(
+            claim
+                .required_suites
+                .iter()
+                .map(|suite| format!("e.hasPassingSuite {}", lean_string(suite))),
+        );
+        for (index, predicate) in predicates.iter().enumerate() {
+            let prefix = if index == 0 { "    " } else { "    && " };
+            let _ = writeln!(module, "{prefix}{predicate}");
+        }
+        module.push_str("}\n\n");
+    }
+    module.push_str("end UnicronGenerated\n");
+    module
+}
+
+fn generate_check_module(change_id: &str, claims: &[IntentClaim]) -> String {
+    let mut module = String::new();
+    module.push_str(
+        "import Unicron.Intent\nimport UnicronGenerated\nimport IntentProofs\nimport Lean\nimport Lean.Elab.Command\n\nnamespace UnicronCheck\n\n",
+    );
+    let mut theorem_names = Vec::new();
+    for claim in claims {
+        let safe = safe_claim_id(&claim.id);
+        let _ = writeln!(
+            module,
+            "theorem claim_{safe}_outcome_id : (UnicronGenerated.claim_{safe}).outcomeId = {} := by decide",
+            lean_string(&claim.outcome_id)
+        );
+        let _ = writeln!(
+            module,
+            "theorem claim_{safe}_statement : (UnicronGenerated.claim_{safe}).statement = {} := by decide",
+            lean_string(&claim.statement)
+        );
+        let _ = writeln!(
+            module,
+            "theorem claim_{safe}_holds :\n  (UnicronGenerated.claim_{safe}).outcomeId = {} ∧\n  (UnicronGenerated.claim_{safe}).statement = {} ∧\n  (UnicronGenerated.claim_{safe}).holds UnicronGenerated.evidence := UnicronProofs.{}",
+            lean_string(&claim.outcome_id),
+            lean_string(&claim.statement),
+            claim.theorem
+        );
+        theorem_names.push(format!("`UnicronCheck.claim_{safe}_outcome_id"));
+        theorem_names.push(format!("`UnicronCheck.claim_{safe}_statement"));
+        theorem_names.push(format!("`UnicronCheck.claim_{safe}_holds"));
+    }
+    module.push_str("\nend UnicronCheck\n\nopen Lean Elab Command\n\nrun_cmd do\n");
+    module.push_str("  let allowed : List Name := [");
+    for (index, axiom) in ALLOWED_LEAN_AXIOMS.iter().enumerate() {
+        if index > 0 {
+            module.push_str(", ");
+        }
+        let _ = write!(module, "`{axiom}");
+    }
+    module.push_str("]\n  let names : List Name := [\n");
+    for name in &theorem_names {
+        let _ = writeln!(module, "    {name},");
+    }
+    module.push_str("  ]\n");
+    module.push_str("  for n in names do\n");
+    module.push_str("    let axioms ← collectAxioms n\n");
+    module.push_str("    for ax in axioms do\n");
+    module.push_str("      if !allowed.contains ax then\n");
+    module.push_str("        throwError \"proof {n} depends on forbidden axiom {ax}\"\n");
+    let marker = format!("UNICRON_PROOF_VERIFIED {change_id}");
+    let _ = writeln!(module, "  logInfo {}", lean_string(&marker));
+    module
+}
+
+fn suites_from_results(results: &TestResults) -> Vec<(String, crate::ticket::SuiteResult)> {
+    let mut suites = Vec::new();
+    if let Some(unit) = &results.unit {
+        suites.push(("unit".to_string(), unit.clone()));
+    }
+    if let Some(integration) = &results.integration {
+        suites.push(("integration".to_string(), integration.clone()));
+    }
+    if let Some(e2e) = &results.e2e {
+        suites.push(("e2e".to_string(), e2e.clone()));
+    }
+    suites
+}
+
+fn run_lean_command(lean_bin: &Path, work_dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut command = Command::new(lean_bin);
+    command.args(args).current_dir(work_dir);
+    let existing = std::env::var_os("LEAN_PATH");
+    let mut lean_path = std::ffi::OsString::from(work_dir.as_os_str());
+    if let Some(existing) = existing.filter(|value| !value.is_empty()) {
+        lean_path.push(":");
+        lean_path.push(existing);
+    }
+    command.env("LEAN_PATH", lean_path);
+    let output = command.output().map_err(|error| {
+        format!(
+            "Lean binary `{}` could not be started: {error}",
+            lean_bin.display()
+        )
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        let mut combined = String::new();
+        if !stdout.trim().is_empty() {
+            combined.push_str(stdout.trim());
+            combined.push('\n');
+        }
+        if !stderr.trim().is_empty() {
+            combined.push_str(stderr.trim());
+        }
+        return Err(format!(
+            "lean `{}` failed: {}",
+            args.join(" "),
+            truncate_output(combined.trim())
+        ));
+    }
+    Ok(format!("{stdout}\n{stderr}"))
+}
+
+/// Compiles the embedded library, generated evidence/claims, authored proof,
+/// and generated checker in a temporary work directory, returning the Lean
+/// version and checker output on success.
+fn execute_lean_check(
+    lean_bin: &Path,
+    change_id: &str,
+    proof_source: &str,
+    evidence_source: &str,
+    check_source: &str,
+) -> Result<(String, String), String> {
+    let version_output = Command::new(lean_bin)
+        .arg("--version")
+        .output()
+        .map_err(|error| {
+            format!(
+                "Lean binary `{}` could not be started: {error}",
+                lean_bin.display()
+            )
+        })?;
+    if !version_output.status.success() {
+        return Err(format!(
+            "Lean binary `{}` failed to report its version: {}",
+            lean_bin.display(),
+            truncate_output(&String::from_utf8_lossy(&version_output.stderr))
+        ));
+    }
+    let lean_version = String::from_utf8_lossy(&version_output.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    let work_dir: PathBuf =
+        std::env::temp_dir().join(format!("unicron-intent-proof-{}", Uuid::new_v4()));
+    let result = (|| -> Result<String, String> {
+        std::fs::create_dir_all(work_dir.join("Unicron"))
+            .map_err(|error| format!("could not create proof work directory: {error}"))?;
+        std::fs::write(work_dir.join("Unicron/Intent.lean"), LEAN_LIBRARY_SOURCE)
+            .map_err(|error| format!("could not write Lean library: {error}"))?;
+        std::fs::write(work_dir.join("UnicronGenerated.lean"), evidence_source)
+            .map_err(|error| format!("could not write generated evidence: {error}"))?;
+        std::fs::write(work_dir.join("IntentProofs.lean"), proof_source)
+            .map_err(|error| format!("could not write proof module: {error}"))?;
+        std::fs::write(work_dir.join("UnicronCheck.lean"), check_source)
+            .map_err(|error| format!("could not write checker module: {error}"))?;
+
+        let mut transcript = String::new();
+        transcript.push_str(&run_lean_command(
+            lean_bin,
+            &work_dir,
+            &["-o", "Unicron/Intent.olean", "Unicron/Intent.lean"],
+        )?);
+        transcript.push('\n');
+        transcript.push_str(&run_lean_command(
+            lean_bin,
+            &work_dir,
+            &["-o", "UnicronGenerated.olean", "UnicronGenerated.lean"],
+        )?);
+        transcript.push('\n');
+        transcript.push_str(&run_lean_command(
+            lean_bin,
+            &work_dir,
+            &["-o", "IntentProofs.olean", "IntentProofs.lean"],
+        )?);
+        transcript.push('\n');
+        let check_output = run_lean_command(lean_bin, &work_dir, &["UnicronCheck.lean"])?;
+        transcript.push_str(&check_output);
+        let marker = format!("UNICRON_PROOF_VERIFIED {change_id}");
+        if !transcript.contains(&marker) {
+            return Err(format!(
+                "Lean checker finished without emitting the verification marker `{marker}`"
+            ));
+        }
+        Ok(transcript)
+    })();
+    let _ = std::fs::remove_dir_all(&work_dir);
+    result.map(|transcript| (lean_version, truncate_output(&transcript)))
+}
+
+/// Verifies a change's Lean intent proof against the ticket's project.
+///
+/// `lean_bin` is the Lean executable to invoke (the caller resolves any
+/// deployment configuration; core reads no environment).
+pub fn verify_intent_proof(
+    project_root: &Path,
+    change_id: &str,
+    lean_bin: &Path,
+) -> IntentProofResult {
+    if !valid_change_id(change_id) {
+        return IntentProofResult::failed(
+            change_id,
+            format!("invalid OpenSpec change id `{change_id}`"),
+        );
+    }
+    let change_dir = project_root
+        .join("openspec")
+        .join("changes")
+        .join(change_id);
+    let manifest_path = change_dir.join(INTENT_PROOF_MANIFEST);
+    let manifest_raw = match std::fs::read_to_string(&manifest_path) {
+        Ok(raw) => raw,
+        Err(error) => {
+            return IntentProofResult::failed(
+                change_id,
+                format!(
+                    "intent-proof manifest `openspec/changes/{change_id}/{INTENT_PROOF_MANIFEST}` is missing or unreadable: {error}"
+                ),
+            );
+        }
+    };
+    let manifest: IntentProofManifest = match serde_json::from_str(&manifest_raw) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            return IntentProofResult::failed(
+                change_id,
+                format!("intent-proof manifest is malformed: {error}"),
+            );
+        }
+    };
+    let mut result = IntentProofResult {
+        verified: false,
+        change_id: change_id.to_string(),
+        claims: claims_without_digests(&manifest),
+        proposal_sha256: None,
+        error: None,
+        lean_version: None,
+        output: None,
+    };
+    if let Err(error) = validate_manifest(&manifest, change_id) {
+        result.error = Some(error);
+        return result;
+    }
+
+    let test_results = match read_test_results(project_root, change_id) {
+        Some(results) => results,
+        None => {
+            result.error = Some(format!(
+                "recorded test results `openspec/changes/{change_id}/test-results.json` are missing or malformed"
+            ));
+            return result;
+        }
+    };
+    let suites = suites_from_results(&test_results);
+
+    let proposal_path = format!("openspec/changes/{change_id}/proposal.md");
+    let proposal_bytes = match read_project_artifact(project_root, &proposal_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            result.error = Some(error);
+            return result;
+        }
+    };
+    let proposal_sha256 = sha256_hex(&proposal_bytes);
+    result.proposal_sha256 = Some(proposal_sha256.clone());
+
+    // Digest each declared artifact once per distinct (path, kind), preserving
+    // first-declared manifest order so evidence is deterministic.
+    let mut bindings: Vec<(ClaimArtifact, String)> = Vec::new();
+    let mut seen: HashSet<(String, ArtifactKind)> = HashSet::new();
+    let mut digests: HashMap<(String, ArtifactKind), String> = HashMap::new();
+    for claim in &manifest.claims {
+        for artifact in &claim.artifacts {
+            let key = (artifact.path.clone(), artifact.kind);
+            if !digests.contains_key(&key) {
+                match read_project_artifact(project_root, &artifact.path) {
+                    Ok(bytes) => {
+                        let digest = sha256_hex(&bytes);
+                        digests.insert(key.clone(), digest.clone());
+                        if seen.insert(key) {
+                            bindings.push((artifact.clone(), digest));
+                        }
+                    }
+                    Err(error) => {
+                        result.error = Some(format!("claim `{}`: {error}", claim.id));
+                        return result;
+                    }
+                }
+            }
+        }
+    }
+    for claim in &mut result.claims {
+        for artifact in &mut claim.artifacts {
+            if artifact.sha256.is_empty()
+                && let Some(digest) = digests.get(&(artifact.path.clone(), artifact.kind))
+            {
+                artifact.sha256 = digest.clone();
+            }
+        }
+    }
+
+    let proof_path = change_dir
+        .join(INTENT_PROOF_DIR)
+        .join(INTENT_PROOF_LEAN_FILE);
+    let proof_source = match std::fs::read_to_string(&proof_path) {
+        Ok(source) => source,
+        Err(error) => {
+            result.error = Some(format!(
+                "proof module `openspec/changes/{change_id}/{INTENT_PROOF_DIR}/{INTENT_PROOF_LEAN_FILE}` is missing or unreadable: {error}"
+            ));
+            return result;
+        }
+    };
+    if proof_source.trim().is_empty() {
+        result.error = Some(format!(
+            "proof module `openspec/changes/{change_id}/{INTENT_PROOF_DIR}/{INTENT_PROOF_LEAN_FILE}` is empty"
+        ));
+        return result;
+    }
+
+    let evidence_source = generate_evidence_module(
+        change_id,
+        &proposal_sha256,
+        &bindings,
+        &manifest.claims,
+        &suites,
+    );
+    let check_source = generate_check_module(change_id, &manifest.claims);
+    match execute_lean_check(
+        lean_bin,
+        change_id,
+        &proof_source,
+        &evidence_source,
+        &check_source,
+    ) {
+        Ok((lean_version, output)) => {
+            result.verified = true;
+            result.lean_version = Some(lean_version);
+            result.output = Some(output);
+            result
+        }
+        Err(error) => {
+            result.error = Some(error);
+            result
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ticket::{SuiteResult, TestResults};
+    use std::fs;
+
+    fn write_artifact(root: &Path, relative: &str, content: &str) {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn passing_results() -> TestResults {
+        TestResults {
+            unit: Some(SuiteResult {
+                passed: true,
+                summary: "42 passed".to_string(),
+                output_ref: None,
+            }),
+            integration: Some(SuiteResult {
+                passed: true,
+                summary: "7 passed".to_string(),
+                output_ref: None,
+            }),
+            e2e: None,
+        }
+    }
+
+    fn sample_manifest() -> IntentProofManifest {
+        IntentProofManifest {
+            change_id: "demo-change".to_string(),
+            claims: vec![IntentClaim {
+                id: "demo-outcome".to_string(),
+                outcome_id: "outcome-1".to_string(),
+                statement: "The built code and test code realize outcome 1.".to_string(),
+                theorem: "demo_outcome".to_string(),
+                artifacts: vec![
+                    ClaimArtifact {
+                        path: "openspec/changes/demo-change/proposal.md".to_string(),
+                        kind: ArtifactKind::Proposal,
+                    },
+                    ClaimArtifact {
+                        path: "openspec/changes/demo-change/evidence/built_code.rs".to_string(),
+                        kind: ArtifactKind::BuiltCode,
+                    },
+                    ClaimArtifact {
+                        path: "openspec/changes/demo-change/evidence/test_code.rs".to_string(),
+                        kind: ArtifactKind::TestCode,
+                    },
+                ],
+                required_suites: vec!["unit".to_string(), "integration".to_string()],
+            }],
+        }
+    }
+
+    fn demo_theorem_type() -> String {
+        [
+            "(UnicronGenerated.claim_demo_outcome).outcomeId = \"outcome-1\" ∧",
+            "  (UnicronGenerated.claim_demo_outcome).statement = \"The built code and test code realize outcome 1.\" ∧",
+            "  (UnicronGenerated.claim_demo_outcome).holds UnicronGenerated.evidence",
+        ]
+        .join("\n  ")
+    }
+
+    fn proof_source() -> String {
+        format!(
+            r#"import Unicron.Intent
+import UnicronGenerated
+namespace UnicronProofs
+open Unicron.Intent
+theorem demo_outcome :
+  {}
+  := by decide
+end UnicronProofs
+"#,
+            demo_theorem_type()
+        )
+    }
+
+    fn write_sample_change(root: &Path, manifest: &IntentProofManifest, proof: &str) {
+        let change_dir = root.join("openspec/changes/demo-change");
+        write_artifact(
+            root,
+            "openspec/changes/demo-change/proposal.md",
+            "# Proposal\n\nOutcome 1.\n",
+        );
+        write_artifact(
+            root,
+            "openspec/changes/demo-change/evidence/built_code.rs",
+            "pub fn demo() -> bool { true }\n",
+        );
+        write_artifact(
+            root,
+            "openspec/changes/demo-change/evidence/test_code.rs",
+            "#[test] fn demo_works() { assert!(demo()); }\n",
+        );
+        fs::write(
+            change_dir.join("intent-proof.json"),
+            serde_json::to_vec_pretty(manifest).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(change_dir.join("proofs")).unwrap();
+        fs::write(change_dir.join("proofs/IntentProofs.lean"), proof).unwrap();
+        fs::write(
+            change_dir.join("test-results.json"),
+            serde_json::to_vec_pretty(&passing_results()).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn lean_bin() -> Option<PathBuf> {
+        if let Some(explicit) = std::env::var_os("UNICRON_LEAN_BIN") {
+            let path = PathBuf::from(explicit);
+            if path.is_file() || Command::new(&path).arg("--version").output().is_ok() {
+                return Some(path);
+            }
+        }
+        let output = Command::new("lean").arg("--version").output().ok()?;
+        output.status.success().then(|| PathBuf::from("lean"))
+    }
+
+    #[test]
+    fn manifest_validation_rejects_bad_shapes_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = sample_manifest();
+        write_sample_change(dir.path(), &manifest, &proof_source());
+
+        let missing_built = IntentProofManifest {
+            claims: vec![IntentClaim {
+                artifacts: manifest.claims[0].artifacts[..2].to_vec(),
+                ..manifest.claims[0].clone()
+            }],
+            ..manifest.clone()
+        };
+        assert!(
+            validate_manifest(&missing_built, "demo-change")
+                .unwrap_err()
+                .contains("test_code")
+        );
+
+        let escape = IntentProofManifest {
+            claims: vec![IntentClaim {
+                artifacts: vec![
+                    ClaimArtifact {
+                        path: "../outside".to_string(),
+                        kind: ArtifactKind::Proposal,
+                    },
+                    manifest.claims[0].artifacts[1].clone(),
+                    manifest.claims[0].artifacts[2].clone(),
+                ],
+                ..manifest.claims[0].clone()
+            }],
+            ..manifest.clone()
+        };
+        assert!(
+            validate_manifest(&escape, "demo-change")
+                .unwrap_err()
+                .contains("escapes the project")
+        );
+
+        let mut wrong_change = manifest.clone();
+        wrong_change.change_id = "other".to_string();
+        assert!(
+            validate_manifest(&wrong_change, "demo-change")
+                .unwrap_err()
+                .contains("does not match")
+        );
+
+        let bad_theorem = IntentProofManifest {
+            claims: vec![IntentClaim {
+                theorem: "bad name".to_string(),
+                ..manifest.claims[0].clone()
+            }],
+            ..manifest.clone()
+        };
+        assert!(
+            validate_manifest(&bad_theorem, "demo-change")
+                .unwrap_err()
+                .contains("Lean identifier")
+        );
+    }
+
+    #[test]
+    fn missing_or_malformed_manifest_and_escape_fail_closed_without_lean() {
+        let dir = tempfile::tempdir().unwrap();
+        let lean = Path::new("definitely-not-lean");
+        let result = verify_intent_proof(dir.path(), "demo-change", lean);
+        assert!(!result.verified);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("intent-proof manifest")
+        );
+        assert!(
+            verify_intent_proof(dir.path(), "../escape", lean)
+                .error
+                .unwrap()
+                .contains("invalid OpenSpec change id")
+        );
+
+        let change_dir = dir.path().join("openspec/changes/demo-change");
+        fs::create_dir_all(&change_dir).unwrap();
+        fs::write(change_dir.join("intent-proof.json"), "{not json").unwrap();
+        let result = verify_intent_proof(dir.path(), "demo-change", lean);
+        assert!(result.error.as_deref().unwrap().contains("malformed"));
+
+        write_sample_change(dir.path(), &sample_manifest(), &proof_source());
+        fs::write(
+            change_dir.join("intent-proof.json"),
+            serde_json::to_vec(&IntentProofManifest {
+                claims: vec![IntentClaim {
+                    artifacts: vec![
+                        ClaimArtifact {
+                            path: "../outside".to_string(),
+                            kind: ArtifactKind::Proposal,
+                        },
+                        sample_manifest().claims[0].artifacts[1].clone(),
+                        sample_manifest().claims[0].artifacts[2].clone(),
+                    ],
+                    ..sample_manifest().claims[0].clone()
+                }],
+                ..sample_manifest()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let result = verify_intent_proof(dir.path(), "demo-change", lean);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("escapes the project")
+        );
+    }
+
+    #[test]
+    fn missing_test_results_and_artifacts_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        write_sample_change(dir.path(), &sample_manifest(), &proof_source());
+        fs::remove_file(
+            dir.path()
+                .join("openspec/changes/demo-change/test-results.json"),
+        )
+        .unwrap();
+        let result = verify_intent_proof(dir.path(), "demo-change", Path::new("lean"));
+        assert!(!result.verified);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("test-results.json")
+        );
+
+        write_sample_change(dir.path(), &sample_manifest(), &proof_source());
+        fs::remove_file(
+            dir.path()
+                .join("openspec/changes/demo-change/evidence/built_code.rs"),
+        )
+        .unwrap();
+        let result = verify_intent_proof(dir.path(), "demo-change", Path::new("lean"));
+        assert!(!result.verified);
+        assert!(result.error.as_deref().unwrap().contains("artifact"));
+    }
+
+    #[test]
+    fn safe_claim_id_is_deterministic_and_lean_safe() {
+        assert_eq!(safe_claim_id("demo-outcome"), "demo_outcome");
+        assert_eq!(safe_claim_id("1-outcome"), "c_1_outcome");
+        assert_eq!(safe_claim_id("---"), "___");
+    }
+
+    #[test]
+    fn lean_string_escapes_special_characters() {
+        assert_eq!(lean_string("a\nb\t\"c\"\\d"), "\"a\\nb\\t\\\"c\\\"\\\\d\"");
+        assert_eq!(lean_string("é — ok"), "\"é — ok\"");
+    }
+
+    #[test]
+    fn real_lean_verifies_valid_proof_and_rejects_bad_proofs() {
+        let Some(lean) = lean_bin() else {
+            eprintln!("skipping real-Lean intent proof test: no Lean binary available");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = sample_manifest();
+        write_sample_change(dir.path(), &manifest, &proof_source());
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(
+            result.verified,
+            "error: {:?}, output: {:?}",
+            result.error, result.output
+        );
+        assert_eq!(result.claims.len(), 1);
+        assert_eq!(result.claims[0].artifacts.len(), 3);
+        assert!(
+            result.claims[0]
+                .artifacts
+                .iter()
+                .all(|artifact| artifact.sha256.len() == 64)
+        );
+        assert!(
+            result
+                .proposal_sha256
+                .as_deref()
+                .is_some_and(|digest| digest.len() == 64)
+        );
+        assert!(
+            result
+                .lean_version
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Lean")
+        );
+
+        // `sorry` is rejected by the axiom check.
+        let sorry_proof = proof_source().replace(":= by decide", ":= by sorry");
+        write_sample_change(dir.path(), &manifest, &sorry_proof);
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(!result.verified);
+        assert!(result.error.as_deref().unwrap().contains("forbidden axiom"));
+
+        // A mismatched claim outcome id is rejected by the ids/statement check.
+        let mut wrong_id = manifest.clone();
+        wrong_id.claims[0].outcome_id = "other-outcome".to_string();
+        write_sample_change(dir.path(), &wrong_id, &proof_source());
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(!result.verified);
+        assert!(result.error.is_some());
+
+        // A claim statement that does not match the generated one fails.
+        let mut wrong_statement = manifest.clone();
+        wrong_statement.claims[0].statement = "A different statement.".to_string();
+        write_sample_change(dir.path(), &wrong_statement, &proof_source());
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(!result.verified);
+        assert!(result.error.is_some());
+
+        // A theorem proving a different type is rejected by Lean.
+        let wrong_type_proof = r#"import Unicron.Intent
+import UnicronGenerated
+namespace UnicronProofs
+open Unicron.Intent
+theorem demo_outcome : True := by trivial
+end UnicronProofs
+"#
+        .to_string();
+        write_sample_change(dir.path(), &manifest, &wrong_type_proof);
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(!result.verified);
+
+        // A custom axiom is rejected.
+        let axiom_proof = format!(
+            r#"import Unicron.Intent
+import UnicronGenerated
+namespace UnicronProofs
+open Unicron.Intent
+axiom cheat :
+  {}
+theorem demo_outcome :
+  {} := cheat
+end UnicronProofs
+"#,
+            demo_theorem_type(),
+            demo_theorem_type()
+        );
+        write_sample_change(dir.path(), &manifest, &axiom_proof);
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(!result.verified);
+    }
+
+    #[test]
+    fn missing_suite_fails_the_generated_claim() {
+        let Some(lean) = lean_bin() else {
+            eprintln!("skipping real-Lean missing-suite test: no Lean binary available");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = sample_manifest();
+        write_sample_change(dir.path(), &manifest, &proof_source());
+        fs::write(
+            dir.path()
+                .join("openspec/changes/demo-change/test-results.json"),
+            serde_json::to_vec(&TestResults {
+                unit: Some(SuiteResult {
+                    passed: false,
+                    summary: "1 failed".to_string(),
+                    output_ref: None,
+                }),
+                integration: passing_results().integration,
+                e2e: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(!result.verified);
+    }
+}

@@ -71,7 +71,10 @@ Two more knobs tune the running factory without a rebuild:
 `UNICRON_PG_MAX_CONNECTIONS` (Postgres connection-pool size, default 5) and
 `UNICRON_RUNNER_POLL_MS` (how often role runners poll for work, in
 milliseconds, default 250). Both expect a positive integer; an unparsable
-value refuses startup with an error naming the variable. The instance
+value refuses startup with an error naming the variable. The Lean binary
+that machine-checks each verifier's intent proof is resolved the same way:
+`UNICRON_LEAN_BIN` overrides `lean` on PATH (the Compose image installs
+pinned Lean 4.37.0 under `/opt/elan`). The instance
 default model is a third: `UNICRON_DEFAULT_MODEL` overrides `[defaults]`
 `model` in `unicron.toml` (an empty value means unset); `unicron config
 check` reports which layer — environment, file, or built-in default —

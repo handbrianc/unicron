@@ -29,10 +29,11 @@ use tracing::{debug, info, warn};
 use unicron_config::Role;
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, EventKind, GateKind,
-    Intake, RuleBasedGateDecider, SessionGateway, SessionRequest, Status, StorageError, Ticket,
-    TicketRepository, TranscriptEntry, TransitionError, WorkQueue, WorkTrigger,
-    apply_change_artifacts, change_ids_on_disk, escalate, machine, proposal_awaiting_approval,
-    read_change_artifacts, read_test_results, valid_change_id,
+    Intake, IntentProofResult, RuleBasedGateDecider, SessionGateway, SessionRequest, Status,
+    StorageError, Ticket, TicketRepository, TranscriptEntry, TransitionError, WorkQueue,
+    WorkTrigger, apply_change_artifacts, change_ids_on_disk, escalate, machine,
+    proposal_awaiting_approval, read_change_artifacts, read_test_results, valid_change_id,
+    verify_intent_proof,
 };
 
 use crate::engine::{EscalationEngine, OutcomeKind, RoleOutcome};
@@ -349,7 +350,26 @@ fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) ->
              plus `\"e2e\"` when the ticket is dashboard-facing{}. For a docs-only change, \
              record each required inapplicable suite with \
              `\"passed\": true` and a summary explaining why it does not apply. Run any \
-             applicable suites. Report \
+             applicable suites. Also formalize the proposal's outcomes for Lean intent \
+             proof verification: write `intent-proof.json` in the OpenSpec change \
+             directory declaring `change_id` and a non-empty `claims` list, where each \
+             claim has a unique `id`, non-empty `outcome_id`, `statement`, and Lean \
+             `theorem` name, `artifacts` entries with relative `path` and `kind` of \
+             `proposal`, `built_code`, or `test_code` (at least one of each, pointing at \
+             the actual proposal and built/test code files), and non-empty \
+             `required_suites` drawn from `unit`, `integration`, `e2e`. Write \
+             `proofs/IntentProofs.lean` importing `Unicron.Intent` and \
+             `UnicronGenerated`, opening `Unicron.Intent` in namespace `UnicronProofs`; \
+             for each claim define its `theorem` with the conjunction of \
+             `(UnicronGenerated.claim_<safe>).outcomeId = \"<outcome_id>\"`, \
+             `(UnicronGenerated.claim_<safe>).statement = \"<statement>\"`, and \
+             `(UnicronGenerated.claim_<safe>).holds UnicronGenerated.evidence`, proved by \
+             `by decide`, where `<safe>` replaces non-alphanumeric/underscore characters \
+             of the claim `id` with `_` (prefix `c_` if it starts with a digit). Unicron \
+             generates the evidence/claims module from the actual file digests and \
+             recorded suites, runs Lean, and rejects missing theorems, metadata \
+             mismatches, `sorry`, and any axiom outside `propext`, `Quot.sound`, and \
+             `Classical.choice`. Report \
              `{VERDICT_PREFIX} failing-tests: <summary>` when suites fail and \
              `{VERDICT_PREFIX} failed: <summary>` when an applicable suite cannot run.\n",
             if ticket.dashboard_facing {
@@ -385,6 +405,16 @@ pub struct RunnerOptions {
     /// for them; a planner completion then advances nothing, as before this
     /// change.
     pub factory_root: Option<PathBuf>,
+    /// The Lean executable used to verify intent proofs
+    /// (`UNICRON_LEAN_BIN` or `lean` on PATH, resolved by the composition
+    /// root; the runner itself reads no environment).
+    pub lean_bin: PathBuf,
+    /// Test-only seam: replaces the real Lean verification call so in-memory
+    /// runner tests can exercise proof attach, gate refusal, and stale
+    /// clearing without a Lean toolchain installed. Production callers leave
+    /// this `None` and run the real verifier.
+    #[doc(hidden)]
+    pub proof_verifier: Option<fn(&Path, &str, &Path) -> IntentProofResult>,
 }
 
 impl Default for RunnerOptions {
@@ -394,6 +424,8 @@ impl Default for RunnerOptions {
             poll_interval: DEFAULT_RUNNER_POLL_MS,
             failure_threshold: DEFAULT_FAILURE_THRESHOLD,
             factory_root: None,
+            lean_bin: PathBuf::from("lean"),
+            proof_verifier: None,
         }
     }
 }
@@ -415,6 +447,8 @@ pub struct RoleRunner<Q, G, R, F> {
     instructions: HashMap<Role, String>,
     poll_interval: Duration,
     factory_root: Option<PathBuf>,
+    lean_bin: PathBuf,
+    proof_verifier: Option<fn(&Path, &str, &Path) -> IntentProofResult>,
 }
 
 impl<Q, G, R, F> RoleRunner<Q, G, R, F>
@@ -443,6 +477,8 @@ where
             instructions: options.instructions,
             poll_interval: options.poll_interval,
             factory_root: options.factory_root,
+            lean_bin: options.lean_bin,
+            proof_verifier: options.proof_verifier,
         }
     }
 
@@ -930,13 +966,24 @@ where
         // and the DoD gate evaluates recorded results on the same completion
         // flow that records the verdict. A missing or malformed file clears
         // previously attached results rather than leaving stale gate inputs.
-        if role == ActorRole::Verifier
-            && let Some(link) = ticket.openspec.clone()
-            && let Some(root) = self.root_for(ticket)
-        {
-            match read_test_results(&root, &link.change_id) {
-                Some(results) => ticket.attach_test_results(results),
-                None => ticket.test_results = None,
+        if role == ActorRole::Verifier {
+            if let Some(link) = ticket.openspec.clone()
+                && let Some(root) = self.root_for(ticket)
+            {
+                match read_test_results(&root, &link.change_id) {
+                    Some(results) => ticket.attach_test_results(results),
+                    None => ticket.test_results = None,
+                }
+                let proof = match self.proof_verifier {
+                    Some(verify) => verify(&root, &link.change_id, &self.lean_bin),
+                    None => verify_intent_proof(&root, &link.change_id, &self.lean_bin),
+                };
+                ticket.attach_intent_proof(proof);
+            } else {
+                // No linked change or project root to verify against: a stale
+                // proof result from an earlier project must not stay as a
+                // gate input.
+                ticket.intent_proof = None;
             }
         }
 
@@ -1219,9 +1266,44 @@ mod tests {
             RoleModels::from_config(&config()).expect("models resolve"),
             RunnerOptions {
                 factory_root,
+                proof_verifier: Some(fake_verified_proof),
                 ..RunnerOptions::default()
             },
         )
+    }
+
+    /// Test-only intent proof verifier (RunnerOptions::proof_verifier): the
+    /// in-memory runner tests exercise attach/gate behavior without needing a
+    /// Lean toolchain. Real Lean semantics are covered by core's
+    /// `intent_proof` tests and the Docker full-flow E2E.
+    fn fake_verified_proof(_root: &Path, change_id: &str, _lean_bin: &Path) -> IntentProofResult {
+        IntentProofResult::verified(
+            change_id,
+            Vec::new(),
+            Some("0".repeat(64)),
+            Some("Lean (test seam)".to_string()),
+            None,
+        )
+    }
+
+    fn fake_failed_proof(_root: &Path, change_id: &str, _lean_bin: &Path) -> IntentProofResult {
+        IntentProofResult::failed(change_id, "proof failed in the test seam")
+    }
+
+    /// A hook that only verifies when the project root carries a marker file:
+    /// used to prove proof verification follows the ticket's project root.
+    fn marker_verified_proof(root: &Path, change_id: &str, _lean_bin: &Path) -> IntentProofResult {
+        if root.join("verify-here.marker").is_file() {
+            IntentProofResult::verified(
+                change_id,
+                Vec::new(),
+                Some("0".repeat(64)),
+                Some("Lean (marker seam)".to_string()),
+                None,
+            )
+        } else {
+            IntentProofResult::failed(change_id, "wrong project root")
+        }
     }
 
     /// A fixture ticket advanced to `status` through every gate (mirrors
@@ -1343,6 +1425,32 @@ mod tests {
             RoleModels::from_config(&config()).expect("models resolve"),
             RunnerOptions {
                 factory_root,
+                proof_verifier: Some(fake_verified_proof),
+                ..RunnerOptions::default()
+            },
+        )
+    }
+
+    /// A drafting runner with an explicit proof hook (for failure-path
+    /// tests that need a failing proof result).
+    fn drafting_runner_with_proof_hook(
+        root: &Path,
+        drafts: Vec<(String, Vec<(&'static str, &'static str)>)>,
+        proof_verifier: fn(&Path, &str, &Path) -> IntentProofResult,
+    ) -> DraftingRunner {
+        RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            DraftingGateway {
+                inner: StubSessionGateway::new(),
+                root: root.to_path_buf(),
+                drafts,
+            },
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                factory_root: Some(root.to_path_buf()),
+                proof_verifier: Some(proof_verifier),
                 ..RunnerOptions::default()
             },
         )
@@ -2387,11 +2495,154 @@ mod tests {
             "42 passed",
             "the results came from the ticket's project, not the boot root"
         );
+        assert!(
+            saved
+                .intent_proof
+                .as_ref()
+                .is_some_and(|proof| proof.verified && proof.change_id == "add-login"),
+            "the proof was verified for the stamped change"
+        );
         assert_eq!(
             saved.status,
             Status::Done,
             "the stamped passing results clear the definition of done"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_verifier_proof_refuses_the_dod_and_counts_as_a_failed_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = drafting_runner_with_proof_hook(
+            dir.path(),
+            vec![(
+                "add-login".to_string(),
+                vec![(
+                    "test-results.json",
+                    r#"{"unit":{"passed":true,"summary":"42 passed"},"integration":{"passed":true,"summary":"7 passed"}}"#,
+                )],
+            )],
+            fake_failed_proof,
+        );
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Verifying);
+        let proof = saved.intent_proof.as_ref().expect("failed proof attached");
+        assert!(!proof.verified);
+        assert!(proof.error.as_deref().unwrap().contains("test seam"));
+        assert_eq!(saved.consecutive_failures, 1);
+        let refused = saved
+            .latest_gate_result(GateKind::DefinitionOfDone)
+            .expect("gate refusal");
+        assert!(!refused.approved);
+        assert!(
+            refused
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("Lean intent proof verifies"))
+        );
+        assert!(
+            saved
+                .failure_history
+                .iter()
+                .any(|failure| failure.summary.contains("definition-of-done gate refused"))
+        );
+    }
+
+    #[test]
+    fn verifier_with_no_project_or_link_clears_a_stale_proof() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Verifying);
+        ticket.project = None;
+        ticket.attach_intent_proof(unicron_core::test_support::passing_intent_proof(
+            "add-login",
+        ));
+        let outcome = RoleOutcome::completed("verifier-session");
+        runner.apply_step_outcome(&mut ticket, ActorRole::Verifier, &outcome);
+        assert!(
+            ticket.intent_proof.is_none(),
+            "a stale proof cannot survive when there is no project to verify against"
+        );
+    }
+
+    #[test]
+    fn non_verifier_steps_never_touch_the_intent_proof() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Implementing);
+        let original = unicron_core::test_support::passing_intent_proof("add-login");
+        ticket.attach_intent_proof(original.clone());
+        let outcome = RoleOutcome::completed("implementer-session");
+        runner.apply_step_outcome(&mut ticket, ActorRole::Implementer, &outcome);
+        assert_eq!(ticket.intent_proof.as_ref(), Some(&original));
+    }
+
+    #[tokio::test]
+    async fn proof_verification_follows_the_ticket_project_not_the_boot_root() {
+        let stamped = tempfile::tempdir().expect("stamped tempdir");
+        let boot = tempfile::tempdir().expect("boot tempdir");
+        std::fs::write(stamped.path().join("verify-here.marker"), "stamped").unwrap();
+        let stamped_change = stamped.path().join("openspec/changes/add-login");
+        std::fs::create_dir_all(&stamped_change).unwrap();
+        std::fs::write(
+            stamped_change.join("test-results.json"),
+            r#"{"unit":{"passed":true,"summary":"42 passed"},"integration":{"passed":true,"summary":"7 passed"}}"#,
+        )
+        .unwrap();
+        let boot_change = boot.path().join("openspec/changes/add-login");
+        std::fs::create_dir_all(&boot_change).unwrap();
+        std::fs::write(
+            boot_change.join("test-results.json"),
+            r#"{"unit":{"passed":true,"summary":"decoy"},"integration":{"passed":true,"summary":"decoy"}}"#,
+        )
+        .unwrap();
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                factory_root: Some(boot.path().to_path_buf()),
+                proof_verifier: Some(marker_verified_proof),
+                ..RunnerOptions::default()
+            },
+        );
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        let mut ticket = ticket_in(Status::Verifying);
+        ticket.project = Some(stamped.path().to_string_lossy().into_owned());
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert!(
+            saved
+                .intent_proof
+                .as_ref()
+                .is_some_and(|proof| proof.verified),
+            "the marker exists only in the stamped project root"
+        );
+        assert_eq!(saved.status, Status::Done);
     }
 
     /// An unstamped ticket without a boot-time factory root has no project
@@ -2557,6 +2808,9 @@ mod tests {
         let results = saved.test_results.as_ref().expect("results attached");
         assert!(results.unit.as_ref().expect("unit").passed);
         assert!(results.integration.as_ref().expect("integration").passed);
+        let proof = saved.intent_proof.as_ref().expect("proof attached");
+        assert!(proof.verified);
+        assert_eq!(proof.change_id, "add-login");
         assert_eq!(saved.status, Status::Done);
         assert!(saved.events.iter().any(|event| matches!(
             event.kind,
@@ -3404,6 +3658,14 @@ mod tests {
                 "{prompt}"
             );
             assert!(prompt.contains("failing-tests: <summary>"), "{prompt}");
+            assert!(prompt.contains("intent-proof.json"), "{prompt}");
+            assert!(prompt.contains("proofs/IntentProofs.lean"), "{prompt}");
+            assert!(prompt.contains("built_code"), "{prompt}");
+            assert!(prompt.contains("test_code"), "{prompt}");
+            assert!(prompt.contains("by decide"), "{prompt}");
+            assert!(prompt.contains("sorry"), "{prompt}");
+            assert!(prompt.contains("propext"), "{prompt}");
+            assert!(prompt.contains("Classical.choice"), "{prompt}");
             assert_eq!(
                 prompt.contains("(this ticket is dashboard-facing)"),
                 dashboard_facing

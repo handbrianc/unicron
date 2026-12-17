@@ -245,6 +245,9 @@ mod tests {
         );
         ticket.dashboard_facing = true;
         ticket.attach_test_results(passing_results(true));
+        ticket.attach_intent_proof(crate::test_support::passing_intent_proof(
+            crate::test_support::CHANGE_ID,
+        ));
         advance(
             &mut ticket,
             Status::Done,

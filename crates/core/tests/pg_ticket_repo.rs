@@ -11,7 +11,9 @@ use sqlx::Row;
 use unicron_core::gate::RuleBasedGateDecider;
 use unicron_core::pg::PgTicketRepository;
 use unicron_core::ports::TicketRepository;
-use unicron_core::test_support::{CHANGE_ID, PROPOSAL_TEXT};
+use unicron_core::test_support::{
+    CHANGE_ID, PROPOSAL_TEXT, failing_intent_proof, passing_intent_proof,
+};
 use unicron_core::ticket::{Intake, SuiteResult, TestResults};
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, DomainEvent, Escalation, EscalationCase, GateKind, Status,
@@ -146,6 +148,7 @@ async fn saved_ticket_round_trips_every_field() {
         }),
         ..passing_results(true)
     });
+    ticket.attach_intent_proof(failing_intent_proof(CHANGE_ID, "unit suite failed"));
     ticket.record_agent_action(
         Actor::agent(ActorRole::Verifier, "verifier-session"),
         "run test suites",
@@ -178,6 +181,7 @@ async fn saved_ticket_round_trips_every_field() {
     let mut ticket = loaded;
     resume(&mut ticket, Actor::human("carol")).unwrap();
     ticket.attach_test_results(passing_results(true));
+    ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
     advance(
         &mut ticket,
         Status::Done,
@@ -191,6 +195,12 @@ async fn saved_ticket_round_trips_every_field() {
     assert_eq!(loaded, ticket);
     assert_eq!(loaded.status, Status::Done);
     assert!(loaded.blocked.is_none());
+    assert!(
+        loaded
+            .intent_proof
+            .as_ref()
+            .is_some_and(|proof| proof.verified)
+    );
 
     db.dispose(pool).await;
 }
@@ -345,6 +355,7 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
     repo.save(&mut ticket).await.unwrap();
 
     ticket.attach_test_results(passing_results(false));
+    ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
     ticket.record_agent_action(
         Actor::agent(ActorRole::Verifier, "verifier-session"),
         "run test suites",

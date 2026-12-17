@@ -181,8 +181,10 @@ pub fn check_definition_of_ready(ticket: &Ticket) -> GateVerdict {
 
 /// The Definition of Done (ticket-management spec): unit and integration
 /// tests pass for every ticket; browser E2E additionally for
-/// dashboard-facing behavior. Test outcomes are gate inputs recorded on the
-/// ticket, not test-runner logic.
+/// dashboard-facing behavior; and the linked OpenSpec change's Lean intent
+/// proof verifies the proposal outcomes against the actual built/test code
+/// and recorded suites. Test outcomes and the proof result are gate inputs
+/// recorded on the ticket, not test-runner logic.
 pub fn check_definition_of_done(ticket: &Ticket) -> GateVerdict {
     let mut unmet = Vec::new();
     let results = ticket.test_results.as_ref();
@@ -206,6 +208,19 @@ pub fn check_definition_of_done(ticket: &Ticket) -> GateVerdict {
             Some(_) => {}
         }
     }
+    match &ticket.intent_proof {
+        None => unmet.push("the Lean intent proof is verified".to_string()),
+        Some(proof) if !proof.verified => {
+            let reason = proof
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("verification did not report a reason");
+            unmet.push(format!("the Lean intent proof verifies ({reason})"));
+        }
+        Some(_) => {}
+    }
 
     if unmet.is_empty() {
         GateVerdict::approved()
@@ -219,7 +234,8 @@ mod tests {
     use super::*;
     use crate::event::{Actor, ActorRole};
     use crate::test_support::{
-        dor_ready_ticket, passing_results, proposed_ticket, verifying_ticket,
+        CHANGE_ID, dor_ready_ticket, failing_intent_proof, passing_intent_proof, passing_results,
+        proposed_ticket, verifying_ticket,
     };
     use crate::ticket::{OpenSpecLink, SuiteResult, TestResults};
 
@@ -297,7 +313,8 @@ mod tests {
 
     #[test]
     fn dod_refusal_lists_missing_test_results() {
-        let ticket = verifying_ticket();
+        let mut ticket = verifying_ticket();
+        ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
         let verdict = check_definition_of_done(&ticket);
         assert!(!verdict.approved);
         assert_eq!(verdict.unmet_criteria.len(), 2);
@@ -310,6 +327,7 @@ mod tests {
     fn dod_refusal_lists_failing_suites() {
         let mut ticket = verifying_ticket();
         let results = passing_results(false);
+        ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
         ticket.attach_test_results(TestResults {
             integration: Some(SuiteResult {
                 passed: false,
@@ -330,6 +348,7 @@ mod tests {
     fn dod_requires_browser_e2e_only_for_dashboard_facing_tickets() {
         let mut dashboard_ticket = verifying_ticket();
         dashboard_ticket.dashboard_facing = true;
+        dashboard_ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
         dashboard_ticket.attach_test_results(passing_results(true));
         assert!(check_definition_of_done(&dashboard_ticket).approved);
 
@@ -340,7 +359,30 @@ mod tests {
         assert!(verdict.unmet_criteria[0].contains("browser E2E"));
 
         let mut plain_ticket = verifying_ticket();
+        plain_ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
         plain_ticket.attach_test_results(passing_results(false));
         assert!(check_definition_of_done(&plain_ticket).approved);
+    }
+
+    #[test]
+    fn dod_requires_a_verified_intent_proof() {
+        let mut ticket = verifying_ticket();
+        ticket.attach_test_results(passing_results(false));
+        let verdict = check_definition_of_done(&ticket);
+        assert!(!verdict.approved);
+        assert_eq!(
+            verdict.unmet_criteria,
+            vec!["the Lean intent proof is verified".to_string()]
+        );
+
+        ticket.attach_intent_proof(failing_intent_proof(CHANGE_ID, "forbidden axiom sorryAx"));
+        let verdict = check_definition_of_done(&ticket);
+        assert!(!verdict.approved);
+        assert_eq!(verdict.unmet_criteria.len(), 1);
+        assert!(verdict.unmet_criteria[0].contains("the Lean intent proof verifies"));
+        assert!(verdict.unmet_criteria[0].contains("forbidden axiom sorryAx"));
+
+        ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        assert!(check_definition_of_done(&ticket).approved);
     }
 }

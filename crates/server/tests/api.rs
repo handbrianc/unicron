@@ -1483,6 +1483,104 @@ async fn a_legacy_ticket_reads_the_boot_binding_not_the_live_one() {
     assert_eq!(detail["project"], boot.path().to_string_lossy().as_ref());
 }
 
+/// The drill-down exposes the Lean intent-proof verification result the
+/// Definition-of-done gate consumed: verified claims with theorem names,
+/// bound artifact digests and required suites, or the failure reason; a fresh
+/// ticket has none (`intent-proof` spec: visible result).
+#[tokio::test]
+async fn drill_down_exposes_the_intent_proof_result_or_null() {
+    use unicron_core::intent_proof::{
+        ArtifactKind, IntentProofResult, ProofArtifactBinding, VerifiedClaim,
+    };
+
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (status, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "add dashboard", "change_id": "add-dashboard"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(detail["intent_proof"].is_null(), "{detail}");
+
+    let claim = VerifiedClaim {
+        id: "dashboard-outcome".to_string(),
+        outcome_id: "outcome-1".to_string(),
+        statement: "The board renders the seven pipeline columns.".to_string(),
+        theorem: "dashboard_outcome_holds".to_string(),
+        artifacts: vec![
+            ProofArtifactBinding {
+                path: "openspec/changes/add-dashboard/proposal.md".to_string(),
+                kind: ArtifactKind::Proposal,
+                sha256: "aa".repeat(32),
+            },
+            ProofArtifactBinding {
+                path: "src/board.rs".to_string(),
+                kind: ArtifactKind::BuiltCode,
+                sha256: "bb".repeat(32),
+            },
+            ProofArtifactBinding {
+                path: "tests/board_test.rs".to_string(),
+                kind: ArtifactKind::TestCode,
+                sha256: "cc".repeat(32),
+            },
+        ],
+        required_suites: vec!["unit".to_string(), "integration".to_string()],
+    };
+    let verified = IntentProofResult::verified(
+        "add-dashboard",
+        vec![claim],
+        Some("dd".repeat(32)),
+        Some("Lean 4.37.0".to_string()),
+        Some("UNICRON_PROOF_VERIFIED add-dashboard\n".to_string()),
+    );
+    let mut stored = app.services.tickets.get(id).await.unwrap().unwrap();
+    stored.attach_intent_proof(verified);
+    app.services.tickets.save(&mut stored).await.unwrap();
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let proof = &detail["intent_proof"];
+    assert_eq!(proof["verified"], true, "{detail}");
+    assert_eq!(proof["change_id"], "add-dashboard");
+    assert_eq!(proof["proposal_sha256"], "dd".repeat(32));
+    assert_eq!(proof["lean_version"], "Lean 4.37.0");
+    assert!(proof["error"].is_null(), "{detail}");
+    let claims = proof["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0]["id"], "dashboard-outcome");
+    assert_eq!(claims[0]["outcome_id"], "outcome-1");
+    assert_eq!(
+        claims[0]["statement"],
+        "The board renders the seven pipeline columns."
+    );
+    assert_eq!(claims[0]["theorem"], "dashboard_outcome_holds");
+    assert_eq!(claims[0]["required_suites"], json!(["unit", "integration"]));
+    let artifacts = claims[0]["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 3);
+    assert_eq!(artifacts[0]["kind"], "proposal");
+    assert_eq!(artifacts[1]["kind"], "built_code");
+    assert_eq!(artifacts[1]["path"], "src/board.rs");
+    assert_eq!(artifacts[1]["sha256"], "bb".repeat(32));
+    assert_eq!(artifacts[2]["kind"], "test_code");
+
+    stored.attach_intent_proof(IntentProofResult::failed(
+        "add-dashboard",
+        "proof module is missing",
+    ));
+    app.services.tickets.save(&mut stored).await.unwrap();
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["intent_proof"]["verified"], false, "{detail}");
+    assert_eq!(detail["intent_proof"]["error"], "proof module is missing");
+    assert_eq!(detail["intent_proof"]["claims"], json!([]));
+}
+
 struct FailingSetActive {
     inner: InMemoryFactoryStateStore,
     fail: std::sync::atomic::AtomicBool,

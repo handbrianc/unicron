@@ -5,14 +5,17 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use unicron_core::{
-    ActorRole, BlockInfo, EscalationCase, GateKind, Intake, Status, SuiteResult, TranscriptEntry,
-    USER_SPEAKER,
+    ActorRole, BlockInfo, EscalationCase, GateKind, Intake, IntentProofResult, Status, SuiteResult,
+    TranscriptEntry, USER_SPEAKER, VerifiedClaim,
 };
 use unicron_opencode_client::types::message::{
     AssistantContent, KnownContent, KnownMessage, SessionMessage, ToolState,
 };
 
-use crate::dto::{BlockedInfo, IntakeInfo, MutationError, SuiteResultDto, TranscriptMessage};
+use crate::dto::{
+    BlockedInfo, IntakeInfo, IntentClaimDto, IntentProofDto, MutationError, ProofArtifactDto,
+    SuiteResultDto, TranscriptMessage,
+};
 
 pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
     BlockedInfo {
@@ -32,6 +35,41 @@ pub(super) fn suite_result(suite: &SuiteResult) -> SuiteResultDto {
         passed: suite.passed,
         summary: suite.summary.clone(),
         output_ref: suite.output_ref.clone(),
+    }
+}
+
+/// One claim's wire mirror: metadata, theorem name, bound artifact digests,
+/// and required suites.
+fn intent_claim(claim: &VerifiedClaim) -> IntentClaimDto {
+    IntentClaimDto {
+        id: claim.id.clone(),
+        outcome_id: claim.outcome_id.clone(),
+        statement: claim.statement.clone(),
+        theorem: claim.theorem.clone(),
+        artifacts: claim
+            .artifacts
+            .iter()
+            .map(|artifact| ProofArtifactDto {
+                path: artifact.path.clone(),
+                kind: artifact.kind.as_str().to_string(),
+                sha256: artifact.sha256.clone(),
+            })
+            .collect(),
+        required_suites: claim.required_suites.clone(),
+    }
+}
+
+/// The drill-down's view of the Lean intent-proof result: verified metadata
+/// or the failure reason, always mirroring what the DoD gate evaluated.
+pub(super) fn intent_proof(proof: &IntentProofResult) -> IntentProofDto {
+    IntentProofDto {
+        verified: proof.verified,
+        change_id: proof.change_id.clone(),
+        claims: proof.claims.iter().map(intent_claim).collect(),
+        proposal_sha256: proof.proposal_sha256.clone(),
+        error: proof.error.clone(),
+        lean_version: proof.lean_version.clone(),
+        output: proof.output.clone(),
     }
 }
 
