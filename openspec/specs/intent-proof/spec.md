@@ -83,15 +83,21 @@ content.
 ### Requirement: Lean kernel checks each claim without forbidden axioms
 
 Intent proof verification SHALL compile the shared `Unicron.Intent` Lean
-library, the generated evidence and claim definitions, the authored proof
-module, and a generated checker with the Lean binary. For every claim the
-checker SHALL verify that the authored theorem proves that the generated
-claim's literal id, outcome id, and statement match the manifest, that it
-has the claimed proposition over the generated evidence, and that no theorem
-in the proof depends on an
-axiom outside the Lean standard axioms (`propext`, `Quot.sound`,
-`Classical.choice`). A missing or failing Lean toolchain SHALL fail closed
-with a named reason.
+library, generated evidence and claim definitions, authored proof module,
+and generated checker in a dedicated verifier container with no network
+access, a read-only project mount, and bounded resources. Authored Lean
+SHALL run as an unprivileged UID. Trusted checker inputs SHALL be root-owned
+and not writable by authored Lean code. Verification SHALL accept success
+only when the trusted checker invocation reports success. A missing or
+unavailable verifier service or Lean toolchain SHALL fail closed with a
+named reason. The entire verification SHALL have a finite deadline; expiry
+SHALL terminate and reap the subprocess and fail verification.
+
+For every claim the checker SHALL verify that the authored theorem proves
+that the generated claim's literal id, outcome id, and statement match the
+manifest, that it has the claimed proposition over the generated evidence,
+and that no theorem in the proof depends on an axiom outside the Lean
+standard axioms (`propext`, `Quot.sound`, `Classical.choice`).
 
 #### Scenario: Valid Lean proof accepted
 
@@ -116,10 +122,24 @@ with a named reason.
 
 #### Scenario: Lean unavailable
 
-- **WHEN** the configured Lean binary cannot be started or the proof check
-  fails to compile
+- **WHEN** the configured Lean binary cannot be started, the verifier
+  service is unavailable, or the proof check fails to compile
 - **THEN** verification fails closed with a named reason and the Definition
   of Done cannot pass
+
+#### Scenario: Authored proof cannot modify trusted checker inputs
+
+- **WHEN** authored Lean attempts to overwrite the generated checker or
+  evidence module
+- **THEN** the write is denied and authored output cannot cause verification
+  to succeed
+
+#### Scenario: Lean exceeds verification deadline
+
+- **WHEN** a Lean subprocess does not complete within the verification
+  deadline
+- **THEN** the subprocess is terminated and reaped, verification fails with
+  a timeout reason, and subsequent verifier work can proceed
 
 ### Requirement: Verified intent proof is a persisted gate input and visible result
 
