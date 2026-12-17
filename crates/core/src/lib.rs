@@ -26,6 +26,7 @@
 pub mod escalation;
 pub mod event;
 pub mod gate;
+pub mod intent_proof;
 pub mod machine;
 pub mod memory;
 pub mod openspec_fs;
@@ -56,6 +57,10 @@ pub use event::{
 pub use gate::{
     GateDecider, GateKind, GateResult, GateVerdict, RuleBasedGateDecider, check_definition_of_done,
     check_definition_of_ready, check_proposal_present,
+};
+pub use intent_proof::{
+    ArtifactKind, ClaimArtifact, IntentClaim, IntentProofManifest, IntentProofResult,
+    ProofArtifactBinding, VerifiedClaim, verify_intent_proof,
 };
 pub use machine::{TransitionError, advance};
 pub use openspec_fs::{

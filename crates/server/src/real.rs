@@ -68,6 +68,11 @@ use crate::state::{AppServices, FANOUT_CAPACITY, ProjectHandle, SessionRegistry,
 /// The reconcile-loop interval override, in milliseconds.
 const ENV_RECONCILE_MS: &str = "UNICRON_RECONCILE_MS";
 
+/// The Lean executable used to verify intent proofs (`lean` on PATH by
+/// default; an operator can pin a specific toolchain path).
+const ENV_LEAN_BIN: &str = "UNICRON_LEAN_BIN";
+const ENV_LEAN_VERIFIER_SOCKET: &str = "UNICRON_LEAN_VERIFIER_SOCKET";
+
 // Basic-auth username for the OpenCode endpoint lives with the shared auth
 // helper (`crate::state`); the spawned-instance password arrives as a
 // parameter, the environment's as its fallback.
@@ -245,6 +250,9 @@ pub async fn start(
         // root for draft snapshot/attach and verifier results — new tickets
         // carry their project and never consult this.
         factory_root: binding.clone(),
+        lean_bin: lean_bin(),
+        proof_verifier_socket: std::env::var_os(ENV_LEAN_VERIFIER_SOCKET).map(PathBuf::from),
+        ..RunnerOptions::default()
     };
     let fanout = NatsEventFanout::connect(nats_url)
         .await
@@ -431,6 +439,16 @@ fn reconcile_interval() -> Duration {
         .and_then(|raw| raw.parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_RECONCILE_INTERVAL)
+}
+
+/// The Lean binary for intent-proof verification (`UNICRON_LEAN_BIN`, default
+/// `lean` on PATH). Empty/unset values fall back to `lean`; the binary path
+/// is handed to the runner and never read from core.
+fn lean_bin() -> PathBuf {
+    std::env::var_os(ENV_LEAN_BIN)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("lean"))
 }
 
 /// Re-derives work triggers for quiet tickets (design D8: pending work

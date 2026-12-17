@@ -11,5 +11,6 @@ session store.
 The stub implementer answers every prompt; the flow exercises the escalation
 engine (three consecutive implementer failures escalate to
 `repeatedly_failing_loop`), the human approval recording, and the resume
-path. The Definition of Done intentionally stays unmet (no test results are
-recorded), so the ticket waits in `verifying`.
+path. The stub verifier records passing suites, the `intent-proof.json`
+claims manifest, and `proofs/IntentProofs.lean`; the runner verifies the
+Lean proof and the ticket reaches `done`.

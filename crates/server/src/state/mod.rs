@@ -45,8 +45,8 @@ use crate::dto::{
 };
 use crate::events::{EventFanout, InMemoryFanout};
 use mapping::{
-    blocked_info, intake_info, next_free_change_id, slugify_title, store_entry, suite_result,
-    supplemental_doc_names, transcript_message, valid_change_id,
+    blocked_info, intake_info, intent_proof, next_free_change_id, slugify_title, store_entry,
+    suite_result, supplemental_doc_names, transcript_message, valid_change_id,
 };
 
 /// Session slots the in-memory fan-out buffers before dropping the oldest for
@@ -296,6 +296,7 @@ impl AppServices {
                 integration: results.integration.as_ref().map(suite_result),
                 e2e: results.e2e.as_ref().map(suite_result),
             }),
+            intent_proof: ticket.intent_proof.as_ref().map(intent_proof),
             proposal,
             supplemental_docs,
             proposal_missing,

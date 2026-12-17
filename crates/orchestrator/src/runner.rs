@@ -21,6 +21,9 @@
 //! to the ticket before the advance attempt (D3–D5).
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -29,10 +32,10 @@ use tracing::{debug, info, warn};
 use unicron_config::Role;
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, EventKind, GateKind,
-    Intake, RuleBasedGateDecider, SessionGateway, SessionRequest, Status, StorageError, Ticket,
-    TicketRepository, TranscriptEntry, TransitionError, WorkQueue, WorkTrigger,
-    apply_change_artifacts, change_ids_on_disk, escalate, machine, proposal_awaiting_approval,
-    read_change_artifacts, read_test_results, valid_change_id,
+    Intake, IntentProofResult, RuleBasedGateDecider, SessionGateway, SessionRequest, Status,
+    StorageError, Ticket, TicketRepository, TranscriptEntry, TransitionError, WorkQueue,
+    WorkTrigger, apply_change_artifacts, change_ids_on_disk, escalate, machine,
+    proposal_awaiting_approval, read_change_artifacts, read_test_results, valid_change_id,
 };
 
 use crate::engine::{EscalationEngine, OutcomeKind, RoleOutcome};
@@ -49,6 +52,73 @@ pub const VERDICT_PREFIX: &str = "unicron-verdict:";
 /// no session id (the gateway never opened one): one spelling for every
 /// fallback site.
 pub const NO_SESSION_ACTOR: &str = "no-session";
+const MAX_VERIFIER_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_VERIFIER_RESPONSE_BYTES: usize = 1024 * 1024;
+const VERIFIER_SOCKET_TIMEOUT: Duration = Duration::from_secs(125);
+
+fn verify_intent_proof_over_socket(
+    socket_path: &Path,
+    project_root: &Path,
+    change_id: &str,
+) -> IntentProofResult {
+    #[cfg(unix)]
+    {
+        let failed = |error: String| IntentProofResult::failed(change_id, error);
+        let mut stream = match UnixStream::connect(socket_path) {
+            Ok(stream) => stream,
+            Err(error) => {
+                return failed(format!(
+                    "isolated intent proof verifier is unavailable: {error}"
+                ));
+            }
+        };
+        let _ = stream.set_read_timeout(Some(VERIFIER_SOCKET_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(VERIFIER_SOCKET_TIMEOUT));
+        let request = serde_json::json!({
+            "project_root": project_root.to_string_lossy(),
+            "change_id": change_id,
+        });
+        let request = match serde_json::to_vec(&request) {
+            Ok(request) if request.len() <= MAX_VERIFIER_REQUEST_BYTES => request,
+            Ok(_) => return failed("intent proof verifier request exceeded size limit".into()),
+            Err(error) => return failed(format!("could not encode verifier request: {error}")),
+        };
+        if let Err(error) = stream
+            .write_all(&(request.len() as u32).to_be_bytes())
+            .and_then(|_| stream.write_all(&request))
+        {
+            return failed(format!(
+                "could not send intent proof verifier request: {error}"
+            ));
+        }
+        let mut response_length = [0; 4];
+        if let Err(error) = stream.read_exact(&mut response_length) {
+            return failed(format!(
+                "could not read intent proof verifier response: {error}"
+            ));
+        }
+        let response_length = u32::from_be_bytes(response_length) as usize;
+        if response_length > MAX_VERIFIER_RESPONSE_BYTES {
+            return failed("intent proof verifier response exceeded size limit".into());
+        }
+        let mut response = vec![0; response_length];
+        if let Err(error) = stream.read_exact(&mut response) {
+            return failed(format!(
+                "could not read intent proof verifier response: {error}"
+            ));
+        }
+        serde_json::from_slice(&response)
+            .unwrap_or_else(|error| failed(format!("invalid verifier response: {error}")))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, project_root);
+        IntentProofResult::failed(
+            change_id,
+            "isolated intent proof verifier requires a Unix runtime",
+        )
+    }
+}
 
 /// The verdict an agent reported for its step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,7 +419,27 @@ fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) ->
              plus `\"e2e\"` when the ticket is dashboard-facing{}. For a docs-only change, \
              record each required inapplicable suite with \
              `\"passed\": true` and a summary explaining why it does not apply. Run any \
-             applicable suites. Report \
+             applicable suites. Also formalize the proposal's outcomes for Lean intent \
+             proof verification: write `intent-proof.json` in the OpenSpec change \
+             directory declaring `change_id` and a non-empty `claims` list, where each \
+             claim has a unique `id`, non-empty `outcome_id`, `statement`, and Lean \
+             `theorem` name, `artifacts` entries with relative `path` and `kind` of \
+             `proposal`, `built_code`, or `test_code` (at least one of each, pointing at \
+             the actual proposal and built/test code files), and non-empty \
+             `required_suites` drawn from `unit`, `integration`, `e2e`. Write \
+             `proofs/IntentProofs.lean` importing `Unicron.Intent` and \
+             `UnicronGenerated`, opening `Unicron.Intent` in namespace `UnicronProofs`; \
+             for each claim define its `theorem` with the conjunction of \
+             `(UnicronGenerated.claim_<safe>).id = \"<id>\"`, \
+             `(UnicronGenerated.claim_<safe>).outcomeId = \"<outcome_id>\"`, \
+             `(UnicronGenerated.claim_<safe>).statement = \"<statement>\"`, and \
+             `(UnicronGenerated.claim_<safe>).holds UnicronGenerated.evidence`, proved by \
+             `by decide`, where `<safe>` replaces non-alphanumeric/underscore characters \
+             of the claim `id` with `_` (prefix `c_` if it starts with a digit). Unicron \
+             generates the evidence/claims module from the actual file digests and \
+             recorded suites, runs Lean, and rejects missing theorems, metadata \
+             mismatches, `sorry`, and any axiom outside `propext`, `Quot.sound`, and \
+             `Classical.choice`. Report \
              `{VERDICT_PREFIX} failing-tests: <summary>` when suites fail and \
              `{VERDICT_PREFIX} failed: <summary>` when an applicable suite cannot run.\n",
             if ticket.dashboard_facing {
@@ -385,6 +475,17 @@ pub struct RunnerOptions {
     /// for them; a planner completion then advances nothing, as before this
     /// change.
     pub factory_root: Option<PathBuf>,
+    /// The Lean executable used to verify intent proofs
+    /// (`UNICRON_LEAN_BIN` or `lean` on PATH, resolved by the composition
+    /// root; the runner itself reads no environment).
+    pub lean_bin: PathBuf,
+    /// Test-only seam: replaces the isolated verifier request so in-memory
+    /// runner tests can exercise proof attachment without a worker service.
+    #[doc(hidden)]
+    pub proof_verifier: Option<fn(&Path, &str, &Path) -> IntentProofResult>,
+    /// Private Unix socket for the isolated production intent proof worker.
+    /// No in-process fallback is used if this is missing.
+    pub proof_verifier_socket: Option<PathBuf>,
 }
 
 impl Default for RunnerOptions {
@@ -394,6 +495,9 @@ impl Default for RunnerOptions {
             poll_interval: DEFAULT_RUNNER_POLL_MS,
             failure_threshold: DEFAULT_FAILURE_THRESHOLD,
             factory_root: None,
+            lean_bin: PathBuf::from("lean"),
+            proof_verifier: None,
+            proof_verifier_socket: None,
         }
     }
 }
@@ -415,6 +519,9 @@ pub struct RoleRunner<Q, G, R, F> {
     instructions: HashMap<Role, String>,
     poll_interval: Duration,
     factory_root: Option<PathBuf>,
+    lean_bin: PathBuf,
+    proof_verifier: Option<fn(&Path, &str, &Path) -> IntentProofResult>,
+    proof_verifier_socket: Option<PathBuf>,
 }
 
 impl<Q, G, R, F> RoleRunner<Q, G, R, F>
@@ -443,6 +550,9 @@ where
             instructions: options.instructions,
             poll_interval: options.poll_interval,
             factory_root: options.factory_root,
+            lean_bin: options.lean_bin,
+            proof_verifier: options.proof_verifier,
+            proof_verifier_socket: options.proof_verifier_socket,
         }
     }
 
@@ -626,7 +736,7 @@ where
 
         // Audit, escalation engine, pipeline advance — then persist with
         // conflict re-apply (design D2). The step itself is never re-run.
-        let delegated = self.apply_step_outcome(&mut ticket, role, &outcome);
+        let delegated = self.apply_step_outcome(&mut ticket, role, &outcome).await;
         let step_events: Vec<DomainEvent> = ticket.events[before..].to_vec();
         match self
             .persist(
@@ -791,7 +901,7 @@ where
                             Err(error) => return Err(error.into()),
                         },
                         Step::Outcome { role, outcome, .. } => {
-                            delegated = self.apply_step_outcome(ticket, role, outcome);
+                            delegated = self.apply_step_outcome(ticket, role, outcome).await;
                         }
                     }
                     persisted_events = ticket.events[event_start..].to_vec();
@@ -829,7 +939,7 @@ where
             let event_start = ticket.events.len();
             let stale = ticket.status != step.start_status(trigger.status);
             if !stale {
-                self.apply_step_outcome(ticket, role, &failure);
+                self.apply_step_outcome(ticket, role, &failure).await;
             } else {
                 let audit_events: Vec<_> = pending_events
                     .iter()
@@ -897,7 +1007,7 @@ where
     /// event, the escalation engine, and the pipeline advance. Deterministic
     /// given the outcome — re-runnable on a fresh aggregate during a conflict
     /// re-apply. Returns whether the step delegated to a next role.
-    fn apply_step_outcome(
+    async fn apply_step_outcome(
         &self,
         ticket: &mut Ticket,
         role: ActorRole,
@@ -930,13 +1040,42 @@ where
         // and the DoD gate evaluates recorded results on the same completion
         // flow that records the verdict. A missing or malformed file clears
         // previously attached results rather than leaving stale gate inputs.
-        if role == ActorRole::Verifier
-            && let Some(link) = ticket.openspec.clone()
-            && let Some(root) = self.root_for(ticket)
-        {
-            match read_test_results(&root, &link.change_id) {
-                Some(results) => ticket.attach_test_results(results),
-                None => ticket.test_results = None,
+        if role == ActorRole::Verifier {
+            if let Some(link) = ticket.openspec.clone()
+                && let Some(root) = self.root_for(ticket)
+            {
+                match read_test_results(&root, &link.change_id) {
+                    Some(results) => ticket.attach_test_results(results),
+                    None => ticket.test_results = None,
+                }
+                let root = root.to_path_buf();
+                let change_id = link.change_id.clone();
+                let lean_bin = self.lean_bin.clone();
+                let proof_verifier = self.proof_verifier;
+                let proof_verifier_socket = self.proof_verifier_socket.clone();
+                let proof = tokio::task::spawn_blocking(move || match proof_verifier {
+                    Some(verify) => verify(&root, &change_id, &lean_bin),
+                    None => match proof_verifier_socket {
+                        Some(socket) => verify_intent_proof_over_socket(&socket, &root, &change_id),
+                        None => IntentProofResult::failed(
+                            &change_id,
+                            "isolated intent proof verifier socket is not configured",
+                        ),
+                    },
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    IntentProofResult::failed(
+                        &link.change_id,
+                        format!("intent proof verifier worker failed: {error}"),
+                    )
+                });
+                ticket.attach_intent_proof(proof);
+            } else {
+                // No linked change or project root to verify against: a stale
+                // proof result from an earlier project must not stay as a
+                // gate input.
+                ticket.intent_proof = None;
             }
         }
 
@@ -1177,6 +1316,42 @@ mod tests {
         memory::InMemoryWorkQueue,
     };
 
+    #[cfg(unix)]
+    #[test]
+    fn isolated_verifier_socket_round_trips_a_proof_result() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("verifier.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut size = [0; 4];
+            stream.read_exact(&mut size).unwrap();
+            let mut request = vec![0; u32::from_be_bytes(size) as usize];
+            stream.read_exact(&mut request).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+            assert_eq!(request["change_id"], "demo-change");
+            let result = IntentProofResult::verified(
+                "demo-change",
+                Vec::new(),
+                Some("0".repeat(64)),
+                Some("Lean (socket test)".into()),
+                None,
+            );
+            let response = serde_json::to_vec(&result).unwrap();
+            stream
+                .write_all(&(response.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&response).unwrap();
+        });
+
+        let result = verify_intent_proof_over_socket(&socket, dir.path(), "demo-change");
+        worker.join().unwrap();
+        assert!(result.verified);
+        assert_eq!(result.change_id, "demo-change");
+    }
+
     fn config() -> unicron_config::Config {
         unicron_config::Config {
             project: ProjectConfig {
@@ -1219,9 +1394,49 @@ mod tests {
             RoleModels::from_config(&config()).expect("models resolve"),
             RunnerOptions {
                 factory_root,
+                proof_verifier: Some(fake_verified_proof),
                 ..RunnerOptions::default()
             },
         )
+    }
+
+    /// Test-only intent proof verifier (RunnerOptions::proof_verifier): the
+    /// in-memory runner tests exercise attach/gate behavior without needing a
+    /// Lean toolchain. Real Lean semantics are covered by core's
+    /// `intent_proof` tests and the Docker full-flow E2E.
+    fn fake_verified_proof(_root: &Path, change_id: &str, _lean_bin: &Path) -> IntentProofResult {
+        IntentProofResult::verified(
+            change_id,
+            Vec::new(),
+            Some("0".repeat(64)),
+            Some("Lean (test seam)".to_string()),
+            None,
+        )
+    }
+
+    fn fake_failed_proof(_root: &Path, change_id: &str, _lean_bin: &Path) -> IntentProofResult {
+        IntentProofResult::failed(change_id, "proof failed in the test seam")
+    }
+
+    fn slow_failed_proof(_root: &Path, change_id: &str, _lean_bin: &Path) -> IntentProofResult {
+        std::thread::sleep(Duration::from_millis(150));
+        IntentProofResult::failed(change_id, "slow proof test seam")
+    }
+
+    /// A hook that only verifies when the project root carries a marker file:
+    /// used to prove proof verification follows the ticket's project root.
+    fn marker_verified_proof(root: &Path, change_id: &str, _lean_bin: &Path) -> IntentProofResult {
+        if root.join("verify-here.marker").is_file() {
+            IntentProofResult::verified(
+                change_id,
+                Vec::new(),
+                Some("0".repeat(64)),
+                Some("Lean (marker seam)".to_string()),
+                None,
+            )
+        } else {
+            IntentProofResult::failed(change_id, "wrong project root")
+        }
     }
 
     /// A fixture ticket advanced to `status` through every gate (mirrors
@@ -1343,6 +1558,32 @@ mod tests {
             RoleModels::from_config(&config()).expect("models resolve"),
             RunnerOptions {
                 factory_root,
+                proof_verifier: Some(fake_verified_proof),
+                ..RunnerOptions::default()
+            },
+        )
+    }
+
+    /// A drafting runner with an explicit proof hook (for failure-path
+    /// tests that need a failing proof result).
+    fn drafting_runner_with_proof_hook(
+        root: &Path,
+        drafts: Vec<(String, Vec<(&'static str, &'static str)>)>,
+        proof_verifier: fn(&Path, &str, &Path) -> IntentProofResult,
+    ) -> DraftingRunner {
+        RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            DraftingGateway {
+                inner: StubSessionGateway::new(),
+                root: root.to_path_buf(),
+                drafts,
+            },
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                factory_root: Some(root.to_path_buf()),
+                proof_verifier: Some(proof_verifier),
                 ..RunnerOptions::default()
             },
         )
@@ -1788,7 +2029,9 @@ mod tests {
         let mut fresh = ticket.clone();
         let before = ticket.events.len();
         let outcome = RoleOutcome::completed("verifier-session");
-        let delegated = runner.apply_step_outcome(&mut ticket, ActorRole::Verifier, &outcome);
+        let delegated = runner
+            .apply_step_outcome(&mut ticket, ActorRole::Verifier, &outcome)
+            .await;
         let pending = ticket.events[before..].to_vec();
         fresh.attach_test_results(TestResults {
             unit: Some(SuiteResult {
@@ -2387,11 +2630,188 @@ mod tests {
             "42 passed",
             "the results came from the ticket's project, not the boot root"
         );
+        assert!(
+            saved
+                .intent_proof
+                .as_ref()
+                .is_some_and(|proof| proof.verified && proof.change_id == "add-login"),
+            "the proof was verified for the stamped change"
+        );
         assert_eq!(
             saved.status,
             Status::Done,
             "the stamped passing results clear the definition of done"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_verifier_proof_refuses_the_dod_and_counts_as_a_failed_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = drafting_runner_with_proof_hook(
+            dir.path(),
+            vec![(
+                "add-login".to_string(),
+                vec![(
+                    "test-results.json",
+                    r#"{"unit":{"passed":true,"summary":"42 passed"},"integration":{"passed":true,"summary":"7 passed"}}"#,
+                )],
+            )],
+            fake_failed_proof,
+        );
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Verifying);
+        let proof = saved.intent_proof.as_ref().expect("failed proof attached");
+        assert!(!proof.verified);
+        assert!(proof.error.as_deref().unwrap().contains("test seam"));
+        assert_eq!(saved.consecutive_failures, 1);
+        let refused = saved
+            .latest_gate_result(GateKind::DefinitionOfDone)
+            .expect("gate refusal");
+        assert!(!refused.approved);
+        assert!(
+            refused
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("Lean intent proof verifies"))
+        );
+        assert!(
+            saved
+                .failure_history
+                .iter()
+                .any(|failure| failure.summary.contains("definition-of-done gate refused"))
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn intent_proof_verification_does_not_block_the_tokio_executor() {
+        let dir = tempfile::tempdir().expect("project root");
+        let runner = drafting_runner_with_proof_hook(dir.path(), Vec::new(), slow_failed_proof);
+        let ticket = ticket_in(Status::Verifying);
+        let started = std::time::Instant::now();
+        let apply = tokio::spawn(async move {
+            let mut ticket = ticket;
+            let outcome = RoleOutcome::completed("verifier-session");
+            runner
+                .apply_step_outcome(&mut ticket, ActorRole::Verifier, &outcome)
+                .await;
+            ticket
+        });
+        tokio::pin!(apply);
+        let timer = tokio::time::sleep(Duration::from_millis(10));
+        tokio::pin!(timer);
+        tokio::select! {
+            _ = &mut timer => assert!(started.elapsed() < Duration::from_millis(100)),
+            _ = &mut apply => panic!("the blocking proof hook should still be running"),
+        }
+        let ticket = apply.await.expect("proof task completes");
+        assert!(
+            ticket
+                .intent_proof
+                .as_ref()
+                .is_some_and(|proof| !proof.verified)
+        );
+    }
+
+    #[tokio::test]
+    async fn verifier_with_no_project_or_link_clears_a_stale_proof() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Verifying);
+        ticket.project = None;
+        ticket.attach_intent_proof(unicron_core::test_support::passing_intent_proof(
+            "add-login",
+        ));
+        let outcome = RoleOutcome::completed("verifier-session");
+        runner
+            .apply_step_outcome(&mut ticket, ActorRole::Verifier, &outcome)
+            .await;
+        assert!(
+            ticket.intent_proof.is_none(),
+            "a stale proof cannot survive when there is no project to verify against"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_verifier_steps_never_touch_the_intent_proof() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Implementing);
+        let original = unicron_core::test_support::passing_intent_proof("add-login");
+        ticket.attach_intent_proof(original.clone());
+        let outcome = RoleOutcome::completed("implementer-session");
+        runner
+            .apply_step_outcome(&mut ticket, ActorRole::Implementer, &outcome)
+            .await;
+        assert_eq!(ticket.intent_proof.as_ref(), Some(&original));
+    }
+
+    #[tokio::test]
+    async fn proof_verification_follows_the_ticket_project_not_the_boot_root() {
+        let stamped = tempfile::tempdir().expect("stamped tempdir");
+        let boot = tempfile::tempdir().expect("boot tempdir");
+        std::fs::write(stamped.path().join("verify-here.marker"), "stamped").unwrap();
+        let stamped_change = stamped.path().join("openspec/changes/add-login");
+        std::fs::create_dir_all(&stamped_change).unwrap();
+        std::fs::write(
+            stamped_change.join("test-results.json"),
+            r#"{"unit":{"passed":true,"summary":"42 passed"},"integration":{"passed":true,"summary":"7 passed"}}"#,
+        )
+        .unwrap();
+        let boot_change = boot.path().join("openspec/changes/add-login");
+        std::fs::create_dir_all(&boot_change).unwrap();
+        std::fs::write(
+            boot_change.join("test-results.json"),
+            r#"{"unit":{"passed":true,"summary":"decoy"},"integration":{"passed":true,"summary":"decoy"}}"#,
+        )
+        .unwrap();
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                factory_root: Some(boot.path().to_path_buf()),
+                proof_verifier: Some(marker_verified_proof),
+                ..RunnerOptions::default()
+            },
+        );
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        let mut ticket = ticket_in(Status::Verifying);
+        ticket.project = Some(stamped.path().to_string_lossy().into_owned());
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert!(
+            saved
+                .intent_proof
+                .as_ref()
+                .is_some_and(|proof| proof.verified),
+            "the marker exists only in the stamped project root"
+        );
+        assert_eq!(saved.status, Status::Done);
     }
 
     /// An unstamped ticket without a boot-time factory root has no project
@@ -2557,6 +2977,9 @@ mod tests {
         let results = saved.test_results.as_ref().expect("results attached");
         assert!(results.unit.as_ref().expect("unit").passed);
         assert!(results.integration.as_ref().expect("integration").passed);
+        let proof = saved.intent_proof.as_ref().expect("proof attached");
+        assert!(proof.verified);
+        assert_eq!(proof.change_id, "add-login");
         assert_eq!(saved.status, Status::Done);
         assert!(saved.events.iter().any(|event| matches!(
             event.kind,
@@ -3126,7 +3549,9 @@ mod tests {
         let mut fresh = ticket.clone();
         let before = ticket.events.len();
         let outcome = RoleOutcome::completed("implementer-session");
-        runner.apply_step_outcome(&mut ticket, ActorRole::Implementer, &outcome);
+        runner
+            .apply_step_outcome(&mut ticket, ActorRole::Implementer, &outcome)
+            .await;
         let pending = ticket.events[before..].to_vec();
         escalate(
             &mut fresh,
@@ -3404,6 +3829,18 @@ mod tests {
                 "{prompt}"
             );
             assert!(prompt.contains("failing-tests: <summary>"), "{prompt}");
+            assert!(prompt.contains("intent-proof.json"), "{prompt}");
+            assert!(prompt.contains("proofs/IntentProofs.lean"), "{prompt}");
+            assert!(
+                prompt.contains("(UnicronGenerated.claim_<safe>).id = \"<id>\""),
+                "{prompt}"
+            );
+            assert!(prompt.contains("built_code"), "{prompt}");
+            assert!(prompt.contains("test_code"), "{prompt}");
+            assert!(prompt.contains("by decide"), "{prompt}");
+            assert!(prompt.contains("sorry"), "{prompt}");
+            assert!(prompt.contains("propext"), "{prompt}");
+            assert!(prompt.contains("Classical.choice"), "{prompt}");
             assert_eq!(
                 prompt.contains("(this ticket is dashboard-facing)"),
                 dashboard_facing

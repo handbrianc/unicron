@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::escalation::EscalationCase;
 use crate::event::{ActionOutcome, Actor, DomainEvent, EventKind};
 use crate::gate::{GateKind, GateResult};
+use crate::intent_proof::IntentProofResult;
 use crate::ports::StorageError;
 use crate::status::Status;
 
@@ -158,6 +159,11 @@ pub struct Ticket {
     /// E2E for the Definition of Done).
     pub dashboard_facing: bool,
     pub test_results: Option<TestResults>,
+    /// The deterministic Lean intent-proof verification result for the
+    /// linked OpenSpec change (Definition of Done gate input). Legacy
+    /// payloads without the key read as no proof.
+    #[serde(default)]
+    pub intent_proof: Option<IntentProofResult>,
     pub blocked: Option<BlockInfo>,
     /// Consecutive step failures; reset by a human resume.
     pub consecutive_failures: u32,
@@ -191,6 +197,7 @@ impl Ticket {
             intake: None,
             dashboard_facing: false,
             test_results: None,
+            intent_proof: None,
             blocked: None,
             consecutive_failures: 0,
             failure_history: Vec::new(),
@@ -289,6 +296,12 @@ impl Ticket {
         self.updated_at = now();
     }
 
+    /// Attach a Lean intent-proof verification result (DoD gate input).
+    pub fn attach_intent_proof(&mut self, result: IntentProofResult) {
+        self.intent_proof = Some(result);
+        self.updated_at = now();
+    }
+
     /// Record an automated (or human) action for the audit trail: which role
     /// acted, when, and with what outcome.
     pub fn record_agent_action(
@@ -356,6 +369,7 @@ impl Ticket {
         intake: Option<Intake>,
         dashboard_facing: bool,
         test_results: Option<TestResults>,
+        intent_proof: Option<IntentProofResult>,
         blocked: Option<BlockInfo>,
         consecutive_failures: u32,
         version: u64,
@@ -385,6 +399,7 @@ impl Ticket {
             intake,
             dashboard_facing,
             test_results,
+            intent_proof,
             blocked,
             consecutive_failures,
             version,
@@ -522,6 +537,7 @@ mod tests {
             ticket.intake.clone(),
             ticket.dashboard_facing,
             ticket.test_results.clone(),
+            ticket.intent_proof.clone(),
             ticket.blocked.clone(),
             ticket.consecutive_failures,
             ticket.version,

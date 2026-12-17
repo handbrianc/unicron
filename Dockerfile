@@ -17,9 +17,11 @@ ENV SQLX_OFFLINE=true
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
     cargo build --release -p unicron \
+    && cargo build --release -p unicron --bin intent-proof-verifier \
     && cargo build --release -p unicron-server --example stub_opencode \
     && mkdir -p /out \
-    && cp target/release/unicron target/release/examples/stub_opencode /out/
+    && cp target/release/unicron target/release/intent-proof-verifier \
+        target/release/examples/stub_opencode /out/
 
 # WASM islands (trunk): the board's hydrate bundle into dist/pkg/.
 RUN rustup target add wasm32-unknown-unknown
@@ -35,10 +37,20 @@ RUN --mount=type=cache,target=/build/target \
 # 2.36 predates the 2.39+ symbols the release binaries need).
 FROM debian:trixie-slim
 # Git and SSH are used to read configured remote bestpractices sidecars.
+# Lean 4.37.0 machine-checks intent proofs in the dedicated verifier
+# container; the worker resolves UNICRON_LEAN_BIN or `lean` on PATH.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git openssh-client \
+    && apt-get install -y --no-install-recommends ca-certificates curl git openssh-client util-linux zstd \
+    && curl -sSfL https://github.com/leanprover/lean4/releases/download/v4.37.0/lean-4.37.0-linux.tar.zst -o /tmp/lean.tar.zst \
+    && echo "7b808df6098591a7f3ce1d473e7a6d55043683fc9fb35242db744ce871f25a43  /tmp/lean.tar.zst" | sha256sum -c - \
+    && mkdir -p /opt/lean \
+    && tar --zstd -xf /tmp/lean.tar.zst -C /opt/lean --strip-components=1 \
+    && /opt/lean/bin/lean --version \
+    && rm /tmp/lean.tar.zst \
     && rm -rf /var/lib/apt/lists/*
+ENV PATH="/opt/lean/bin:${PATH}"
 COPY --from=builder /out/unicron /usr/local/bin/unicron
+COPY --from=builder /out/intent-proof-verifier /usr/local/bin/intent-proof-verifier
 COPY --from=builder /out/stub_opencode /usr/local/bin/stub_opencode
 # The OpenCode v2 CLI (most recent release at build time — the /latest URL):
 # `unicron serve` spawns `opencode serve` itself when nothing answers at the

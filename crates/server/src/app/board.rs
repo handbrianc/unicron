@@ -10,8 +10,8 @@ use leptos::task::spawn_local;
 use std::future::Future;
 
 use crate::dto::{
-    BoardData, COLUMNS, IntakeInfo, SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary,
-    TranscriptData,
+    BoardData, COLUMNS, IntakeInfo, IntentClaimDto, IntentProofDto, ProofArtifactDto,
+    SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary, TranscriptData,
 };
 
 /// The board: columns left to right, one card per ticket.
@@ -715,6 +715,102 @@ fn test_results_view(results: TestResultsDto) -> impl IntoView {
     }
 }
 
+/// One bound artifact row in an intent-proof claim: kind, project-relative
+/// path, and the SHA-256 digest computed from the actual file at
+/// verification time.
+fn proof_artifact_row(artifact: ProofArtifactDto) -> impl IntoView {
+    view! {
+        <li>
+            <span class="chip">{artifact.kind}</span>
+            " "
+            <span>{artifact.path}</span>
+            " "
+            <span class="muted">{artifact.sha256}</span>
+        </li>
+    }
+}
+
+/// One verified claim: its id, outcome, theorem name, statement, required
+/// suites, and bound artifact digests.
+fn intent_claim_row(claim: IntentClaimDto) -> impl IntoView {
+    let suites = claim.required_suites.join(", ");
+    let artifacts: Vec<_> = claim
+        .artifacts
+        .into_iter()
+        .map(proof_artifact_row)
+        .collect();
+    view! {
+        <li>
+            <div>
+                <span class="chip">"claim"</span>
+                " "
+                <strong>{claim.id}</strong>
+                " — "
+                {claim.outcome_id}
+            </div>
+            <div>
+                <code>{claim.theorem}</code>
+                " "
+                <span class="muted">{claim.statement}</span>
+            </div>
+            <div class="muted">"Required suites: "{suites}</div>
+            <ul class="sessions">{artifacts}</ul>
+        </li>
+    }
+}
+
+/// The "Intent proof" section of the drill-down: what the Lean verifier
+/// checked and what the Definition-of-done gate consumed. Shows the verified
+/// status, change id, bound proposal digest, Lean version, each claim's
+/// theorem/artifacts/required suites, and the failure reason when it did not
+/// verify.
+fn intent_proof_view(proof: IntentProofDto) -> impl IntoView {
+    let IntentProofDto {
+        verified,
+        change_id,
+        claims,
+        proposal_sha256,
+        error,
+        lean_version,
+        output,
+    } = proof;
+    let (verdict_class, verdict) = if verified {
+        ("chip", "verified")
+    } else {
+        ("chip warn", "failed")
+    };
+    let claim_rows: Vec<_> = claims.into_iter().map(intent_claim_row).collect();
+    let no_claims = claim_rows.is_empty();
+    let error_line = error.map(|error| view! { <p class="error-line">{error}</p> });
+    let proposal = proposal_sha256
+        .map(|digest| view! { <div class="muted">"Proposal SHA-256: "{digest}</div> });
+    let lean = lean_version.map(|version| view! { <div class="muted">"Lean: "{version}</div> });
+    let output_details = output.map(|output| {
+        view! {
+            <details class="doc-details">
+                <summary>"Lean output"</summary>
+                <pre class="doc">{output}</pre>
+            </details>
+        }
+    });
+    view! {
+        <section class="detail-section">
+            <h3>"Intent proof"</h3>
+            <p>
+                <span class=verdict_class>{verdict}</span>
+                " "
+                <span class="muted">{change_id}</span>
+            </p>
+            {error_line}
+            {proposal}
+            {lean}
+            {(!no_claims).then(|| view! { <ul class="sessions">{claim_rows}</ul> })}
+            {no_claims.then(|| view! { <p class="muted">"No claims recorded."</p> })}
+            {output_details}
+        </section>
+    }
+}
+
 fn detail_view(
     data: TicketDetail,
     board: RwSignal<BoardData>,
@@ -935,6 +1031,8 @@ fn detail_view(
             </section>
 
             {data.test_results.clone().map(test_results_view)}
+
+            {data.intent_proof.clone().map(intent_proof_view)}
 
             <section class="detail-section">
                 <h3>"Sessions"</h3>

@@ -561,6 +561,9 @@ mod tests {
     fn escalate_is_refused_when_done() {
         let mut ticket = verifying_ticket();
         ticket.attach_test_results(passing_results(false));
+        ticket.attach_intent_proof(crate::test_support::passing_intent_proof(
+            crate::test_support::CHANGE_ID,
+        ));
         crate::advance(
             &mut ticket,
             Status::Done,
@@ -690,6 +693,9 @@ mod tests {
 
         let mut done = verifying_ticket();
         done.attach_test_results(passing_results(false));
+        done.attach_intent_proof(crate::test_support::passing_intent_proof(
+            crate::test_support::CHANGE_ID,
+        ));
         crate::advance(
             &mut done,
             Status::Done,

@@ -122,6 +122,40 @@ pub struct TestResultsDto {
     pub e2e: Option<SuiteResultDto>,
 }
 
+/// One artifact digest bound into an intent-proof claim (wire mirror of
+/// `unicron_core::intent_proof::ProofArtifactBinding`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProofArtifactDto {
+    pub path: String,
+    /// `proposal`, `built_code`, or `test_code`.
+    pub kind: String,
+    pub sha256: String,
+}
+
+/// One verified claim in the drill-down's intent-proof result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct IntentClaimDto {
+    pub id: String,
+    pub outcome_id: String,
+    pub statement: String,
+    pub theorem: String,
+    pub artifacts: Vec<ProofArtifactDto>,
+    pub required_suites: Vec<String>,
+}
+
+/// The Lean intent-proof verification result the Definition-of-done gate
+/// consumed — a wire mirror of `unicron_core::intent_proof::IntentProofResult`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct IntentProofDto {
+    pub verified: bool,
+    pub change_id: String,
+    pub claims: Vec<IntentClaimDto>,
+    pub proposal_sha256: Option<String>,
+    pub error: Option<String>,
+    pub lean_version: Option<String>,
+    pub output: Option<String>,
+}
+
 /// Full drill-down data for one ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TicketDetail {
@@ -150,6 +184,11 @@ pub struct TicketDetail {
     /// gate consumed (record-test-results D1); `None` until a verifier
     /// records them.
     pub test_results: Option<TestResultsDto>,
+    /// The Lean intent-proof verification result (validate-intent-with-lean-
+    /// proofs): what was claimed, which artifacts/suites were bound, or why
+    /// verification failed. `None` until a verifier runs.
+    #[serde(default)]
+    pub intent_proof: Option<IntentProofDto>,
     /// The project the ticket is stamped with (design D4 — the folder its
     /// OpenSpec change lives in), falling back to the active binding for
     /// legacy rows; empty when neither. Informational: its `openspec/` docs

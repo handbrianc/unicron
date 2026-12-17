@@ -1,0 +1,182 @@
+# intent-proof Specification
+
+## Purpose
+Deterministically validate an OpenSpec change proposal's stated outcomes
+against the change's actual built code, test code, and recorded test results
+using generated evidence and machine-checked Lean proofs.
+
+## Requirements
+
+### Requirement: Every verified change carries structured intent proof artifacts
+
+A change's linked OpenSpec change directory SHALL carry a machine-readable
+claims manifest at `openspec/changes/<change-id>/intent-proof.json` and a Lean
+proof module at `openspec/changes/<change-id>/proofs/IntentProofs.lean`.
+The manifest SHALL declare the change id and a non-empty list of claims; each
+claim SHALL carry a unique claim id, a non-empty outcome id and statement, a
+valid Lean theorem name, at least one `proposal` artifact, at least one
+`built_code` artifact, at least one `test_code` artifact, and at least one
+required passing suite. Artifact paths SHALL be relative paths inside the
+project and SHALL NOT escape it.
+
+#### Scenario: Valid manifest and proof artifacts
+
+- **WHEN** the change directory carries a well-formed `intent-proof.json`
+  whose claims name existing proposal, built-code, and test-code files and
+  whose `proofs/IntentProofs.lean` defines the theorem for each claim
+- **THEN** the manifest passes structural validation and the change is
+  eligible for Lean intent proof verification
+
+#### Scenario: Missing or malformed manifest
+
+- **WHEN** the change directory has no `intent-proof.json`, or the file does
+  not parse, or a claim omits a required field or artifact kind
+- **THEN** intent proof verification fails closed with a named reason and the
+  Definition of Done cannot pass
+
+#### Scenario: Unsafe or missing artifact path
+
+- **WHEN** a claim names a path that is absolute, traverses outside the
+  project, or does not exist in the project
+- **THEN** intent proof verification fails closed without hashing outside
+  the project or producing a passing proof
+
+#### Scenario: Change id mismatch
+
+- **WHEN** the manifest's declared change id differs from the change
+  directory id being verified
+- **THEN** intent proof verification fails closed and no proof is accepted
+
+### Requirement: Evidence deterministically binds actual code digests and test results
+
+For each declared claim, verification SHALL generate Lean evidence from the
+ticket's project files rather than trusting a precomputed evidence file: it
+SHALL compute the SHA-256 digest of each declared artifact, read the
+verifier's recorded `test-results.json` suite outcomes, and encode those
+actual digests and suite results into a generated Lean module together with
+the manifest's claims. The same inputs SHALL produce the same evidentiary
+content.
+
+#### Scenario: Evidence captures actual artifact digests and suites
+
+- **WHEN** verification runs for a valid manifest over existing project files
+  and recorded test results
+- **THEN** the generated evidence module contains the SHA-256 digest of each
+  declared proposal, built-code, and test-code artifact and the recorded
+  suite pass/fail outcomes
+
+#### Scenario: Missing test results
+
+- **WHEN** the change directory has no valid `test-results.json` when intent
+  proof verification runs
+- **THEN** verification fails closed with a named reason and the Definition
+  of Done cannot pass
+
+#### Scenario: Artifact content changes
+
+- **WHEN** a declared built-code or test-code file changes after a previous
+  verification
+- **THEN** the next verification computes the new digest and the proof is
+  checked against the new evidence, so the recorded digest reflects the
+  actual bytes verified
+
+### Requirement: Lean kernel checks each claim without forbidden axioms
+
+Intent proof verification SHALL compile the shared `Unicron.Intent` Lean
+library, generated evidence and claim definitions, authored proof module,
+and generated checker in a dedicated verifier container with no network
+access, a read-only project mount, and bounded resources. Authored Lean
+SHALL run as an unprivileged UID. Trusted checker inputs SHALL be root-owned
+and not writable by authored Lean code. Verification SHALL accept success
+only when the trusted checker invocation reports success. A missing or
+unavailable verifier service or Lean toolchain SHALL fail closed with a
+named reason. The entire verification SHALL have a finite deadline; expiry
+SHALL terminate and reap the subprocess and fail verification.
+
+For every claim the checker SHALL verify that the authored theorem proves
+that the generated claim's literal id, outcome id, and statement match the
+manifest, that it has the claimed proposition over the generated evidence,
+and that no theorem in the proof depends on an axiom outside the Lean
+standard axioms (`propext`, `Quot.sound`, `Classical.choice`).
+
+#### Scenario: Valid Lean proof accepted
+
+- **WHEN** each authored theorem proves its generated claim over the
+  generated evidence and depends only on allowed axioms
+- **THEN** the checker exits successfully, reports the verified change, and
+  the verification result lists every verified claim with its theorem,
+  artifacts, digests, and required suites
+
+#### Scenario: Unproven or `sorry` proof rejected
+
+- **WHEN** an authored proof uses `sorry`, introduces an unproved axiom, or
+  fails to prove the claimed proposition
+- **THEN** the Lean checker rejects the proof, verification fails closed, and
+  the result names the failure
+
+#### Scenario: Claim id or statement mismatch rejected
+
+- **WHEN** a claim id, outcome id, statement, or theorem name in the manifest
+  does not match what the Lean proof/checker proves
+- **THEN** the checker rejects the proof and verification fails closed
+
+#### Scenario: Lean unavailable
+
+- **WHEN** the configured Lean binary cannot be started, the verifier
+  service is unavailable, or the proof check fails to compile
+- **THEN** verification fails closed with a named reason and the Definition
+  of Done cannot pass
+
+#### Scenario: Authored proof cannot modify trusted checker inputs
+
+- **WHEN** authored Lean attempts to overwrite the generated checker or
+  evidence module
+- **THEN** the write is denied and authored output cannot cause verification
+  to succeed
+
+#### Scenario: Lean exceeds verification deadline
+
+- **WHEN** a Lean subprocess does not complete within the verification
+  deadline
+- **THEN** the subprocess is terminated and reaped, verification fails with
+  a timeout reason, and subsequent verifier work can proceed
+
+### Requirement: Verified intent proof is a persisted gate input and visible result
+
+The runner SHALL verify the linked change's intent proof on verifier
+completion using the ticket's project root and SHALL attach the resulting
+`IntentProofResult` to the ticket before the advance attempt; stale proof
+results SHALL be cleared when verification fails or no result is produced.
+The Definition of Done gate SHALL require a verified intent proof result in
+addition to the required passing suites, and the ticket drill-down SHALL
+expose the result's verified status, claims, theorem names, referenced
+artifacts with digests, required suites, or failure reason.
+
+#### Scenario: Verified proof clears the Definition of Done with passing suites
+
+- **WHEN** the verifier completes with `ok`, the recorded suites pass, and
+  the linked change's Lean intent proof verifies against the ticket's project
+- **THEN** the proof result attaches before the advance attempt and the
+  ticket reaches `done`
+
+#### Scenario: Failed or missing proof refuses the Definition of Done
+
+- **WHEN** the verifier completes with `ok` but the intent proof is missing,
+  malformed, or fails Lean verification
+- **THEN** the Definition of Done refuses the advance with a named unmet
+  criterion, the refused DoD is recorded as a failed step after the verifier
+  `ok`, and repeated refusals escalate through the failure threshold
+
+#### Scenario: Non-verifier steps never attach proof results
+
+- **WHEN** a planner, implementer, or gatekeeper step completes or fails
+- **THEN** the runner does not attach or refresh the ticket's intent proof
+  result from files that role did not produce
+
+#### Scenario: Proof result visible in the drill-down
+
+- **WHEN** a user opens the drill-down of a ticket with an intent proof
+  result
+- **THEN** the dashboard shows whether verification passed, the verified
+  claims and their artifact digests, or the failure reason when it did not
+  verify

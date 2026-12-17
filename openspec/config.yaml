@@ -111,6 +111,27 @@ context: |
     re-derives a refused DoD (every other refused gate still waits for
     human input) so the escalation threshold bounds the retries. The
     drill-down renders the recorded suites.
+  - Intent proof with Lean (validate-intent-with-lean-proofs): each change
+    carries `intent-proof.json` (claims binding proposal, built-code, and
+    test-code artifacts by project-relative path plus required suites) and
+    `proofs/IntentProofs.lean` proving each claim by `by decide`. On verifier
+    completion the runner deterministically recomputes SHA-256 digests of the
+    declared actual files, reads `test-results.json`, generates the Lean
+    evidence/claims module, and compiles the embedded `Unicron.Intent`
+    library, authored proof, and generated checker with Lean (resolved from
+    `UNICRON_LEAN_BIN`, default `lean` on PATH; image pins 4.37.0 under
+    `/opt/lean`). Axioms outside `propext`, `Quot.sound`, and
+    `Classical.choice` (`sorryAx`, custom axioms) are rejected. The verified
+    `IntentProofResult` is persisted on the ticket, required by the
+    Definition of Done gate, refreshed only by verifier steps against the
+    ticket's own project root, and shown in the drill-down with claims,
+    theorem names, artifact digests, required suites, or the failure reason.
+  - Lean proof verification runs in a dedicated container with no network,
+    a read-only project mount and bounded resources; authored Lean runs under
+    a separate unprivileged UID and cannot modify root-owned checker inputs.
+    The app communicates with the worker over a private Unix socket.
+    Lean subprocesses share a 120-second total deadline and run off Tokio
+    executor threads.
   - Compose: `app` serves the real stack on :8080; the `e2e` profile adds
     `stub-opencode` (STUB_OK_DELAY_MS widens transient board columns) and
     `e2e-app` on :8081 against database `unicron_e2e`.

@@ -50,6 +50,7 @@ async fn migrations_create_the_baseline_schema() {
         "project",
         "dashboard_facing",
         "test_results",
+        "intent_proof",
         "blocked",
         "blocked_case",
         "blocked_reason",

@@ -3,6 +3,7 @@
 
 use crate::event::{Actor, ActorRole};
 use crate::gate::RuleBasedGateDecider;
+use crate::intent_proof::IntentProofResult;
 use crate::machine::advance;
 use crate::status::Status;
 use crate::ticket::{SuiteResult, TestResults, Ticket};
@@ -70,7 +71,27 @@ pub fn fully_loaded_ticket() -> Ticket {
     );
     ticket.write_current_state_doc("current state: auth is hand-rolled per page");
     ticket.attach_test_results(passing_results(false));
+    ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
     ticket
+}
+
+/// A verified intent-proof result naming the change, suitable for tests
+/// that only exercise the gate's truth value and not a real Lean run.
+pub fn passing_intent_proof(change_id: &str) -> IntentProofResult {
+    IntentProofResult {
+        verified: true,
+        change_id: change_id.to_string(),
+        claims: Vec::new(),
+        proposal_sha256: Some("0".repeat(64)),
+        error: None,
+        lean_version: Some("Lean (test fixture)".to_string()),
+        output: None,
+    }
+}
+
+/// The failed counterpart for gate refusal tests.
+pub fn failing_intent_proof(change_id: &str, reason: &str) -> IntentProofResult {
+    IntentProofResult::failed(change_id, reason)
 }
 
 pub fn passing_suite(summary: &str) -> SuiteResult {
