@@ -3895,6 +3895,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "libc",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3925,6 +3926,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "hex",
+ "libc",
  "serde",
  "serde_json",
  "sha2 0.10.9",

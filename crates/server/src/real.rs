@@ -71,6 +71,7 @@ const ENV_RECONCILE_MS: &str = "UNICRON_RECONCILE_MS";
 /// The Lean executable used to verify intent proofs (`lean` on PATH by
 /// default; an operator can pin a specific toolchain path).
 const ENV_LEAN_BIN: &str = "UNICRON_LEAN_BIN";
+const ENV_LEAN_VERIFIER_SOCKET: &str = "UNICRON_LEAN_VERIFIER_SOCKET";
 
 // Basic-auth username for the OpenCode endpoint lives with the shared auth
 // helper (`crate::state`); the spawned-instance password arrives as a
@@ -250,6 +251,7 @@ pub async fn start(
         // carry their project and never consult this.
         factory_root: binding.clone(),
         lean_bin: lean_bin(),
+        proof_verifier_socket: std::env::var_os(ENV_LEAN_VERIFIER_SOCKET).map(PathBuf::from),
         ..RunnerOptions::default()
     };
     let fanout = NatsEventFanout::connect(nats_url)

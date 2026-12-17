@@ -2,13 +2,20 @@
 
 ## Execution boundary
 
-Use Bubblewrap (`bwrap`) as a required runtime dependency. Each Lean process
-gets a private mount, PID, IPC, UTS, and network namespace; the host project
-tree and application secrets are not mounted. System and Lean toolchain files
-are read-only. The generated trusted modules are mounted read-only while the
-authored proof is compiled. The generated checker is then run from the
-read-only trusted directory with the compiled proof mounted read-only.
-Missing or unusable Bubblewrap fails closed.
+Run verification in a dedicated Compose container with `network_mode: none`,
+a read-only root filesystem, a read-only project volume, and explicit CPU,
+memory, PID, and scratch limits. The application and verifier exchange a
+length-bounded JSON request and result over a private named-volume Unix
+socket. Only the worker has Lean installed; it receives no application
+environment or network connection.
+
+The worker runs as root only to drop authored Lean processes to a dedicated
+unprivileged UID. Trusted generated modules remain root-owned; the authored
+proof is compiled in a private UID-owned directory. A process-wide lock
+prevents concurrent jobs from sharing that UID's scratch space. The trusted
+checker runs under the same unprivileged UID and can read, but not change,
+root-owned checker inputs. Missing worker configuration, privilege dropping,
+or socket access fails closed.
 
 Only the trusted checker's own output may satisfy the success marker. Output
 from compiling the authored proof is never an acceptance signal.
@@ -23,6 +30,6 @@ workers.
 
 ## Trade-offs
 
-This requires Linux with Bubblewrap namespace support. Other platforms and
-container runtimes that deny the required namespaces fail closed until
-configured to provide the sandbox.
+This isolation requires a Linux Compose deployment and Unix-domain sockets.
+Other deployments need an equivalent isolated verifier service; they fail
+closed rather than running authored Lean in the application process.

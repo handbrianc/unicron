@@ -17,9 +17,11 @@ ENV SQLX_OFFLINE=true
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
     cargo build --release -p unicron \
+    && cargo build --release -p unicron --bin intent-proof-verifier \
     && cargo build --release -p unicron-server --example stub_opencode \
     && mkdir -p /out \
-    && cp target/release/unicron target/release/examples/stub_opencode /out/
+    && cp target/release/unicron target/release/intent-proof-verifier \
+        target/release/examples/stub_opencode /out/
 
 # WASM islands (trunk): the board's hydrate bundle into dist/pkg/.
 RUN rustup target add wasm32-unknown-unknown
@@ -35,10 +37,11 @@ RUN --mount=type=cache,target=/build/target \
 # 2.36 predates the 2.39+ symbols the release binaries need).
 FROM debian:trixie-slim
 # Git and SSH are used to read configured remote bestpractices sidecars.
-# Lean (pinned 4.37.0 via elan under /opt/elan) machine-checks the verifier's
-# intent proofs; the server resolves UNICRON_LEAN_BIN or `lean` on PATH.
+# Lean (pinned 4.37.0 via elan under /opt/elan) machine-checks intent proofs
+# in the dedicated verifier container; the worker resolves UNICRON_LEAN_BIN
+# or `lean` on PATH.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git openssh-client \
+    && apt-get install -y --no-install-recommends ca-certificates curl git openssh-client util-linux \
     && curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh \
     && ELAN_HOME=/opt/elan sh /tmp/elan-init.sh -y --no-modify-path --default-toolchain 4.37.0 \
     && rm /tmp/elan-init.sh \
@@ -46,6 +49,7 @@ RUN apt-get update \
 ENV ELAN_HOME=/opt/elan
 ENV PATH="/opt/elan/bin:${PATH}"
 COPY --from=builder /out/unicron /usr/local/bin/unicron
+COPY --from=builder /out/intent-proof-verifier /usr/local/bin/intent-proof-verifier
 COPY --from=builder /out/stub_opencode /usr/local/bin/stub_opencode
 # The OpenCode v2 CLI (most recent release at build time — the /latest URL):
 # `unicron serve` spawns `opencode serve` itself when nothing answers at the

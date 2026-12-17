@@ -11,8 +11,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -33,6 +39,10 @@ const LEAN_LIBRARY_SOURCE: &str = include_str!("../lean/Unicron/Intent.lean");
 /// Lean standard axioms allowed in a verified proof. Anything else — notably
 /// `sorryAx` or a user-declared axiom — is rejected by the checker.
 const ALLOWED_LEAN_AXIOMS: &[&str] = &["propext", "Quot.sound", "Classical.choice"];
+const LEAN_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_LEAN_OUTPUT_BYTES: usize = 32 * 1024;
+const UNTRUSTED_LEAN_UID: u32 = 65_533;
+static LEAN_VERIFICATION_LOCK: Mutex<()> = Mutex::new(());
 
 /// The kind of project artifact a claim binds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -591,40 +601,246 @@ fn suites_from_results(results: &TestResults) -> Vec<(String, crate::ticket::Sui
     suites
 }
 
-fn run_lean_command(lean_bin: &Path, work_dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new(lean_bin);
-    command.args(args).current_dir(work_dir);
-    let existing = std::env::var_os("LEAN_PATH");
-    let mut lean_path = std::ffi::OsString::from(work_dir.as_os_str());
-    if let Some(existing) = existing.filter(|value| !value.is_empty()) {
-        lean_path.push(":");
-        lean_path.push(existing);
+fn resolve_executable(executable: &Path) -> Result<PathBuf, String> {
+    let candidates = if executable.is_absolute() || executable.components().count() > 1 {
+        vec![executable.to_path_buf()]
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|directory| directory.join(executable))
+            .collect()
+    };
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .map(|candidate| {
+            if candidate.is_absolute() {
+                candidate
+            } else {
+                std::env::current_dir().unwrap_or_default().join(candidate)
+            }
+        })
+        .ok_or_else(|| format!("Lean binary `{}` could not be found", executable.display()))
+}
+
+fn elan_home_for(executable: &Path) -> Option<PathBuf> {
+    std::env::var_os("ELAN_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            executable
+                .parent()
+                .filter(|directory| directory.file_name().is_some_and(|name| name == "bin"))
+                .and_then(Path::parent)
+                .filter(|path| {
+                    path.join("toolchains").is_dir() || path.join("settings.toml").is_file()
+                })
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".elan")))
+        .filter(|path| path.is_dir())
+        .or_else(|| {
+            Path::new("/opt/elan")
+                .is_dir()
+                .then(|| PathBuf::from("/opt/elan"))
+        })
+}
+
+fn isolated_runtime_available() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        // The dedicated verifier container runs as root only so it can start
+        // Lean as a unique, unprivileged user. The container itself supplies
+        // the read-only filesystem, project mounts, network, and resource
+        // boundaries.
+        if unsafe { libc::geteuid() } != 0 {
+            return Err(
+                "isolated intent proof verification requires the dedicated root verifier runtime"
+                    .to_string(),
+            );
+        }
+        if std::env::var_os("UNICRON_LEAN_VERIFIER_WORKER").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+        {
+            return Err(
+                "isolated intent proof verification is only available in the verifier worker"
+                    .to_string(),
+            );
+        }
+        let output = Command::new("setpriv")
+            .arg("--version")
+            .output()
+            .map_err(|error| format!("required `setpriv` utility is unavailable: {error}"))?;
+        if !output.status.success() {
+            return Err("required `setpriv` utility is unavailable".to_string());
+        }
+        Ok(())
     }
-    command.env("LEAN_PATH", lean_path);
-    let output = command.output().map_err(|error| {
-        format!(
-            "Lean binary `{}` could not be started: {error}",
-            lean_bin.display()
-        )
-    })?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if !output.status.success() {
-        let mut combined = String::new();
-        if !stdout.trim().is_empty() {
-            combined.push_str(stdout.trim());
-            combined.push('\n');
-        }
-        if !stderr.trim().is_empty() {
-            combined.push_str(stderr.trim());
-        }
+    #[cfg(not(unix))]
+    {
+        Err("isolated intent proof verification requires a Unix runtime".to_string())
+    }
+}
+
+#[cfg(unix)]
+fn prepare_untrusted_proof_directory(path: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let path_c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|error| format!("invalid proof work directory: {error}"))?;
+    // The UID is private to this process and verification is serialized, so
+    // concurrent proof jobs cannot write each other's scratch directories.
+    let result = unsafe { libc::chown(path_c.as_ptr(), UNTRUSTED_LEAN_UID, UNTRUSTED_LEAN_UID) };
+    if result != 0 {
         return Err(format!(
-            "lean `{}` failed: {}",
-            args.join(" "),
-            truncate_output(combined.trim())
+            "could not assign the proof work directory to the isolated Lean user: {}",
+            std::io::Error::last_os_error()
         ));
     }
-    Ok(format!("{stdout}\n{stderr}"))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("could not restrict proof work directory: {error}"))
+}
+
+#[cfg(not(unix))]
+fn prepare_untrusted_proof_directory(_path: &Path) -> Result<(), String> {
+    Err("isolated intent proof verification requires a Unix runtime".to_string())
+}
+
+fn read_limited(mut reader: impl Read) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let remaining = MAX_LEAN_OUTPUT_BYTES.saturating_sub(output.len());
+                output.extend_from_slice(&chunk[..read.min(remaining)]);
+            }
+        }
+    }
+    output
+}
+
+fn join_output_reader(reader: thread::JoinHandle<Vec<u8>>) -> String {
+    let output = reader.join().unwrap_or_default();
+    let mut output = String::from_utf8_lossy(&output).into_owned();
+    if output.len() >= MAX_LEAN_OUTPUT_BYTES {
+        output.push_str("\n[Lean output truncated]");
+    }
+    output
+}
+
+fn run_child(mut command: Command, description: &str, deadline: Instant) -> Result<String, String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().map_err(|error| {
+        if description.starts_with("setpriv") {
+            format!("required privilege isolation utility `setpriv` could not start: {error}")
+        } else {
+            format!("Lean command could not be started: {error}")
+        }
+    })?;
+    let stdout = child.stdout.take().expect("piped Lean stdout");
+    let stderr = child.stderr.take().expect("piped Lean stderr");
+    let stdout_reader = thread::spawn(move || read_limited(stdout));
+    let stderr_reader = thread::spawn(move || read_limited(stderr));
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = join_output_reader(stdout_reader);
+                let _ = join_output_reader(stderr_reader);
+                return Err("Lean verification exceeded the 120 second deadline".to_string());
+            }
+            Err(error) => {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = join_output_reader(stdout_reader);
+                let _ = join_output_reader(stderr_reader);
+                return Err(format!("could not wait for Lean subprocess: {error}"));
+            }
+        }
+    };
+    let stdout = join_output_reader(stdout_reader);
+    let stderr = join_output_reader(stderr_reader);
+    let output = format!("{stdout}\n{stderr}");
+    if !status.success() {
+        let failure = if description.starts_with("setpriv") {
+            "isolated Lean execution failed"
+        } else {
+            "Lean command failed"
+        };
+        return Err(format!(
+            "{failure} (`{description}`): {}",
+            truncate_output(output.trim())
+        ));
+    }
+    Ok(output)
+}
+
+fn run_lean_command(
+    lean_bin: &Path,
+    trusted_dir: &Path,
+    proof_dir: &Path,
+    untrusted: bool,
+    working_dir: &Path,
+    args: &[&str],
+    deadline: Instant,
+) -> Result<String, String> {
+    let executable = resolve_executable(lean_bin)?;
+    let elan_home = elan_home_for(&executable);
+    let mut command = if untrusted {
+        let mut command = Command::new("setpriv");
+        command.args([
+            format!("--reuid={UNTRUSTED_LEAN_UID}"),
+            format!("--regid={UNTRUSTED_LEAN_UID}"),
+        ]);
+        command.args(["--clear-groups", "--no-new-privs", "--"]);
+        command.arg(&executable);
+        command
+    } else {
+        Command::new(&executable)
+    };
+    let mut path = std::ffi::OsString::new();
+    if let Some(elan_home) = &elan_home {
+        path.push(elan_home.join("bin"));
+        path.push(":");
+    }
+    path.push("/usr/local/bin:/usr/bin:/bin");
+    command
+        .args(args)
+        .current_dir(working_dir)
+        .env_clear()
+        .env("HOME", "/tmp")
+        .env("TMPDIR", "/tmp")
+        .env("PATH", path)
+        .env(
+            "LEAN_PATH",
+            format!("{}:{}", trusted_dir.display(), proof_dir.display()),
+        );
+    if let Some(elan_home) = elan_home {
+        command.env("ELAN_HOME", elan_home);
+    }
+    let description = format!(
+        "{} {}",
+        if untrusted { "setpriv" } else { "lean" },
+        args.join(" ")
+    );
+    run_child(command, &description, deadline)
 }
 
 /// Compiles the embedded library, generated evidence/claims, authored proof,
@@ -637,74 +853,97 @@ fn execute_lean_check(
     evidence_source: &str,
     check_source: &str,
 ) -> Result<(String, String), String> {
-    let version_output = Command::new(lean_bin)
-        .arg("--version")
-        .output()
-        .map_err(|error| {
-            format!(
-                "Lean binary `{}` could not be started: {error}",
-                lean_bin.display()
-            )
-        })?;
-    if !version_output.status.success() {
-        return Err(format!(
-            "Lean binary `{}` failed to report its version: {}",
-            lean_bin.display(),
-            truncate_output(&String::from_utf8_lossy(&version_output.stderr))
-        ));
-    }
-    let lean_version = String::from_utf8_lossy(&version_output.stdout)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-
+    let _verification_guard = LEAN_VERIFICATION_LOCK
+        .lock()
+        .map_err(|_| "Lean verification lock was poisoned".to_string())?;
+    isolated_runtime_available()?;
+    let deadline = Instant::now() + LEAN_CHECK_TIMEOUT;
     let work_dir: PathBuf =
         std::env::temp_dir().join(format!("unicron-intent-proof-{}", Uuid::new_v4()));
-    let result = (|| -> Result<String, String> {
-        std::fs::create_dir_all(work_dir.join("Unicron"))
-            .map_err(|error| format!("could not create proof work directory: {error}"))?;
-        std::fs::write(work_dir.join("Unicron/Intent.lean"), LEAN_LIBRARY_SOURCE)
+    let trusted_dir = work_dir.join("trusted");
+    let proof_dir = work_dir.join("proof");
+    std::fs::create_dir_all(trusted_dir.join("Unicron"))
+        .map_err(|error| format!("could not create proof work directory: {error}"))?;
+    std::fs::create_dir_all(&proof_dir)
+        .map_err(|error| format!("could not create proof work directory: {error}"))?;
+    let result = (|| -> Result<(String, String), String> {
+        std::fs::write(trusted_dir.join("Unicron/Intent.lean"), LEAN_LIBRARY_SOURCE)
             .map_err(|error| format!("could not write Lean library: {error}"))?;
-        std::fs::write(work_dir.join("UnicronGenerated.lean"), evidence_source)
+        std::fs::write(trusted_dir.join("UnicronGenerated.lean"), evidence_source)
             .map_err(|error| format!("could not write generated evidence: {error}"))?;
-        std::fs::write(work_dir.join("IntentProofs.lean"), proof_source)
-            .map_err(|error| format!("could not write proof module: {error}"))?;
-        std::fs::write(work_dir.join("UnicronCheck.lean"), check_source)
+        std::fs::write(trusted_dir.join("UnicronCheck.lean"), check_source)
             .map_err(|error| format!("could not write checker module: {error}"))?;
+        std::fs::write(proof_dir.join("IntentProofs.lean"), proof_source)
+            .map_err(|error| format!("could not write proof module: {error}"))?;
+
+        let version_output = run_lean_command(
+            lean_bin,
+            &trusted_dir,
+            &proof_dir,
+            false,
+            &trusted_dir,
+            &["--version"],
+            deadline,
+        )?;
+        let lean_version = version_output
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
 
         let mut transcript = String::new();
         transcript.push_str(&run_lean_command(
             lean_bin,
-            &work_dir,
+            &trusted_dir,
+            &proof_dir,
+            false,
+            &trusted_dir,
             &["-o", "Unicron/Intent.olean", "Unicron/Intent.lean"],
+            deadline,
         )?);
         transcript.push('\n');
         transcript.push_str(&run_lean_command(
             lean_bin,
-            &work_dir,
+            &trusted_dir,
+            &proof_dir,
+            false,
+            &trusted_dir,
             &["-o", "UnicronGenerated.olean", "UnicronGenerated.lean"],
+            deadline,
         )?);
         transcript.push('\n');
+        prepare_untrusted_proof_directory(&proof_dir)?;
         transcript.push_str(&run_lean_command(
             lean_bin,
-            &work_dir,
+            &trusted_dir,
+            &proof_dir,
+            true,
+            &proof_dir,
             &["-o", "IntentProofs.olean", "IntentProofs.lean"],
+            deadline,
         )?);
         transcript.push('\n');
-        let check_output = run_lean_command(lean_bin, &work_dir, &["UnicronCheck.lean"])?;
+        let check_output = run_lean_command(
+            lean_bin,
+            &trusted_dir,
+            &proof_dir,
+            true,
+            &trusted_dir,
+            &["UnicronCheck.lean"],
+            deadline,
+        )?;
         transcript.push_str(&check_output);
         let marker = format!("UNICRON_PROOF_VERIFIED {change_id}");
-        if !transcript.contains(&marker) {
+        if !check_output.contains(&marker) {
             return Err(format!(
                 "Lean checker finished without emitting the verification marker `{marker}`"
             ));
         }
-        Ok(transcript)
+        Ok((lean_version, truncate_output(&transcript)))
     })();
     let _ = std::fs::remove_dir_all(&work_dir);
-    result.map(|transcript| (lean_version, truncate_output(&transcript)))
+    result
 }
 
 /// Verifies a change's Lean intent proof against the ticket's project.
@@ -977,6 +1216,12 @@ end UnicronProofs
     }
 
     fn lean_bin() -> Option<PathBuf> {
+        if isolated_runtime_available().is_err() {
+            eprintln!(
+                "skipping real-Lean intent proof test: isolated verifier runtime unavailable"
+            );
+            return None;
+        }
         if let Some(explicit) = std::env::var_os("UNICRON_LEAN_BIN") {
             let path = PathBuf::from(explicit);
             if path.is_file() || Command::new(&path).arg("--version").output().is_ok() {
@@ -985,6 +1230,38 @@ end UnicronProofs
         }
         let output = Command::new("lean").arg("--version").output().ok()?;
         output.status.success().then(|| PathBuf::from("lean"))
+    }
+
+    #[test]
+    fn timed_out_child_is_killed_and_reaped() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exec sleep 5"]);
+        let started = Instant::now();
+        let error = run_child(
+            command,
+            "timeout regression",
+            started + Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert!(error.contains("deadline"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn unavailable_isolated_runtime_fails_closed() {
+        if isolated_runtime_available().is_ok() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        write_sample_change(dir.path(), &sample_manifest(), &proof_source());
+        let result = verify_intent_proof(dir.path(), "demo-change", Path::new("/usr/bin/true"));
+        assert!(!result.verified);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("isolated intent proof verification"))
+        );
     }
 
     #[test]
@@ -1209,8 +1486,39 @@ end UnicronProofs
                 .contains("Lean")
         );
 
+        let overwrite_attempt = proof_source().replace(
+            "namespace UnicronProofs",
+            &format!(
+                r#"import Lean
+run_cmd do
+  try
+    liftIO <| IO.FS.writeFile "/trusted/UnicronCheck.lean" "run_cmd logInfo \"UNICRON_PROOF_VERIFIED demo-change\""
+  catch _ =>
+    pure ()
+namespace UnicronProofs"#
+            ),
+        );
+        write_sample_change(dir.path(), &manifest, &overwrite_attempt);
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(
+            result.verified,
+            "the valid proof still verifies while authored Lean cannot edit trusted inputs: {:?}",
+            result.error
+        );
+        assert!(
+            result
+                .output
+                .as_deref()
+                .is_some_and(|output| output.contains("UNICRON_PROOF_VERIFIED demo-change"))
+        );
+
         // `sorry` is rejected by the axiom check.
-        let sorry_proof = proof_source().replace(":= by decide", ":= by sorry");
+        let sorry_proof = proof_source()
+            .replace(":= by decide", ":= by sorry")
+            .replace(
+                "namespace UnicronProofs",
+                "import Lean\nrun_cmd logInfo \"UNICRON_PROOF_VERIFIED demo-change\"\nnamespace UnicronProofs",
+            );
         write_sample_change(dir.path(), &manifest, &sorry_proof);
         let result = verify_intent_proof(dir.path(), "demo-change", &lean);
         assert!(!result.verified);

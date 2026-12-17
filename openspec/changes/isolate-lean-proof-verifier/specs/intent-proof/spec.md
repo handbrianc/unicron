@@ -2,13 +2,14 @@
 
 ### Requirement: Lean kernel checks each claim without forbidden axioms
 
-Intent proof verification SHALL compile the shared `Unicron.Intent` Lean
+intent proof verification SHALL compile the shared `Unicron.Intent` Lean
 library, generated evidence and claim definitions, authored proof module, and
-generated checker with the Lean binary inside an OS-level sandbox. The
-project tree, network, and writable trusted checker inputs SHALL NOT be
-available to authored Lean code. Verification SHALL accept success only
+generated checker in a dedicated verifier container with no network access,
+a read-only project mount, bounded resources, and authored Lean running as
+an unprivileged UID. Trusted checker inputs SHALL be root-owned and not
+writable by authored Lean code. Verification SHALL accept success only
 when the trusted checker invocation reports success. A missing or
-unavailable sandbox or Lean toolchain SHALL fail closed with a named reason.
+unavailable verifier service or Lean toolchain SHALL fail closed with a named reason.
 The entire verification SHALL have a finite deadline; expiry SHALL terminate
 and reap the subprocess and fail verification.
 
@@ -27,8 +28,7 @@ proof depends on an axiom outside the Lean standard axioms (`propext`,
 
 #### Scenario: Sandbox unavailable
 
-- **WHEN** the required OS sandbox is missing or cannot create its isolation
-  boundary
+- **WHEN** the verifier service or its privilege boundary is unavailable
 - **THEN** verification fails closed with a named reason and the Definition
   of Done cannot pass
 

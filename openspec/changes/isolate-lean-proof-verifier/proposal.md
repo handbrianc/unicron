@@ -8,8 +8,8 @@ can also block the verifier runner indefinitely.
 
 ## What Changes
 
-- Run Lean in a fail-closed OS sandbox with no project mount, network access,
-  or writable trusted checker inputs.
+- Run Lean in a dedicated, network-isolated verifier container with a
+  read-only project mount and protected trusted checker inputs.
 - Accept success only from the isolated invocation of the trusted checker.
 - Bound total Lean execution time, kill and reap timed-out processes, and run
   verification outside Tokio executor threads.
@@ -24,4 +24,4 @@ can also block the verifier runner indefinitely.
 ## Non-goals
 
 - Changing the intent-proof manifest or theorem contract.
-- Running Lean when the required sandbox is unavailable.
+- Running Lean when the isolated verifier service is unavailable.

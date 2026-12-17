@@ -40,6 +40,7 @@ services:
       # directory as the factory project instead, set UNICRON_PROJECT_PATH
       # and mount it (the e2e services below do exactly that).
       UNICRON_PROJECTS_ROOT: /projects
+      UNICRON_LEAN_VERIFIER_SOCKET: /run/lean-verifier/verify.sock
       DATABASE_URL: postgres://unicron:unicron@postgres:5432/unicron
       NATS_URL: nats://nats:4222
       # OpenCode runs in this container: the image ships the v2 CLI and
@@ -69,6 +70,7 @@ services:
       # restarts. To inspect the built projects on the host instead, replace
       # this with a bind mount such as `./projects:/projects`.
       - projects:/projects
+      - lean-verifier-socket:/run/lean-verifier
     ports:
       # The board's OpenCode deep links are same-origin: the dashboard
       # reverse-proxies its OpenCode server, so only the dashboard's port is
@@ -80,6 +82,41 @@ services:
         condition: service_healthy
       nats:
         condition: service_healthy
+      lean-verifier:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Lean runs in a separate container with no network. The worker has
+  # read-only access to project files and communicates only over this socket.
+  lean-verifier:
+    build: .
+    command: ["intent-proof-verifier"]
+    user: "0:0"
+    environment:
+      UNICRON_LEAN_VERIFIER_SOCKET: /run/lean-verifier/verify.sock
+      UNICRON_LEAN_VERIFIER_ROOTS: /projects
+      UNICRON_LEAN_VERIFIER_WORKER: "1"
+      UNICRON_LEAN_BIN: /opt/elan/bin/lean
+      ELAN_HOME: /opt/elan
+    volumes:
+      - projects:/projects:ro
+      - lean-verifier-socket:/run/lean-verifier
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    mem_limit: 1g
+    cpus: 1
+    pids_limit: 64
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/lean-verifier/verify.sock"]
+      interval: 2s
+      timeout: 1s
+      retries: 20
     restart: unless-stopped
 
   # --- e2e profile (task 8.1): the full factory flow on the real stack ----
@@ -114,6 +151,7 @@ services:
     environment:
       UNICRON_BIND: 0.0.0.0:8080
       UNICRON_PROJECT_PATH: /app/factory
+      UNICRON_LEAN_VERIFIER_SOCKET: /run/lean-verifier/verify.sock
       # One reconcile attempt per second: the stub's steps take milliseconds,
       # so failed implementer steps retry on this cadence (design D8).
       UNICRON_RECONCILE_MS: "1000"
@@ -129,6 +167,7 @@ services:
       # app only reads the change artifacts and the verifier's recorded
       # results.
       - ./e2e/.compose-factory:/app/factory:ro
+      - e2e-lean-verifier-socket:/run/lean-verifier
     ports:
       # The e2e harness reads the app's published port from E2E_APP_PORT
       # (e2e/compose-global-setup.ts, fallback 8081): change it here and set
@@ -141,9 +180,45 @@ services:
         condition: service_healthy
       stub-opencode:
         condition: service_started
+      e2e-lean-verifier:
+        condition: service_healthy
     profiles: ["e2e"]
+
+  e2e-lean-verifier:
+    build: .
+    image: unicron-e2e:local
+    command: ["intent-proof-verifier"]
+    user: "0:0"
+    environment:
+      UNICRON_LEAN_VERIFIER_SOCKET: /run/lean-verifier/verify.sock
+      UNICRON_LEAN_VERIFIER_ROOTS: /app/factory
+      UNICRON_LEAN_VERIFIER_WORKER: "1"
+      UNICRON_LEAN_BIN: /opt/elan/bin/lean
+      ELAN_HOME: /opt/elan
+    volumes:
+      - ./e2e/.compose-factory:/app/factory:ro
+      - e2e-lean-verifier-socket:/run/lean-verifier
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    mem_limit: 1g
+    cpus: 1
+    pids_limit: 64
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/lean-verifier/verify.sock"]
+      interval: 2s
+      timeout: 1s
+      retries: 20
+    restart: "no"
 
 volumes:
   pgdata:
   natsdata:
   projects:
+  lean-verifier-socket:
+  e2e-lean-verifier-socket:
