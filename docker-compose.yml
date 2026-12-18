@@ -184,6 +184,7 @@ services:
     profiles: ["e2e"]
 
   e2e-lean-verifier:
+    profiles: ["e2e"]
     build: .
     image: unicron-e2e:local
     command: ["intent-proof-verifier"]
