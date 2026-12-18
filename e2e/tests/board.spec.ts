@@ -244,6 +244,78 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
     await expect(transcript.locator(".msg-assistant .msg-role")).toHaveText("assistant");
   });
 
+  test("tool and subagent output stream into the transcript pane", async ({ page }) => {
+    await page.goto(boardUrl());
+
+    const created = await api("POST", "/api/tickets", { title: "streaming work" });
+    const { id } = (await created.json()) as { id: string };
+    const opened = await api("POST", `/api/tickets/${id}/sessions`, {});
+    const { session_id: sessionId } = (await opened.json()) as { session_id: string };
+
+    await card(page, id).locator(".card-title").click();
+    const detail = page.locator(".detail");
+    await detail.getByRole("button", { name: "Transcript" }).click();
+    const transcript = page.locator(".transcript");
+    await expect(transcript).toBeVisible();
+    await expect(transcript).toContainText("No messages yet");
+
+    // A running shell tool appears with its input; its output grows through
+    // passive polling (shell_append emits no SSE event).
+    await emitStub({
+      session_id: sessionId,
+      tool_start: {
+        name: "shell",
+        input: { command: "echo hi" },
+        shell_id: "sh_e2e_live",
+        tool_id: "call_e2e",
+      },
+    });
+    const tool = transcript.locator('.part-tool[data-status="running"]');
+    await expect(tool).toContainText("shell");
+    await expect(tool).toContainText("echo hi");
+
+    await emitStub({
+      session_id: sessionId,
+      shell_append: { shell_id: "sh_e2e_live", text: "first line\n" },
+    });
+    await expect(tool.locator(".part-output")).toContainText("first line", { timeout: 5000 });
+    await emitStub({
+      session_id: sessionId,
+      shell_append: { shell_id: "sh_e2e_live", text: "second line\n" },
+    });
+    await expect(tool.locator(".part-output")).toContainText("second line", { timeout: 5000 });
+
+    // Completion replaces the running block with the completed result.
+    await emitStub({
+      session_id: sessionId,
+      tool_finish: { tool_id: "call_e2e", output: "final output" },
+    });
+    const completed = transcript.locator('.part-tool[data-status="completed"]');
+    await expect(completed).toContainText("final output");
+
+    // A subagent block embeds the child session transcript, which updates
+    // as the child session streams text.
+    const childId = "ses_child_e2e_1";
+    await emitStub({
+      session_id: sessionId,
+      subagent_start: {
+        agent: "General",
+        description: "run child work",
+        prompt: "do child work",
+        child_session_id: childId,
+      },
+    });
+    const subagent = transcript.locator(".part-subagent").last();
+    await expect(subagent).toContainText("General");
+    await expect(subagent).toContainText("run child work");
+
+    await emitStub({ session_id: childId, text: "child streaming output" });
+    await expect(subagent.locator(".subagent-messages")).toContainText(
+      "child streaming output",
+      { timeout: 5000 },
+    );
+  });
+
   test("a ticket without a proposal shows the missing-proposal state", async ({
     page,
   }) => {

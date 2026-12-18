@@ -75,7 +75,7 @@ pub struct SessionInfo {
     pub tokens: TokenUsage,
     pub time: SessionTime,
     pub location: LocationRef,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "parentID", default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,

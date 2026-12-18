@@ -46,7 +46,7 @@ use crate::dto::{
 use crate::events::{EventFanout, InMemoryFanout};
 use mapping::{
     blocked_info, intake_info, intent_proof, next_free_change_id, slugify_title, store_entry,
-    suite_result, supplemental_doc_names, transcript_message, valid_change_id,
+    suite_result, supplemental_doc_names, transcript_is_live, transcript_message, valid_change_id,
 };
 
 /// Session slots the in-memory fan-out buffers before dropping the oldest for
@@ -61,6 +61,9 @@ pub const DASHBOARD_ACTOR: &str = "dashboard";
 
 /// Reconnect backoff for the OpenCode relay.
 pub const RELAY_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Maximum time spent on optional transcript enrichment reads.
+const TRANSCRIPT_ENRICHMENT_BUDGET: Duration = Duration::from_secs(2);
 
 /// The live factory-project binding: `None` until a project is bound.
 /// Shared by every holder; reads snapshot, the swap is one assignment.
@@ -350,16 +353,12 @@ impl AppServices {
 
         // Passive read from OpenCode; closed or unreachable sessions fall
         // back to the mirrored transcript store.
-        let messages = match self
+        let raw_messages = match self
             .client
             .list_messages(session_id, &Default::default())
             .await
         {
-            Ok(response) => response
-                .data
-                .iter()
-                .map(transcript_message)
-                .collect::<Vec<_>>(),
+            Ok(response) => response.data,
             Err(error) => {
                 return match self.transcripts.read(session_id).await {
                     Ok(entries) if !entries.is_empty() => Ok(TranscriptData {
@@ -371,24 +370,66 @@ impl AppServices {
                                 role: entry.speaker.clone(),
                                 text: entry.content.clone(),
                                 at: Some(entry.at.to_rfc3339()),
+                                parts: Vec::new(),
                             })
                             .collect(),
                         generating,
+                        live: generating,
                         error: None,
                     }),
                     Ok(_) => Ok(TranscriptData {
                         session_id: session_id.to_string(),
                         messages: Vec::new(),
                         generating,
+                        live: generating,
                         error: Some(format!("transcript unavailable: {error}")),
                     }),
                     Err(e) => Ok(TranscriptData {
                         session_id: session_id.to_string(),
                         messages: Vec::new(),
                         generating,
+                        live: generating,
                         error: Some(format!("transcript unavailable: {error}; store: {e}")),
                     }),
                 };
+            }
+        };
+
+        // Passive enrichment reads: active sessions determine subagent status
+        // and liveness; the session location supplies shell-output context.
+        let mut session_active = false;
+        let enrichment = async {
+            let active = self.client.list_active_sessions().await.unwrap_or_default();
+            session_active = active.contains_key(session_id);
+            let location = self
+                .client
+                .get_session(session_id)
+                .await
+                .ok()
+                .map(|session| session.location.directory);
+
+            let mut messages = Vec::with_capacity(raw_messages.len());
+            for message in &raw_messages {
+                messages.push(
+                    transcript_message(&self.client, location.as_deref(), &active, message, 0)
+                        .await,
+                );
+            }
+            let live = generating || session_active || transcript_is_live(&messages);
+            (messages, live)
+        };
+        let (messages, live) = match tokio::time::timeout(TRANSCRIPT_ENRICHMENT_BUDGET, enrichment)
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                let mut messages = Vec::with_capacity(raw_messages.len());
+                for message in &raw_messages {
+                    messages
+                        .push(mapping::transcript_message_fallback(&self.client, message).await);
+                }
+                let live = generating || session_active || transcript_is_live(&messages);
+                (messages, live)
             }
         };
 
@@ -396,6 +437,7 @@ impl AppServices {
             session_id: session_id.to_string(),
             messages,
             generating,
+            live,
             error: None,
         })
     }

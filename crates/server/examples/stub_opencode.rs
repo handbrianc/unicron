@@ -37,11 +37,11 @@
 //! OPENCODE_BASE_URL=http://127.0.0.1:<port> unicron serve
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Html;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -67,6 +67,10 @@ struct StubState {
     details: Arc<Mutex<BTreeMap<String, Value>>>,
     /// (ticket, role) -> prompts answered (the fail-then-succeed policy)
     attempts: Arc<Mutex<BTreeMap<(String, String), u32>>>,
+    /// shell id -> captured output bytes (the shell-output endpoint's state)
+    shells: Arc<Mutex<BTreeMap<String, String>>>,
+    /// session ids currently busy (`GET /api/session/active`)
+    active: Arc<Mutex<BTreeSet<String>>>,
     /// fan-out of emitted events (SSE subscribers each get a receiver)
     tx: broadcast::Sender<Value>,
 }
@@ -96,6 +100,66 @@ struct EmitRequest {
     /// (honest-step-completion D1).
     #[serde(default)]
     error: Option<String>,
+    /// Start a running tool part (streaming simulation). `shell` tools get a
+    /// shell id (explicit or generated) whose output the shell endpoint serves.
+    #[serde(default)]
+    tool_start: Option<ToolStartRequest>,
+    /// Append bytes to a shell's captured output. Deliberately emits no SSE
+    /// event: the transcript pane picks the growth up through passive polling.
+    #[serde(default)]
+    shell_append: Option<ShellAppendRequest>,
+    /// Finish the latest (or identified) tool part as completed or errored.
+    #[serde(default)]
+    tool_finish: Option<ToolFinishRequest>,
+    /// Start a simulated subagent: a child session plus the parent's
+    /// `subagent` tool part and job/lineage events.
+    #[serde(default)]
+    subagent_start: Option<SubagentStartRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolStartRequest {
+    #[serde(default = "default_tool_name")]
+    name: String,
+    #[serde(default)]
+    input: Value,
+    #[serde(default)]
+    tool_id: Option<String>,
+    #[serde(default)]
+    shell_id: Option<String>,
+}
+
+fn default_tool_name() -> String {
+    "shell".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct ShellAppendRequest {
+    shell_id: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolFinishRequest {
+    #[serde(default)]
+    tool_id: Option<String>,
+    #[serde(default)]
+    output: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubagentStartRequest {
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    child_session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,6 +201,8 @@ async fn async_main() {
         sessions: Arc::new(Mutex::new(BTreeMap::new())),
         details: Arc::new(Mutex::new(BTreeMap::new())),
         attempts: Arc::new(Mutex::new(BTreeMap::new())),
+        shells: Arc::new(Mutex::new(BTreeMap::new())),
+        active: Arc::new(Mutex::new(BTreeSet::new())),
         tx,
     };
 
@@ -154,6 +220,11 @@ async fn async_main() {
         .route(
             "/api/session/{session_id}/message",
             axum::routing::get(messages),
+        )
+        .route("/api/session/active", axum::routing::get(active_sessions))
+        .route(
+            "/api/shell/{shell_id}/output",
+            axum::routing::get(shell_output),
         )
         // A minimal session page: the board's deep links open
         // `/session/{id}` through the dashboard's proxy, and the E2E follows
@@ -216,6 +287,7 @@ async fn create_session(
         "tokens": { "input": 0.0, "output": 0.0, "reasoning": 0.0, "cache": { "read": 0.0, "write": 0.0 } },
         "time": { "created": now_ms(), "updated": now_ms() },
         "location": { "directory": directory },
+        "parentID": null,
         "title": body.title,
         "agent": body.agent,
         "model": body.model,
@@ -416,6 +488,45 @@ mod tests {
             "server &lt;key&gt; session &lt;img src=x onerror=alert(1)&gt;&amp;&quot;&#39;"
         ));
     }
+
+    #[test]
+    fn idle_job_update_uses_child_parent_and_omits_root_sessions() {
+        let mut details = BTreeMap::new();
+        details.insert("ses_child".to_string(), json!({"parentID": "ses_parent"}));
+        details.insert("ses_root".to_string(), json!({"parentID": null}));
+
+        let update = child_idle_job_update(&details, "ses_child").expect("child update");
+        let info = &update["data"]["info"];
+        assert_eq!(info["kind"], "subagent");
+        assert_eq!(info["id"], "ses_child");
+        assert_eq!(info["sessionID"], "ses_parent");
+        assert_eq!(info["childSessionID"], "ses_child");
+        assert_eq!(info["status"], "completed");
+
+        assert!(child_idle_job_update(&details, "ses_root").is_none());
+        assert!(child_idle_job_update(&details, "ses_missing").is_none());
+    }
+}
+
+fn child_idle_job_update(details: &BTreeMap<String, Value>, session_id: &str) -> Option<Value> {
+    let parent_id = details
+        .get(session_id)?
+        .get("parentID")
+        .and_then(Value::as_str)?;
+
+    Some(json!({
+        "id": format!("evt_{}", nanos()),
+        "type": "experimental.job.updated",
+        "data": {
+            "info": {
+                "kind": "subagent",
+                "id": session_id,
+                "sessionID": parent_id,
+                "status": "completed",
+                "childSessionID": session_id,
+            }
+        },
+    }))
 }
 
 async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) -> Json<Value> {
@@ -444,6 +555,18 @@ async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) 
         }));
     }
     if let Some(status) = &request.status {
+        update_active(&state, &request.session_id, status);
+        if let Some(info) = lock(&state.details).get_mut(&request.session_id) {
+            let now = now_ms();
+            if let Some(time) = info.get_mut("time").and_then(Value::as_object_mut) {
+                time.insert("updated".to_string(), json!(now));
+                if status == "idle" {
+                    time.insert("idle".to_string(), json!(now));
+                } else {
+                    time.insert("busy".to_string(), json!(now));
+                }
+            }
+        }
         let _ = state.tx.send(json!({
             "id": format!("evt_{}", nanos()),
             "type": "session.status",
@@ -452,6 +575,27 @@ async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) 
                 "status": { "type": status },
             },
         }));
+        if status == "idle" {
+            if let Some(update) = child_idle_job_update(&lock(&state.details), &request.session_id)
+            {
+                let _ = state.tx.send(update);
+            }
+        }
+    }
+    if let Some(append) = &request.shell_append {
+        lock(&state.shells)
+            .entry(append.shell_id.clone())
+            .or_default()
+            .push_str(&append.text);
+    }
+    if let Some(spec) = &request.tool_start {
+        start_tool(&state, &request.session_id, spec);
+    }
+    if let Some(finish) = &request.tool_finish {
+        finish_tool(&state, &request.session_id, finish);
+    }
+    if let Some(subagent) = &request.subagent_start {
+        start_subagent(&state, &request.session_id, subagent);
     }
     if let Some(error) = &request.error {
         let marker = json!({
@@ -483,6 +627,369 @@ async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) 
         }));
     }
     Json(json!({ "ok": true }))
+}
+
+fn update_active(state: &StubState, session_id: &str, status: &str) {
+    if status == "idle" {
+        lock(&state.active).remove(session_id);
+    } else {
+        lock(&state.active).insert(session_id.to_string());
+    }
+}
+
+fn start_tool(state: &StubState, session_id: &str, spec: &ToolStartRequest) {
+    let tool_id = spec
+        .tool_id
+        .clone()
+        .unwrap_or_else(|| format!("call_{}", nanos()));
+    let message_id = format!("msg_tool_{}", nanos());
+    let input = if spec.input.is_null() {
+        json!({})
+    } else {
+        spec.input.clone()
+    };
+    let shell_id = spec
+        .shell_id
+        .clone()
+        .or_else(|| (spec.name == "shell").then(|| format!("sh_{}", nanos())));
+    let metadata = match &shell_id {
+        Some(shell_id) => {
+            lock(&state.shells).entry(shell_id.clone()).or_default();
+            json!({ "shellID": shell_id })
+        }
+        None => json!({}),
+    };
+    let content = json!([{
+        "type": "tool",
+        "id": tool_id,
+        "name": spec.name,
+        "executed": true,
+        "state": { "status": "running", "input": input, "metadata": metadata },
+        "time": { "created": now_ms() },
+    }]);
+    let message = json!({
+        "id": message_id,
+        "type": "assistant",
+        "time": { "created": now_ms() },
+        "agent": "stub",
+        "model": { "id": "stub-model", "providerID": "stub" },
+        "content": content,
+    });
+    lock(&state.messages)
+        .entry(session_id.to_string())
+        .or_default()
+        .push(message);
+    lock(&state.active).insert(session_id.to_string());
+    let base = |kind: &str, extra: Value| {
+        let mut data = json!({
+            "sessionID": session_id,
+            "assistantMessageID": message_id,
+            "id": tool_id,
+        });
+        if let (Some(map), Some(extra)) = (data.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                map.insert(key.clone(), value.clone());
+            }
+        }
+        json!({ "id": format!("evt_{}", nanos()), "type": kind, "data": data })
+    };
+    let _ = state.tx.send(base(
+        "session.tool.input.started",
+        json!({ "name": spec.name }),
+    ));
+    let _ = state.tx.send(base(
+        "session.tool.called",
+        json!({ "input": input, "executed": true }),
+    ));
+    if !metadata.as_object().is_some_and(|map| map.is_empty()) {
+        let _ = state.tx.send(base(
+            "session.tool.progress",
+            json!({ "metadata": metadata }),
+        ));
+    }
+    let _ = state.tx.send(base(
+        "session.message.content.updated",
+        json!({ "messageID": message_id, "content": content }),
+    ));
+    let _ = state.tx.send(json!({
+        "id": format!("evt_{}", nanos()),
+        "type": "session.status",
+        "data": { "sessionID": session_id, "status": { "type": "busy" } },
+    }));
+}
+
+fn finish_tool(state: &StubState, session_id: &str, finish: &ToolFinishRequest) {
+    type Emitted = (String, String, Value, Vec<Value>, bool);
+    let mut emitted: Option<Emitted> = None;
+    {
+        let mut all = lock(&state.messages);
+        let Some(transcript) = all.get_mut(session_id) else {
+            return;
+        };
+        for message in transcript.iter_mut().rev() {
+            if message.get("type").and_then(Value::as_str) != Some("assistant") {
+                continue;
+            }
+            let message_id = message["id"].as_str().unwrap_or_default().to_string();
+            let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for part in content.iter_mut().rev() {
+                if part.get("type").and_then(Value::as_str) != Some("tool") {
+                    continue;
+                }
+                let tool_id = part["id"].as_str().unwrap_or_default().to_string();
+                if finish
+                    .tool_id
+                    .as_deref()
+                    .is_some_and(|wanted| wanted != tool_id)
+                {
+                    continue;
+                }
+                let input = part["state"]["input"].clone();
+                let metadata = part["state"]["metadata"].clone();
+                let (status, content_blocks, error) = if let Some(error) = &finish.error {
+                    (
+                        "error",
+                        finish
+                            .output
+                            .clone()
+                            .map(|text| vec![json!({"type": "text", "text": text})])
+                            .unwrap_or_default(),
+                        json!({ "type": "provider_error", "message": error }),
+                    )
+                } else {
+                    (
+                        "completed",
+                        vec![json!({
+                            "type": "text",
+                            "text": finish.output.clone().unwrap_or_default(),
+                        })],
+                        Value::Null,
+                    )
+                };
+                part["state"] = if status == "error" {
+                    json!({
+                        "status": "error",
+                        "input": input,
+                        "error": error,
+                        "content": content_blocks,
+                        "metadata": metadata,
+                    })
+                } else {
+                    json!({
+                        "status": "completed",
+                        "input": input,
+                        "content": content_blocks,
+                        "metadata": metadata,
+                    })
+                };
+                emitted = Some((
+                    message_id,
+                    tool_id,
+                    metadata,
+                    content_blocks,
+                    status == "completed",
+                ));
+                break;
+            }
+            if emitted.is_some() {
+                break;
+            }
+        }
+    }
+    let Some((message_id, tool_id, metadata, content_blocks, ok)) = emitted else {
+        return;
+    };
+    let _ = state.tx.send(json!({
+        "id": format!("evt_{}", nanos()),
+        "type": if ok { "session.tool.success" } else { "session.tool.failed" },
+        "data": if ok {
+            json!({
+                "sessionID": session_id,
+                "assistantMessageID": message_id,
+                "id": tool_id,
+                "content": content_blocks,
+                "executed": true,
+                "metadata": metadata,
+            })
+        } else {
+            json!({
+                "sessionID": session_id,
+                "assistantMessageID": message_id,
+                "id": tool_id,
+                "error": { "type": "provider_error", "message": finish.error.clone().unwrap_or_default() },
+                "executed": true,
+                "content": content_blocks,
+                "metadata": metadata,
+            })
+        },
+    }));
+    let content = lock(&state.messages)
+        .get(session_id)
+        .and_then(|transcript| {
+            transcript
+                .iter()
+                .find(|message| message["id"].as_str() == Some(message_id.as_str()))
+        })
+        .map(|message| message["content"].clone())
+        .unwrap_or(Value::Null);
+    let _ = state.tx.send(json!({
+        "id": format!("evt_{}", nanos()),
+        "type": "session.message.content.updated",
+        "data": { "sessionID": session_id, "messageID": message_id, "content": content },
+    }));
+    update_active(state, session_id, "idle");
+    let _ = state.tx.send(json!({
+        "id": format!("evt_{}", nanos()),
+        "type": "session.status",
+        "data": { "sessionID": session_id, "status": { "type": "idle" } },
+    }));
+}
+
+fn start_subagent(state: &StubState, parent_id: &str, spec: &SubagentStartRequest) {
+    let child_id = spec
+        .child_session_id
+        .clone()
+        .unwrap_or_else(|| format!("ses_child_{}", nanos()));
+    let directory = lock(&state.sessions)
+        .get(parent_id)
+        .map(|binding| binding.2.clone())
+        .unwrap_or_else(|| "/stub".to_string());
+    lock(&state.sessions).insert(
+        child_id.clone(),
+        (String::new(), "subagent".to_string(), directory.clone()),
+    );
+    let now = now_ms();
+    let child_info = json!({
+        "id": child_id,
+        "projectID": "stub",
+        "cost": 0.0,
+        "tokens": { "input": 0.0, "output": 0.0, "reasoning": 0.0, "cache": { "read": 0.0, "write": 0.0 } },
+        "time": { "created": now, "updated": now },
+        "location": { "directory": directory },
+        "parentID": parent_id,
+        "title": spec.description,
+        "agent": spec.agent,
+        "model": null,
+    });
+    lock(&state.details).insert(child_id.clone(), child_info);
+    lock(&state.messages).entry(child_id.clone()).or_default();
+    lock(&state.active).insert(child_id.clone());
+
+    let tool_id = format!("call_{}", nanos());
+    let message_id = format!("msg_tool_{}", nanos());
+    let boilerplate = format!("The subagent is working in the background (sessionID: {child_id})");
+    let input = json!({
+        "agent": spec.agent,
+        "description": spec.description,
+        "prompt": spec.prompt,
+    });
+    let metadata = json!({
+        "sessionID": child_id,
+        "status": "running",
+        "truncated": false,
+    });
+    let content = json!([{
+        "type": "tool",
+        "id": tool_id,
+        "name": "subagent",
+        "executed": true,
+        "state": {
+            "status": "completed",
+            "input": input,
+            "content": [{ "type": "text", "text": boilerplate }],
+            "metadata": metadata,
+        },
+        "time": { "created": now },
+    }]);
+    let message = json!({
+        "id": message_id,
+        "type": "assistant",
+        "time": { "created": now },
+        "agent": "stub",
+        "model": { "id": "stub-model", "providerID": "stub" },
+        "content": content,
+    });
+    lock(&state.messages)
+        .entry(parent_id.to_string())
+        .or_default()
+        .push(message);
+    lock(&state.active).insert(parent_id.to_string());
+
+    let _ = state.tx.send(json!({
+        "id": format!("evt_{}", nanos()),
+        "type": "session.created",
+        "data": {
+            "sessionID": child_id,
+            "projectID": "stub",
+            "location": { "directory": directory },
+            "slug": "stub",
+            "version": "0",
+            "parentID": parent_id,
+            "title": spec.description,
+            "agent": spec.agent,
+        },
+    }));
+    let _ = state.tx.send(json!({
+        "id": format!("evt_{}", nanos()),
+        "type": "experimental.job.updated",
+        "data": {
+            "info": {
+                "kind": "subagent",
+                "id": child_id,
+                "sessionID": parent_id,
+                "status": "running",
+                "childSessionID": child_id,
+                "title": spec.description,
+                "agent": spec.agent,
+                "description": spec.description,
+                "time": { "started": now },
+            }
+        },
+    }));
+    let _ = state.tx.send(json!({
+        "id": format!("evt_{}", nanos()),
+        "type": "session.message.content.updated",
+        "data": { "sessionID": parent_id, "messageID": message_id, "content": content },
+    }));
+}
+
+async fn active_sessions(State(state): State<StubState>) -> Json<Value> {
+    let active = lock(&state.active);
+    let mut data = serde_json::Map::new();
+    for session_id in active.iter() {
+        data.insert(session_id.clone(), json!({ "type": "running" }));
+    }
+    Json(json!({ "data": Value::Object(data) }))
+}
+
+async fn shell_output(
+    State(state): State<StubState>,
+    Path(shell_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Json<Value> {
+    let output = lock(&state.shells)
+        .get(&shell_id)
+        .cloned()
+        .unwrap_or_default();
+    let size = output.len();
+    let cursor = query
+        .get("cursor")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(size);
+    let limit = query
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
+    let end = (cursor + limit).min(size);
+    let slice = &output.as_bytes()[cursor..end];
+    let text = String::from_utf8_lossy(slice);
+    Json(json!({
+        "location": { "directory": "/stub" },
+        "data": { "output": text, "cursor": end, "size": size, "truncated": false }
+    }))
 }
 
 /// `unicron <role> for ticket <id>` → `(ticket, role)`; empty for sessions

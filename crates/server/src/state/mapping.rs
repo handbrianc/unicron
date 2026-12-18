@@ -4,17 +4,22 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use futures_util::future::BoxFuture;
+use serde_json::Value;
 use unicron_core::{
     ActorRole, BlockInfo, EscalationCase, GateKind, Intake, IntentProofResult, Status, SuiteResult,
     TranscriptEntry, USER_SPEAKER, VerifiedClaim,
 };
 use unicron_opencode_client::types::message::{
-    AssistantContent, KnownContent, KnownMessage, SessionMessage, ToolState,
+    AssistantContent, AssistantMessage, KnownContent, KnownMessage, MessageOutcome, SessionMessage,
+    StructuredError, ToolPart, ToolState,
 };
+use unicron_opencode_client::types::session::{ListOrder, MessageListQuery};
+use unicron_opencode_client::{ActiveSessions, OpenCodeClient};
 
 use crate::dto::{
     BlockedInfo, IntakeInfo, IntentClaimDto, IntentProofDto, MutationError, ProofArtifactDto,
-    SuiteResultDto, TranscriptMessage,
+    SuiteResultDto, TranscriptMessage, TranscriptPart,
 };
 
 pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
@@ -233,49 +238,402 @@ pub(super) async fn supplemental_doc_names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// Map one OpenCode message into a transcript entry.
-pub(super) fn transcript_message(message: &SessionMessage) -> TranscriptMessage {
-    match message {
-        SessionMessage::Known(KnownMessage::User(user)) => TranscriptMessage {
-            id: Some(user.id.clone()),
-            role: USER_SPEAKER.to_string(),
-            text: user.text.clone(),
-            at: Some(epoch_to_rfc3339(user.time.created)),
-        },
-        SessionMessage::Known(KnownMessage::Assistant(assistant)) => {
-            let mut text = String::new();
-            for part in &assistant.content {
-                let AssistantContent::Known(KnownContent::Text(text_part)) = part else {
-                    continue;
-                };
+/// Cap on nested subagent transcript resolution: one level of child, plus
+/// deeper children if an agent recursively delegates, without unbounded reads.
+const MAX_TRANSCRIPT_DEPTH: usize = 2;
+
+/// Byte cap for one live shell-output read (the server's own background shell
+/// helper uses the same 1 MiB cap).
+const SHELL_OUTPUT_LIMIT: u64 = 1_048_576;
+
+/// Maximum number of child transcript pages embedded in the board response.
+const MAX_CHILD_TRANSCRIPT_PAGES: usize = 50;
+
+/// Map one OpenCode message into a transcript entry, enriching running shell
+/// tools with live output and embedding subagent child transcripts. All
+/// enrichment is passive GET reads; failures degrade to partial rendering.
+pub(super) fn transcript_message<'a>(
+    client: &'a OpenCodeClient,
+    location: Option<&'a str>,
+    active: &'a ActiveSessions,
+    message: &'a SessionMessage,
+    depth: usize,
+) -> BoxFuture<'a, TranscriptMessage> {
+    transcript_message_with_enrichment(client, location, active, message, depth, true)
+}
+
+fn transcript_message_with_enrichment<'a>(
+    client: &'a OpenCodeClient,
+    location: Option<&'a str>,
+    active: &'a ActiveSessions,
+    message: &'a SessionMessage,
+    depth: usize,
+    enrich: bool,
+) -> BoxFuture<'a, TranscriptMessage> {
+    Box::pin(async move {
+        match message {
+            SessionMessage::Known(KnownMessage::User(user)) => TranscriptMessage {
+                id: Some(user.id.clone()),
+                role: USER_SPEAKER.to_string(),
+                text: user.text.clone(),
+                at: Some(epoch_to_rfc3339(user.time.created)),
+                parts: Vec::new(),
+            },
+            SessionMessage::Known(KnownMessage::Assistant(assistant)) => {
+                assistant_transcript(client, location, active, assistant, depth, enrich).await
+            }
+            SessionMessage::Known(KnownMessage::Idle(idle)) => TranscriptMessage {
+                id: Some(idle.id.clone()),
+                role: "idle".to_string(),
+                text: idle_message_text(idle),
+                at: Some(epoch_to_rfc3339(idle.time.created)),
+                parts: Vec::new(),
+            },
+            other => TranscriptMessage {
+                id: other.id().map(str::to_string),
+                role: other.kind().to_string(),
+                text: String::new(),
+                at: None,
+                parts: Vec::new(),
+            },
+        }
+    })
+}
+
+/// Map a transcript message without requesting any live enrichment data.
+///
+/// This retains message content and structured tool/subagent state while
+/// leaving live shell output and nested child messages absent.
+pub(super) async fn transcript_message_fallback(
+    client: &OpenCodeClient,
+    message: &SessionMessage,
+) -> TranscriptMessage {
+    let active = ActiveSessions::default();
+    transcript_message_with_enrichment(client, None, &active, message, 0, false).await
+}
+
+async fn assistant_transcript(
+    client: &OpenCodeClient,
+    location: Option<&str>,
+    active: &ActiveSessions,
+    assistant: &AssistantMessage,
+    depth: usize,
+    enrich: bool,
+) -> TranscriptMessage {
+    let mut text = String::new();
+    let mut parts = Vec::new();
+    for part in &assistant.content {
+        match part {
+            AssistantContent::Known(KnownContent::Text(text_part)) => {
                 if !text.is_empty() {
                     text.push('\n');
                 }
                 text.push_str(&text_part.text);
+                parts.push(TranscriptPart::Text {
+                    text: text_part.text.clone(),
+                });
             }
-            for part in &assistant.content {
-                let AssistantContent::Known(KnownContent::Tool(tool)) = part else {
-                    continue;
+            AssistantContent::Known(KnownContent::Reasoning(reasoning)) => {
+                if !reasoning.text.is_empty() {
+                    parts.push(TranscriptPart::Reasoning {
+                        text: reasoning.text.clone(),
+                    });
+                }
+            }
+            AssistantContent::Known(KnownContent::Tool(tool)) => {
+                parts.push(
+                    tool_transcript_part(client, location, active, tool, depth, enrich).await,
+                );
+            }
+            AssistantContent::Unknown(_) => {}
+        }
+    }
+    // Legacy flat text keeps the pre-parts markers for API consumers that do
+    // not read structured parts.
+    for part in &assistant.content {
+        if let AssistantContent::Known(KnownContent::Tool(tool)) = part {
+            text.push_str(&format!(
+                "\n[tool {} — {}]",
+                tool.name,
+                tool_state_label(&tool.state)
+            ));
+        }
+    }
+    TranscriptMessage {
+        id: Some(assistant.id.clone()),
+        role: "assistant".to_string(),
+        text,
+        at: Some(epoch_to_rfc3339(assistant.time.created)),
+        parts,
+    }
+}
+
+/// Extracted tool state details, owned so they can cross await points.
+struct ToolDetails {
+    status: &'static str,
+    input: Option<String>,
+    input_value: Option<Value>,
+    output: Option<String>,
+    error: Option<String>,
+    shell_id: Option<String>,
+    session_id: Option<String>,
+}
+
+fn tool_state_details(state: &ToolState) -> ToolDetails {
+    match state {
+        ToolState::Streaming { input } => ToolDetails {
+            status: "streaming",
+            input: non_empty(input.clone()),
+            input_value: None,
+            output: None,
+            error: None,
+            shell_id: None,
+            session_id: None,
+        },
+        ToolState::Running { input, metadata } => ToolDetails {
+            status: "running",
+            input: pretty_input(input),
+            input_value: Some(input.clone()),
+            output: None,
+            error: None,
+            shell_id: metadata_string(metadata.as_ref(), "shellID"),
+            session_id: metadata_string(metadata.as_ref(), "sessionID"),
+        },
+        ToolState::Completed {
+            input,
+            content,
+            metadata,
+        } => ToolDetails {
+            status: "completed",
+            input: pretty_input(input),
+            input_value: Some(input.clone()),
+            output: content_text(content),
+            error: None,
+            shell_id: metadata_string(metadata.as_ref(), "shellID"),
+            session_id: metadata_string(metadata.as_ref(), "sessionID"),
+        },
+        ToolState::Error {
+            input,
+            error,
+            content,
+            metadata,
+        } => ToolDetails {
+            status: "error",
+            input: pretty_input(input),
+            input_value: Some(input.clone()),
+            output: content.as_deref().and_then(content_text),
+            error: Some(structured_error_text(error)),
+            shell_id: metadata_string(metadata.as_ref(), "shellID"),
+            session_id: metadata_string(metadata.as_ref(), "sessionID"),
+        },
+    }
+}
+
+async fn tool_transcript_part(
+    client: &OpenCodeClient,
+    location: Option<&str>,
+    active: &ActiveSessions,
+    tool: &ToolPart,
+    depth: usize,
+    enrich: bool,
+) -> TranscriptPart {
+    if tool.name == "subagent" {
+        return subagent_transcript_part(client, location, active, tool, depth, enrich).await;
+    }
+    let details = tool_state_details(&tool.state);
+    let mut output = details.output;
+    if enrich
+        && details.status == "running"
+        && let Some(shell_id) = details.shell_id.as_deref()
+        && let Some(shell_output) = live_shell_output(client, shell_id, location).await
+    {
+        output = Some(shell_output);
+    }
+    TranscriptPart::Tool {
+        id: tool.id.clone(),
+        name: tool.name.clone(),
+        status: details.status.to_string(),
+        input: details.input,
+        output,
+        error: details.error,
+    }
+}
+
+async fn subagent_transcript_part(
+    client: &OpenCodeClient,
+    location: Option<&str>,
+    active: &ActiveSessions,
+    tool: &ToolPart,
+    depth: usize,
+    enrich: bool,
+) -> TranscriptPart {
+    let details = tool_state_details(&tool.state);
+    let mut agent = None;
+    let mut description = None;
+    let mut prompt = None;
+    let mut session_id = details.session_id.clone();
+    if let Some(input) = details.input_value.as_ref() {
+        agent = input_string(input, "agent");
+        description = input_string(input, "description");
+        prompt = input_string(input, "prompt");
+        if session_id.is_none() {
+            session_id = input_string(input, "sessionID");
+        }
+    }
+    if session_id.is_none() {
+        session_id = details
+            .output
+            .as_deref()
+            .and_then(parse_subagent_session_id);
+    }
+
+    let mut transcript = Vec::new();
+    let mut child_outcome = None;
+    let mut child_error = None;
+    let mut child_active = false;
+    if enrich && let Some(child_id) = session_id.as_deref() {
+        child_active = active.contains_key(child_id);
+        if depth < MAX_TRANSCRIPT_DEPTH {
+            let mut query = MessageListQuery {
+                order: Some(ListOrder::Desc),
+                ..Default::default()
+            };
+            let mut messages = Vec::new();
+            let mut pages = 0;
+            loop {
+                let Ok(response) = client.list_messages(child_id, &query).await else {
+                    break;
                 };
-                text.push_str(&format!(
-                    "\n[tool {} — {}]",
-                    tool.name,
-                    tool_state_label(&tool.state)
-                ));
+                messages.extend(response.data);
+                pages += 1;
+                match response.cursor.next {
+                    Some(cursor) if pages < MAX_CHILD_TRANSCRIPT_PAGES => {
+                        query.cursor = Some(cursor);
+                    }
+                    _ => break,
+                }
             }
-            TranscriptMessage {
-                id: Some(assistant.id.clone()),
-                role: "assistant".to_string(),
-                text,
-                at: Some(epoch_to_rfc3339(assistant.time.created)),
+            // OpenCode returns each page newest-first; pages follow their
+            // next cursor toward older messages, so reversing the combined
+            // list yields chronological order.
+            messages.reverse();
+            child_outcome = terminal_idle_outcome(&messages);
+            child_error = terminal_idle_error(&messages);
+            for child_message in &messages {
+                transcript.push(
+                    transcript_message_with_enrichment(
+                        client,
+                        location,
+                        active,
+                        child_message,
+                        depth + 1,
+                        enrich,
+                    )
+                    .await,
+                );
             }
         }
-        other => TranscriptMessage {
-            id: other.id().map(str::to_string),
-            role: other.kind().to_string(),
-            text: String::new(),
-            at: None,
-        },
+    }
+
+    let status = if details.status == "error" {
+        "error".to_string()
+    } else if session_id.is_some() {
+        if child_active || matches!(details.status, "streaming" | "running") {
+            "running".to_string()
+        } else {
+            match child_outcome {
+                Some(MessageOutcome::Failed) => "error".to_string(),
+                Some(_) => "completed".to_string(),
+                None => details.status.to_string(),
+            }
+        }
+    } else {
+        details.status.to_string()
+    };
+
+    TranscriptPart::Subagent {
+        id: tool.id.clone(),
+        name: tool.name.clone(),
+        status,
+        agent,
+        description,
+        prompt,
+        session_id,
+        error: details.error.or(child_error),
+        transcript,
+    }
+}
+
+async fn live_shell_output(
+    client: &OpenCodeClient,
+    shell_id: &str,
+    location: Option<&str>,
+) -> Option<String> {
+    let initial = client
+        .get_shell_output(shell_id, 0, SHELL_OUTPUT_LIMIT, location)
+        .await
+        .ok()?;
+    if initial.size <= SHELL_OUTPUT_LIMIT && initial.cursor >= initial.size && !initial.truncated {
+        return non_empty(initial.output);
+    }
+
+    // The endpoint uses an absolute byte cursor. Read the end of the stream
+    // once its total size is known instead of repeatedly showing the same
+    // 1 MiB prefix while a shell is producing more output.
+    let cursor = initial.size.saturating_sub(SHELL_OUTPUT_LIMIT);
+    let tail = client
+        .get_shell_output(shell_id, cursor, SHELL_OUTPUT_LIMIT, location)
+        .await;
+    let Ok(tail) = tail else {
+        return non_empty(format!(
+            "[... {} bytes omitted; unable to fetch shell output tail ...]\n{}",
+            initial.size.saturating_sub(initial.cursor),
+            initial.output
+        ));
+    };
+    if tail.output.is_empty() {
+        return Some("[... shell output tail was unavailable ...]".to_string());
+    }
+    let actual_start = tail.cursor.saturating_sub(tail.output.len() as u64);
+    let mut output = String::new();
+    if actual_start > 0 {
+        output.push_str(&format!("[... {actual_start} bytes omitted ...]\n"));
+    } else if initial.truncated {
+        output.push_str("[... OpenCode reports omitted shell output ...]\n");
+    }
+    if tail.truncated {
+        output.push_str("[... OpenCode reports additional truncation in the shell tail ...]\n");
+    }
+    output.push_str(&tail.output);
+    if tail.cursor < tail.size {
+        output.push_str(&format!(
+            "\n[... {} newer bytes omitted ...]",
+            tail.size - tail.cursor
+        ));
+    }
+    non_empty(output)
+}
+
+/// True when any part of the shown transcript is still producing output.
+/// Used to report `TranscriptData.live` so the UI polls only while needed.
+pub(super) fn transcript_is_live(messages: &[TranscriptMessage]) -> bool {
+    messages.iter().any(message_has_live_part)
+}
+
+fn message_has_live_part(message: &TranscriptMessage) -> bool {
+    message.parts.iter().any(part_has_live)
+}
+
+fn part_has_live(part: &TranscriptPart) -> bool {
+    match part {
+        TranscriptPart::Tool { status, .. } => matches!(status.as_str(), "streaming" | "running"),
+        TranscriptPart::Subagent {
+            status, transcript, ..
+        } => {
+            matches!(status.as_str(), "streaming" | "running")
+                || transcript.iter().any(message_has_live_part)
+        }
+        TranscriptPart::Text { .. } | TranscriptPart::Reasoning { .. } => false,
     }
 }
 
@@ -286,6 +644,91 @@ fn tool_state_label(state: &ToolState) -> &'static str {
         ToolState::Completed { .. } => "completed",
         ToolState::Error { .. } => "error",
     }
+}
+
+fn metadata_string(metadata: Option<&Value>, key: &str) -> Option<String> {
+    metadata
+        .and_then(Value::as_object)
+        .and_then(|map| map.get(key))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn input_string(input: &Value, key: &str) -> Option<String> {
+    metadata_string(Some(input), key)
+}
+
+fn parse_subagent_session_id(output: &str) -> Option<String> {
+    let marker = "(sessionID: ";
+    let start = output.find(marker)? + marker.len();
+    let rest = &output[start..];
+    let end = rest.find(')')?;
+    let id = rest[..end].trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+fn terminal_idle_outcome(messages: &[SessionMessage]) -> Option<MessageOutcome> {
+    terminal_idle(messages).map(|idle| idle.outcome)
+}
+
+fn terminal_idle_error(messages: &[SessionMessage]) -> Option<String> {
+    terminal_idle(messages)
+        .and_then(|idle| idle.error.as_ref())
+        .map(structured_error_text)
+}
+
+fn terminal_idle(
+    messages: &[SessionMessage],
+) -> Option<&unicron_opencode_client::types::message::IdleMessage> {
+    messages.iter().rev().find_map(|message| match message {
+        SessionMessage::Known(KnownMessage::Idle(idle)) => Some(idle),
+        _ => None,
+    })
+}
+
+fn idle_message_text(idle: &unicron_opencode_client::types::message::IdleMessage) -> String {
+    match (idle.outcome, idle.error.as_ref()) {
+        (MessageOutcome::Failed, Some(error)) => {
+            format!("Run failed: {}", structured_error_text(error))
+        }
+        (MessageOutcome::Failed, None) => "Run failed".to_string(),
+        (MessageOutcome::Succeeded, _) => "Run succeeded".to_string(),
+        (MessageOutcome::Interrupted, _) => "Run interrupted".to_string(),
+    }
+}
+
+fn pretty_input(input: &Value) -> Option<String> {
+    if input.is_null() {
+        return None;
+    }
+    Some(
+        serde_json::to_string_pretty(input)
+            .unwrap_or_else(|_| serde_json::to_string(input).unwrap_or_default()),
+    )
+}
+
+fn content_text(content: &[Value]) -> Option<String> {
+    let texts: Vec<&str> = content
+        .iter()
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .collect();
+    if texts.is_empty() {
+        None
+    } else {
+        Some(texts.join("\n"))
+    }
+}
+
+fn structured_error_text(error: &StructuredError) -> String {
+    if error.message.is_empty() {
+        error.kind.clone()
+    } else {
+        error.message.clone()
+    }
+}
+
+fn non_empty(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
 }
 
 fn epoch_to_rfc3339(epoch_ms: f64) -> String {

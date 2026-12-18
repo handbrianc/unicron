@@ -13,7 +13,10 @@ export async function globalTeardown() {
   try {
     execFileSync(
       "docker",
-      ["compose", "--profile", "e2e", "rm", "-sf", "e2e-app", "stub-opencode"],
+      [
+        "compose", "--profile", "e2e", "rm", "-sf",
+        "e2e-app", "stub-opencode", "e2e-lean-verifier",
+      ],
       { cwd: repoRoot, stdio: "inherit" },
     );
   } catch (error) {

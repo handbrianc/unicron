@@ -146,16 +146,24 @@ pub enum KnownEvent {
     SessionReasoningEnded(StreamEndEvent),
     #[serde(rename = "session.tool.input.started")]
     SessionToolInputStarted(ToolInputStartedEvent),
+    #[serde(rename = "session.tool.input.delta")]
+    SessionToolInputDelta(ToolInputDeltaEvent),
     #[serde(rename = "session.tool.input.ended")]
     SessionToolInputEnded(ToolInputEndedEvent),
     #[serde(rename = "session.tool.called")]
     SessionToolCalled(ToolCalledEvent),
+    #[serde(rename = "session.tool.durable")]
+    SessionToolDurable(ToolDurableEvent),
     #[serde(rename = "session.tool.progress")]
     SessionToolProgress(ToolProgressEvent),
     #[serde(rename = "session.tool.success")]
     SessionToolSuccess(ToolSuccessEvent),
     #[serde(rename = "session.tool.failed")]
     SessionToolFailed(ToolFailedEvent),
+    #[serde(rename = "session.message.content.updated")]
+    SessionMessageContentUpdated(MessageContentUpdatedEvent),
+    #[serde(rename = "experimental.job.updated")]
+    ExperimentalJobUpdated(JobUpdatedEvent),
     #[serde(rename = "permission.asked")]
     PermissionAsked(PermissionAskedEvent),
 }
@@ -194,11 +202,15 @@ impl KnownEvent {
             SessionReasoningDelta => "session.reasoning.delta",
             SessionReasoningEnded => "session.reasoning.ended",
             SessionToolInputStarted => "session.tool.input.started",
+            SessionToolInputDelta => "session.tool.input.delta",
             SessionToolInputEnded => "session.tool.input.ended",
             SessionToolCalled => "session.tool.called",
+            SessionToolDurable => "session.tool.durable",
             SessionToolProgress => "session.tool.progress",
             SessionToolSuccess => "session.tool.success",
             SessionToolFailed => "session.tool.failed",
+            SessionMessageContentUpdated => "session.message.content.updated",
+            ExperimentalJobUpdated => "experimental.job.updated",
             PermissionAsked => "permission.asked",
         )
     }
@@ -228,11 +240,15 @@ impl KnownEvent {
             KnownEvent::SessionReasoningDelta(e) => Some(e.data.session_id()),
             KnownEvent::SessionReasoningEnded(e) => Some(e.data.session_id()),
             KnownEvent::SessionToolInputStarted(e) => Some(e.data.session_id()),
+            KnownEvent::SessionToolInputDelta(e) => Some(e.data.session_id()),
             KnownEvent::SessionToolInputEnded(e) => Some(e.data.session_id()),
             KnownEvent::SessionToolCalled(e) => Some(e.data.session_id()),
+            KnownEvent::SessionToolDurable(e) => Some(e.data.session_id()),
             KnownEvent::SessionToolProgress(e) => Some(e.data.session_id()),
             KnownEvent::SessionToolSuccess(e) => Some(e.data.session_id()),
             KnownEvent::SessionToolFailed(e) => Some(e.data.session_id()),
+            KnownEvent::SessionMessageContentUpdated(e) => Some(e.data.session_id()),
+            KnownEvent::ExperimentalJobUpdated(e) => Some(e.data.session_id()),
             KnownEvent::PermissionAsked(e) => Some(e.data.session_id()),
         }
     }
@@ -267,11 +283,14 @@ session_scoped!(
     StreamDeltaData => session_id,
     StreamEndData => session_id,
     ToolInputStartedData => session_id,
+    ToolInputDeltaData => session_id,
     ToolInputEndedData => session_id,
     ToolCalledData => session_id,
+    ToolDurableData => session_id,
     ToolProgressData => session_id,
     ToolSuccessData => session_id,
     ToolFailedData => session_id,
+    MessageContentUpdatedData => session_id,
     PermissionAskedData => session_id,
 );
 
@@ -302,11 +321,15 @@ event!(StreamStartEvent, StreamStartData);
 event!(StreamDeltaEvent, StreamDeltaData);
 event!(StreamEndEvent, StreamEndData);
 event!(ToolInputStartedEvent, ToolInputStartedData);
+event!(ToolInputDeltaEvent, ToolInputDeltaData);
 event!(ToolInputEndedEvent, ToolInputEndedData);
 event!(ToolCalledEvent, ToolCalledData);
+event!(ToolDurableEvent, ToolDurableData);
 event!(ToolProgressEvent, ToolProgressData);
 event!(ToolSuccessEvent, ToolSuccessData);
 event!(ToolFailedEvent, ToolFailedData);
+event!(MessageContentUpdatedEvent, MessageContentUpdatedData);
+event!(JobUpdatedEvent, JobUpdatedData);
 event!(PermissionAskedEvent, PermissionAskedData);
 
 /// `server.connected` payload: the stream's random ID.
@@ -520,6 +543,17 @@ pub struct ToolInputStartedData {
     pub name: String,
 }
 
+/// `session.tool.input.delta` payload (streamed partial tool input).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolInputDeltaData {
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    #[serde(rename = "assistantMessageID")]
+    pub assistant_message_id: String,
+    pub id: String,
+    pub delta: String,
+}
+
 /// `session.tool.input.ended` payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolInputEndedData {
@@ -541,6 +575,18 @@ pub struct ToolCalledData {
     pub id: String,
     pub input: Value,
     pub executed: bool,
+}
+
+/// `session.tool.durable` payload (durable tool state snapshot).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDurableData {
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    #[serde(rename = "assistantMessageID")]
+    pub assistant_message_id: String,
+    pub id: String,
+    #[serde(default)]
+    pub data: Value,
 }
 
 /// `session.tool.progress` payload.
@@ -582,6 +628,64 @@ pub struct ToolFailedData {
     pub content: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+}
+
+/// `session.message.content.updated` payload: the full assistant content
+/// array for `messageID`. Content parts stay raw JSON here so unknown part
+/// kinds never break decoding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MessageContentUpdatedData {
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    #[serde(default)]
+    pub content: Vec<Value>,
+}
+
+/// `experimental.job.updated` payload: one background job's info.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobUpdatedData {
+    pub info: JobInfo,
+}
+
+impl JobUpdatedData {
+    /// The job's parent session id.
+    pub fn session_id_value(&self) -> &str {
+        &self.info.session_id
+    }
+}
+
+/// Background job info (`Job.Info`): subagent, shell, and other job kinds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobInfo {
+    pub kind: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(
+        rename = "childSessionID",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub child_session_id: Option<String>,
+    #[serde(rename = "shellID", default, skip_serializing_if = "Option::is_none")]
+    pub shell_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl SessionScoped for JobUpdatedData {
+    fn session_id(&self) -> &str {
+        self.session_id_value()
+    }
 }
 
 /// `permission.asked` payload.

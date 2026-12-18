@@ -179,6 +179,18 @@ context: |
     is not published on the machine it runs on.
   - Integration tests skip (with a notice) when Postgres/NATS are not
     reachable, so `cargo test --workspace` passes on fresh clones.
+  - Streaming tool transcript (stream-tool-transcript): the board transcript
+    pane renders structured assistant parts — text, collapsible reasoning,
+    tool blocks (name, status, input, output, error), and inline subagent
+    blocks embedding the child session's transcript. The passive transcript
+    read enriches running shell tools from `GET /api/shell/{id}/output`
+    (location-scoped via `x-opencode-directory`), derives subagent status and
+    `TranscriptData.live` from active sessions, and keeps legacy `text` plus
+    the mirrored snapshot fallback. The relay publishes `TranscriptUpdated`
+    for tool streaming/content/job/shell events and resolves child-session
+    events to the linked parent; the hydrated pane refetches over SSE and
+    passively polls every 750 ms while the transcript is live. OpenCode's
+    `SessionInfo.parentID` and streaming tool/job event kinds are typed.
 
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.

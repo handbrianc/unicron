@@ -5,7 +5,7 @@ import { defineConfig } from "@playwright/test";
  * OpenCode, and the full factory flow driven by the orchestrator's runners.
  *
  * postgres and nats stay up across runs (they are the host's development
- * infra); teardown removes only the two e2e services. The scratch database
+ * infra); teardown removes only the e2e services. The scratch database
  * `unicron_e2e` is dropped and recreated by the global setup.
  */
 export default defineConfig({

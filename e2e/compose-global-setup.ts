@@ -59,8 +59,11 @@ export async function globalSetup() {
   let ready = false;
   try {
     // 1. Fresh e2e services (idempotent across runs). One image build covers
-    // both services (they share the `unicron-e2e:local` tag).
-    compose(["--profile", "e2e", "rm", "-sf", "e2e-app", "stub-opencode"]);
+    // all three services (they share the `unicron-e2e:local` tag).
+    compose([
+      "--profile", "e2e", "rm", "-sf",
+      "e2e-app", "stub-opencode", "e2e-lean-verifier",
+    ]);
     compose(["--profile", "e2e", "build", "e2e-app", "stub-opencode"]);
     compose(["--profile", "e2e", "up", "-d", "stub-opencode"]);
 
@@ -108,7 +111,10 @@ export async function globalSetup() {
       // A failed step must not leave the e2e services behind: the teardown
       // does not run when the setup fails.
       try {
-        compose(["--profile", "e2e", "rm", "-sf", "e2e-app", "stub-opencode"]);
+        compose([
+          "--profile", "e2e", "rm", "-sf",
+          "e2e-app", "stub-opencode", "e2e-lean-verifier",
+        ]);
       } catch (error) {
         console.error(error);
       }
