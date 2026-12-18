@@ -488,6 +488,45 @@ mod tests {
             "server &lt;key&gt; session &lt;img src=x onerror=alert(1)&gt;&amp;&quot;&#39;"
         ));
     }
+
+    #[test]
+    fn idle_job_update_uses_child_parent_and_omits_root_sessions() {
+        let mut details = BTreeMap::new();
+        details.insert("ses_child".to_string(), json!({"parentID": "ses_parent"}));
+        details.insert("ses_root".to_string(), json!({"parentID": null}));
+
+        let update = child_idle_job_update(&details, "ses_child").expect("child update");
+        let info = &update["data"]["info"];
+        assert_eq!(info["kind"], "subagent");
+        assert_eq!(info["id"], "ses_child");
+        assert_eq!(info["sessionID"], "ses_parent");
+        assert_eq!(info["childSessionID"], "ses_child");
+        assert_eq!(info["status"], "completed");
+
+        assert!(child_idle_job_update(&details, "ses_root").is_none());
+        assert!(child_idle_job_update(&details, "ses_missing").is_none());
+    }
+}
+
+fn child_idle_job_update(details: &BTreeMap<String, Value>, session_id: &str) -> Option<Value> {
+    let parent_id = details
+        .get(session_id)?
+        .get("parentID")
+        .and_then(Value::as_str)?;
+
+    Some(json!({
+        "id": format!("evt_{}", nanos()),
+        "type": "experimental.job.updated",
+        "data": {
+            "info": {
+                "kind": "subagent",
+                "id": session_id,
+                "sessionID": parent_id,
+                "status": "completed",
+                "childSessionID": session_id,
+            }
+        },
+    }))
 }
 
 async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) -> Json<Value> {
@@ -537,19 +576,10 @@ async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) 
             },
         }));
         if status == "idle" {
-            let _ = state.tx.send(json!({
-                "id": format!("evt_{}", nanos()),
-                "type": "experimental.job.updated",
-                "data": {
-                    "info": {
-                        "kind": "subagent",
-                        "id": request.session_id,
-                        "sessionID": request.session_id,
-                        "status": "completed",
-                        "childSessionID": request.session_id,
-                    }
-                },
-            }));
+            if let Some(update) = child_idle_job_update(&lock(&state.details), &request.session_id)
+            {
+                let _ = state.tx.send(update);
+            }
         }
     }
     if let Some(append) = &request.shell_append {

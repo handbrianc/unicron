@@ -14,6 +14,7 @@ use unicron_opencode_client::types::message::{
     AssistantContent, AssistantMessage, KnownContent, KnownMessage, MessageOutcome, SessionMessage,
     StructuredError, ToolPart, ToolState,
 };
+use unicron_opencode_client::types::session::{ListOrder, MessageListQuery};
 use unicron_opencode_client::{ActiveSessions, OpenCodeClient};
 
 use crate::dto::{
@@ -245,6 +246,9 @@ const MAX_TRANSCRIPT_DEPTH: usize = 2;
 /// helper uses the same 1 MiB cap).
 const SHELL_OUTPUT_LIMIT: u64 = 1_048_576;
 
+/// Maximum number of child transcript pages embedded in the board response.
+const MAX_CHILD_TRANSCRIPT_PAGES: usize = 50;
+
 /// Map one OpenCode message into a transcript entry, enriching running shell
 /// tools with live output and embedding subagent child transcripts. All
 /// enrichment is passive GET reads; failures degrade to partial rendering.
@@ -254,6 +258,17 @@ pub(super) fn transcript_message<'a>(
     active: &'a ActiveSessions,
     message: &'a SessionMessage,
     depth: usize,
+) -> BoxFuture<'a, TranscriptMessage> {
+    transcript_message_with_enrichment(client, location, active, message, depth, true)
+}
+
+fn transcript_message_with_enrichment<'a>(
+    client: &'a OpenCodeClient,
+    location: Option<&'a str>,
+    active: &'a ActiveSessions,
+    message: &'a SessionMessage,
+    depth: usize,
+    enrich: bool,
 ) -> BoxFuture<'a, TranscriptMessage> {
     Box::pin(async move {
         match message {
@@ -265,8 +280,15 @@ pub(super) fn transcript_message<'a>(
                 parts: Vec::new(),
             },
             SessionMessage::Known(KnownMessage::Assistant(assistant)) => {
-                assistant_transcript(client, location, active, assistant, depth).await
+                assistant_transcript(client, location, active, assistant, depth, enrich).await
             }
+            SessionMessage::Known(KnownMessage::Idle(idle)) => TranscriptMessage {
+                id: Some(idle.id.clone()),
+                role: "idle".to_string(),
+                text: idle_message_text(idle),
+                at: Some(epoch_to_rfc3339(idle.time.created)),
+                parts: Vec::new(),
+            },
             other => TranscriptMessage {
                 id: other.id().map(str::to_string),
                 role: other.kind().to_string(),
@@ -278,12 +300,25 @@ pub(super) fn transcript_message<'a>(
     })
 }
 
+/// Map a transcript message without requesting any live enrichment data.
+///
+/// This retains message content and structured tool/subagent state while
+/// leaving live shell output and nested child messages absent.
+pub(super) async fn transcript_message_fallback(
+    client: &OpenCodeClient,
+    message: &SessionMessage,
+) -> TranscriptMessage {
+    let active = ActiveSessions::default();
+    transcript_message_with_enrichment(client, None, &active, message, 0, false).await
+}
+
 async fn assistant_transcript(
     client: &OpenCodeClient,
     location: Option<&str>,
     active: &ActiveSessions,
     assistant: &AssistantMessage,
     depth: usize,
+    enrich: bool,
 ) -> TranscriptMessage {
     let mut text = String::new();
     let mut parts = Vec::new();
@@ -306,7 +341,9 @@ async fn assistant_transcript(
                 }
             }
             AssistantContent::Known(KnownContent::Tool(tool)) => {
-                parts.push(tool_transcript_part(client, location, active, tool, depth).await);
+                parts.push(
+                    tool_transcript_part(client, location, active, tool, depth, enrich).await,
+                );
             }
             AssistantContent::Unknown(_) => {}
         }
@@ -398,20 +435,19 @@ async fn tool_transcript_part(
     active: &ActiveSessions,
     tool: &ToolPart,
     depth: usize,
+    enrich: bool,
 ) -> TranscriptPart {
     if tool.name == "subagent" {
-        return subagent_transcript_part(client, location, active, tool, depth).await;
+        return subagent_transcript_part(client, location, active, tool, depth, enrich).await;
     }
     let details = tool_state_details(&tool.state);
     let mut output = details.output;
-    if details.status == "running"
+    if enrich
+        && details.status == "running"
         && let Some(shell_id) = details.shell_id.as_deref()
-        && let Ok(shell_output) = client
-            .get_shell_output(shell_id, 0, SHELL_OUTPUT_LIMIT, location)
-            .await
-        && !shell_output.output.is_empty()
+        && let Some(shell_output) = live_shell_output(client, shell_id, location).await
     {
-        output = Some(shell_output.output);
+        output = Some(shell_output);
     }
     TranscriptPart::Tool {
         id: tool.id.clone(),
@@ -429,6 +465,7 @@ async fn subagent_transcript_part(
     active: &ActiveSessions,
     tool: &ToolPart,
     depth: usize,
+    enrich: bool,
 ) -> TranscriptPart {
     let details = tool_state_details(&tool.state);
     let mut agent = None;
@@ -452,16 +489,47 @@ async fn subagent_transcript_part(
 
     let mut transcript = Vec::new();
     let mut child_outcome = None;
+    let mut child_error = None;
     let mut child_active = false;
-    if let Some(child_id) = session_id.as_deref() {
+    if enrich && let Some(child_id) = session_id.as_deref() {
         child_active = active.contains_key(child_id);
-        if depth < MAX_TRANSCRIPT_DEPTH
-            && let Ok(response) = client.list_messages(child_id, &Default::default()).await
-        {
-            child_outcome = terminal_idle_outcome(&response.data);
-            for child_message in &response.data {
+        if depth < MAX_TRANSCRIPT_DEPTH {
+            let mut query = MessageListQuery {
+                order: Some(ListOrder::Desc),
+                ..Default::default()
+            };
+            let mut messages = Vec::new();
+            let mut pages = 0;
+            loop {
+                let Ok(response) = client.list_messages(child_id, &query).await else {
+                    break;
+                };
+                messages.extend(response.data);
+                pages += 1;
+                match response.cursor.next {
+                    Some(cursor) if pages < MAX_CHILD_TRANSCRIPT_PAGES => {
+                        query.cursor = Some(cursor);
+                    }
+                    _ => break,
+                }
+            }
+            // OpenCode returns each page newest-first; pages follow their
+            // next cursor toward older messages, so reversing the combined
+            // list yields chronological order.
+            messages.reverse();
+            child_outcome = terminal_idle_outcome(&messages);
+            child_error = terminal_idle_error(&messages);
+            for child_message in &messages {
                 transcript.push(
-                    transcript_message(client, location, active, child_message, depth + 1).await,
+                    transcript_message_with_enrichment(
+                        client,
+                        location,
+                        active,
+                        child_message,
+                        depth + 1,
+                        enrich,
+                    )
+                    .await,
                 );
             }
         }
@@ -491,9 +559,59 @@ async fn subagent_transcript_part(
         description,
         prompt,
         session_id,
-        error: details.error,
+        error: details.error.or(child_error),
         transcript,
     }
+}
+
+async fn live_shell_output(
+    client: &OpenCodeClient,
+    shell_id: &str,
+    location: Option<&str>,
+) -> Option<String> {
+    let initial = client
+        .get_shell_output(shell_id, 0, SHELL_OUTPUT_LIMIT, location)
+        .await
+        .ok()?;
+    if initial.size <= SHELL_OUTPUT_LIMIT && initial.cursor >= initial.size && !initial.truncated {
+        return non_empty(initial.output);
+    }
+
+    // The endpoint uses an absolute byte cursor. Read the end of the stream
+    // once its total size is known instead of repeatedly showing the same
+    // 1 MiB prefix while a shell is producing more output.
+    let cursor = initial.size.saturating_sub(SHELL_OUTPUT_LIMIT);
+    let tail = client
+        .get_shell_output(shell_id, cursor, SHELL_OUTPUT_LIMIT, location)
+        .await;
+    let Ok(tail) = tail else {
+        return non_empty(format!(
+            "[... {} bytes omitted; unable to fetch shell output tail ...]\n{}",
+            initial.size.saturating_sub(initial.cursor),
+            initial.output
+        ));
+    };
+    if tail.output.is_empty() {
+        return Some("[... shell output tail was unavailable ...]".to_string());
+    }
+    let actual_start = tail.cursor.saturating_sub(tail.output.len() as u64);
+    let mut output = String::new();
+    if actual_start > 0 {
+        output.push_str(&format!("[... {actual_start} bytes omitted ...]\n"));
+    } else if initial.truncated {
+        output.push_str("[... OpenCode reports omitted shell output ...]\n");
+    }
+    if tail.truncated {
+        output.push_str("[... OpenCode reports additional truncation in the shell tail ...]\n");
+    }
+    output.push_str(&tail.output);
+    if tail.cursor < tail.size {
+        output.push_str(&format!(
+            "\n[... {} newer bytes omitted ...]",
+            tail.size - tail.cursor
+        ));
+    }
+    non_empty(output)
 }
 
 /// True when any part of the shown transcript is still producing output.
@@ -550,10 +668,33 @@ fn parse_subagent_session_id(output: &str) -> Option<String> {
 }
 
 fn terminal_idle_outcome(messages: &[SessionMessage]) -> Option<MessageOutcome> {
+    terminal_idle(messages).map(|idle| idle.outcome)
+}
+
+fn terminal_idle_error(messages: &[SessionMessage]) -> Option<String> {
+    terminal_idle(messages)
+        .and_then(|idle| idle.error.as_ref())
+        .map(structured_error_text)
+}
+
+fn terminal_idle(
+    messages: &[SessionMessage],
+) -> Option<&unicron_opencode_client::types::message::IdleMessage> {
     messages.iter().rev().find_map(|message| match message {
-        SessionMessage::Known(KnownMessage::Idle(idle)) => Some(idle.outcome),
+        SessionMessage::Known(KnownMessage::Idle(idle)) => Some(idle),
         _ => None,
     })
+}
+
+fn idle_message_text(idle: &unicron_opencode_client::types::message::IdleMessage) -> String {
+    match (idle.outcome, idle.error.as_ref()) {
+        (MessageOutcome::Failed, Some(error)) => {
+            format!("Run failed: {}", structured_error_text(error))
+        }
+        (MessageOutcome::Failed, None) => "Run failed".to_string(),
+        (MessageOutcome::Succeeded, _) => "Run succeeded".to_string(),
+        (MessageOutcome::Interrupted, _) => "Run interrupted".to_string(),
+    }
 }
 
 fn pretty_input(input: &Value) -> Option<String> {

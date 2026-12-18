@@ -62,6 +62,9 @@ pub const DASHBOARD_ACTOR: &str = "dashboard";
 /// Reconnect backoff for the OpenCode relay.
 pub const RELAY_BACKOFF: Duration = Duration::from_secs(5);
 
+/// Maximum time spent on optional transcript enrichment reads.
+const TRANSCRIPT_ENRICHMENT_BUDGET: Duration = Duration::from_secs(2);
+
 /// The live factory-project binding: `None` until a project is bound.
 /// Shared by every holder; reads snapshot, the swap is one assignment.
 ///
@@ -394,21 +397,41 @@ impl AppServices {
 
         // Passive enrichment reads: active sessions determine subagent status
         // and liveness; the session location supplies shell-output context.
-        let active = self.client.list_active_sessions().await.unwrap_or_default();
-        let location = self
-            .client
-            .get_session(session_id)
-            .await
-            .ok()
-            .map(|session| session.location.directory);
+        let mut session_active = false;
+        let enrichment = async {
+            let active = self.client.list_active_sessions().await.unwrap_or_default();
+            session_active = active.contains_key(session_id);
+            let location = self
+                .client
+                .get_session(session_id)
+                .await
+                .ok()
+                .map(|session| session.location.directory);
 
-        let mut messages = Vec::with_capacity(raw_messages.len());
-        for message in &raw_messages {
-            messages.push(
-                transcript_message(&self.client, location.as_deref(), &active, message, 0).await,
-            );
-        }
-        let live = generating || active.contains_key(session_id) || transcript_is_live(&messages);
+            let mut messages = Vec::with_capacity(raw_messages.len());
+            for message in &raw_messages {
+                messages.push(
+                    transcript_message(&self.client, location.as_deref(), &active, message, 0)
+                        .await,
+                );
+            }
+            let live = generating || session_active || transcript_is_live(&messages);
+            (messages, live)
+        };
+        let (messages, live) = match tokio::time::timeout(TRANSCRIPT_ENRICHMENT_BUDGET, enrichment)
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                let mut messages = Vec::with_capacity(raw_messages.len());
+                for message in &raw_messages {
+                    messages
+                        .push(mapping::transcript_message_fallback(&self.client, message).await);
+                }
+                let live = generating || session_active || transcript_is_live(&messages);
+                (messages, live)
+            }
+        };
 
         Ok(TranscriptData {
             session_id: session_id.to_string(),

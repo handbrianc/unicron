@@ -7,7 +7,10 @@
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use std::future::Future;
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use crate::dto::{
     BoardData, COLUMNS, IntakeInfo, IntentClaimDto, IntentProofDto, ProofArtifactDto,
@@ -23,6 +26,7 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let transcript_session = RwSignal::new(None::<String>);
     let transcript_ticket = RwSignal::new(None::<String>);
     let transcript = RwSignal::new(None::<TranscriptData>);
+    let transcript_refresh = Arc::new(TranscriptRefreshState::default());
     let message = RwSignal::new(None::<String>);
     let new_title = RwSignal::new(String::new());
     let new_change = RwSignal::new(String::new());
@@ -40,7 +44,15 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let project_notice = RwSignal::new(None::<String>);
 
     // --- live updates (client only; a no-op while rendering on the server) ---
-    connect_events(board, transcript_session, transcript_ticket, transcript);
+    connect_events(
+        board,
+        transcript_session,
+        transcript_ticket,
+        transcript,
+        transcript_refresh.clone(),
+    );
+    let detail_refresh = transcript_refresh.clone();
+    let pane_refresh = transcript_refresh.clone();
 
     // --- layout -------------------------------------------------------------
     view! {
@@ -261,6 +273,7 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                         transcript_session,
                         transcript_ticket,
                         transcript,
+                        detail_refresh.clone(),
                     )
                 })
             }}
@@ -273,6 +286,7 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                         transcript_session,
                         transcript_ticket,
                         transcript,
+                        pane_refresh.clone(),
                     )
                 })
             }}
@@ -427,27 +441,93 @@ fn open_transcript_action(
     transcript_session: RwSignal<Option<String>>,
     transcript_ticket: RwSignal<Option<String>>,
     transcript: RwSignal<Option<TranscriptData>>,
+    refresh: Arc<TranscriptRefreshState>,
 ) {
+    let generation = refresh.next_generation();
     transcript_session.set(Some(session_id.clone()));
     transcript_ticket.set(Some(ticket_id.clone()));
     transcript.set(None);
-    spawn_local(async move {
-        match crate::app::fns::get_transcript(ticket_id, session_id.clone()).await {
-            Ok(data) => transcript.set(Some(data)),
-            // The pane shows the failure instead of "Loading transcript…"
-            // forever: TranscriptData.error exists for exactly this (D6).
-            Err(error) => transcript.set(Some(TranscriptData {
-                session_id,
-                messages: Vec::new(),
-                generating: false,
-                live: false,
-                error: Some(error.to_string()),
-            })),
-        }
-    });
+    request_transcript_refresh(
+        &ticket_id,
+        &session_id,
+        generation,
+        transcript_session,
+        transcript_ticket,
+        transcript,
+        refresh,
+        true,
+    );
 }
 
 // --- refetch helpers ------------------------------------------------------------
+
+#[derive(Default)]
+struct TranscriptRefreshState {
+    state: Mutex<TranscriptRefreshStatus>,
+}
+
+#[derive(Default)]
+struct TranscriptRefreshStatus {
+    generation: u64,
+    in_flight: Option<u64>,
+    queued: Option<u64>,
+}
+
+impl TranscriptRefreshState {
+    fn lock(&self) -> MutexGuard<'_, TranscriptRefreshStatus> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    fn next_generation(&self) -> u64 {
+        let mut state = self.lock();
+        let next = state.generation.wrapping_add(1);
+        state.generation = next;
+        state.queued = None;
+        next
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.lock().generation == generation
+    }
+
+    fn begin(&self, generation: u64) -> bool {
+        let mut state = self.lock();
+        if state.generation != generation {
+            return false;
+        }
+        if state.in_flight == Some(generation) {
+            state.queued = Some(generation);
+            return false;
+        }
+        state.in_flight = Some(generation);
+        state.queued = None;
+        true
+    }
+
+    /// Finish this request and reserve one coalesced follow-up, if any.
+    fn finish(&self, generation: u64) -> bool {
+        let mut state = self.lock();
+        if state.in_flight != Some(generation) {
+            return false;
+        }
+        state.in_flight = None;
+        if state.generation == generation && state.queued == Some(generation) {
+            state.queued = None;
+            state.in_flight = Some(generation);
+            return true;
+        }
+        if state.queued == Some(generation) {
+            state.queued = None;
+        }
+        false
+    }
+}
 
 /// Subscribe to the board's SSE stream. Client-only: the `hydrate` feature
 /// implies wasm; the SSR build compiles this to a no-op (Effect::new's body
@@ -459,6 +539,7 @@ fn connect_events(
     transcript_session: RwSignal<Option<String>>,
     transcript_ticket: RwSignal<Option<String>>,
     transcript: RwSignal<Option<TranscriptData>>,
+    refresh: Arc<TranscriptRefreshState>,
 ) {
     use wasm_bindgen::prelude::*;
 
@@ -483,6 +564,7 @@ fn connect_events(
         // Page-lifetime callback: the browser owns it, so the Rust side must
         // not drop it while it can still be invoked.
         on_open.forget();
+        let event_refresh = refresh.clone();
         let handler = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
             move |event: web_sys::MessageEvent| {
                 let Some(data) = event.data().as_string() else {
@@ -499,7 +581,14 @@ fn connect_events(
                         if transcript_session.get_untracked().as_deref()
                             == Some(session_id.as_str())
                         {
-                            refetch_transcript(&ticket_id, &session_id, transcript);
+                            refetch_transcript(
+                                &ticket_id,
+                                &session_id,
+                                transcript_session,
+                                transcript_ticket,
+                                transcript,
+                                event_refresh.clone(),
+                            );
                         }
                     }
                     // Every other event (including Refresh) is a board refetch hint.
@@ -511,6 +600,7 @@ fn connect_events(
         // Page-lifetime callback: the EventSource owns it from the JS side, so
         // the Rust side must not drop it while it can still be invoked.
         handler.forget();
+        let poll_refresh = refresh.clone();
         let poll = Closure::<dyn FnMut()>::new(move || {
             let Some(session_id) = transcript_session.get_untracked() else {
                 return;
@@ -522,7 +612,14 @@ fn connect_events(
                 .get_untracked()
                 .is_some_and(|data| data.live || data.generating);
             if live {
-                refetch_transcript(&ticket_id, &session_id, transcript);
+                refetch_transcript(
+                    &ticket_id,
+                    &session_id,
+                    transcript_session,
+                    transcript_ticket,
+                    transcript,
+                    poll_refresh.clone(),
+                );
             }
         });
         let interval_id = web_sys::window().and_then(|window| {
@@ -551,6 +648,7 @@ fn connect_events(
     _transcript_session: RwSignal<Option<String>>,
     _transcript_ticket: RwSignal<Option<String>>,
     _transcript: RwSignal<Option<TranscriptData>>,
+    _refresh: Arc<TranscriptRefreshState>,
 ) {
 }
 
@@ -567,14 +665,72 @@ fn refetch_board(board: RwSignal<BoardData>) {
 fn refetch_transcript(
     ticket_id: &str,
     session_id: &str,
+    transcript_session: RwSignal<Option<String>>,
+    transcript_ticket: RwSignal<Option<String>>,
     transcript: RwSignal<Option<TranscriptData>>,
+    refresh: Arc<TranscriptRefreshState>,
 ) {
+    request_transcript_refresh(
+        ticket_id,
+        session_id,
+        refresh.generation(),
+        transcript_session,
+        transcript_ticket,
+        transcript,
+        refresh,
+        false,
+    );
+}
+
+fn request_transcript_refresh(
+    ticket_id: &str,
+    session_id: &str,
+    generation: u64,
+    transcript_session: RwSignal<Option<String>>,
+    transcript_ticket: RwSignal<Option<String>>,
+    transcript: RwSignal<Option<TranscriptData>>,
+    refresh: Arc<TranscriptRefreshState>,
+    show_error: bool,
+) {
+    if !refresh.is_current(generation)
+        || transcript_session.get_untracked().as_deref() != Some(session_id)
+        || transcript_ticket.get_untracked().as_deref() != Some(ticket_id)
+    {
+        return;
+    }
+    if !refresh.begin(generation) {
+        return;
+    }
+
     let ticket_id = ticket_id.to_string();
     let session_id = session_id.to_string();
     spawn_local(async move {
-        match crate::app::fns::get_transcript(ticket_id, session_id).await {
-            Ok(data) => transcript.set(Some(data)),
-            Err(error) => tracing::warn!("transcript refetch failed: {error}"),
+        let mut show_error = show_error;
+        loop {
+            let result =
+                crate::app::fns::get_transcript(ticket_id.clone(), session_id.clone()).await;
+            if refresh.is_current(generation)
+                && transcript_session.get_untracked().as_deref() == Some(session_id.as_str())
+                && transcript_ticket.get_untracked().as_deref() == Some(ticket_id.as_str())
+            {
+                match result {
+                    Ok(data) => transcript.set(Some(data)),
+                    Err(error) if show_error && transcript.get_untracked().is_none() => {
+                        transcript.set(Some(TranscriptData {
+                            session_id: session_id.clone(),
+                            messages: Vec::new(),
+                            generating: false,
+                            live: false,
+                            error: Some(error.to_string()),
+                        }));
+                    }
+                    Err(error) => tracing::warn!("transcript refetch failed: {error}"),
+                }
+            }
+            show_error = false;
+            if !refresh.finish(generation) {
+                break;
+            }
         }
     });
 }
@@ -873,6 +1029,7 @@ fn detail_view(
     transcript_session: RwSignal<Option<String>>,
     transcript_ticket: RwSignal<Option<String>>,
     transcript: RwSignal<Option<TranscriptData>>,
+    transcript_refresh: Arc<TranscriptRefreshState>,
 ) -> impl IntoView {
     let resume_id = data.id.clone();
     let stop_id = data.id.clone();
@@ -1100,6 +1257,7 @@ fn detail_view(
                             let link = opencode_session_link(&session.session_id);
                             let ticket = data.id.clone();
                             let sid = session.session_id.clone();
+                            let refresh = transcript_refresh.clone();
                             view! {
                                 <li class="session">
                                     <span class="chip">{session.role.clone()}</span>
@@ -1122,6 +1280,7 @@ fn detail_view(
                                                 transcript_session,
                                                 transcript_ticket,
                                                 transcript,
+                                                refresh.clone(),
                                             );
                                         }
                                     >
@@ -1161,6 +1320,7 @@ fn transcript_view(
     transcript_session: RwSignal<Option<String>>,
     transcript_ticket: RwSignal<Option<String>>,
     transcript: RwSignal<Option<TranscriptData>>,
+    transcript_refresh: Arc<TranscriptRefreshState>,
 ) -> impl IntoView {
     view! {
         <div class="transcript">
@@ -1181,6 +1341,7 @@ fn transcript_view(
                     class="button close"
                     title="Close"
                     on:click=move |_| {
+                        transcript_refresh.next_generation();
                         transcript_session.set(None);
                         transcript_ticket.set(None);
                         transcript.set(None);
@@ -1395,7 +1556,7 @@ fn base64url(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::base64url;
+    use super::{TranscriptRefreshState, base64url};
 
     #[test]
     fn base64url_matches_the_browser_encoder_for_a_board_origin() {
@@ -1411,5 +1572,33 @@ mod tests {
         assert_eq!(base64url("http://a"), "aHR0cDovL2E");
         assert_eq!(base64url("http://ab"), "aHR0cDovL2Fi");
         assert!(!base64url("http://a/b+c=").contains(['+', '/', '=']));
+    }
+
+    #[test]
+    fn transcript_refresh_hints_coalesce_while_a_request_is_pending() {
+        let refresh = TranscriptRefreshState::default();
+        let generation = refresh.next_generation();
+
+        assert!(refresh.begin(generation));
+        for _ in 0..5 {
+            assert!(!refresh.begin(generation));
+        }
+
+        assert!(refresh.finish(generation));
+        assert!(!refresh.finish(generation));
+    }
+
+    #[test]
+    fn transcript_responses_from_a_previous_session_are_stale() {
+        let refresh = TranscriptRefreshState::default();
+        let previous = refresh.next_generation();
+        assert!(refresh.begin(previous));
+
+        let current = refresh.next_generation();
+        assert!(refresh.begin(current));
+        assert!(!refresh.is_current(previous));
+        assert!(!refresh.finish(previous));
+        assert!(refresh.is_current(current));
+        assert!(!refresh.finish(current));
     }
 }

@@ -1007,6 +1007,11 @@ async fn stop_snapshots_the_transcript_for_the_fallback_reader() {
 /// header, so live output being present proves the header was sent.
 async fn structured_transcript_stub(
     fail_enrichment: bool,
+    child_active: bool,
+    latest_child_fails: bool,
+    large_shell_output: bool,
+    truncate_shell_tail: bool,
+    stall_active: bool,
 ) -> (String, tokio::task::JoinHandle<()>) {
     use axum::extract::{Path, Query};
     use axum::http::{HeaderMap, StatusCode};
@@ -1043,9 +1048,25 @@ async fn structured_transcript_stub(
              ]}
         ]
     });
-    let child_messages = json!({
+    let latest_idle = if latest_child_fails {
+        json!({"type": "idle", "id": "child_idle_latest", "time": {"created": 1700000004000i64},
+               "outcome": "failed",
+               "error": {"type": "provider_error", "message": "child run failed"}})
+    } else {
+        json!({"type": "idle", "id": "child_idle_latest", "time": {"created": 1700000004000i64},
+               "outcome": "succeeded"})
+    };
+    let older_idle = if latest_child_fails {
+        json!({"type": "idle", "id": "child_idle_older", "time": {"created": 1700000000000i64},
+               "outcome": "succeeded"})
+    } else {
+        json!({"type": "idle", "id": "child_idle_older", "time": {"created": 1700000000000i64},
+               "outcome": "failed",
+               "error": {"type": "provider_error", "message": "old failed retry"}})
+    };
+    let child_messages_latest = json!({
         "data": [
-            {"type": "user", "id": "child_user_1", "time": {"created": 1700000002000i64}, "text": "child prompt"},
+            latest_idle,
             {"type": "assistant", "id": "child_asst_1", "time": {"created": 1700000003000i64},
              "agent": "stub", "model": {"id": "stub-model", "providerID": "stub"},
              "content": [
@@ -1056,24 +1077,44 @@ async fn structured_transcript_stub(
                            "metadata": {"shellID": "sh_child"}},
                  "time": {"created": 1700000003000i64}}
              ]}
+        ],
+        "cursor": {"next": "child-page-2"}
+    });
+    let child_messages_older = json!({
+        "data": [
+            {"type": "user", "id": "child_user_1", "time": {"created": 1700000002000i64}, "text": "child prompt"},
+            older_idle
         ]
     });
+    let shell_content = if large_shell_output {
+        format!("{}LATEST\n", "x".repeat(1_048_700 - 7))
+    } else {
+        "live shell line\n".to_string()
+    };
+    let shell_content = Arc::new(shell_content);
 
     let app = axum::Router::new()
         .route(
             "/api/session/{session_id}/message",
             axum::routing::get({
                 let main = main_messages.clone();
-                let child = child_messages.clone();
-                move |Path(session_id): Path<String>| {
+                let child_latest = child_messages_latest.clone();
+                let child_older = child_messages_older.clone();
+                move |Path(session_id): Path<String>,
+                      Query(query): Query<HashMap<String, String>>| {
                     let main = main.clone();
-                    let child = child.clone();
+                    let child_latest = child_latest.clone();
+                    let child_older = child_older.clone();
                     async move {
                         if fail_enrichment && session_id == "ses_child_1" {
                             return (StatusCode::NOT_FOUND, axum::Json(Value::Null));
                         }
                         let body = if session_id == "ses_child_1" {
-                            child
+                            if query.contains_key("cursor") {
+                                child_older
+                            } else {
+                                child_latest
+                            }
                         } else {
                             main
                         };
@@ -1119,13 +1160,20 @@ async fn structured_transcript_stub(
                 move || {
                     let fail = fail;
                     async move {
+                        if stall_active {
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        }
                         if fail {
                             return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(Value::Null));
                         }
                         (
                             StatusCode::OK,
                             axum::Json(json!({
-                                "data": {"ses_child_1": {"type": "running"}}
+                                "data": if child_active {
+                                    json!({"ses_child_1": {"type": "running"}})
+                                } else {
+                                    json!({})
+                                }
                             })),
                         )
                     }
@@ -1136,10 +1184,12 @@ async fn structured_transcript_stub(
             "/api/shell/{shell_id}/output",
             axum::routing::get({
                 let fail = fail_enrichment;
+                let shell_content = shell_content.clone();
                 move |Path(shell_id): Path<String>,
-                      Query(_query): Query<HashMap<String, String>>,
+                      Query(query): Query<HashMap<String, String>>,
                       headers: HeaderMap| {
                     let fail = fail;
+                    let shell_content = shell_content.clone();
                     async move {
                         if fail {
                             return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(Value::Null));
@@ -1150,17 +1200,47 @@ async fn structured_transcript_stub(
                         if location != Some("%2Fprojects%2Fdemo") {
                             return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(Value::Null));
                         }
-                        let output = if shell_id == "sh_child" {
+                        let output = if large_shell_output && shell_id == "sh_live" {
+                            let cursor = query
+                                .get("cursor")
+                                .and_then(|value| value.parse::<usize>().ok())
+                                .unwrap_or_default();
+                            let limit = query
+                                .get("limit")
+                                .and_then(|value| value.parse::<usize>().ok())
+                                .unwrap_or_default();
+                            let end = cursor.saturating_add(limit).min(shell_content.len());
+                            &shell_content[cursor.min(end)..end]
+                        } else if shell_id == "sh_child" {
                             "child shell line\n"
                         } else {
                             "live shell line\n"
                         };
+                        let total_size = if large_shell_output && shell_id == "sh_live" {
+                            shell_content.len()
+                        } else {
+                            output.len()
+                        };
+                        let output_cursor = if large_shell_output && shell_id == "sh_live" {
+                            query
+                                .get("cursor")
+                                .and_then(|value| value.parse::<usize>().ok())
+                                .unwrap_or_default()
+                                .saturating_add(output.len())
+                        } else {
+                            output.len()
+                        };
+                        let truncated = (large_shell_output
+                            && shell_id == "sh_live"
+                            && output_cursor > 0
+                            && truncate_shell_tail)
+                            || output_cursor < total_size;
                         (
                             StatusCode::OK,
                             axum::Json(json!({
                                 "location": {"directory": "/projects/demo"},
-                                "data": {"output": output, "cursor": output.len(),
-                                         "size": output.len(), "truncated": false}
+                                "data": {"output": output, "cursor": output_cursor,
+                                         "size": total_size, "truncated": truncated}
                             })),
                         )
                     }
@@ -1176,7 +1256,7 @@ async fn structured_transcript_stub(
 #[tokio::test]
 async fn transcript_exposes_parts_live_shell_output_and_nested_subagent_output() {
     let (_dir, project) = tmp_project();
-    let (base, server) = structured_transcript_stub(false).await;
+    let (base, server) = structured_transcript_stub(false, true, false, false, false, false).await;
     let app = test_app_with_client(&project, &base);
 
     let (_, ticket) = post(&app, "/api/tickets", json!({"title": "streams"})).await;
@@ -1232,10 +1312,15 @@ async fn transcript_exposes_parts_live_shell_output_and_nested_subagent_output()
     assert_eq!(subagent["prompt"], "go child");
     assert_eq!(subagent["session_id"], "ses_child_1");
     let nested = subagent["transcript"].as_array().unwrap();
-    assert_eq!(nested.len(), 2, "{nested:?}");
-    assert_eq!(nested[0]["role"], "user");
-    assert_eq!(nested[0]["text"], "child prompt");
-    let child_parts = nested[1]["parts"].as_array().unwrap();
+    assert_eq!(nested.len(), 4, "{nested:?}");
+    assert_eq!(nested[0]["id"], "child_idle_older");
+    assert_eq!(nested[0]["text"], "Run failed: old failed retry");
+    assert_eq!(nested[1]["role"], "user");
+    assert_eq!(nested[1]["text"], "child prompt");
+    assert_eq!(nested[2]["id"], "child_asst_1");
+    assert_eq!(nested[3]["id"], "child_idle_latest");
+    assert_eq!(nested[3]["text"], "Run succeeded");
+    let child_parts = nested[2]["parts"].as_array().unwrap();
     assert_eq!(child_parts[0]["type"], "reasoning");
     assert_eq!(child_parts[0]["text"], "child thinks");
     assert_eq!(child_parts[1]["type"], "text");
@@ -1250,7 +1335,7 @@ async fn transcript_exposes_parts_live_shell_output_and_nested_subagent_output()
 #[tokio::test]
 async fn transcript_degrades_gracefully_when_enrichment_reads_fail() {
     let (_dir, project) = tmp_project();
-    let (base, server) = structured_transcript_stub(true).await;
+    let (base, server) = structured_transcript_stub(true, false, false, false, false, false).await;
     let app = test_app_with_client(&project, &base);
 
     let (_, ticket) = post(&app, "/api/tickets", json!({"title": "degraded"})).await;
@@ -1277,6 +1362,95 @@ async fn transcript_degrades_gracefully_when_enrichment_reads_fail() {
         subagent.get("transcript").is_none_or(Value::is_null),
         "{}",
         subagent
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn transcript_uses_latest_child_terminal_error() {
+    let (_dir, project) = tmp_project();
+    let (base, server) = structured_transcript_stub(false, false, true, false, false, false).await;
+    let app = test_app_with_client(&project, &base);
+
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "child failure"})).await;
+    let id = ticket["id"].as_str().unwrap();
+    let (_, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap();
+    let (status, transcript) = get(
+        &app,
+        &format!("/api/tickets/{id}/sessions/{session_id}/transcript"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{transcript}");
+    let subagent = &transcript["messages"][1]["parts"][4];
+    assert_eq!(subagent["status"], "error", "{subagent}");
+    assert_eq!(subagent["error"], "child run failed", "{subagent}");
+    let nested = subagent["transcript"].as_array().unwrap();
+    assert_eq!(
+        nested.last().unwrap()["text"],
+        "Run failed: child run failed"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn transcript_shows_bounded_shell_tail_and_omission_marker() {
+    let (_dir, project) = tmp_project();
+    let (base, server) = structured_transcript_stub(false, false, false, true, true, false).await;
+    let app = test_app_with_client(&project, &base);
+
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "shell tail"})).await;
+    let id = ticket["id"].as_str().unwrap();
+    let (_, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap();
+    let (status, transcript) = get(
+        &app,
+        &format!("/api/tickets/{id}/sessions/{session_id}/transcript"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{transcript}");
+    let output = transcript["messages"][1]["parts"][1]["output"]
+        .as_str()
+        .unwrap();
+    assert!(output.starts_with("[... 124 bytes omitted ...]\n"));
+    assert!(
+        output.contains("[... OpenCode reports additional truncation in the shell tail ...]\n")
+    );
+    assert!(output.ends_with("LATEST\n"));
+    assert!(output.len() < 1_048_700);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn transcript_times_out_stalled_enrichment_and_keeps_structured_parts() {
+    let (_dir, project) = tmp_project();
+    let (base, server) = structured_transcript_stub(false, true, false, false, false, true).await;
+    let app = test_app_with_client(&project, &base);
+
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "fallback"})).await;
+    let id = ticket["id"].as_str().unwrap();
+    let (_, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap();
+    let (status, transcript) = get(
+        &app,
+        &format!("/api/tickets/{id}/sessions/{session_id}/transcript"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{transcript}");
+    let parts = transcript["messages"][1]["parts"].as_array().unwrap();
+    assert_eq!(parts[1]["type"], "tool");
+    assert_eq!(parts[1]["status"], "running");
+    assert!(parts[1]["output"].is_null());
+    assert_eq!(parts[4]["type"], "subagent");
+    assert_eq!(parts[4]["status"], "completed");
+    assert_eq!(parts[4]["session_id"], "ses_child_1");
+    assert!(
+        parts[4].get("transcript").is_none_or(Value::is_null),
+        "{}",
+        parts[4]
     );
 
     server.abort();

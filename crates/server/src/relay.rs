@@ -166,12 +166,8 @@ async fn resolve_parent(
     if let Some(parent) = state.child_parent.get(session_id) {
         return Some(parent.clone());
     }
-    let parent = services
-        .client
-        .get_session(session_id)
-        .await
-        .ok()?
-        .parent_id?;
+    let session = services.client.get_session(session_id).await.ok()?;
+    let parent = session.parent_id.unwrap_or_else(|| session_id.to_string());
     state
         .child_parent
         .insert(session_id.to_string(), parent.clone());
@@ -417,6 +413,54 @@ mod tests {
             next_transcript_update(&mut rx),
             (ticket_id.to_string(), "ses_parent".to_string())
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn successful_root_session_lookup_is_cached_as_no_parent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let route_requests = requests.clone();
+        let app = axum::Router::new().route(
+            "/api/session/{session_id}",
+            axum::routing::get(move || {
+                let requests = route_requests.clone();
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "data": {
+                            "id": "ses_root",
+                            "projectID": "stub",
+                            "cost": 0.0,
+                            "tokens": {"input": 0.0, "output": 0.0, "reasoning": 0.0,
+                                       "cache": {"read": 0.0, "write": 0.0}},
+                            "time": {"created": 1700000000000.0, "updated": 1700000001000.0},
+                            "location": {"directory": "/projects/demo"},
+                            "parentID": null,
+                            "title": "root"
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let services = services(&base);
+        let mut state = RelayState::default();
+
+        assert_eq!(
+            resolve_parent(&services, &mut state, "ses_root").await,
+            Some("ses_root".to_string())
+        );
+        assert_eq!(
+            resolve_parent(&services, &mut state, "ses_root").await,
+            Some("ses_root".to_string())
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
 
         server.abort();
     }
