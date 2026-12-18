@@ -191,6 +191,18 @@ context: |
     events to the linked parent; the hydrated pane refetches over SSE and
     passively polls every 750 ms while the transcript is live. OpenCode's
     `SessionInfo.parentID` and streaming tool/job event kinds are typed.
+  - Task-scoped bestpractices sections (task-scoped-bestpractices-sections):
+    the sidecar loader indexes the library's `src/*.md` documents (excluding
+    the role-foundations baseline) into level-1/2 sections with stable ids,
+    hierarchical text, a deterministic catalog, and id resolution (ancestor
+    selection subsumes descendants). Before a role's task prompt, when the
+    section library is loaded, the role agent receives the ticket task context
+    plus the catalog and answers a `unicron-sections:` line naming the
+    sections necessary for the ticket; the runner reads those full sections
+    into the task prompt in the same session, then sends the task prompt and
+    parses the verdict as before. `unicron-sections: none` is a valid empty
+    selection, unknown ids are ignored, malformed/missing selection fails the
+    step, and no/empty library keeps the single-prompt behavior.
 
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.

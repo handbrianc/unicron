@@ -39,8 +39,7 @@ use async_nats::jetstream;
 use futures_util::StreamExt;
 use tracing::{debug, info, warn};
 use unicron_config::{
-    Config, ProcessEnv, ROLES, ValueSource, load_sidecar_instructions, pg_max_connections,
-    runner_poll_ms,
+    Config, ProcessEnv, ROLES, ValueSource, load_sidecar, pg_max_connections, runner_poll_ms,
 };
 use unicron_core::gate::{
     GateKind, GateResult, check_definition_of_done, check_definition_of_ready,
@@ -127,8 +126,10 @@ pub async fn start(
     // error naming the variable.
     let max_connections = pg_max_connections(&ProcessEnv)?;
     let poll_interval = runner_poll_ms(&ProcessEnv, DEFAULT_RUNNER_POLL_MS)?;
-    let instructions = load_sidecar_instructions(config.sidecar_source())
+    let sidecar = load_sidecar(config.sidecar_source())
         .map_err(|error| anyhow::anyhow!("loading configured bestpractices sidecar: {error}"))?;
+    let instructions = sidecar.instructions;
+    let library = Arc::new(sidecar.library);
     let database_url = config
         .postgres_url()
         .expect("require_endpoints validated the endpoints");
@@ -242,6 +243,7 @@ pub async fn start(
     let models = role_models(config)?;
     let options = RunnerOptions {
         instructions,
+        library: Some(library),
         poll_interval,
         failure_threshold: config
             .failure_threshold()

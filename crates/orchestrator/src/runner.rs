@@ -25,11 +25,12 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
-use unicron_config::Role;
+use unicron_config::{Role, SidecarLibrary, SidecarSection};
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, EventKind, GateKind,
     Intake, IntentProofResult, RuleBasedGateDecider, SessionGateway, SessionRequest, Status,
@@ -47,6 +48,10 @@ use crate::models::{RoleModels, config_role};
 /// Prefix of the machine-readable verdict line an agent ends its final
 /// message with (see the module docs for the grammar).
 pub const VERDICT_PREFIX: &str = "unicron-verdict:";
+
+/// Prefix of the machine-readable bestpractices section selection line the
+/// role agent answers the selection turn with.
+pub const SECTIONS_PREFIX: &str = "unicron-sections:";
 
 /// The actor name recorded in the audit trail when a step's outcome carries
 /// no session id (the gateway never opened one): one spelling for every
@@ -207,6 +212,76 @@ fn parse_verdict_line(line: &str) -> Option<Verdict> {
     }
 }
 
+/// Parses the bestpractices section selection out of the selection turn's
+/// transcript: the terminal idle marker decides a failed run first (as for
+/// verdicts), then the last assistant message's `unicron-sections:` line.
+/// `Err` carries the protocol violation summary; `unicron-sections: none` or
+/// an empty marker yields an empty selection.
+pub fn parse_section_selection(transcript: &[TranscriptEntry]) -> Result<Vec<String>, String> {
+    if let Some(failure) = transcript
+        .iter()
+        .rev()
+        .find(|entry| entry.speaker == SPEAKER_IDLE)
+        .and_then(|entry| run_marker_failure(&entry.content))
+    {
+        return Err(format!("run errored: {failure}"));
+    }
+    let Some(entry) = transcript
+        .iter()
+        .rev()
+        .find(|entry| entry.speaker == "assistant")
+    else {
+        return Err("the transcript has no assistant message".to_string());
+    };
+    let Some(line) = entry
+        .content
+        .lines()
+        .rev()
+        .find(|line| line.trim().starts_with(SECTIONS_PREFIX))
+    else {
+        return Err(
+            "the assistant message has no bestpractices section selection line".to_string(),
+        );
+    };
+    let rest = line
+        .trim()
+        .strip_prefix(SECTIONS_PREFIX)
+        .unwrap_or_default()
+        .trim();
+    parse_selection_ids(rest)
+}
+
+fn parse_selection_ids(rest: &str) -> Result<Vec<String>, String> {
+    let trimmed = rest
+        .trim()
+        .trim_matches(|ch| matches!(ch, '`' | '"' | '\''));
+    let bracket_stripped = trimmed
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .trim();
+    if bracket_stripped.is_empty()
+        || bracket_stripped.eq_ignore_ascii_case("none")
+        || bracket_stripped.eq_ignore_ascii_case("none.")
+    {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    for raw in bracket_stripped.split(',') {
+        let id = raw
+            .trim()
+            .trim_matches(|ch| matches!(ch, '`' | '"' | '\'' | '[' | ']' | '.'))
+            .trim();
+        if id.is_empty() || id.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_string());
+        }
+    }
+    Ok(ids)
+}
+
 /// The audit-trail name of a role's step action.
 fn step_action(role: ActorRole) -> &'static str {
     match role {
@@ -345,19 +420,17 @@ fn details_and_context(intake: &Intake) -> Option<String> {
     (!lines.is_empty()).then(|| format!("\n## Details and context\n{}\n", lines.join("\n")))
 }
 
-/// The prompt delivered to a role's session: instruction context (sidecar
-/// guardrails, when configured), the ticket's proposal and documentation, the
-/// step's ask, and the verdict protocol.
-fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) -> String {
-    let mut prompt = String::new();
-    if let Some(instructions) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        prompt.push_str(instructions);
-        prompt.push_str("\n\n");
-    }
+fn push_ticket_intro(prompt: &mut String, ticket: &Ticket, role: ActorRole) {
     prompt.push_str(&format!(
         "You are acting as the {role} for ticket {} (\"{}\"), currently in status {}.\n",
         ticket.id, ticket.title, ticket.status
     ));
+}
+
+/// The ticket-specific context shared by the selection and task prompts:
+/// guided intake, linked OpenSpec change documents, and current-state
+/// documentation.
+fn push_ticket_details(prompt: &mut String, ticket: &Ticket) {
     if let Some(intake) = &ticket.intake
         && let Some(section) = details_and_context(intake)
     {
@@ -381,6 +454,80 @@ fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) ->
             doc.trim()
         ));
     }
+}
+
+/// The selection prompt delivered before a role's task prompt: the ticket's
+/// task context and the sidecar section catalog, asking the role agent to
+/// name the bestpractices sections necessary for the ticket being worked.
+fn build_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &str) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(&format!(
+        "You are selecting best practices context before acting as the {role} for ticket {} \
+         (\"{}\"), currently in status {}.\n",
+        ticket.id, ticket.title, ticket.status
+    ));
+    push_ticket_details(&mut prompt, ticket);
+    prompt.push_str(&format!(
+        "\n## Best practices section selection\n\
+         Your step is: {}\n\n\
+         Before performing that step, determine which sections of the bestpractices documents \
+         must be read into your context to do the task this ticket requests. Choose only the \
+         sections genuinely necessary for this ticket; do not select unrelated sections. You \
+         will receive the full text of the sections you select in the next message.\n\n\
+         ## Best practices library catalog\n{}\n\n\
+         Reply with a single line in exactly this format:\n\
+         `{SECTIONS_PREFIX} <section-id>, <section-id>, ...`\n\
+         Use `{SECTIONS_PREFIX} none` if no section is necessary. Do not perform the step yet \
+         and do not write or edit files yet.\n",
+        step_ask(
+            ticket.status,
+            role,
+            ticket.openspec.as_ref().map(|link| link.change_id.as_str())
+        ),
+        catalog.trim()
+    ));
+    prompt
+}
+
+/// The prompt delivered to a role's session: instruction context (sidecar
+/// guardrails, when configured), the ticket's proposal and documentation, the
+/// step's ask, and the verdict protocol.
+#[cfg(test)]
+fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) -> String {
+    build_prompt_with_sections(ticket, role, instructions, &[])
+}
+
+/// The task prompt with the agent-selected bestpractices sections read into
+/// context ahead of the ticket context and step ask.
+fn build_prompt_with_sections(
+    ticket: &Ticket,
+    role: ActorRole,
+    instructions: Option<&str>,
+    sections: &[&SidecarSection],
+) -> String {
+    let mut prompt = String::new();
+    if let Some(instructions) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str(instructions);
+        prompt.push_str("\n\n");
+    }
+    if !sections.is_empty() {
+        prompt.push_str(
+            "## Best practices sections selected for this task\n\
+             These sections from the bestpractices sidecar were selected as necessary to do \
+             this ticket's task.\n",
+        );
+        for section in sections {
+            prompt.push_str(&format!(
+                "\n---\n<!-- section {} | {} -->\n{}\n",
+                section.id,
+                section.document,
+                section.text.trim()
+            ));
+        }
+        prompt.push('\n');
+    }
+    push_ticket_intro(&mut prompt, ticket, role);
+    push_ticket_details(&mut prompt, ticket);
     prompt.push_str(&format!(
         "\n## Your step\n{}\n",
         step_ask(
@@ -458,6 +605,10 @@ pub struct RunnerOptions {
     /// Role instruction context (sidecar guardrails/guidance) injected into
     /// each role's prompt at session creation (design D6).
     pub instructions: HashMap<Role, String>,
+    /// Parsed bestpractices sidecar section library used to let each role
+    /// agent select and read the sections necessary for its ticket
+    /// (task-scoped-bestpractices-sections). `None` skips the selection turn.
+    pub library: Option<Arc<SidecarLibrary>>,
     /// How long to wait between polls when the queue is empty.
     pub poll_interval: Duration,
     /// Consecutive-failure threshold for the repeatedly-failing-loop case
@@ -492,6 +643,7 @@ impl Default for RunnerOptions {
     fn default() -> Self {
         Self {
             instructions: HashMap::new(),
+            library: None,
             poll_interval: DEFAULT_RUNNER_POLL_MS,
             failure_threshold: DEFAULT_FAILURE_THRESHOLD,
             factory_root: None,
@@ -517,6 +669,7 @@ pub struct RoleRunner<Q, G, R, F> {
     models: RoleModels,
     engine: EscalationEngine,
     instructions: HashMap<Role, String>,
+    library: Option<Arc<SidecarLibrary>>,
     poll_interval: Duration,
     factory_root: Option<PathBuf>,
     lean_bin: PathBuf,
@@ -548,6 +701,7 @@ where
             models,
             engine,
             instructions: options.instructions,
+            library: options.library,
             poll_interval: options.poll_interval,
             factory_root: options.factory_root,
             lean_bin: options.lean_bin,
@@ -1225,7 +1379,73 @@ where
             }
         };
 
-        let prompt = build_prompt(ticket, role, instructions);
+        // Task-scoped bestpractices context: when the sidecar library is
+        // loaded, the role agent first determines which sections it needs for
+        // this ticket, and those sections are read into the task prompt.
+        let selected_sections: Vec<&SidecarSection> = match self
+            .library
+            .as_deref()
+            .filter(|library| !library.is_empty())
+        {
+            Some(library) => {
+                let selection_prompt = build_selection_prompt(ticket, role, &library.catalog());
+                if let Err(error) = self
+                    .gateway
+                    .send_prompt(&handle.session_id, selection_prompt)
+                    .await
+                {
+                    return RoleOutcome::failed(
+                        Some(handle.session_id),
+                        format!("failed to deliver the {role} section-selection prompt: {error}"),
+                        Vec::new(),
+                    );
+                }
+                let transcript = match self.gateway.transcript(&handle.session_id).await {
+                    Ok(transcript) => transcript,
+                    Err(error) => {
+                        return RoleOutcome::failed(
+                            Some(handle.session_id),
+                            format!(
+                                "failed to read the {role} section-selection transcript: {error}"
+                            ),
+                            Vec::new(),
+                        );
+                    }
+                };
+                let ids = match parse_section_selection(&transcript) {
+                    Ok(ids) => ids,
+                    Err(error) => {
+                        return RoleOutcome::failed(
+                            Some(handle.session_id),
+                            format!("bestpractices section selection failed: {error}"),
+                            Vec::new(),
+                        );
+                    }
+                };
+                let known: HashSet<&str> = library
+                    .sections()
+                    .iter()
+                    .map(|section| section.id.as_str())
+                    .collect();
+                let unknown: Vec<&str> = ids
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| !known.contains(id))
+                    .collect();
+                if !unknown.is_empty() {
+                    warn!(
+                        ticket = %ticket.id,
+                        role = %role,
+                        ?unknown,
+                        "ignoring unknown bestpractices section ids"
+                    );
+                }
+                library.resolve(&ids)
+            }
+            None => Vec::new(),
+        };
+
+        let prompt = build_prompt_with_sections(ticket, role, instructions, &selected_sections);
         if let Err(error) = self.gateway.send_prompt(&handle.session_id, prompt).await {
             return RoleOutcome::failed(
                 Some(handle.session_id),
@@ -1398,6 +1618,30 @@ mod tests {
                 ..RunnerOptions::default()
             },
         )
+    }
+
+    /// The same stack with a loaded bestpractices section library, so the
+    /// runner performs the agent-driven selection turn before the task prompt.
+    fn test_runner_with_library(library: SidecarLibrary) -> TestRunner {
+        RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                library: Some(Arc::new(library)),
+                proof_verifier: Some(fake_verified_proof),
+                ..RunnerOptions::default()
+            },
+        )
+    }
+
+    fn section_library() -> SidecarLibrary {
+        SidecarLibrary::from_documents([(
+            "src/vol-01-code.md".to_string(),
+            "# 1. Scope\n\nChapter body.\n\n## 1.1 Clarity\n\nChild body.\n".to_string(),
+        )])
     }
 
     /// Test-only intent proof verifier (RunnerOptions::proof_verifier): the
@@ -3960,5 +4204,245 @@ mod tests {
         );
         let ask = step_ask(ticket.status, ActorRole::Planner, None);
         assert!(!ask.contains("openspec/changes/"), "{ask}");
+    }
+
+    #[test]
+    fn section_selection_parser_reads_the_marker_and_handles_none() {
+        assert_eq!(
+            parse_section_selection(&[assistant_entry(
+                "unicron-sections: vol-01-code#1-scope, vol-02-deps#2-1-x"
+            )]),
+            Ok(vec![
+                "vol-01-code#1-scope".to_string(),
+                "vol-02-deps#2-1-x".to_string(),
+            ])
+        );
+        assert_eq!(
+            parse_section_selection(&[assistant_entry("unicron-sections: none")]),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            parse_section_selection(&[assistant_entry("unicron-sections:")]),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            parse_section_selection(&[assistant_entry(
+                "Reasoning follows.\nunicron-sections: `vol-01-code#1-scope`, vol-01-code#1-scope."
+            )]),
+            Ok(vec!["vol-01-code#1-scope".to_string()])
+        );
+
+        let missing = parse_section_selection(&[assistant_entry("unicron-verdict: ok")])
+            .expect_err("missing selection line");
+        assert!(
+            missing.contains("no bestpractices section selection line"),
+            "{missing}"
+        );
+
+        let no_assistant = parse_section_selection(&[]).expect_err("empty transcript");
+        assert!(
+            no_assistant.contains("no assistant message"),
+            "{no_assistant}"
+        );
+
+        let errored = parse_section_selection(&[
+            assistant_entry("unicron-sections: none"),
+            idle_entry("run failed: provider refused"),
+        ])
+        .expect_err("failed run");
+        assert!(
+            errored.contains("run errored: provider refused"),
+            "{errored}"
+        );
+    }
+
+    #[test]
+    fn selection_prompt_carries_the_ticket_task_and_catalog() {
+        let mut ticket = ticket_in(Status::Verifying);
+        ticket.intake = Intake::from_parts(
+            Some("Prove the timer actually fires".to_string()),
+            vec!["no wall-clock sleeps".to_string()],
+            vec!["test suite passes".to_string()],
+        );
+        let library = section_library();
+        let prompt = build_selection_prompt(&ticket, ActorRole::Verifier, &library.catalog());
+
+        assert!(
+            prompt.starts_with(
+                "You are selecting best practices context before acting as the verifier"
+            ),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Ship login"), "{prompt}");
+        assert!(
+            prompt.contains("Prove the timer actually fires"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("## Proposal"), "{prompt}");
+        assert!(prompt.contains("vol-01-code#1-scope"), "{prompt}");
+        assert!(prompt.contains("unicron-sections:"), "{prompt}");
+        assert!(prompt.contains("Do not perform the step yet"), "{prompt}");
+        assert!(!prompt.contains("unicron-verdict:"), "{prompt}");
+    }
+
+    #[test]
+    fn task_prompt_injects_only_the_selected_sections_before_the_ticket_context() {
+        let ticket = ticket_in(Status::Verifying);
+        let library = section_library();
+        let child = library
+            .resolve(&["vol-01-code#1-1-clarity".to_string()])
+            .into_iter()
+            .next()
+            .expect("selected section");
+        let prompt = build_prompt_with_sections(
+            &ticket,
+            ActorRole::Verifier,
+            Some("baseline guardrails"),
+            &[child],
+        );
+
+        assert!(prompt.starts_with("baseline guardrails"), "{prompt}");
+        assert!(
+            prompt.contains("## Best practices sections selected for this task"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("<!-- section vol-01-code#1-1-clarity | src/vol-01-code.md -->"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Child body."), "{prompt}");
+        assert!(
+            !prompt.contains("Chapter body."),
+            "unselected parent text must not be loaded: {prompt}"
+        );
+        let sections = prompt
+            .find("Best practices sections selected")
+            .expect("sections block");
+        let ticket_intro = prompt
+            .find("You are acting as the verifier")
+            .expect("ticket intro");
+        assert!(sections < ticket_intro, "sections precede ticket context");
+        assert!(prompt.contains("## Your step"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn a_role_step_selects_and_reads_task_relevant_sections_in_the_same_session() {
+        let runner = test_runner_with_library(section_library());
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "unicron-sections: vol-01-code#1-1-clarity\nunicron-verdict: ok",
+        )]);
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 2, "selection prompt then task prompt");
+        assert_eq!(prompts[0].0, prompts[1].0, "both turns share one session");
+        assert!(
+            prompts[0].1.starts_with(
+                "You are selecting best practices context before acting as the verifier"
+            ),
+            "{}",
+            prompts[0].1
+        );
+        assert!(
+            prompts[0].1.contains("vol-01-code#1-scope"),
+            "{}",
+            prompts[0].1
+        );
+        assert!(
+            prompts[1]
+                .1
+                .contains("## Best practices sections selected for this task"),
+            "{}",
+            prompts[1].1
+        );
+        assert!(prompts[1].1.contains("Child body."), "{}", prompts[1].1);
+        assert!(
+            !prompts[1].1.contains("Chapter body."),
+            "only the selected section is read into the task prompt: {}",
+            prompts[1].1
+        );
+        assert!(
+            prompts[1].1.contains("You are acting as the verifier"),
+            "{}",
+            prompts[1].1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_none_selection_proceeds_without_extra_sections() {
+        let runner = test_runner_with_library(section_library());
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "unicron-sections: none\nunicron-verdict: ok",
+        )]);
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            !prompts[1]
+                .1
+                .contains("## Best practices sections selected for this task"),
+            "{}",
+            prompts[1].1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_selection_line_fails_the_step_without_a_task_prompt() {
+        let runner = test_runner_with_library(section_library());
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        match outcome.kind {
+            OutcomeKind::Failed { summary, .. } => {
+                assert!(
+                    summary.contains("bestpractices section selection failed"),
+                    "{summary}"
+                );
+                assert!(
+                    summary.contains("no bestpractices section selection line"),
+                    "{summary}"
+                );
+            }
+            other => panic!("expected a failed step, got {other:?}"),
+        }
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 1, "no task prompt after a selection failure");
+        assert!(
+            prompts[0].1.starts_with(
+                "You are selecting best practices context before acting as the verifier"
+            ),
+            "{}",
+            prompts[0].1
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_library_the_step_keeps_a_single_prompt() {
+        let runner = test_runner();
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].1.starts_with("You are acting as the verifier"),
+            "{}",
+            prompts[0].1
+        );
     }
 }

@@ -21,6 +21,8 @@
 //! (ticket, role) — driving the repeatedly-failing-loop escalation — then
 //! succeeds; every other role always succeeds. A session's ticket and role
 //! come from the gateway's title convention (`unicron <role> for ticket <id>`).
+//! The bestpractices section-selection turn that precedes the task prompt
+//! answers `unicron-sections: none` and does not count as an attempt.
 //!
 //! The verifier records what it ran (record-test-results D1): it writes
 //! `test-results.json` into the linked change directory of its session's
@@ -323,12 +325,23 @@ async fn prompt(
         .cloned()
         .unwrap_or_default();
     let text = body.text.unwrap_or_default();
-    // The verifier records what it ran BEFORE the answer lands: the runner
-    // reads the transcript exactly once, right after the prompt, and
-    // attaches the recorded results before the advance attempt
-    // (record-test-results D2).
-    verifier_records_results(&binding, &text);
-    let verdict = verdict_for(&state, &binding).await;
+    // The role step's selection turn arrives before the task prompt
+    // (task-scoped-bestpractices-sections): answer none, without consuming
+    // implementer attempts or running verifier side effects.
+    let is_selection =
+        text.starts_with("You are selecting best practices context before acting as the ");
+    if !is_selection {
+        // The verifier records what it ran BEFORE the answer lands: the runner
+        // reads the transcript exactly once, right after the prompt, and
+        // attaches the recorded results before the advance attempt
+        // (record-test-results D2).
+        verifier_records_results(&binding, &text);
+    }
+    let verdict = if is_selection {
+        "unicron-sections: none".to_string()
+    } else {
+        verdict_for(&state, &binding).await
+    };
 
     let user_id = format!("msg_u_{}", nanos());
     let assistant_id = format!("msg_a_{}", nanos());
