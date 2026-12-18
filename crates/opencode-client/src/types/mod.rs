@@ -6,10 +6,13 @@ pub mod session;
 
 pub use event::{
     Event, EventEnvelope, ExecutionFailedData, ExecutionInterruptReason, ExecutionInterruptedData,
-    InboxDeliveredData, KnownEvent, PermissionAskedData, ServerConnectedData, SessionCreatedData,
-    SessionRefData, SessionStatus, SessionStatusData, StatusAction, StepEndedData, StepFailedData,
-    StepRefData, StepStartedData, StreamDeltaData, StreamEndData, StreamStartData, ToolCalledData,
-    ToolFailedData, ToolInputEndedData, ToolInputStartedData, ToolProgressData, ToolSuccessData,
+    InboxDeliveredData, JobInfo, JobUpdatedData, JobUpdatedEvent, KnownEvent,
+    MessageContentUpdatedData, MessageContentUpdatedEvent, PermissionAskedData,
+    ServerConnectedData, SessionCreatedData, SessionRefData, SessionStatus, SessionStatusData,
+    StatusAction, StepEndedData, StepFailedData, StepRefData, StepStartedData, StreamDeltaData,
+    StreamEndData, StreamStartData, ToolCalledData, ToolDurableData, ToolDurableEvent,
+    ToolFailedData, ToolInputDeltaData, ToolInputDeltaEvent, ToolInputEndedData,
+    ToolInputStartedData, ToolProgressData, ToolSuccessData,
 };
 pub use message::{
     AgentAttachment, AssistantContent, AssistantMessage, CompactionMessage, CompactionReason,

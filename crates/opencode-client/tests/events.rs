@@ -79,6 +79,86 @@ async fn subscribe_parses_sse_frames_and_ignores_heartbeats() {
 }
 
 #[tokio::test]
+async fn decodes_tool_streaming_content_and_job_events() {
+    use serde_json::json;
+    use unicron_opencode_client::{Event, KnownEvent};
+
+    let delta = Event::from(json!({
+        "id": "evt_delta",
+        "type": "session.tool.input.delta",
+        "data": {"sessionID": "ses_a", "assistantMessageID": "msg_1", "id": "call_1", "delta": "{\"cmd\":"}
+    }));
+    assert_eq!(delta.kind(), "session.tool.input.delta");
+    assert_eq!(delta.session_id(), Some("ses_a"));
+    match delta {
+        Event::Known(KnownEvent::SessionToolInputDelta(e)) => {
+            assert_eq!(e.data.delta, "{\"cmd\":");
+            assert_eq!(e.data.assistant_message_id, "msg_1");
+            assert_eq!(e.data.id, "call_1");
+        }
+        other => panic!("expected typed tool input delta, got {other:?}"),
+    }
+
+    let durable = Event::from(json!({
+        "id": "evt_durable",
+        "type": "session.tool.durable",
+        "data": {"sessionID": "ses_a", "assistantMessageID": "msg_1", "id": "call_1", "data": {"k": 1}}
+    }));
+    assert_eq!(durable.kind(), "session.tool.durable");
+    assert_eq!(durable.session_id(), Some("ses_a"));
+    assert!(matches!(
+        durable,
+        Event::Known(KnownEvent::SessionToolDurable(_))
+    ));
+
+    let content = Event::from(json!({
+        "id": "evt_content",
+        "type": "session.message.content.updated",
+        "data": {
+            "sessionID": "ses_a",
+            "messageID": "msg_1",
+            "content": [{"type": "text", "text": "hi"}, {"type": "future-part", "x": 1}]
+        }
+    }));
+    assert_eq!(content.kind(), "session.message.content.updated");
+    assert_eq!(content.session_id(), Some("ses_a"));
+    match content {
+        Event::Known(KnownEvent::SessionMessageContentUpdated(e)) => {
+            assert_eq!(e.data.message_id, "msg_1");
+            assert_eq!(e.data.content.len(), 2);
+        }
+        other => panic!("expected typed content update, got {other:?}"),
+    }
+
+    let job = Event::from(json!({
+        "id": "evt_job",
+        "type": "experimental.job.updated",
+        "data": {
+            "info": {
+                "kind": "subagent",
+                "id": "ses_child",
+                "sessionID": "ses_parent",
+                "status": "running",
+                "childSessionID": "ses_child",
+                "agent": "General",
+                "description": "run child shell loop",
+                "time": {"started": 1.0}
+            }
+        }
+    }));
+    assert_eq!(job.kind(), "experimental.job.updated");
+    assert_eq!(job.session_id(), Some("ses_parent"));
+    match job {
+        Event::Known(KnownEvent::ExperimentalJobUpdated(e)) => {
+            assert_eq!(e.data.info.kind, "subagent");
+            assert_eq!(e.data.info.child_session_id.as_deref(), Some("ses_child"));
+            assert_eq!(e.data.info.status, "running");
+        }
+        other => panic!("expected typed job update, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn subscribe_passes_unknown_event_kinds_through() {
     let server = MockServer::start().await;
     let body = "data: {\"id\":\"evt_9\",\"created\":1.0,\"type\":\"brand-new-future-kind\",\"data\":{\"sessionID\":\"ses_z\"}}\n\n";

@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use wiremock::matchers::{body_partial_json, method, path, query_param};
+use wiremock::matchers::{body_partial_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use unicron_opencode_client::{
@@ -437,6 +437,51 @@ async fn get_message_single() {
         .await
         .expect_err("404");
     assert_eq!(err.status(), Some(404));
+}
+
+#[tokio::test]
+async fn get_shell_output_sends_cursor_limit_and_encoded_location_header() {
+    let (server, client) = stub().await;
+    Mock::given(method("GET"))
+        .and(path("/api/shell/sh_1/output"))
+        .and(query_param("cursor", "128"))
+        .and(query_param("limit", "4096"))
+        .and(header("x-opencode-directory", "%2Fprojects%2FHelloWorld"))
+        .respond_with(ok(json!({
+            "location": {"directory": "/projects/HelloWorld"},
+            "data": {"output": "live-1\n", "cursor": 7, "size": 7, "truncated": false}
+        })))
+        .mount(&server)
+        .await;
+
+    let output = client
+        .get_shell_output("sh_1", 128, 4096, Some("/projects/HelloWorld"))
+        .await
+        .expect("shell output");
+    assert_eq!(output.output, "live-1\n");
+    assert_eq!(output.cursor, 7);
+    assert_eq!(output.size, 7);
+    assert!(!output.truncated);
+}
+
+#[tokio::test]
+async fn get_shell_output_omits_location_header_when_not_given() {
+    let (server, client) = stub().await;
+    Mock::given(method("GET"))
+        .and(path("/api/shell/sh_2/output"))
+        .respond_with(ok(json!({
+            "location": {"directory": "/w"},
+            "data": {"output": "", "cursor": 0, "size": 0, "truncated": false}
+        })))
+        .mount(&server)
+        .await;
+
+    client
+        .get_shell_output("sh_2", 0, 1024, None)
+        .await
+        .expect("shell output");
+    let requests = server.received_requests().await.expect("recorded");
+    assert!(requests[0].headers.get("x-opencode-directory").is_none());
 }
 
 #[tokio::test]

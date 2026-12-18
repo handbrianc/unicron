@@ -11,7 +11,8 @@ use std::future::Future;
 
 use crate::dto::{
     BoardData, COLUMNS, IntakeInfo, IntentClaimDto, IntentProofDto, ProofArtifactDto,
-    SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary, TranscriptData,
+    SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary, TranscriptData, TranscriptMessage,
+    TranscriptPart,
 };
 
 /// The board: columns left to right, one card per ticket.
@@ -20,6 +21,7 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let board = RwSignal::new(initial);
     let detail = RwSignal::new(None::<TicketDetail>);
     let transcript_session = RwSignal::new(None::<String>);
+    let transcript_ticket = RwSignal::new(None::<String>);
     let transcript = RwSignal::new(None::<TranscriptData>);
     let message = RwSignal::new(None::<String>);
     let new_title = RwSignal::new(String::new());
@@ -38,7 +40,7 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let project_notice = RwSignal::new(None::<String>);
 
     // --- live updates (client only; a no-op while rendering on the server) ---
-    connect_events(board, transcript_session, transcript);
+    connect_events(board, transcript_session, transcript_ticket, transcript);
 
     // --- layout -------------------------------------------------------------
     view! {
@@ -251,13 +253,27 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
 
             {move || {
                 detail.get().map(|data| {
-                    detail_view(data, board, detail, message, transcript_session, transcript)
+                    detail_view(
+                        data,
+                        board,
+                        detail,
+                        message,
+                        transcript_session,
+                        transcript_ticket,
+                        transcript,
+                    )
                 })
             }}
 
             {move || {
                 transcript_session.get().map(|session_id| {
-                    transcript_view(transcript.get(), session_id, transcript_session, transcript)
+                    transcript_view(
+                        transcript.get(),
+                        session_id,
+                        transcript_session,
+                        transcript_ticket,
+                        transcript,
+                    )
                 })
             }}
         </div>
@@ -409,9 +425,11 @@ fn open_transcript_action(
     ticket_id: String,
     session_id: String,
     transcript_session: RwSignal<Option<String>>,
+    transcript_ticket: RwSignal<Option<String>>,
     transcript: RwSignal<Option<TranscriptData>>,
 ) {
     transcript_session.set(Some(session_id.clone()));
+    transcript_ticket.set(Some(ticket_id.clone()));
     transcript.set(None);
     spawn_local(async move {
         match crate::app::fns::get_transcript(ticket_id, session_id.clone()).await {
@@ -422,6 +440,7 @@ fn open_transcript_action(
                 session_id,
                 messages: Vec::new(),
                 generating: false,
+                live: false,
                 error: Some(error.to_string()),
             })),
         }
@@ -438,11 +457,17 @@ fn open_transcript_action(
 fn connect_events(
     board: RwSignal<BoardData>,
     transcript_session: RwSignal<Option<String>>,
+    transcript_ticket: RwSignal<Option<String>>,
     transcript: RwSignal<Option<TranscriptData>>,
 ) {
     use wasm_bindgen::prelude::*;
 
     use crate::dto::BoardEvent;
+
+    // Passive polling while the open transcript has live work (design D3):
+    // shell output has no per-line SSE event, so only a periodic read picks
+    // it up; the read is the same passive transcript GET as the SSE refresh.
+    const TRANSCRIPT_POLL_MS: i32 = 750;
 
     Effect::new(move |_| {
         let Ok(source) = web_sys::EventSource::new(crate::EVENTS_PATH) else {
@@ -486,8 +511,36 @@ fn connect_events(
         // Page-lifetime callback: the EventSource owns it from the JS side, so
         // the Rust side must not drop it while it can still be invoked.
         handler.forget();
+        let poll = Closure::<dyn FnMut()>::new(move || {
+            let Some(session_id) = transcript_session.get_untracked() else {
+                return;
+            };
+            let Some(ticket_id) = transcript_ticket.get_untracked() else {
+                return;
+            };
+            let live = transcript
+                .get_untracked()
+                .is_some_and(|data| data.live || data.generating);
+            if live {
+                refetch_transcript(&ticket_id, &session_id, transcript);
+            }
+        });
+        let interval_id = web_sys::window().and_then(|window| {
+            window
+                .set_interval_with_callback_and_timeout_and_arguments_0(
+                    poll.as_ref().unchecked_ref(),
+                    TRANSCRIPT_POLL_MS,
+                )
+                .ok()
+        });
+        poll.forget();
         on_cleanup(move || {
             source.close();
+            if let Some(interval_id) = interval_id
+                && let Some(window) = web_sys::window()
+            {
+                window.clear_interval_with_handle(interval_id);
+            }
         });
     });
 }
@@ -496,6 +549,7 @@ fn connect_events(
 fn connect_events(
     _board: RwSignal<BoardData>,
     _transcript_session: RwSignal<Option<String>>,
+    _transcript_ticket: RwSignal<Option<String>>,
     _transcript: RwSignal<Option<TranscriptData>>,
 ) {
 }
@@ -817,6 +871,7 @@ fn detail_view(
     detail: RwSignal<Option<TicketDetail>>,
     message: RwSignal<Option<String>>,
     transcript_session: RwSignal<Option<String>>,
+    transcript_ticket: RwSignal<Option<String>>,
     transcript: RwSignal<Option<TranscriptData>>,
 ) -> impl IntoView {
     let resume_id = data.id.clone();
@@ -845,6 +900,7 @@ fn detail_view(
                     on:click=move |_| {
                         detail.set(None);
                         transcript_session.set(None);
+                        transcript_ticket.set(None);
                         transcript.set(None);
                     }
                 >
@@ -1064,6 +1120,7 @@ fn detail_view(
                                                 ticket.clone(),
                                                 sid.clone(),
                                                 transcript_session,
+                                                transcript_ticket,
                                                 transcript,
                                             );
                                         }
@@ -1102,6 +1159,7 @@ fn transcript_view(
     data: Option<TranscriptData>,
     session_id: String,
     transcript_session: RwSignal<Option<String>>,
+    transcript_ticket: RwSignal<Option<String>>,
     transcript: RwSignal<Option<TranscriptData>>,
 ) -> impl IntoView {
     view! {
@@ -1110,13 +1168,21 @@ fn transcript_view(
                 <h3>"Transcript — "{session_id.clone()}</h3>
                 {data
                     .as_ref()
-                    .filter(|data| data.generating)
-                    .map(|_| view! { <span class="dot active" title="generating"></span> })}
+                    .filter(|data| data.generating || data.live)
+                    .map(|data| {
+                        let title = if data.generating {
+                            "generating"
+                        } else {
+                            "receiving live output"
+                        };
+                        view! { <span class="dot active" title=title></span> }
+                    })}
                 <button
                     class="button close"
                     title="Close"
                     on:click=move |_| {
                         transcript_session.set(None);
+                        transcript_ticket.set(None);
                         transcript.set(None);
                     }
                 >
@@ -1130,14 +1196,7 @@ fn transcript_view(
                             {data
                                 .messages
                                 .iter()
-                                .map(|entry| {
-                                    view! {
-                                        <div class=format!("msg msg-{}", entry.role)>
-                                            <span class="msg-role">{entry.role.clone()}</span>
-                                            <pre class="msg-text">{entry.text.clone()}</pre>
-                                        </div>
-                                    }
-                                })
+                                .map(message_view)
                                 .collect::<Vec<_>>()}
                             {data
                                 .messages
@@ -1154,6 +1213,134 @@ fn transcript_view(
                 None => view! { <p class="muted">"Loading transcript…"</p> }.into_any(),
             }}
         </div>
+    }
+}
+
+/// One transcript message: user/plain messages keep the legacy `.msg-*` and
+/// `.msg-text` markup; assistant messages with structured parts render their
+/// parts (text, reasoning, tool, subagent).
+fn message_view(entry: &TranscriptMessage) -> AnyView {
+    if entry.parts.is_empty() {
+        return view! {
+            <div class=format!("msg msg-{}", entry.role)>
+                <span class="msg-role">{entry.role.clone()}</span>
+                <pre class="msg-text">{entry.text.clone()}</pre>
+            </div>
+        }
+        .into_any();
+    }
+    view! {
+        <div class=format!("msg msg-{}", entry.role)>
+            <span class="msg-role">{entry.role.clone()}</span>
+            {entry
+                .parts
+                .iter()
+                .map(part_view)
+                .collect::<Vec<_>>()}
+        </div>
+    }
+    .into_any()
+}
+
+/// One structured part of an assistant message. Recurses into a subagent's
+/// embedded child transcript.
+fn part_view(part: &TranscriptPart) -> AnyView {
+    match part {
+        TranscriptPart::Text { text } => view! {
+            <pre class="msg-text part part-text">{text.clone()}</pre>
+        }
+        .into_any(),
+        TranscriptPart::Reasoning { text } => view! {
+            <details class="part part-reasoning">
+                <summary>"Reasoning"</summary>
+                <pre class="part-text">{text.clone()}</pre>
+            </details>
+        }
+        .into_any(),
+        TranscriptPart::Tool {
+            name,
+            status,
+            input,
+            output,
+            error,
+            ..
+        } => {
+            let live = matches!(status.as_str(), "streaming" | "running");
+            view! {
+                <div class="part part-tool" data-status=status.clone()>
+                    <div class="part-head">
+                        <span class="part-name">{name.clone()}</span>
+                        <span class=format!("part-status status-{status}")>
+                            {status.clone()}
+                        </span>
+                    </div>
+                    {input
+                        .clone()
+                        .map(|input| view! { <pre class="part-input">{input}</pre> })}
+                    {output
+                        .clone()
+                        .map(|output| {
+                            view! {
+                                <pre class=format!(
+                                    "part-output{}",
+                                    if live { " live" } else { "" }
+                                )>{output}</pre>
+                            }
+                        })}
+                    {error
+                        .clone()
+                        .map(|error| view! { <pre class="part-error">{error}</pre> })}
+                </div>
+            }
+            .into_any()
+        }
+        TranscriptPart::Subagent {
+            name,
+            status,
+            agent,
+            description,
+            prompt,
+            session_id,
+            error,
+            transcript,
+            ..
+        } => view! {
+            <div class="part part-subagent" data-status=status.clone()>
+                <div class="part-head">
+                    <span class="part-name">{name.clone()}</span>
+                    <span class=format!("part-status status-{status}")>
+                        {status.clone()}
+                    </span>
+                </div>
+                <div class="subagent-meta">
+                    {agent
+                        .clone()
+                        .map(|agent| view! { <span class="subagent-agent">{agent}</span> })}
+                    {description
+                        .clone()
+                        .map(|description| {
+                            view! { <span class="subagent-description">{description}</span> }
+                        })}
+                    {session_id
+                        .clone()
+                        .map(|id| view! { <span class="muted session-id">{id}</span> })}
+                </div>
+                {prompt
+                    .clone()
+                    .map(|prompt| view! { <pre class="part-input">{prompt}</pre> })}
+                {error
+                    .clone()
+                    .map(|error| view! { <pre class="part-error">{error}</pre> })}
+                <div class="subagent-messages">
+                    {if transcript.is_empty() {
+                        view! { <p class="muted">"No child output yet."</p> }.into_any()
+                    } else {
+                        transcript.iter().map(message_view).collect::<Vec<_>>().into_any()
+                    }}
+                </div>
+            </div>
+        }
+        .into_any(),
     }
 }
 

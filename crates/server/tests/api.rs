@@ -954,6 +954,7 @@ async fn stop_snapshots_the_transcript_for_the_fallback_reader() {
     .await;
     assert_eq!(status, StatusCode::OK, "{transcript}");
     assert_eq!(transcript["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(transcript["live"], false, "{transcript}");
 
     // The mirror may already have recorded the assistant's reply.
     app.transcripts
@@ -995,6 +996,288 @@ async fn stop_snapshots_the_transcript_for_the_fallback_reader() {
     assert_eq!(messages[0]["text"], "do the step");
     assert_eq!(messages[1]["role"], "assistant");
     assert_eq!(messages[1]["text"], "step done");
+
+    server.abort();
+}
+
+/// A stub OpenCode with a structured assistant message: reasoning, a running
+/// shell tool backed by the shell-output endpoint, completed/errored tools,
+/// and a subagent whose child session streams a nested transcript. The shell
+/// handler rejects requests without the session's percent-encoded location
+/// header, so live output being present proves the header was sent.
+async fn structured_transcript_stub(
+    fail_enrichment: bool,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::extract::{Path, Query};
+    use axum::http::{HeaderMap, StatusCode};
+    use std::collections::HashMap;
+
+    let main_messages = json!({
+        "data": [
+            {"type": "user", "id": "msg_user_1", "time": {"created": 1700000000000i64}, "text": "run it"},
+            {"type": "assistant", "id": "msg_asst_1", "time": {"created": 1700000001000i64},
+             "agent": "stub", "model": {"id": "stub-model", "providerID": "stub"},
+             "content": [
+                {"type": "reasoning", "text": "thinking hard"},
+                {"type": "tool", "id": "call_shell", "name": "shell",
+                 "state": {"status": "running", "input": {"command": "echo hi"},
+                           "metadata": {"shellID": "sh_live"}},
+                 "time": {"created": 1700000001000i64}},
+                {"type": "tool", "id": "call_done", "name": "read",
+                 "state": {"status": "completed", "input": {"path": "a.txt"},
+                           "content": [{"type": "text", "text": "file body"}],
+                           "metadata": {}},
+                 "time": {"created": 1700000001000i64}},
+                {"type": "tool", "id": "call_bad", "name": "bash",
+                 "state": {"status": "error", "input": {"cmd": "nope"},
+                           "error": {"type": "provider_error", "message": "boom"},
+                           "metadata": {}},
+                 "time": {"created": 1700000001000i64}},
+                {"type": "tool", "id": "call_sub", "name": "subagent",
+                 "state": {"status": "completed",
+                           "input": {"agent": "General", "description": "child work", "prompt": "go child"},
+                           "content": [{"type": "text",
+                                        "text": "The subagent is working in the background (sessionID: ses_child_1)"}],
+                           "metadata": {"sessionID": "ses_child_1", "status": "running", "truncated": false}},
+                 "time": {"created": 1700000001000i64}}
+             ]}
+        ]
+    });
+    let child_messages = json!({
+        "data": [
+            {"type": "user", "id": "child_user_1", "time": {"created": 1700000002000i64}, "text": "child prompt"},
+            {"type": "assistant", "id": "child_asst_1", "time": {"created": 1700000003000i64},
+             "agent": "stub", "model": {"id": "stub-model", "providerID": "stub"},
+             "content": [
+                {"type": "reasoning", "text": "child thinks"},
+                {"type": "text", "text": "child says hi"},
+                {"type": "tool", "id": "child_call", "name": "shell",
+                 "state": {"status": "running", "input": {"command": "ls"},
+                           "metadata": {"shellID": "sh_child"}},
+                 "time": {"created": 1700000003000i64}}
+             ]}
+        ]
+    });
+
+    let app = axum::Router::new()
+        .route(
+            "/api/session/{session_id}/message",
+            axum::routing::get({
+                let main = main_messages.clone();
+                let child = child_messages.clone();
+                move |Path(session_id): Path<String>| {
+                    let main = main.clone();
+                    let child = child.clone();
+                    async move {
+                        if fail_enrichment && session_id == "ses_child_1" {
+                            return (StatusCode::NOT_FOUND, axum::Json(Value::Null));
+                        }
+                        let body = if session_id == "ses_child_1" {
+                            child
+                        } else {
+                            main
+                        };
+                        (StatusCode::OK, axum::Json(body))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/session/{session_id}",
+            axum::routing::get({
+                let fail = fail_enrichment;
+                move |Path(_): Path<String>| {
+                    let fail = fail;
+                    async move {
+                        if fail {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(Value::Null));
+                        }
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "data": {
+                                    "id": "ses_parent_1",
+                                    "projectID": "stub",
+                                    "cost": 0.0,
+                                    "tokens": {"input": 0.0, "output": 0.0, "reasoning": 0.0,
+                                               "cache": {"read": 0.0, "write": 0.0}},
+                                    "time": {"created": 1700000000000.0, "updated": 1700000001000.0},
+                                    "location": {"directory": "/projects/demo"},
+                                    "parentID": null,
+                                    "title": "stub"
+                                }
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/session/active",
+            axum::routing::get({
+                let fail = fail_enrichment;
+                move || {
+                    let fail = fail;
+                    async move {
+                        if fail {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(Value::Null));
+                        }
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "data": {"ses_child_1": {"type": "running"}}
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/shell/{shell_id}/output",
+            axum::routing::get({
+                let fail = fail_enrichment;
+                move |Path(shell_id): Path<String>,
+                      Query(_query): Query<HashMap<String, String>>,
+                      headers: HeaderMap| {
+                    let fail = fail;
+                    async move {
+                        if fail {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(Value::Null));
+                        }
+                        let location = headers
+                            .get("x-opencode-directory")
+                            .and_then(|value| value.to_str().ok());
+                        if location != Some("%2Fprojects%2Fdemo") {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(Value::Null));
+                        }
+                        let output = if shell_id == "sh_child" {
+                            "child shell line\n"
+                        } else {
+                            "live shell line\n"
+                        };
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "location": {"directory": "/projects/demo"},
+                                "data": {"output": output, "cursor": output.len(),
+                                         "size": output.len(), "truncated": false}
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, handle)
+}
+
+#[tokio::test]
+async fn transcript_exposes_parts_live_shell_output_and_nested_subagent_output() {
+    let (_dir, project) = tmp_project();
+    let (base, server) = structured_transcript_stub(false).await;
+    let app = test_app_with_client(&project, &base);
+
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "streams"})).await;
+    let id = ticket["id"].as_str().unwrap();
+    let (_, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap();
+    let (status, transcript) = get(
+        &app,
+        &format!("/api/tickets/{id}/sessions/{session_id}/transcript"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{transcript}");
+    assert!(transcript["error"].is_null(), "{transcript}");
+    assert_eq!(transcript["live"], true, "{transcript}");
+
+    let messages = transcript["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    // Legacy flat fields stay intact for existing consumers.
+    assert_eq!(
+        messages[1]["text"],
+        "\n[tool shell — running]\n[tool read — completed]\n[tool bash — error]\n[tool subagent — completed]"
+    );
+    let parts = messages[1]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 5, "{parts:?}");
+
+    assert_eq!(parts[0]["type"], "reasoning");
+    assert_eq!(parts[0]["text"], "thinking hard");
+
+    // Running shell tool is enriched with live output from the shell endpoint.
+    assert_eq!(parts[1]["type"], "tool");
+    assert_eq!(parts[1]["name"], "shell");
+    assert_eq!(parts[1]["status"], "running");
+    assert!(
+        parts[1]["input"]
+            .as_str()
+            .is_some_and(|input| input.contains("echo hi")),
+        "{}",
+        parts[1]
+    );
+    assert_eq!(parts[1]["output"], "live shell line\n");
+
+    assert_eq!(parts[2]["status"], "completed");
+    assert_eq!(parts[2]["output"], "file body");
+
+    assert_eq!(parts[3]["status"], "error");
+    assert_eq!(parts[3]["error"], "boom");
+
+    let subagent = &parts[4];
+    assert_eq!(subagent["type"], "subagent");
+    assert_eq!(subagent["status"], "running");
+    assert_eq!(subagent["agent"], "General");
+    assert_eq!(subagent["description"], "child work");
+    assert_eq!(subagent["prompt"], "go child");
+    assert_eq!(subagent["session_id"], "ses_child_1");
+    let nested = subagent["transcript"].as_array().unwrap();
+    assert_eq!(nested.len(), 2, "{nested:?}");
+    assert_eq!(nested[0]["role"], "user");
+    assert_eq!(nested[0]["text"], "child prompt");
+    let child_parts = nested[1]["parts"].as_array().unwrap();
+    assert_eq!(child_parts[0]["type"], "reasoning");
+    assert_eq!(child_parts[0]["text"], "child thinks");
+    assert_eq!(child_parts[1]["type"], "text");
+    assert_eq!(child_parts[1]["text"], "child says hi");
+    assert_eq!(child_parts[2]["type"], "tool");
+    assert_eq!(child_parts[2]["status"], "running");
+    assert_eq!(child_parts[2]["output"], "child shell line\n");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn transcript_degrades_gracefully_when_enrichment_reads_fail() {
+    let (_dir, project) = tmp_project();
+    let (base, server) = structured_transcript_stub(true).await;
+    let app = test_app_with_client(&project, &base);
+
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "degraded"})).await;
+    let id = ticket["id"].as_str().unwrap();
+    let (_, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap();
+    let (status, transcript) = get(
+        &app,
+        &format!("/api/tickets/{id}/sessions/{session_id}/transcript"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{transcript}");
+    assert!(transcript["error"].is_null(), "{transcript}");
+    // The running tool still reports liveness even when its output read failed.
+    assert_eq!(transcript["live"], true, "{transcript}");
+
+    let parts = transcript["messages"][1]["parts"].as_array().unwrap();
+    assert_eq!(parts[1]["status"], "running");
+    assert!(parts[1]["output"].is_null(), "{}", parts[1]);
+    let subagent = &parts[4];
+    assert_eq!(subagent["type"], "subagent");
+    assert_eq!(subagent["status"], "completed");
+    assert!(
+        subagent.get("transcript").is_none_or(Value::is_null),
+        "{}",
+        subagent
+    );
 
     server.abort();
 }

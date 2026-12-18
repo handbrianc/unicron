@@ -207,9 +207,57 @@ pub struct TranscriptMessage {
     pub id: Option<String>,
     /// `user`, `assistant`, or the raw message kind for other entries.
     pub role: String,
+    /// Plain-text rendering kept for compatibility and the mirrored fallback.
     pub text: String,
     /// RFC 3339 timestamp when known.
     pub at: Option<String>,
+    /// Structured assistant content (text, reasoning, tool, subagent parts).
+    /// Empty for user/system/other messages, which render from `text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<TranscriptPart>,
+}
+
+/// One structured part of an assistant message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TranscriptPart {
+    Text {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    Tool {
+        id: String,
+        name: String,
+        /// `streaming`, `running`, `completed`, or `error`.
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    Subagent {
+        id: String,
+        name: String,
+        /// `streaming`, `running`, `completed`, or `error`.
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// The child session's transcript, embedded inline.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        transcript: Vec<TranscriptMessage>,
+    },
 }
 
 /// The transcript of a session plus its live state.
@@ -218,6 +266,11 @@ pub struct TranscriptData {
     pub session_id: String,
     pub messages: Vec<TranscriptMessage>,
     pub generating: bool,
+    /// True while the shown transcript has live work: the session is
+    /// generating, a tool is still running, or a subagent child session is
+    /// active. The UI polls passively while this is true.
+    #[serde(default)]
+    pub live: bool,
     /// Set when the transcript could not be read (OpenCode unreachable).
     pub error: Option<String>,
 }

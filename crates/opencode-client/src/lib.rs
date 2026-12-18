@@ -284,6 +284,26 @@ impl OpenCodeClient {
         .await
     }
 
+    /// Read captured shell output (`GET /api/shell/{id}/output`), paging by
+    /// absolute byte cursor. The endpoint is location-scoped: when
+    /// `directory` is given it is sent percent-encoded in
+    /// `x-opencode-directory`, matching what the OpenCode API client does.
+    pub async fn get_shell_output(
+        &self,
+        shell_id: &str,
+        cursor: u64,
+        limit: u64,
+        directory: Option<&str>,
+    ) -> Result<ShellOutput, ClientError> {
+        let mut builder = self
+            .request(Method::GET, &format!("/api/shell/{shell_id}/output"))
+            .query(&[("cursor", cursor.to_string()), ("limit", limit.to_string())]);
+        if let Some(directory) = directory {
+            builder = builder.header("x-opencode-directory", encode_uri_component(directory));
+        }
+        self.send_json(builder).await
+    }
+
     /// Subscribe to the OpenCode event stream (`GET /api/event`, SSE).
     ///
     /// The returned stream yields typed events; event kinds the client does
@@ -311,6 +331,24 @@ impl OpenCodeClient {
             });
         Ok(Box::pin(stream))
     }
+}
+
+/// Percent-encode a header value the way JavaScript's `encodeURIComponent`
+/// does: only unreserved characters survive; everything else becomes `%XX`.
+fn encode_uri_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => {
+                encoded.push('%');
+                encoded.push_str(&format!("{byte:02X}"));
+            }
+        }
+    }
+    encoded
 }
 
 #[cfg(test)]
