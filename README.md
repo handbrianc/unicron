@@ -213,7 +213,10 @@ review — approval stays with you at the Definition-of-Ready gate. The CLI's
 The specification-driven development workflow lives in `openspec/`; agent
 guardrails and best practices come from the companion
 [bestpractices](https://github.com/handbrianc/bestpractices) project, which
-unicron references read-only.
+unicron references read-only. Its Markdown documents are indexed into
+selectable sections; before each role step the role agent chooses the sections
+needed for the ticket being worked, and unicron reads only those sections into
+the task prompt alongside the shared guardrails.
 
 ## Development
 
