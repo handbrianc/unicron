@@ -128,7 +128,6 @@ pub async fn start(
     let poll_interval = runner_poll_ms(&ProcessEnv, DEFAULT_RUNNER_POLL_MS)?;
     let sidecar = load_sidecar(config.sidecar_source())
         .map_err(|error| anyhow::anyhow!("loading configured bestpractices sidecar: {error}"))?;
-    let instructions = sidecar.instructions;
     let library = Arc::new(sidecar.library);
     let database_url = config
         .postgres_url()
@@ -242,7 +241,6 @@ pub async fn start(
     // One runner per factory role over its own durable queue consumer.
     let models = role_models(config)?;
     let options = RunnerOptions {
-        instructions,
         library: Some(library),
         poll_interval,
         failure_threshold: config

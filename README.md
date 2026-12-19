@@ -215,10 +215,13 @@ guardrails and best practices come from the companion
 [bestpractices](https://github.com/handbrianc/bestpractices) project, which
 unicron references read-only. Its Markdown documents are indexed into
 documents and selectable pieces; before each role step the role agent first
-chooses only the bestpractices documents needed for the ticket, then prunes
-those documents to only the pieces its role and ticket context needs. Unicron
-reads only those selected pieces into the task prompt alongside the shared
-guardrails.
+chooses only the bestpractices documents needed for its role and the ticket,
+then prunes those documents to only the pieces its role and ticket context
+needs. Unicron reads only those selected pieces into the task prompt; every
+sidecar `src/` document, including the role-foundations volume, is selectable,
+and the sidecar repository's own `AGENTS.md` and any fixed baseline text are
+never injected. A spawned OpenCode server runs from a neutral empty working
+directory so a checkout's `AGENTS.md` is not ambient guidance.
 
 ## Development
 

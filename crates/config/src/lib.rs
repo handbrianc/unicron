@@ -38,4 +38,4 @@ pub use reachability::{
     check_sidecar, classify_sidecar,
 };
 pub use role::{ROLES, Role};
-pub use sidecar::{SidecarContext, load_sidecar, load_sidecar_instructions};
+pub use sidecar::{SidecarContext, load_sidecar};
