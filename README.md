@@ -32,8 +32,9 @@ CLI), and reuses an already-running one otherwise.
    (`/projects/<name>`) that unicron works on. Before any ticket work, unicron
    bootstraps the project: installs the role agent definitions, initializes
    git, initializes OpenSpec, indexes the project with CodeGraph and wires its
-   OpenCode MCP entry, and runs OpenCode `/init` to create the project's own
-   `AGENTS.md`. The active project persists across restarts; creating another
+   OpenCode MCP entry, registers the `oh-my-opencode-slim` plugin in the
+   project's OpenCode config, and runs OpenCode `/init` to create the
+   project's own `AGENTS.md`. The active project persists across restarts; creating another
    project rebinds the factory at run time (old tickets stay on the board and
    keep working against their own folder). Existing projects missing any
    bootstrap piece are backfilled before a ticket is created, a session opens,
@@ -158,8 +159,11 @@ separator) and refused when the folder exists. Each created project is
 bootstrapped before it binds: `.opencode/agents/` role definitions, an
 initialized OpenSpec workspace (`openspec/config.yaml`, commands/skills),
 `.git/`, `.codegraph/` (index) with a CodeGraph MCP entry in
-`opencode.jsonc`/`opencode.json`, and a project-specific `AGENTS.md` written
-by OpenCode `/init` (then CodeGraph's block appended). No unicron-specific
+`opencode.jsonc`/`opencode.json`, the `oh-my-opencode-slim` plugin registered
+in that project OpenCode config's `plugins` array (added only when absent,
+preserving existing settings; OpenCode auto-installs the package from npm when
+the project location loads), and a project-specific `AGENTS.md` written by
+OpenCode `/init` (then CodeGraph's block appended). No unicron-specific
 markdown, specs, or repo files ever enter it: `AGENTS.md` comes from the
 project's own `/init` run, not from the unicron checkout or the bestpractices
 sidecar. Bootstrap failures roll a new folder back before it binds or
@@ -195,7 +199,8 @@ through the dashboard's proxy instead.
 `unicron init` writes `unicron.toml` (project binding, per-role models,
 endpoints), installs the role agent definitions into the project's
 `.opencode/agents/`, and bootstraps the project (git, OpenSpec, CodeGraph,
-and OpenCode `/init` for `AGENTS.md`); it therefore needs the toolchain
+the `oh-my-opencode-slim` plugin registration, and OpenCode `/init` for
+`AGENTS.md`); it therefore needs the toolchain
 (`git`, `openspec`, `codegraph` on `PATH`) and a reachable OpenCode server
 for the project-facing parts. The Compose image ships Node/npm with pinned
 `@fission-ai/openspec` and `@colbymchenry/codegraph` so project creation works
