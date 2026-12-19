@@ -243,10 +243,19 @@ Lean intent proof against that project's actual artifacts and the recorded
 `test-results.json`, attach the resulting `IntentProofResult` to the ticket
 before the advance attempt, and clear any stale proof result when the current
 verification fails or no project root/link exists. The verifier's step ask
-SHALL tell the verifier to produce the claims manifest
-(`openspec/changes/<change-id>/intent-proof.json`) and Lean proof module
-(`openspec/changes/<change-id>/proofs/IntentProofs.lean`) alongside the
-recorded test results.
+SHALL name the exact project-relative targets — `test-results.json`,
+`intent-proof.json`, and `proofs/IntentProofs.lean` under
+`openspec/changes/<change-id>/` — and state that a missing or misplaced file
+fails verification.
+
+#### Scenario: Verifier prompt names the exact artifact paths
+
+- **WHEN** the verifier task prompt is built for a ticket linked to change
+  `<change-id>`
+- **THEN** it names `openspec/changes/<change-id>/test-results.json`,
+  `openspec/changes/<change-id>/intent-proof.json`, and
+  `openspec/changes/<change-id>/proofs/IntentProofs.lean`, and says a missing
+  or misplaced file fails verification
 
 #### Scenario: Verifier completion verifies and attaches the proof
 
@@ -383,3 +392,23 @@ ready.
 - **THEN** the runner logs the refusal, consumes the trigger without opening
   a session or sending prompts, and leaves the ticket unmodified so reconcile
   can retry later
+
+### Requirement: Verifier retries carry the previous failure
+
+When a verifier task prompt is built for a ticket in `verifying` after an
+earlier failed attempt, it SHALL include the most recent recorded failure
+summary so the agent can correct the missing or invalid artifact. Only
+verifier task prompts in `verifying` carry this failure context.
+
+#### Scenario: Retry prompt includes the prior gate refusal
+
+- **WHEN** a verifier step retries after the Definition of Done refused the
+  advance (for example because the proof module was missing)
+- **THEN** the verifier task prompt includes the previous failure summary
+  naming the refused criterion, and the agent can correct the artifact path
+
+#### Scenario: Other roles do not receive verifier failure context
+
+- **WHEN** an implementer, planner, or gatekeeper prompt is built for the
+  same ticket
+- **THEN** it does not include the verifier retry failure section

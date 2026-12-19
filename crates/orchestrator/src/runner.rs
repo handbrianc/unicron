@@ -596,6 +596,18 @@ fn build_prompt_with_sections(
     }
     push_ticket_intro(&mut prompt, ticket, role);
     push_ticket_details(&mut prompt, ticket);
+    if role == ActorRole::Verifier
+        && ticket.status == Status::Verifying
+        && let Some(record) = ticket.failure_history.last()
+        && !record.summary.trim().is_empty()
+    {
+        prompt.push_str(&format!(
+            "\n## Previous verification attempt failed\n{}\nAddress this failure in this \
+             attempt and make sure every required artifact exists at the exact path named in \
+             your step.\n",
+            record.summary.trim()
+        ));
+    }
     prompt.push_str(&format!(
         "\n## Your step\n{}\n",
         step_ask(
@@ -627,34 +639,50 @@ fn build_prompt_with_sections(
         ));
     }
     if role == ActorRole::Verifier && ticket.status == Status::Verifying {
+        let change_dir = ticket
+            .openspec
+            .as_ref()
+            .map(|link| format!("openspec/changes/{}/", link.change_id));
+        let (results_target, manifest_target, proof_target) = match change_dir.as_deref() {
+            Some(dir) => (
+                format!("`{dir}test-results.json`"),
+                format!("`{dir}intent-proof.json`"),
+                format!("`{dir}proofs/IntentProofs.lean`"),
+            ),
+            None => (
+                "`test-results.json` in the OpenSpec change directory".to_string(),
+                "`intent-proof.json` in the OpenSpec change directory".to_string(),
+                "`proofs/IntentProofs.lean` in the OpenSpec change directory".to_string(),
+            ),
+        };
         prompt.push_str(&format!(
-            "\nAs the verifier, record what you ran: write `test-results.json` into the OpenSpec \
-             change directory, in the test-results shape — \
+            "\nAs the verifier, record what you ran: write {results_target} in the test-results \
+             shape — \
              `{{\"unit\": {{\"passed\": true, \"summary\": \"…\"}}, \"integration\": {{…}}}}`, \
              plus `\"e2e\"` when the ticket is dashboard-facing{}. For a docs-only change, \
              record each required inapplicable suite with \
              `\"passed\": true` and a summary explaining why it does not apply. Run any \
              applicable suites. Also formalize the proposal's outcomes for Lean intent \
-             proof verification: write `intent-proof.json` in the OpenSpec change \
-             directory declaring `change_id` and a non-empty `claims` list, where each \
-             claim has a unique `id`, non-empty `outcome_id`, `statement`, and Lean \
-             `theorem` name, `artifacts` entries with relative `path` and `kind` of \
-             `proposal`, `built_code`, or `test_code` (at least one of each, pointing at \
-             the actual proposal and built/test code files), and non-empty \
-             `required_suites` drawn from `unit`, `integration`, `e2e`. Write \
-             `proofs/IntentProofs.lean` importing `Unicron.Intent` and \
-             `UnicronGenerated`, opening `Unicron.Intent` in namespace `UnicronProofs`; \
-             for each claim define its `theorem` with the conjunction of \
+             proof verification: write {manifest_target} declaring `change_id` and a \
+             non-empty `claims` list, where each claim has a unique `id`, non-empty \
+             `outcome_id`, `statement`, and Lean `theorem` name, `artifacts` entries with \
+             relative `path` and `kind` of `proposal`, `built_code`, or `test_code` (at \
+             least one of each, pointing at the actual proposal and built/test code files), \
+             and non-empty `required_suites` drawn from `unit`, `integration`, `e2e`. Write \
+             {proof_target} importing `Unicron.Intent` and `UnicronGenerated`, opening \
+             `Unicron.Intent` in namespace `UnicronProofs`; for each claim define its \
+             `theorem` with the conjunction of \
              `(UnicronGenerated.claim_<safe>).id = \"<id>\"`, \
              `(UnicronGenerated.claim_<safe>).outcomeId = \"<outcome_id>\"`, \
              `(UnicronGenerated.claim_<safe>).statement = \"<statement>\"`, and \
              `(UnicronGenerated.claim_<safe>).holds UnicronGenerated.evidence`, proved by \
              `by decide`, where `<safe>` replaces non-alphanumeric/underscore characters \
-             of the claim `id` with `_` (prefix `c_` if it starts with a digit). Unicron \
-             generates the evidence/claims module from the actual file digests and \
-             recorded suites, runs Lean, and rejects missing theorems, metadata \
-             mismatches, `sorry`, and any axiom outside `propext`, `Quot.sound`, and \
-             `Classical.choice`. Report \
+             of the claim `id` with `_` (prefix `c_` if it starts with a digit). All three \
+             files must exist at these exact project-relative paths; a missing or misplaced \
+             file fails verification. Unicron generates the evidence/claims module from the \
+             actual file digests and recorded suites, runs Lean, and rejects missing \
+             theorems, metadata mismatches, `sorry`, and any axiom outside `propext`, \
+             `Quot.sound`, and `Classical.choice`. Report \
              `{VERDICT_PREFIX} failing-tests: <summary>` when suites fail and \
              `{VERDICT_PREFIX} failed: <summary>` when an applicable suite cannot run.\n",
             if ticket.dashboard_facing {
@@ -4510,8 +4538,19 @@ mod tests {
                 "{prompt}"
             );
             assert!(prompt.contains("failing-tests: <summary>"), "{prompt}");
-            assert!(prompt.contains("intent-proof.json"), "{prompt}");
-            assert!(prompt.contains("proofs/IntentProofs.lean"), "{prompt}");
+            assert!(
+                prompt.contains("openspec/changes/add-login/test-results.json"),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains("openspec/changes/add-login/intent-proof.json"),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains("openspec/changes/add-login/proofs/IntentProofs.lean"),
+                "{prompt}"
+            );
+            assert!(prompt.contains("exact project-relative paths"), "{prompt}");
             assert!(
                 prompt.contains("(UnicronGenerated.claim_<safe>).id = \"<id>\""),
                 "{prompt}"
@@ -4527,6 +4566,38 @@ mod tests {
                 dashboard_facing
             );
         }
+    }
+
+    #[test]
+    fn verifier_retry_prompt_carries_the_previous_failure() {
+        let mut ticket = ticket_in(Status::Verifying);
+        unicron_core::record_failure(
+            &mut ticket,
+            "the definition-of-done gate refused the advance: the Lean intent proof verifies \
+             (proof module `openspec/changes/add-login/proofs/IntentProofs.lean` is missing \
+             or unreadable)",
+            Vec::new(),
+            Actor::agent(ActorRole::Verifier, "verifier-session"),
+        )
+        .expect("failure records on a verifying ticket");
+
+        let prompt = build_prompt(&ticket, ActorRole::Verifier);
+        assert!(
+            prompt.contains("## Previous verification attempt failed"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("proof module `openspec/changes/add-login/proofs/IntentProofs.lean`"),
+            "{prompt}"
+        );
+
+        // Only the verifier's own retry carries the failure context; other
+        // roles' prompts stay unchanged.
+        let implementer = build_prompt(&ticket, ActorRole::Implementer);
+        assert!(
+            !implementer.contains("## Previous verification attempt failed"),
+            "{implementer}"
+        );
     }
 
     #[test]

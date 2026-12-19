@@ -126,6 +126,11 @@ context: |
     Definition of Done gate, refreshed only by verifier steps against the
     ticket's own project root, and shown in the drill-down with claims,
     theorem names, artifact digests, required suites, or the failure reason.
+    The verifier task prompt names the exact project-relative paths for
+    `test-results.json`, `intent-proof.json`, and `proofs/IntentProofs.lean`
+    and warns that a missing or misplaced file fails verification; a verifier
+    retry in `verifying` carries the latest recorded failure summary so the
+    agent can correct the missing or invalid artifact.
   - Lean proof verification runs in a dedicated container with no network,
     a read-only project mount and bounded resources; authored Lean runs under
     a separate unprivileged UID and cannot modify root-owned checker inputs.
