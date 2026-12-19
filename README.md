@@ -87,7 +87,11 @@ and bounded CPU, memory, process, and scratch resources. Authored Lean runs
 as a separate unprivileged user and cannot modify the root-owned checker
 inputs. The verifier service communicates with the app over a private Unix
 socket; a missing service fails closed. Each verification has a 120-second
-deadline. The instance
+deadline. The verifier's task prompt names the exact project-relative paths
+for `test-results.json`, `intent-proof.json`, and `proofs/IntentProofs.lean`
+under `openspec/changes/<change-id>/`, and a retry after a refused Definition
+of Done carries the previous failure summary so the agent can fix the
+missing or misplaced artifact. The instance
 default model is a third: `UNICRON_DEFAULT_MODEL` overrides `[defaults]`
 `model` in `unicron.toml` (an empty value means unset); `unicron config
 check` reports which layer — environment, file, or built-in default —
