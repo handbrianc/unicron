@@ -21,8 +21,9 @@
 //! (ticket, role) — driving the repeatedly-failing-loop escalation — then
 //! succeeds; every other role always succeeds. A session's ticket and role
 //! come from the gateway's title convention (`unicron <role> for ticket <id>`).
-//! The bestpractices section-selection turn that precedes the task prompt
-//! answers `unicron-sections: none` and does not count as an attempt.
+//! The bestpractices selection turns that precede the task prompt answer
+//! `unicron-documents: none` and, if a piece turn were sent,
+//! `unicron-pieces: none`; neither counts as an attempt or runs side effects.
 //!
 //! The verifier records what it ran (record-test-results D1): it writes
 //! `test-results.json` into the linked change directory of its session's
@@ -325,11 +326,19 @@ async fn prompt(
         .cloned()
         .unwrap_or_default();
     let text = body.text.unwrap_or_default();
-    // The role step's selection turn arrives before the task prompt
-    // (task-scoped-bestpractices-sections): answer none, without consuming
-    // implementer attempts or running verifier side effects.
-    let is_selection =
-        text.starts_with("You are selecting best practices context before acting as the ");
+    // The role step's selection turns arrive before the task prompt
+    // (task-scoped-bestpractices-sections / prune-bestpractices-document-pieces):
+    // answer none, without consuming implementer attempts or running verifier
+    // side effects.
+    let selection_reply =
+        if text.starts_with("You are selecting best practices documents before acting as the ") {
+            Some("unicron-documents: none".to_string())
+        } else if text.starts_with("You are pruning selected best practices documents for the ") {
+            Some("unicron-pieces: none".to_string())
+        } else {
+            None
+        };
+    let is_selection = selection_reply.is_some();
     if !is_selection {
         // The verifier records what it ran BEFORE the answer lands: the runner
         // reads the transcript exactly once, right after the prompt, and
@@ -337,10 +346,9 @@ async fn prompt(
         // (record-test-results D2).
         verifier_records_results(&binding, &text);
     }
-    let verdict = if is_selection {
-        "unicron-sections: none".to_string()
-    } else {
-        verdict_for(&state, &binding).await
+    let verdict = match selection_reply {
+        Some(reply) => reply,
+        None => verdict_for(&state, &binding).await,
     };
 
     let user_id = format!("msg_u_{}", nanos());

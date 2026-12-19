@@ -260,7 +260,17 @@ mod tests {
                 .library
                 .catalog()
                 .contains("vol-22-role-foundations"),
-            "the baseline role-foundations volume is not offered as a selectable section"
+            "the baseline role-foundations volume is not offered as a selectable piece"
+        );
+        let document_catalog = context.library.document_catalog();
+        assert!(document_catalog.contains(
+            "[vol-01-software-engineering-foundations] 1. Scope \
+             (src/vol-01-software-engineering-foundations.md)"
+        ));
+        assert!(document_catalog.contains("Code guidance."));
+        assert!(
+            !document_catalog.contains("vol-22-role-foundations"),
+            "the baseline role-foundations volume is not offered as a selectable document"
         );
         std::fs::remove_dir_all(root).unwrap();
     }

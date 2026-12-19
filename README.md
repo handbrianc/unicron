@@ -214,9 +214,11 @@ The specification-driven development workflow lives in `openspec/`; agent
 guardrails and best practices come from the companion
 [bestpractices](https://github.com/handbrianc/bestpractices) project, which
 unicron references read-only. Its Markdown documents are indexed into
-selectable sections; before each role step the role agent chooses the sections
-needed for the ticket being worked, and unicron reads only those sections into
-the task prompt alongside the shared guardrails.
+documents and selectable pieces; before each role step the role agent first
+chooses only the bestpractices documents needed for the ticket, then prunes
+those documents to only the pieces its role and ticket context needs. Unicron
+reads only those selected pieces into the task prompt alongside the shared
+guardrails.
 
 ## Development
 

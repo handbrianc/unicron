@@ -49,9 +49,13 @@ use crate::models::{RoleModels, config_role};
 /// message with (see the module docs for the grammar).
 pub const VERDICT_PREFIX: &str = "unicron-verdict:";
 
-/// Prefix of the machine-readable bestpractices section selection line the
-/// role agent answers the selection turn with.
-pub const SECTIONS_PREFIX: &str = "unicron-sections:";
+/// Prefix of the machine-readable bestpractices document selection line the
+/// role agent answers the document-selection turn with.
+pub const DOCUMENTS_PREFIX: &str = "unicron-documents:";
+
+/// Prefix of the machine-readable bestpractices piece selection line the role
+/// agent answers the piece-pruning turn with.
+pub const PIECES_PREFIX: &str = "unicron-pieces:";
 
 /// The actor name recorded in the audit trail when a step's outcome carries
 /// no session id (the gateway never opened one): one spelling for every
@@ -212,12 +216,33 @@ fn parse_verdict_line(line: &str) -> Option<Verdict> {
     }
 }
 
-/// Parses the bestpractices section selection out of the selection turn's
-/// transcript: the terminal idle marker decides a failed run first (as for
-/// verdicts), then the last assistant message's `unicron-sections:` line.
-/// `Err` carries the protocol violation summary; `unicron-sections: none` or
+/// Parses the bestpractices document selection out of the document-selection
+/// turn's transcript: the terminal idle marker decides a failed run first (as
+/// for verdicts), then the last assistant message's `unicron-documents:` line.
+/// `Err` carries the protocol violation summary; `unicron-documents: none` or
 /// an empty marker yields an empty selection.
-pub fn parse_section_selection(transcript: &[TranscriptEntry]) -> Result<Vec<String>, String> {
+pub fn parse_document_selection(transcript: &[TranscriptEntry]) -> Result<Vec<String>, String> {
+    parse_selection_marker(
+        transcript,
+        DOCUMENTS_PREFIX,
+        "bestpractices document selection",
+    )
+}
+
+/// Parses the bestpractices piece selection out of the piece-pruning turn's
+/// transcript: the terminal idle marker decides a failed run first (as for
+/// verdicts), then the last assistant message's `unicron-pieces:` line.
+/// `Err` carries the protocol violation summary; `unicron-pieces: none` or an
+/// empty marker yields an empty selection.
+pub fn parse_piece_selection(transcript: &[TranscriptEntry]) -> Result<Vec<String>, String> {
+    parse_selection_marker(transcript, PIECES_PREFIX, "bestpractices piece selection")
+}
+
+fn parse_selection_marker(
+    transcript: &[TranscriptEntry],
+    prefix: &str,
+    label: &str,
+) -> Result<Vec<String>, String> {
     if let Some(failure) = transcript
         .iter()
         .rev()
@@ -237,17 +262,11 @@ pub fn parse_section_selection(transcript: &[TranscriptEntry]) -> Result<Vec<Str
         .content
         .lines()
         .rev()
-        .find(|line| line.trim().starts_with(SECTIONS_PREFIX))
+        .find(|line| line.trim().starts_with(prefix))
     else {
-        return Err(
-            "the assistant message has no bestpractices section selection line".to_string(),
-        );
+        return Err(format!("the assistant message has no {label} line"));
     };
-    let rest = line
-        .trim()
-        .strip_prefix(SECTIONS_PREFIX)
-        .unwrap_or_default()
-        .trim();
+    let rest = line.trim().strip_prefix(prefix).unwrap_or_default().trim();
     parse_selection_ids(rest)
 }
 
@@ -456,28 +475,63 @@ fn push_ticket_details(prompt: &mut String, ticket: &Ticket) {
     }
 }
 
-/// The selection prompt delivered before a role's task prompt: the ticket's
-/// task context and the sidecar section catalog, asking the role agent to
-/// name the bestpractices sections necessary for the ticket being worked.
-fn build_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &str) -> String {
+/// The document-selection prompt delivered before a role's piece-pruning and
+/// task prompts: the ticket's task context and the sidecar document catalog,
+/// asking the role agent to name only the bestpractices documents necessary
+/// for the ticket being worked.
+fn build_document_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &str) -> String {
     let mut prompt = String::new();
     prompt.push_str(&format!(
-        "You are selecting best practices context before acting as the {role} for ticket {} \
+        "You are selecting best practices documents before acting as the {role} for ticket {} \
          (\"{}\"), currently in status {}.\n",
         ticket.id, ticket.title, ticket.status
     ));
     push_ticket_details(&mut prompt, ticket);
     prompt.push_str(&format!(
-        "\n## Best practices section selection\n\
+        "\n## Best practices document selection\n\
          Your step is: {}\n\n\
-         Before performing that step, determine which sections of the bestpractices documents \
-         must be read into your context to do the task this ticket requests. Choose only the \
-         sections genuinely necessary for this ticket; do not select unrelated sections. You \
-         will receive the full text of the sections you select in the next message.\n\n\
-         ## Best practices library catalog\n{}\n\n\
+         Before performing that step, determine only which bestpractices documents must be read \
+         into your context to do the task this ticket requests as the {role}. Choose only the \
+         documents genuinely necessary for this agent's role and this ticket; do not select \
+         unrelated documents. You will next prune the selected documents to only the pieces \
+         your context needs, and those pieces will be provided in a later message.\n\n\
+         ## Best practices document catalog\n{}\n\n\
          Reply with a single line in exactly this format:\n\
-         `{SECTIONS_PREFIX} <section-id>, <section-id>, ...`\n\
-         Use `{SECTIONS_PREFIX} none` if no section is necessary. Do not perform the step yet \
+         `{DOCUMENTS_PREFIX} <document-id>, <document-id>, ...`\n\
+         Use `{DOCUMENTS_PREFIX} none` if no document is necessary. Do not perform the step yet \
+         and do not write or edit files yet.\n",
+        step_ask(
+            ticket.status,
+            role,
+            ticket.openspec.as_ref().map(|link| link.change_id.as_str())
+        ),
+        catalog.trim()
+    ));
+    prompt
+}
+
+/// The piece-pruning prompt delivered after document selection: the ticket's
+/// task context and the piece catalog restricted to the selected documents,
+/// asking the role agent to prune to only the pieces needed for its context.
+fn build_piece_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &str) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(&format!(
+        "You are pruning selected best practices documents for the {role} for ticket {} \
+         (\"{}\"), currently in status {}.\n",
+        ticket.id, ticket.title, ticket.status
+    ));
+    prompt.push_str(&format!(
+        "\n## Best practices piece selection\n\
+         Your step is: {}\n\n\
+         Using the ticket context already in this session, prune the selected documents below \
+         to only the pieces needed for the current {role}'s context on this ticket. Select only \
+         the pieces genuinely necessary for this agent's role and this ticket; do not include \
+         unrelated pieces from those documents. The full text of the pieces you select will \
+         be provided in the next message.\n\n\
+         ## Selected documents and pieces\n{}\n\n\
+         Reply with a single line in exactly this format:\n\
+         `{PIECES_PREFIX} <piece-id>, <piece-id>, ...`\n\
+         Use `{PIECES_PREFIX} none` if no piece is necessary. Do not perform the step yet \
          and do not write or edit files yet.\n",
         step_ask(
             ticket.status,
@@ -497,7 +551,7 @@ fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) ->
     build_prompt_with_sections(ticket, role, instructions, &[])
 }
 
-/// The task prompt with the agent-selected bestpractices sections read into
+/// The task prompt with the agent-selected bestpractices pieces read into
 /// context ahead of the ticket context and step ask.
 fn build_prompt_with_sections(
     ticket: &Ticket,
@@ -512,13 +566,13 @@ fn build_prompt_with_sections(
     }
     if !sections.is_empty() {
         prompt.push_str(
-            "## Best practices sections selected for this task\n\
-             These sections from the bestpractices sidecar were selected as necessary to do \
-             this ticket's task.\n",
+            "## Best practices pieces selected for this task\n\
+             These pieces from the bestpractices sidecar documents were selected as necessary \
+             for this agent's role and this ticket's task.\n",
         );
         for section in sections {
             prompt.push_str(&format!(
-                "\n---\n<!-- section {} | {} -->\n{}\n",
+                "\n---\n<!-- piece {} | {} -->\n{}\n",
                 section.id,
                 section.document,
                 section.text.trim()
@@ -605,9 +659,10 @@ pub struct RunnerOptions {
     /// Role instruction context (sidecar guardrails/guidance) injected into
     /// each role's prompt at session creation (design D6).
     pub instructions: HashMap<Role, String>,
-    /// Parsed bestpractices sidecar section library used to let each role
-    /// agent select and read the sections necessary for its ticket
-    /// (task-scoped-bestpractices-sections). `None` skips the selection turn.
+    /// Parsed bestpractices sidecar library used to let each role agent first
+    /// select the documents necessary for its ticket and then prune them to
+    /// the pieces it needs (task-scoped-bestpractices-sections,
+    /// prune-bestpractices-document-pieces). `None` skips the selection turns.
     pub library: Option<Arc<SidecarLibrary>>,
     /// How long to wait between polls when the queue is empty.
     pub poll_interval: Duration,
@@ -1380,23 +1435,26 @@ where
         };
 
         // Task-scoped bestpractices context: when the sidecar library is
-        // loaded, the role agent first determines which sections it needs for
-        // this ticket, and those sections are read into the task prompt.
+        // loaded, the role agent first determines which documents it needs for
+        // this ticket, then prunes those selected documents to only the pieces
+        // its role/ticket context needs, and those pieces are read into the
+        // task prompt.
         let selected_sections: Vec<&SidecarSection> = match self
             .library
             .as_deref()
             .filter(|library| !library.is_empty())
         {
             Some(library) => {
-                let selection_prompt = build_selection_prompt(ticket, role, &library.catalog());
+                let document_prompt =
+                    build_document_selection_prompt(ticket, role, &library.document_catalog());
                 if let Err(error) = self
                     .gateway
-                    .send_prompt(&handle.session_id, selection_prompt)
+                    .send_prompt(&handle.session_id, document_prompt)
                     .await
                 {
                     return RoleOutcome::failed(
                         Some(handle.session_id),
-                        format!("failed to deliver the {role} section-selection prompt: {error}"),
+                        format!("failed to deliver the {role} document-selection prompt: {error}"),
                         Vec::new(),
                     );
                 }
@@ -1406,41 +1464,101 @@ where
                         return RoleOutcome::failed(
                             Some(handle.session_id),
                             format!(
-                                "failed to read the {role} section-selection transcript: {error}"
+                                "failed to read the {role} document-selection transcript: {error}"
                             ),
                             Vec::new(),
                         );
                     }
                 };
-                let ids = match parse_section_selection(&transcript) {
+                let document_ids = match parse_document_selection(&transcript) {
                     Ok(ids) => ids,
                     Err(error) => {
                         return RoleOutcome::failed(
                             Some(handle.session_id),
-                            format!("bestpractices section selection failed: {error}"),
+                            format!("bestpractices document selection failed: {error}"),
                             Vec::new(),
                         );
                     }
                 };
-                let known: HashSet<&str> = library
-                    .sections()
-                    .iter()
-                    .map(|section| section.id.as_str())
-                    .collect();
-                let unknown: Vec<&str> = ids
+                let unknown_documents: Vec<&str> = document_ids
                     .iter()
                     .map(String::as_str)
-                    .filter(|id| !known.contains(id))
+                    .filter(|id| library.resolve_documents(&[(*id).to_string()]).is_empty())
                     .collect();
-                if !unknown.is_empty() {
+                if !unknown_documents.is_empty() {
                     warn!(
                         ticket = %ticket.id,
                         role = %role,
-                        ?unknown,
-                        "ignoring unknown bestpractices section ids"
+                        ?unknown_documents,
+                        "ignoring unknown bestpractices document ids"
                     );
                 }
-                library.resolve(&ids)
+                let selected_documents = library.resolve_documents(&document_ids);
+                let selected_document_ids: Vec<String> = selected_documents
+                    .iter()
+                    .map(|document| document.id.clone())
+                    .collect();
+                if selected_document_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    let piece_catalog = library.catalog_for_documents(&selected_document_ids);
+                    let piece_prompt = build_piece_selection_prompt(ticket, role, &piece_catalog);
+                    if let Err(error) = self
+                        .gateway
+                        .send_prompt(&handle.session_id, piece_prompt)
+                        .await
+                    {
+                        return RoleOutcome::failed(
+                            Some(handle.session_id),
+                            format!("failed to deliver the {role} piece-selection prompt: {error}"),
+                            Vec::new(),
+                        );
+                    }
+                    let transcript = match self.gateway.transcript(&handle.session_id).await {
+                        Ok(transcript) => transcript,
+                        Err(error) => {
+                            return RoleOutcome::failed(
+                                Some(handle.session_id),
+                                format!(
+                                    "failed to read the {role} piece-selection transcript: {error}"
+                                ),
+                                Vec::new(),
+                            );
+                        }
+                    };
+                    let piece_ids = match parse_piece_selection(&transcript) {
+                        Ok(ids) => ids,
+                        Err(error) => {
+                            return RoleOutcome::failed(
+                                Some(handle.session_id),
+                                format!("bestpractices piece selection failed: {error}"),
+                                Vec::new(),
+                            );
+                        }
+                    };
+                    let allowed_documents: HashSet<&str> =
+                        selected_document_ids.iter().map(String::as_str).collect();
+                    let known: HashSet<&str> = library
+                        .sections()
+                        .iter()
+                        .filter(|piece| allowed_documents.contains(piece.document_id.as_str()))
+                        .map(|piece| piece.id.as_str())
+                        .collect();
+                    let unknown: Vec<&str> = piece_ids
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|id| !known.contains(id))
+                        .collect();
+                    if !unknown.is_empty() {
+                        warn!(
+                            ticket = %ticket.id,
+                            role = %role,
+                            ?unknown,
+                            "ignoring unknown or out-of-scope bestpractices piece ids"
+                        );
+                    }
+                    library.resolve_pieces(&selected_document_ids, &piece_ids)
+                }
             }
             None => Vec::new(),
         };
@@ -1642,6 +1760,20 @@ mod tests {
             "src/vol-01-code.md".to_string(),
             "# 1. Scope\n\nChapter body.\n\n## 1.1 Clarity\n\nChild body.\n".to_string(),
         )])
+    }
+
+    fn two_document_library() -> SidecarLibrary {
+        SidecarLibrary::from_documents([
+            (
+                "src/vol-01-code.md".to_string(),
+                "# 1. Scope\n\nChapter body.\n\n## 1.1 Clarity\n\nChild body.\n".to_string(),
+            ),
+            (
+                "src/vol-02-deps.md".to_string(),
+                "# 1. Scope\n\nDependency body.\n\n## 1.1 Selection\n\nDependency child.\n"
+                    .to_string(),
+            ),
+        ])
     }
 
     /// Test-only intent proof verifier (RunnerOptions::proof_verifier): the
@@ -4207,69 +4339,104 @@ mod tests {
     }
 
     #[test]
-    fn section_selection_parser_reads_the_marker_and_handles_none() {
+    fn document_and_piece_selection_parsers_read_markers_and_handle_none() {
         assert_eq!(
-            parse_section_selection(&[assistant_entry(
-                "unicron-sections: vol-01-code#1-scope, vol-02-deps#2-1-x"
+            parse_document_selection(&[assistant_entry(
+                "unicron-documents: vol-01-code, vol-02-deps"
+            )]),
+            Ok(vec!["vol-01-code".to_string(), "vol-02-deps".to_string(),])
+        );
+        assert_eq!(
+            parse_document_selection(&[assistant_entry("unicron-documents: none")]),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            parse_document_selection(&[assistant_entry("unicron-documents:")]),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            parse_document_selection(&[assistant_entry(
+                "Reasoning follows.\nunicron-documents: `vol-01-code`, vol-01-code."
+            )]),
+            Ok(vec!["vol-01-code".to_string()])
+        );
+
+        assert_eq!(
+            parse_piece_selection(&[assistant_entry(
+                "unicron-pieces: vol-01-code#1-1-clarity, vol-02-deps#1-1-selection"
             )]),
             Ok(vec![
-                "vol-01-code#1-scope".to_string(),
-                "vol-02-deps#2-1-x".to_string(),
+                "vol-01-code#1-1-clarity".to_string(),
+                "vol-02-deps#1-1-selection".to_string(),
             ])
         );
         assert_eq!(
-            parse_section_selection(&[assistant_entry("unicron-sections: none")]),
+            parse_piece_selection(&[assistant_entry("unicron-pieces: none")]),
             Ok(Vec::new())
         );
         assert_eq!(
-            parse_section_selection(&[assistant_entry("unicron-sections:")]),
+            parse_piece_selection(&[assistant_entry("unicron-pieces:")]),
             Ok(Vec::new())
-        );
-        assert_eq!(
-            parse_section_selection(&[assistant_entry(
-                "Reasoning follows.\nunicron-sections: `vol-01-code#1-scope`, vol-01-code#1-scope."
-            )]),
-            Ok(vec!["vol-01-code#1-scope".to_string()])
         );
 
-        let missing = parse_section_selection(&[assistant_entry("unicron-verdict: ok")])
-            .expect_err("missing selection line");
+        let missing_doc = parse_document_selection(&[assistant_entry("unicron-verdict: ok")])
+            .expect_err("missing document selection line");
         assert!(
-            missing.contains("no bestpractices section selection line"),
-            "{missing}"
+            missing_doc.contains("no bestpractices document selection line"),
+            "{missing_doc}"
+        );
+        let missing_piece =
+            parse_piece_selection(&[assistant_entry("unicron-documents: vol-01-code")])
+                .expect_err("missing piece selection line");
+        assert!(
+            missing_piece.contains("no bestpractices piece selection line"),
+            "{missing_piece}"
         );
 
-        let no_assistant = parse_section_selection(&[]).expect_err("empty transcript");
+        let no_assistant = parse_document_selection(&[]).expect_err("empty transcript");
         assert!(
             no_assistant.contains("no assistant message"),
             "{no_assistant}"
         );
 
-        let errored = parse_section_selection(&[
-            assistant_entry("unicron-sections: none"),
+        let errored_doc = parse_document_selection(&[
+            assistant_entry("unicron-documents: none"),
             idle_entry("run failed: provider refused"),
         ])
-        .expect_err("failed run");
+        .expect_err("failed document run");
         assert!(
-            errored.contains("run errored: provider refused"),
-            "{errored}"
+            errored_doc.contains("run errored: provider refused"),
+            "{errored_doc}"
+        );
+        let errored_piece = parse_piece_selection(&[
+            assistant_entry("unicron-pieces: none"),
+            idle_entry("run failed: provider refused"),
+        ])
+        .expect_err("failed piece run");
+        assert!(
+            errored_piece.contains("run errored: provider refused"),
+            "{errored_piece}"
         );
     }
 
     #[test]
-    fn selection_prompt_carries_the_ticket_task_and_catalog() {
+    fn document_selection_prompt_carries_the_ticket_task_and_document_catalog() {
         let mut ticket = ticket_in(Status::Verifying);
         ticket.intake = Intake::from_parts(
             Some("Prove the timer actually fires".to_string()),
             vec!["no wall-clock sleeps".to_string()],
             vec!["test suite passes".to_string()],
         );
-        let library = section_library();
-        let prompt = build_selection_prompt(&ticket, ActorRole::Verifier, &library.catalog());
+        let library = two_document_library();
+        let prompt = build_document_selection_prompt(
+            &ticket,
+            ActorRole::Verifier,
+            &library.document_catalog(),
+        );
 
         assert!(
             prompt.starts_with(
-                "You are selecting best practices context before acting as the verifier"
+                "You are selecting best practices documents before acting as the verifier"
             ),
             "{prompt}"
         );
@@ -4279,21 +4446,54 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("## Proposal"), "{prompt}");
-        assert!(prompt.contains("vol-01-code#1-scope"), "{prompt}");
-        assert!(prompt.contains("unicron-sections:"), "{prompt}");
+        assert!(prompt.contains("[vol-01-code]"), "{prompt}");
+        assert!(prompt.contains("src/vol-02-deps.md"), "{prompt}");
+        assert!(prompt.contains("Dependency body."), "{prompt}");
+        assert!(
+            !prompt.contains("vol-01-code#1-1-clarity"),
+            "the document turn does not list piece ids: {prompt}"
+        );
+        assert!(prompt.contains("unicron-documents:"), "{prompt}");
+        assert!(prompt.contains("Do not perform the step yet"), "{prompt}");
+        assert!(!prompt.contains("unicron-pieces:"), "{prompt}");
+        assert!(!prompt.contains("unicron-verdict:"), "{prompt}");
+    }
+
+    #[test]
+    fn piece_selection_prompt_lists_only_selected_document_pieces() {
+        let ticket = ticket_in(Status::Verifying);
+        let library = two_document_library();
+        let catalog = library.catalog_for_documents(&["vol-01-code".to_string()]);
+        let prompt = build_piece_selection_prompt(&ticket, ActorRole::Verifier, &catalog);
+
+        assert!(
+            prompt
+                .starts_with("You are pruning selected best practices documents for the verifier"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("vol-01-code#1-1-clarity"), "{prompt}");
+        assert!(prompt.contains("src/vol-01-code.md"), "{prompt}");
+        assert!(
+            !prompt.contains("vol-02-deps"),
+            "unselected documents are not offered for pruning: {prompt}"
+        );
+        assert!(prompt.contains("unicron-pieces:"), "{prompt}");
         assert!(prompt.contains("Do not perform the step yet"), "{prompt}");
         assert!(!prompt.contains("unicron-verdict:"), "{prompt}");
     }
 
     #[test]
-    fn task_prompt_injects_only_the_selected_sections_before_the_ticket_context() {
+    fn task_prompt_injects_only_the_selected_pieces_before_the_ticket_context() {
         let ticket = ticket_in(Status::Verifying);
         let library = section_library();
         let child = library
-            .resolve(&["vol-01-code#1-1-clarity".to_string()])
+            .resolve_pieces(
+                &["vol-01-code".to_string()],
+                &["vol-01-code#1-1-clarity".to_string()],
+            )
             .into_iter()
             .next()
-            .expect("selected section");
+            .expect("selected piece");
         let prompt = build_prompt_with_sections(
             &ticket,
             ActorRole::Verifier,
@@ -4303,11 +4503,11 @@ mod tests {
 
         assert!(prompt.starts_with("baseline guardrails"), "{prompt}");
         assert!(
-            prompt.contains("## Best practices sections selected for this task"),
+            prompt.contains("## Best practices pieces selected for this task"),
             "{prompt}"
         );
         assert!(
-            prompt.contains("<!-- section vol-01-code#1-1-clarity | src/vol-01-code.md -->"),
+            prompt.contains("<!-- piece vol-01-code#1-1-clarity | src/vol-01-code.md -->"),
             "{prompt}"
         );
         assert!(prompt.contains("Child body."), "{prompt}");
@@ -4315,21 +4515,21 @@ mod tests {
             !prompt.contains("Chapter body."),
             "unselected parent text must not be loaded: {prompt}"
         );
-        let sections = prompt
-            .find("Best practices sections selected")
-            .expect("sections block");
+        let pieces = prompt
+            .find("Best practices pieces selected")
+            .expect("pieces block");
         let ticket_intro = prompt
             .find("You are acting as the verifier")
             .expect("ticket intro");
-        assert!(sections < ticket_intro, "sections precede ticket context");
+        assert!(pieces < ticket_intro, "pieces precede ticket context");
         assert!(prompt.contains("## Your step"), "{prompt}");
     }
 
     #[tokio::test]
-    async fn a_role_step_selects_and_reads_task_relevant_sections_in_the_same_session() {
+    async fn a_role_step_selects_documents_and_prunes_pieces_in_the_same_session() {
         let runner = test_runner_with_library(section_library());
         runner.gateway().set_transcript(vec![assistant_entry(
-            "unicron-sections: vol-01-code#1-1-clarity\nunicron-verdict: ok",
+            "unicron-documents: vol-01-code\nunicron-pieces: vol-01-code#1-1-clarity\nunicron-verdict: ok",
         )]);
         let ticket = ticket_in(Status::Verifying);
 
@@ -4339,45 +4539,88 @@ mod tests {
         assert_eq!(outcome.kind, OutcomeKind::Completed);
 
         let prompts = runner.gateway().prompts();
-        assert_eq!(prompts.len(), 2, "selection prompt then task prompt");
-        assert_eq!(prompts[0].0, prompts[1].0, "both turns share one session");
+        assert_eq!(
+            prompts.len(),
+            3,
+            "document prompt, piece prompt, then task prompt"
+        );
+        assert_eq!(prompts[0].0, prompts[1].0, "turns share one session");
+        assert_eq!(prompts[1].0, prompts[2].0, "turns share one session");
         assert!(
             prompts[0].1.starts_with(
-                "You are selecting best practices context before acting as the verifier"
+                "You are selecting best practices documents before acting as the verifier"
+            ),
+            "{}",
+            prompts[0].1
+        );
+        assert!(prompts[0].1.contains("[vol-01-code]"), "{}", prompts[0].1);
+        assert!(
+            prompts[1]
+                .1
+                .starts_with("You are pruning selected best practices documents for the verifier"),
+            "{}",
+            prompts[1].1
+        );
+        assert!(
+            prompts[1].1.contains("vol-01-code#1-1-clarity"),
+            "{}",
+            prompts[1].1
+        );
+        assert!(
+            prompts[2]
+                .1
+                .contains("## Best practices pieces selected for this task"),
+            "{}",
+            prompts[2].1
+        );
+        assert!(prompts[2].1.contains("Child body."), "{}", prompts[2].1);
+        assert!(
+            !prompts[2].1.contains("Chapter body."),
+            "only the selected piece is read into the task prompt: {}",
+            prompts[2].1
+        );
+        assert!(
+            prompts[2].1.contains("You are acting as the verifier"),
+            "{}",
+            prompts[2].1
+        );
+    }
+
+    #[tokio::test]
+    async fn document_none_skips_piece_selection_and_proceeds_without_pieces() {
+        let runner = test_runner_with_library(section_library());
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "unicron-documents: none\nunicron-verdict: ok",
+        )]);
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 2, "document selection then task prompt");
+        assert!(
+            prompts[0].1.starts_with(
+                "You are selecting best practices documents before acting as the verifier"
             ),
             "{}",
             prompts[0].1
         );
         assert!(
-            prompts[0].1.contains("vol-01-code#1-scope"),
-            "{}",
-            prompts[0].1
-        );
-        assert!(
-            prompts[1]
+            !prompts[1]
                 .1
-                .contains("## Best practices sections selected for this task"),
-            "{}",
-            prompts[1].1
-        );
-        assert!(prompts[1].1.contains("Child body."), "{}", prompts[1].1);
-        assert!(
-            !prompts[1].1.contains("Chapter body."),
-            "only the selected section is read into the task prompt: {}",
-            prompts[1].1
-        );
-        assert!(
-            prompts[1].1.contains("You are acting as the verifier"),
+                .contains("## Best practices pieces selected for this task"),
             "{}",
             prompts[1].1
         );
     }
 
     #[tokio::test]
-    async fn a_none_selection_proceeds_without_extra_sections() {
+    async fn piece_none_proceeds_without_extra_pieces() {
         let runner = test_runner_with_library(section_library());
         runner.gateway().set_transcript(vec![assistant_entry(
-            "unicron-sections: none\nunicron-verdict: ok",
+            "unicron-documents: vol-01-code\nunicron-pieces: none\nunicron-verdict: ok",
         )]);
         let ticket = ticket_in(Status::Verifying);
 
@@ -4386,18 +4629,18 @@ mod tests {
             .await;
         assert_eq!(outcome.kind, OutcomeKind::Completed);
         let prompts = runner.gateway().prompts();
-        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts.len(), 3);
         assert!(
-            !prompts[1]
+            !prompts[2]
                 .1
-                .contains("## Best practices sections selected for this task"),
+                .contains("## Best practices pieces selected for this task"),
             "{}",
-            prompts[1].1
+            prompts[2].1
         );
     }
 
     #[tokio::test]
-    async fn a_missing_selection_line_fails_the_step_without_a_task_prompt() {
+    async fn a_missing_document_selection_line_fails_the_step_without_a_task_prompt() {
         let runner = test_runner_with_library(section_library());
         let ticket = ticket_in(Status::Verifying);
 
@@ -4407,11 +4650,11 @@ mod tests {
         match outcome.kind {
             OutcomeKind::Failed { summary, .. } => {
                 assert!(
-                    summary.contains("bestpractices section selection failed"),
+                    summary.contains("bestpractices document selection failed"),
                     "{summary}"
                 );
                 assert!(
-                    summary.contains("no bestpractices section selection line"),
+                    summary.contains("no bestpractices document selection line"),
                     "{summary}"
                 );
             }
@@ -4421,10 +4664,64 @@ mod tests {
         assert_eq!(prompts.len(), 1, "no task prompt after a selection failure");
         assert!(
             prompts[0].1.starts_with(
-                "You are selecting best practices context before acting as the verifier"
+                "You are selecting best practices documents before acting as the verifier"
             ),
             "{}",
             prompts[0].1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_piece_selection_line_fails_the_step_without_a_task_prompt() {
+        let runner = test_runner_with_library(section_library());
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "unicron-documents: vol-01-code\nunicron-verdict: ok",
+        )]);
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        match outcome.kind {
+            OutcomeKind::Failed { summary, .. } => {
+                assert!(
+                    summary.contains("bestpractices piece selection failed"),
+                    "{summary}"
+                );
+                assert!(
+                    summary.contains("no bestpractices piece selection line"),
+                    "{summary}"
+                );
+            }
+            other => panic!("expected a failed step, got {other:?}"),
+        }
+        let prompts = runner.gateway().prompts();
+        assert_eq!(
+            prompts.len(),
+            2,
+            "document selection then failed piece selection; no task prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_and_out_of_scope_ids_are_ignored_while_selected_pieces_load() {
+        let runner = test_runner_with_library(two_document_library());
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "unicron-documents: missing-doc, vol-01-code\nunicron-pieces: vol-02-deps#1-scope, bogus#id, vol-01-code#1-1-clarity\nunicron-verdict: ok",
+        )]);
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[2].1.contains("Child body."), "{}", prompts[2].1);
+        assert!(
+            !prompts[2].1.contains("Dependency child."),
+            "piece from an unselected document must not load: {}",
+            prompts[2].1
         );
     }
 
