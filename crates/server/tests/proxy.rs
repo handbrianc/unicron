@@ -245,6 +245,25 @@ async fn unclaimed_paths_are_forwarded_with_path_and_query() {
 }
 
 #[tokio::test]
+async fn opencode_ui_mount_strips_the_mount_prefix_before_forwarding() {
+    let (addr, _seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), None);
+
+    for (uri, expected_path, expected_query) in [
+        ("/opencode/?session=ses_123", "/", "session=ses_123"),
+        ("/opencode/boot.js?v=abc", "/boot.js", "v=abc"),
+        ("/opencode", "/", ""),
+        ("/opencode-other", "/opencode-other", ""),
+    ] {
+        let (status, body) = get(&router, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let seen: Seen = serde_json::from_slice(&body).unwrap();
+        assert_eq!(seen.path, expected_path, "{uri}");
+        assert_eq!(seen.query, expected_query, "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn post_bodies_are_forwarded() {
     let (addr, _seen) = spawn_upstream().await;
     let router = app_with_client(&format!("http://{addr}"), None);

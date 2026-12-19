@@ -217,9 +217,9 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
     await expect(sessionRow).toContainText("gatekeeper");
     const link = sessionRow.locator("a.link");
     // Same-origin deep link: the session opens through the dashboard's own
-    // OpenCode proxy, at the SPA's route shape — a base64url key of the
-    // board's own origin, never the stub's published address (service-proxy).
-    await expect(link).toHaveAttribute("href", /^\/server\/.+\/session\//);
+    // OpenCode proxy under its `/opencode/` UI mount, never the stub's
+    // published address (service-proxy / session-linkage).
+    await expect(link).toHaveAttribute("href", /^\/opencode\/\?session=/);
     const href = await link.getAttribute("href");
     // The link opens a new tab (target="_blank") on the board's origin; the
     // proxied stub upstream renders the session page.
@@ -396,7 +396,7 @@ test.describe("7.5 — blocked UX", () => {
   });
 });
 
-/** Pull the session id out of an OpenCode deep link. */
+/** Pull the session id out of an OpenCode deep link's `session` query. */
 function sessionIdFrom(href: string): string {
-  return href.slice(href.lastIndexOf("/") + 1);
+  return new URL(href, "http://localhost").searchParams.get("session") ?? "";
 }

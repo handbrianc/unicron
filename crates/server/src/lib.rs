@@ -36,6 +36,11 @@ pub mod dto;
 /// both sides of the wire.
 pub const EVENTS_PATH: &str = "/api/events";
 
+/// Same-origin mount for the proxied OpenCode web UI: the board's deep links
+/// use `/opencode/?session=<id>`, and the reverse proxy strips this prefix
+/// before forwarding so OpenCode's relative UI assets resolve under the mount.
+pub const OPENCODE_MOUNT: &str = "/opencode";
+
 /// The Leptos app (shell, islands, server functions). Compiled on both sides:
 /// the `ssr` build server-renders the page, the `hydrate` build links the
 /// island components into the WASM module (the islands runtime calls their

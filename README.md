@@ -162,13 +162,13 @@ yourself? Set `OPENCODE_PASSWORD` (and `OPENCODE_USERNAME` if it is not
 calls and passes them to the proxy the same way.
 
 The dashboard is the browser's single origin for the factory: a session's
-"open in OpenCode" link is a same-origin URL (`/server/{key}/session/{id}`,
-where the key is the base64url of the board's own origin — OpenCode's SPA
-keys its server entry that way), and the
-dashboard reverse-proxies every request it does not claim itself to the
-OpenCode server — the web UI, its API, and its SSE event feed all work
+"open in OpenCode" link is a same-origin URL (`/opencode/?session={id}`),
+and the dashboard reverse-proxies every request it does not claim itself to
+the OpenCode server — the web UI, its API, and its SSE event feed all work
 through it, from any machine that can reach the board, with OpenCode's port
-left unpublished. Limits: an unreachable OpenCode answers 502, and
+left unpublished. The `/opencode/` mount's trailing slash keeps OpenCode's
+relative UI assets under that prefix; the proxy strips the prefix before
+forwarding so the session page and its scripts/WASM load fully. Limits: an unreachable OpenCode answers 502, and
 OpenCode's interactive terminal (a WebSocket) does not tunnel through the
 proxy — the proxy refuses it with an explicit 501. The factory project's
 OpenSpec documents are served too, read-only and confined to `openspec/`,
