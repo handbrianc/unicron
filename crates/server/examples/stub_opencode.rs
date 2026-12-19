@@ -230,15 +230,10 @@ async fn async_main() {
             axum::routing::get(shell_output),
         )
         // A minimal session page: the board's deep links open
-        // `/session/{id}` through the dashboard's proxy, and the E2E follows
-        // one end-to-end. The real OpenCode web UI renders its own.
-        // The board's deep links carry OpenCode's SPA route shape
-        // (`/server/{base64url key}/session/{id}`); the stub serves the
-        // session page for it directly.
-        .route(
-            "/server/{server_key}/session/{session_id}",
-            axum::routing::get(session_page),
-        )
+        // `/opencode/?session={id}` through the dashboard's proxy, which strips
+        // `/opencode` and forwards to `/` with the `session` query; the E2E
+        // follows one end-to-end. The real OpenCode web UI renders its own.
+        .route("/", axum::routing::get(session_page))
         .route("/stub/emit", axum::routing::post(emit))
         .with_state(state);
 
@@ -457,17 +452,19 @@ async fn messages(State(state): State<StubState>, Path(session_id): Path<String>
     Json(json!({ "data": messages }))
 }
 
-/// A minimal session page: the board's deep links open
-/// `/server/{key}/session/{id}` (the real OpenCode SPA's route shape)
-/// through the dashboard's proxy, and the E2E follows one end-to-end. The
-/// real OpenCode web UI renders its own.
-async fn session_page(Path((server_key, session_id)): Path<(String, String)>) -> Html<String> {
-    // The SPA validates the key against the origin it is served from; the
-    // stub just echoes both so the E2E can assert the id survived the trip.
-    let server_key = escape_html(&server_key);
-    let session_id = escape_html(&session_id);
+#[derive(Deserialize)]
+struct SessionPageQuery {
+    session: Option<String>,
+}
+
+/// A minimal session page: after the proxy strips the `/opencode` mount, the
+/// board's deep link arrives at `/` with the session id in the `session`
+/// query parameter; the E2E follows one end-to-end. The real OpenCode web UI
+/// renders its own.
+async fn session_page(Query(query): Query<SessionPageQuery>) -> Html<String> {
+    let session_id = escape_html(query.session.as_deref().unwrap_or_default());
     Html(format!(
-        "<!doctype html><html><body><h1 id=\"stub-session-page\">server {server_key} session {session_id}</h1></body></html>"
+        "<!doctype html><html><body><h1 id=\"stub-session-page\">session {session_id}</h1></body></html>"
     ))
 }
 
@@ -489,15 +486,12 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
-    async fn session_page_escapes_decoded_path_segments() {
-        let app = axum::Router::new().route(
-            "/server/{server_key}/session/{session_id}",
-            axum::routing::get(session_page),
-        );
+    async fn session_page_escapes_decoded_query_values() {
+        let app = axum::Router::new().route("/", axum::routing::get(session_page));
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri("/server/%3Ckey%3E/session/%3Cimg%20src=x%20onerror=alert(1)%3E%26%22%27")
+                    .uri("/?session=%3Cimg%20src=x%20onerror=alert(1)%3E%26%22%27")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -505,9 +499,7 @@ mod tests {
             .unwrap();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let html = std::str::from_utf8(&body).unwrap();
-        assert!(html.contains(
-            "server &lt;key&gt; session &lt;img src=x onerror=alert(1)&gt;&amp;&quot;&#39;"
-        ));
+        assert!(html.contains("session &lt;img src=x onerror=alert(1)&gt;&amp;&quot;&#39;"));
     }
 
     #[test]

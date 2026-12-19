@@ -108,12 +108,16 @@ impl OpenCodeProxy {
             return websocket_refused();
         }
 
-        let Some(path_and_query) = request.uri().path_and_query() else {
-            return bad_gateway(&self.base, "request has no path");
+        // The `/opencode` UI mount is the one prefix the proxy strips: the
+        // OpenCode web UI emits asset URLs relative to its page, so the
+        // board's deep link mounts it under a trailing-slash path and the
+        // proxy removes that mount prefix before forwarding. All other
+        // unclaimed paths are preserved exactly (root-level fallback).
+        let upstream_path = strip_opencode_mount(request.uri().path());
+        let url = match request.uri().query() {
+            Some(query) => format!("{}{}?{}", self.base, upstream_path, query),
+            None => format!("{}{}", self.base, upstream_path),
         };
-        // The path is preserved exactly — the whole point of the root-level
-        // fallback (the module doc explains why not to strip a prefix).
-        let url = format!("{}{}", self.base, path_and_query.as_str());
 
         let mut headers = request.headers().clone();
         remove_hop_by_hop(&mut headers);
@@ -172,6 +176,21 @@ impl Service<Request<Body>> for OpenCodeProxy {
     fn call(&mut self, request: Request<Body>) -> Self::Future {
         let this = self.clone();
         Box::pin(async move { Ok(this.proxy(request).await) })
+    }
+}
+
+/// Strips the same-origin OpenCode UI mount prefix (`/opencode` or
+/// `/opencode/...`) from a request path, leaving every other path unchanged.
+fn strip_opencode_mount(path: &str) -> String {
+    if path == crate::OPENCODE_MOUNT {
+        return "/".to_string();
+    }
+    match path
+        .strip_prefix(crate::OPENCODE_MOUNT)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        Some(rest) => format!("/{rest}"),
+        None => path.to_string(),
     }
 }
 
