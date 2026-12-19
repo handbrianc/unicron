@@ -1,96 +1,225 @@
-//! Parsing bestpractices sidecar Markdown documents into selectable sections.
+//! Parsing bestpractices sidecar Markdown documents into selectable pieces.
 //!
-//! The sidecar's `src/*.md` documents are indexed into level-1/level-2
-//! sections with stable ids and their verbatim hierarchical text. Role steps
-//! use the catalog to let the agent choose the sections necessary for the
-//! ticket being worked; `resolve` turns the chosen ids back into section text.
+//! The sidecar's `src/*.md` documents are indexed as documents (stable id,
+//! path, title, summary) and selectable pieces delimited by Markdown headings.
+//! Role steps first determine the documents necessary for the ticket, then
+//! prune only the pieces of those selected documents needed for the current
+//! agent's context; `resolve_pieces` turns the chosen piece ids back into
+//! verbatim text scoped to the selected documents.
 
 use std::collections::HashSet;
 use std::path::Path;
 
-/// One selectable section of a bestpractices document.
+/// One bestpractices document: a sidecar Markdown file with stable identity
+/// metadata for document-first selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SidecarSection {
+pub struct SidecarDocument {
+    /// Stable document identifier within the sidecar (the file stem, e.g.
+    /// `vol-12-dark-factory`; duplicate stems get numeric suffixes).
+    pub id: String,
+    /// Sidecar-relative document path, e.g. `src/vol-01-software-engineering-foundations.md`.
+    pub path: String,
+    /// Cleaned first title heading (its first level-1 heading when present).
+    pub title: String,
+    /// Concise summary: the first prose paragraph after the document title.
+    pub summary: String,
+}
+
+/// One selectable piece of a bestpractices document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarPiece {
     /// Stable identifier within the sidecar (`<doc-key>#<heading-slug>`).
     pub id: String,
+    /// The owning document's stable id (the `<doc-key>` prefix).
+    pub document_id: String,
     /// Sidecar-relative document path, e.g. `src/vol-01-software-engineering-foundations.md`.
     pub document: String,
     /// Document display title (its first level-1 heading when present).
     pub document_title: String,
-    /// Cleaned heading text of this section.
+    /// Cleaned heading text of this piece.
     pub heading: String,
-    /// Heading level (`1` or `2`; the preamble/fallback sections use `1`).
+    /// Heading level (`1` through `6`; the preamble/fallback pieces use `1`).
     pub level: u8,
     /// Zero-based line index of the heading line (inclusive).
     pub line_start: usize,
-    /// Zero-based line index where the section ends (exclusive).
+    /// Zero-based line index where the piece ends (exclusive).
     pub line_end: usize,
     /// Verbatim Markdown from the heading through its nested subsections.
     pub text: String,
 }
 
-/// The parsed bestpractices sidecar library: a catalog of selectable sections.
+/// Historical name for a selectable piece, kept for callers that speak of
+/// bestpractices "sections".
+pub type SidecarSection = SidecarPiece;
+
+/// The parsed bestpractices sidecar library: documents and their selectable
+/// pieces.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SidecarLibrary {
-    sections: Vec<SidecarSection>,
+    documents: Vec<SidecarDocument>,
+    sections: Vec<SidecarPiece>,
 }
 
 impl SidecarLibrary {
-    /// Parses documents `(path, content)` into a section library. Documents
-    /// are processed in sorted path order so catalog output is deterministic.
+    /// Parses documents `(path, content)` into a document and piece library.
+    /// Documents are processed in sorted path order so catalog output is
+    /// deterministic.
     pub fn from_documents(documents: impl IntoIterator<Item = (String, String)>) -> Self {
         let mut documents: Vec<(String, String)> = documents.into_iter().collect();
         documents.sort_by(|left, right| left.0.cmp(&right.0));
 
+        let mut parsed_documents = Vec::new();
         let mut sections = Vec::new();
         let mut used_ids = HashSet::new();
+        let mut used_document_ids = HashSet::new();
         for (document, content) in documents {
-            parse_document(document, &content, &mut used_ids, &mut sections);
+            parse_document(
+                document,
+                &content,
+                &mut used_document_ids,
+                &mut used_ids,
+                &mut parsed_documents,
+                &mut sections,
+            );
         }
-        Self { sections }
+        Self {
+            documents: parsed_documents,
+            sections,
+        }
     }
 
-    /// The selectable sections in document order.
+    /// The indexed documents in deterministic (sorted path) order.
+    pub fn documents(&self) -> &[SidecarDocument] {
+        &self.documents
+    }
+
+    /// The selectable pieces in document order.
     pub fn sections(&self) -> &[SidecarSection] {
         &self.sections
     }
 
-    /// Whether the library holds no selectable sections.
+    /// Whether the library holds no selectable pieces.
     pub fn is_empty(&self) -> bool {
         self.sections.is_empty()
     }
 
-    /// Renders the deterministic catalog shown to a role agent: documents
-    /// grouped by path, each section shown with its id and heading indented
-    /// by heading level.
-    pub fn catalog(&self) -> String {
+    /// Renders the deterministic document catalog shown to a role agent for
+    /// document selection: document id, title, path, and summary.
+    pub fn document_catalog(&self) -> String {
         let mut out = String::new();
-        let mut current_document: Option<&str> = None;
-        for section in &self.sections {
-            if current_document != Some(section.document.as_str()) {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(&format!(
-                    "### {} ({})\n",
-                    section.document_title, section.document
-                ));
-                current_document = Some(section.document.as_str());
+        for document in &self.documents {
+            if !out.is_empty() {
+                out.push_str("\n\n");
             }
-            let indent = if section.level <= 1 { "- " } else { "  - " };
-            out.push_str(&format!("{indent}[{}] {}\n", section.id, section.heading));
+            out.push_str(&format!(
+                "### [{}] {} ({})",
+                document.id, document.title, document.path
+            ));
+            if !document.summary.is_empty() {
+                out.push('\n');
+                out.push_str(&document.summary);
+            }
         }
         out.trim_end().to_string()
     }
 
-    /// Resolves section ids in selection order, ignoring unknown ids and
-    /// duplicate repeats. When both an ancestor section and one of its
-    /// descendants are selected, the ancestor subsumes the descendant so the
-    /// same text is not loaded twice.
+    /// Renders the deterministic piece catalog for the whole library:
+    /// documents grouped by path, each piece shown with its id and heading
+    /// indented by heading level.
+    pub fn catalog(&self) -> String {
+        let ids: Vec<String> = self
+            .documents
+            .iter()
+            .map(|document| document.id.clone())
+            .collect();
+        self.catalog_for_documents(&ids)
+    }
+
+    /// Renders the deterministic piece catalog limited to the given selected
+    /// document ids or paths, in selection order. Unknown document ids are
+    /// ignored.
+    pub fn catalog_for_documents(&self, document_ids: &[String]) -> String {
+        let selected = self.resolve_documents(document_ids);
+        let mut out = String::new();
+        for document in selected {
+            let pieces: Vec<&SidecarPiece> = self
+                .sections
+                .iter()
+                .filter(|piece| piece.document_id == document.id)
+                .collect();
+            if pieces.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("### {} ({})\n", document.title, document.path));
+            if !document.summary.is_empty() {
+                out.push_str(&format!("{}\n", document.summary));
+            }
+            for piece in pieces {
+                let indent = "  ".repeat(piece.level.saturating_sub(1) as usize);
+                out.push_str(&format!("{indent}- [{}] {}\n", piece.id, piece.heading));
+            }
+        }
+        out.trim_end().to_string()
+    }
+
+    /// Resolves document ids (or paths/filenames) in selection order, ignoring
+    /// unknown ids and duplicate repeats.
+    pub fn resolve_documents(&self, ids: &[String]) -> Vec<&SidecarDocument> {
+        let mut selected: Vec<&SidecarDocument> = Vec::new();
+        for raw in ids {
+            let candidate = raw.trim().trim_matches(|ch| matches!(ch, '`' | '"' | '\''));
+            let Some(document) = self.documents.iter().find(|document| {
+                document.id == candidate
+                    || document.path == candidate
+                    || Path::new(&document.path)
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy() == candidate)
+            }) else {
+                continue;
+            };
+            if selected.iter().any(|chosen| chosen.id == document.id) {
+                continue;
+            }
+            selected.push(document);
+        }
+        selected
+    }
+
+    /// Resolves piece ids in selection order across the whole library,
+    /// ignoring unknown ids and duplicate repeats. When both an ancestor piece
+    /// and one of its descendants are selected, the ancestor subsumes the
+    /// descendant so the same text is not loaded twice.
     pub fn resolve(&self, ids: &[String]) -> Vec<&SidecarSection> {
+        self.resolve_within(None, ids)
+    }
+
+    /// Resolves piece ids scoped to the given selected documents: pieces from
+    /// other documents are ignored, as are unknown ids and duplicate repeats.
+    /// Ancestor selection subsumes descendants as in [`Self::resolve`].
+    pub fn resolve_pieces(&self, document_ids: &[String], ids: &[String]) -> Vec<&SidecarPiece> {
+        let allowed: HashSet<&str> = self
+            .resolve_documents(document_ids)
+            .into_iter()
+            .map(|document| document.id.as_str())
+            .collect();
+        self.resolve_within(Some(&allowed), ids)
+    }
+
+    fn resolve_within(
+        &self,
+        allowed_documents: Option<&HashSet<&str>>,
+        ids: &[String],
+    ) -> Vec<&SidecarSection> {
         let mut selected: Vec<&SidecarSection> = Vec::new();
         for id in ids {
-            let Some(section) = self.sections.iter().find(|section| &section.id == id) else {
+            let Some(section) = self.sections.iter().find(|section| {
+                &section.id == id
+                    && allowed_documents
+                        .is_none_or(|allowed| allowed.contains(section.document_id.as_str()))
+            }) else {
                 continue;
             };
             if selected.iter().any(|chosen| chosen.id == section.id) {
@@ -127,15 +256,18 @@ struct Heading {
 fn parse_document(
     document: String,
     content: &str,
+    used_document_ids: &mut HashSet<String>,
     used_ids: &mut HashSet<String>,
-    out: &mut Vec<SidecarSection>,
+    documents: &mut Vec<SidecarDocument>,
+    out: &mut Vec<SidecarPiece>,
 ) {
     let lines: Vec<&str> = content.lines().collect();
-    let doc_key = Path::new(&document)
+    let base_key = Path::new(&document)
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .filter(|stem| !stem.is_empty())
         .unwrap_or_else(|| document.clone());
+    let doc_key = unique_id(base_key, used_document_ids);
 
     let headings = collect_headings(&lines);
     let document_title = headings
@@ -144,14 +276,21 @@ fn parse_document(
         .or_else(|| headings.first())
         .map(|heading| heading.text.clone())
         .unwrap_or_else(|| doc_key.clone());
-    let selectable: Vec<&Heading> = headings.iter().filter(|h| h.level <= 2).collect();
+    let summary = document_summary(&lines, headings.first().map(|heading| heading.line));
+    documents.push(SidecarDocument {
+        id: doc_key.clone(),
+        path: document.clone(),
+        title: document_title.clone(),
+        summary,
+    });
 
-    if selectable.is_empty() {
+    if headings.is_empty() {
         let heading = document_title.clone();
         let text = lines.join("\n");
         let id = unique_id(format!("{doc_key}#document"), used_ids);
-        out.push(SidecarSection {
+        out.push(SidecarPiece {
             id,
+            document_id: doc_key.clone(),
             document: document.clone(),
             document_title: document_title.clone(),
             heading,
@@ -163,7 +302,7 @@ fn parse_document(
         return;
     }
 
-    let first_heading_line = selectable[0].line;
+    let first_heading_line = headings[0].line;
     if first_heading_line > 0 && lines[..first_heading_line].join("\n").trim() != "" {
         let text = lines[..first_heading_line].join("\n");
         push_section(
@@ -180,8 +319,8 @@ fn parse_document(
         );
     }
 
-    for (index, heading) in selectable.iter().enumerate() {
-        let end = selectable[index + 1..]
+    for (index, heading) in headings.iter().enumerate() {
+        let end = headings[index + 1..]
             .iter()
             .find(|next| next.level <= heading.level)
             .map(|next| next.line)
@@ -200,6 +339,36 @@ fn parse_document(
             text,
         );
     }
+}
+
+/// The first prose paragraph after the document's title heading, collapsed to
+/// one line. Used in the document catalog so document selection needs only
+/// document-level overview text.
+fn document_summary(lines: &[&str], title_line: Option<usize>) -> String {
+    let start = title_line.map(|line| line + 1).unwrap_or(0);
+    let mut summary_lines = Vec::new();
+    for line in &lines[start..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !summary_lines.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if parse_heading(line).is_some() || trimmed.starts_with("```") || trimmed.starts_with("~~~")
+        {
+            if !summary_lines.is_empty() {
+                break;
+            }
+            continue;
+        }
+        summary_lines.push(trimmed);
+    }
+    summary_lines
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn collect_headings(lines: &[&str]) -> Vec<Heading> {
@@ -300,9 +469,9 @@ fn unique_id(base: String, used_ids: &mut HashSet<String>) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn push_section(
-    out: &mut Vec<SidecarSection>,
+    out: &mut Vec<SidecarPiece>,
     used_ids: &mut HashSet<String>,
-    doc_key: &str,
+    document_id: &str,
     document: &str,
     document_title: &str,
     heading: String,
@@ -311,9 +480,13 @@ fn push_section(
     line_end: usize,
     text: String,
 ) {
-    let id = unique_id(format!("{doc_key}#{}", heading_slug(&heading)), used_ids);
-    out.push(SidecarSection {
+    let id = unique_id(
+        format!("{document_id}#{}", heading_slug(&heading)),
+        used_ids,
+    );
+    out.push(SidecarPiece {
         id,
+        document_id: document_id.to_string(),
         document: document.to_string(),
         document_title: document_title.to_string(),
         heading,
@@ -333,11 +506,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_level_one_and_two_sections_with_nested_text() {
+    fn parses_all_heading_levels_into_pieces_with_nested_text() {
         let content = "# 1. Scope\n\nIntro paragraph.\n\n# 2. Writing Code\n\nChapter intro.\n\n## 2.1 Clarity\n\nBe clear.\n\n### 2.1.1 Detail\n\nDeep detail.\n\n## 2.2 Tests\n\nTest things.\n";
         let library =
             SidecarLibrary::from_documents([document("src/vol-01-foundations.md", content)]);
-        assert_eq!(library.sections().len(), 4);
+        assert_eq!(library.sections().len(), 5);
         let ids: Vec<&str> = library
             .sections()
             .iter()
@@ -349,11 +522,13 @@ mod tests {
                 "vol-01-foundations#1-scope",
                 "vol-01-foundations#2-writing-code",
                 "vol-01-foundations#2-1-clarity",
+                "vol-01-foundations#2-1-1-detail",
                 "vol-01-foundations#2-2-tests",
             ]
         );
         let writing = &library.sections()[1];
         assert_eq!(writing.level, 1);
+        assert_eq!(writing.document_id, "vol-01-foundations");
         assert_eq!(writing.document_title, "1. Scope");
         assert!(writing.text.contains("## 2.1 Clarity"));
         assert!(writing.text.contains("Deep detail."));
@@ -365,6 +540,52 @@ mod tests {
         assert!(!clarity.text.contains("## 2.2 Tests"));
         assert_eq!(clarity.line_start, 8);
         assert_eq!(clarity.line_end, 16);
+        let detail = &library.sections()[3];
+        assert_eq!(detail.level, 3);
+        assert!(detail.text.contains("Deep detail."));
+        assert!(!detail.text.contains("Be clear."));
+    }
+
+    #[test]
+    fn indexes_documents_with_title_summary_and_scoped_catalogs() {
+        let library = SidecarLibrary::from_documents([
+            document(
+                "src/vol-02-deps.md",
+                "# **2. Scope**\n\nDependency guidance summary.\n\nContinues here.\n\n## 2.1 Selection\n\nBody.\n",
+            ),
+            document(
+                "src/vol-01-code.md",
+                "# 1. Scope\n\nCode guidance summary.\n\n## 1.1 Clarity\n\nBe clear.\n\n### 1.1.1 Detail\n\nDeep.\n",
+            ),
+        ]);
+        let documents = library.documents();
+        assert_eq!(documents.len(), 2);
+        assert_eq!(documents[0].id, "vol-01-code");
+        assert_eq!(documents[0].path, "src/vol-01-code.md");
+        assert_eq!(documents[0].title, "1. Scope");
+        assert_eq!(documents[0].summary, "Code guidance summary.");
+        assert_eq!(documents[1].summary, "Dependency guidance summary.");
+
+        let document_catalog = library.document_catalog();
+        assert!(document_catalog.contains("[vol-01-code] 1. Scope (src/vol-01-code.md)"));
+        assert!(document_catalog.contains("[vol-02-deps] 2. Scope (src/vol-02-deps.md)"));
+        assert!(document_catalog.contains("Code guidance summary."));
+        assert!(
+            !document_catalog.contains("vol-01-code#1-1-clarity"),
+            "document catalog does not list piece ids: {document_catalog}"
+        );
+
+        let scoped = library.catalog_for_documents(&["vol-02-deps".to_string()]);
+        assert!(scoped.contains("vol-02-deps#2-1-selection"), "{scoped}");
+        assert!(
+            !scoped.contains("vol-01-code#"),
+            "unselected document pieces stay out of the scoped catalog: {scoped}"
+        );
+
+        let all = library.catalog();
+        assert!(all.contains("vol-01-code#1-1-clarity"));
+        assert!(all.contains("vol-01-code#1-1-1-detail"));
+        assert!(all.contains("vol-02-deps#2-1-selection"));
     }
 
     #[test]
@@ -391,39 +612,100 @@ mod tests {
     }
 
     #[test]
-    fn catalog_is_deterministic_and_lists_ids_and_headings() {
+    fn document_catalog_is_deterministic_and_lists_ids_titles_and_summaries() {
+        let library = SidecarLibrary::from_documents([
+            document(
+                "src/vol-02-deps.md",
+                "# 1. Scope\n\nDependency summary.\n\n## 1.1 Selection\n\nBody.\n",
+            ),
+            document(
+                "src/vol-01-code.md",
+                "# 1. Scope\n\nCode summary.\n\n## 1.1 Clarity\n\nBody.\n",
+            ),
+        ]);
+        let catalog = library.document_catalog();
+        let code_position = catalog.find("vol-01-code").expect("code doc");
+        let deps_position = catalog.find("vol-02-deps").expect("deps doc");
+        assert!(code_position < deps_position, "documents sort by path");
+        assert_eq!(catalog, library.document_catalog());
+        assert_eq!(
+            catalog,
+            "### [vol-01-code] 1. Scope (src/vol-01-code.md)\nCode summary.\n\n### [vol-02-deps] 1. Scope (src/vol-02-deps.md)\nDependency summary."
+        );
+    }
+
+    #[test]
+    fn piece_catalog_for_selected_documents_keeps_nested_indentation() {
         let library = SidecarLibrary::from_documents([
             document(
                 "src/vol-02-deps.md",
                 "# 1. Scope\n\n## 1.1 Selection\n\nBody.\n",
             ),
-            document("src/vol-01-code.md", "# 1. Scope\n\nBody.\n"),
+            document(
+                "src/vol-01-code.md",
+                "# 1. Scope\n\n## 1.1 Clarity\n\n### 1.1.1 Detail\n\nBody.\n",
+            ),
         ]);
-        let catalog = library.catalog();
-        let code_position = catalog.find("vol-01-code#1-scope").expect("code section");
-        let deps_position = catalog.find("vol-02-deps#1-scope").expect("deps section");
-        assert!(code_position < deps_position, "documents sort by path");
-        assert!(catalog.contains("  - [vol-02-deps#1-1-selection] 1.1 Selection"));
-        assert_eq!(catalog, library.catalog());
-        assert_eq!(
-            catalog,
-            "### 1. Scope (src/vol-01-code.md)\n- [vol-01-code#1-scope] 1. Scope\n\n### 1. Scope (src/vol-02-deps.md)\n- [vol-02-deps#1-scope] 1. Scope\n  - [vol-02-deps#1-1-selection] 1.1 Selection"
-        );
+        let catalog = library.catalog_for_documents(&[
+            "vol-01-code".to_string(),
+            "missing-doc".to_string(),
+            "vol-01-code".to_string(),
+        ]);
+        assert!(catalog.starts_with("### 1. Scope (src/vol-01-code.md)"));
+        assert!(catalog.contains("- [vol-01-code#1-scope] 1. Scope"));
+        assert!(catalog.contains("  - [vol-01-code#1-1-clarity] 1.1 Clarity"));
+        assert!(catalog.contains("    - [vol-01-code#1-1-1-detail] 1.1.1 Detail"));
+        assert!(!catalog.contains("vol-02-deps"));
+        assert!(!catalog.contains("Dependency"));
     }
 
     #[test]
-    fn resolve_preserves_order_ignores_unknown_and_subsumes_descendants() {
-        let content =
-            "# 1. Scope\n\nChapter.\n\n## 1.1 Child\n\nChild body.\n\n# 2. Other\n\nOther body.\n";
-        let library = SidecarLibrary::from_documents([document("src/vol-01-code.md", content)]);
-        let resolved = library.resolve(&[
+    fn resolve_documents_preserves_order_and_accepts_paths_or_filenames() {
+        let library = SidecarLibrary::from_documents([
+            document("src/vol-01-code.md", "# 1. Scope\n\nBody.\n"),
+            document("src/vol-02-deps.md", "# 1. Scope\n\nBody.\n"),
+        ]);
+        let resolved = library.resolve_documents(&[
+            "missing".to_string(),
+            "vol-02-deps".to_string(),
+            "src/vol-01-code.md".to_string(),
+            "vol-02-deps.md".to_string(),
+            "vol-02-deps".to_string(),
+        ]);
+        let ids: Vec<&str> = resolved.iter().map(|doc| doc.id.as_str()).collect();
+        assert_eq!(ids, vec!["vol-02-deps", "vol-01-code"]);
+    }
+
+    #[test]
+    fn resolve_pieces_is_scoped_to_selected_documents_and_subsumes_descendants() {
+        let library = SidecarLibrary::from_documents([
+            document(
+                "src/vol-01-code.md",
+                "# 1. Scope\n\nChapter.\n\n## 1.1 Child\n\nChild body.\n\n# 2. Other\n\nOther body.\n",
+            ),
+            document("src/vol-02-deps.md", "# 1. Scope\n\nDependency body.\n"),
+        ]);
+        let resolved = library.resolve_pieces(
+            &["vol-01-code".to_string()],
+            &[
+                "vol-02-deps#1-scope".to_string(),
+                "missing#nope".to_string(),
+                "vol-01-code#1-1-child".to_string(),
+                "vol-01-code#1-scope".to_string(),
+                "vol-01-code#2-other".to_string(),
+            ],
+        );
+        let ids: Vec<&str> = resolved.iter().map(|piece| piece.id.as_str()).collect();
+        assert_eq!(ids, vec!["vol-01-code#1-scope", "vol-01-code#2-other"]);
+
+        let all = library.resolve(&[
             "vol-01-code#2-other".to_string(),
             "missing#nope".to_string(),
             "vol-01-code#1-1-child".to_string(),
             "vol-01-code#1-scope".to_string(),
             "vol-01-code#2-other".to_string(),
         ]);
-        let ids: Vec<&str> = resolved.iter().map(|section| section.id.as_str()).collect();
+        let ids: Vec<&str> = all.iter().map(|section| section.id.as_str()).collect();
         assert_eq!(ids, vec!["vol-01-code#2-other", "vol-01-code#1-scope"]);
     }
 
@@ -443,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_section_covers_a_document_without_headings() {
+    fn fallback_piece_covers_a_document_without_headings() {
         let library = SidecarLibrary::from_documents([document(
             "src/loose-notes.md",
             "Just prose without a heading.\n",
@@ -451,7 +733,12 @@ mod tests {
         assert_eq!(library.sections().len(), 1);
         let section = &library.sections()[0];
         assert_eq!(section.id, "loose-notes#document");
+        assert_eq!(section.document_id, "loose-notes");
         assert_eq!(section.text, "Just prose without a heading.");
+        assert_eq!(
+            library.documents()[0].summary,
+            "Just prose without a heading."
+        );
     }
 
     #[test]
