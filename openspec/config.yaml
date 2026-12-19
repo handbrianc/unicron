@@ -192,9 +192,9 @@ context: |
     passively polls every 750 ms while the transcript is live. OpenCode's
     `SessionInfo.parentID` and streaming tool/job event kinds are typed.
   - Task-scoped bestpractices context (task-scoped-bestpractices-sections,
-    prune-bestpractices-document-pieces): the sidecar loader indexes the
-    library's `src/*.md` documents (excluding the role-foundations baseline)
-    into documents with stable ids, titles, and first-paragraph summaries, and
+    prune-bestpractices-document-pieces): the sidecar loader indexes every
+    `src/**/*.md` document including the role-foundations volume into
+    documents with stable ids, titles, and first-paragraph summaries, and
     into selectable pieces delimited by Markdown headings at all levels with
     stable ids, hierarchical text, deterministic document/piece catalogs, and
     id resolution scoped to selected documents (ancestor selection subsumes
@@ -211,6 +211,12 @@ context: |
     a valid empty piece selection, unknown/out-of-scope ids are ignored with a
     warning, malformed/missing selections fail the step, and no/empty library
     keeps the single-prompt behavior.
+  - Scoped agent guidance (scope-agent-bestpractices): the sidecar repository's
+    root `AGENTS.md` is never read or injected and no fixed baseline role
+    guidance is prepended; all guidance reaches tasks only through pieces the
+    agent selected as relevant to its role and ticket. A locally spawned
+    OpenCode server runs from a neutral empty working directory so a repository
+    checkout's `AGENTS.md` is not discovered as ambient instructions.
 
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.
