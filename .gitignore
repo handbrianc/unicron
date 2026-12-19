@@ -10,6 +10,7 @@ e2e/.compose-state.json
 e2e/.browser-libs/
 e2e/.browser-libs
 e2e/.compose-factory/
+e2e/.factory/
 unicron.toml
 .env
 docker-compose.override.yml

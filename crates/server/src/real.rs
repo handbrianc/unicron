@@ -29,6 +29,7 @@
 //!   the planner's drafted `proposal.md` back onto the ticket and advances
 //!   it (design D3).
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,7 +38,7 @@ use std::time::Duration;
 use anyhow::Context;
 use async_nats::jetstream;
 use futures_util::StreamExt;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use unicron_config::{
     Config, ProcessEnv, ROLES, ValueSource, load_sidecar, pg_max_connections, runner_poll_ms,
 };
@@ -57,9 +58,10 @@ use unicron_core::{
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
     DEFAULT_RUNNER_POLL_MS, NatsEventFanout, NatsWorkQueue, OpenCodeSessionGateway, RoleModels,
-    RoleRunner, RunnerOptions, SessionObserver, TranscriptMirror, trigger_subject,
+    RoleRunner, RunnerOptions, SessionObserver, SharedWorkGate, TranscriptMirror, trigger_subject,
 };
 
+use crate::bootstrap::SystemProjectBootstrapper;
 use crate::dto::BoardEvent;
 use crate::events::InMemoryFanout;
 use crate::state::{AppServices, FANOUT_CAPACITY, ProjectHandle, SessionRegistry, TriggerSink};
@@ -176,6 +178,10 @@ pub async fn start(
         .as_ref()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let project_bootstrapper: crate::bootstrap::SharedProjectBootstrapper = Arc::new(
+        SystemProjectBootstrapper::from_config(config, (*client).clone())
+            .map_err(|error| anyhow::anyhow!("configuring project bootstrap: {error}"))?,
+    );
     let services = AppServices {
         tickets: Arc::new(PgTicketRepository::new(pool.clone())),
         sessions: Arc::new(OpenCodeSessionGateway::new(
@@ -199,6 +205,8 @@ pub async fn start(
         binding_lock: Arc::new(tokio::sync::Mutex::new(())),
         projects_root: config.projects_root(),
         triggers: Some(Arc::new(NatsTriggerSink::new(nats.clone()))),
+        project_bootstrapper,
+        bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     // The shutdown watch stays open for the process lifetime: the sender
@@ -208,6 +216,46 @@ pub async fn start(
         let _sender = shutdown_tx;
         std::future::pending::<()>().await;
     });
+
+    // Backfill existing/bound projects before any runner or trigger loop can
+    // work a ticket: every project the instance knows about (the bound
+    // project and each existing ticket's project) receives missing git,
+    // OpenSpec, CodeGraph, and OpenCode `/init` `AGENTS.md` pieces. A failure
+    // is logged and does not kill the board; the per-ticket gates below keep
+    // refusing ticket work until the backfill succeeds.
+    let mut projects = BTreeSet::new();
+    if let Some(project) = services.boot_binding.clone() {
+        projects.insert(project);
+    }
+    if let Some(project) = services.project.get() {
+        projects.insert(project);
+    }
+    match services.tickets.list().await {
+        Ok(tickets) => {
+            for ticket in tickets {
+                if let Some(project) = ticket.project.clone() {
+                    projects.insert(PathBuf::from(project));
+                } else if let Some(project) = services.boot_binding.clone() {
+                    projects.insert(project);
+                }
+            }
+        }
+        Err(error) => warn!("listing tickets for project bootstrap failed: {error}"),
+    }
+    for project in projects {
+        match services.ensure_project_bootstrapped(&project).await {
+            Ok(report) if report.changed() => info!(
+                project = %project.display(),
+                steps = ?report.performed,
+                "existing project bootstrapped"
+            ),
+            Ok(_) => info!(project = %project.display(), "project bootstrap complete"),
+            Err(error) => error!(
+                project = %project.display(),
+                "project bootstrap failed; ticket work is refused until it succeeds: {error}"
+            ),
+        }
+    }
 
     // Transcript mirror: binds runner sessions (by title) into the session
     // store and persists their transcripts.
@@ -242,6 +290,7 @@ pub async fn start(
     let models = role_models(config)?;
     let options = RunnerOptions {
         library: Some(library),
+        work_gate: Some(SharedWorkGate::new(Arc::new(services.clone()))),
         poll_interval,
         failure_threshold: config
             .failure_threshold()
@@ -561,6 +610,13 @@ pub async fn reconcile_once(
         );
         if step_in_flight {
             debug!(ticket = %ticket.id, %role, "step session is in flight; the trigger waits");
+            continue;
+        }
+        if let Err(error) = services.ensure_ticket_project_bootstrapped(&ticket).await {
+            warn!(
+                ticket = %ticket.id,
+                "project bootstrap refused the work trigger: {error}"
+            );
             continue;
         }
         debug!(ticket = %ticket.id, status = %ticket.status, "re-deriving the work trigger");

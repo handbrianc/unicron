@@ -27,8 +27,21 @@ use unicron_core::memory::{
 };
 use unicron_opencode_client::OpenCodeClient;
 
+use futures_util::future::BoxFuture;
+use unicron_server::bootstrap::{BootstrapError, BootstrapReport, ProjectBootstrapper};
 use unicron_server::state::{AppServices, ProjectHandle, SessionRegistry};
 use unicron_server::{events::InMemoryFanout, serve::build_router};
+
+struct ReadyBootstrapper;
+
+impl ProjectBootstrapper for ReadyBootstrapper {
+    fn ensure<'a>(
+        &'a self,
+        _project: &'a std::path::Path,
+    ) -> BoxFuture<'a, Result<BootstrapReport, BootstrapError>> {
+        Box::pin(async { Ok(BootstrapReport::default()) })
+    }
+}
 
 /// What the stub upstream saw: enough of the forwarded request to assert
 /// method, path, query, credentials, and body round-trips.
@@ -192,6 +205,8 @@ fn app_with_client(base_url: &str, password: Option<&str>) -> axum::Router {
         binding_lock: Arc::new(tokio::sync::Mutex::new(())),
         projects_root: None,
         triggers: None,
+        project_bootstrapper: Arc::new(ReadyBootstrapper),
+        bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     build_router(services)
 }
