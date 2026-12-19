@@ -24,6 +24,7 @@ pub use message::{
 };
 pub use session::{
     ActiveSessions, CacheUsage, CreateSessionRequest, ListCursor, ListOrder, LocationRef,
-    MessageListQuery, MessagesResponse, ModelRef, PermissionRule, SessionActive, SessionActiveKind,
-    SessionInfo, SessionListQuery, SessionTime, SessionsResponse, SwitchAgentRequest, TokenUsage,
+    MessageListQuery, MessagesResponse, ModelRef, PermissionRule, RunCommandRequest, SessionActive,
+    SessionActiveKind, SessionInfo, SessionListQuery, SessionTime, SessionsResponse,
+    SwitchAgentRequest, TokenUsage,
 };

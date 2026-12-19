@@ -437,6 +437,24 @@ mod tests {
         std::fs::create_dir_all(&change_dir).expect("change dir");
         std::fs::write(change_dir.join("proposal.md"), "# Proposal\n\nbody\n").expect("proposal");
 
+        // Seed the project bootstrap markers: this round-trip test runs
+        // against the in-memory services without host openspec/codegraph
+        // tooling or a live OpenCode server.
+        std::fs::create_dir_all(dir.path().join(".git")).expect("git marker");
+        std::fs::create_dir_all(dir.path().join(".codegraph")).expect("codegraph marker");
+        std::fs::write(dir.path().join("openspec/config.yaml"), "config\n")
+            .expect("openspec config");
+        std::fs::write(
+            dir.path().join("opencode.jsonc"),
+            r#"{"mcp":{"codegraph":{"type":"local","command":["codegraph","serve","--mcp"],"enabled":true}}}"#,
+        )
+        .expect("opencode config");
+        std::fs::write(
+            dir.path().join("AGENTS.md"),
+            "# Project Agents\n\n<!-- CODEGRAPH_START -->\n## CodeGraph\n<!-- CODEGRAPH_END -->\n",
+        )
+        .expect("agents");
+
         let config = unicron_config::Config {
             project: unicron_config::ProjectConfig {
                 path: Some(dir.path().to_path_buf()),

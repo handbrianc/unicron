@@ -1,0 +1,1012 @@
+//! Factory project bootstrap: before any ticket work runs, a project has git,
+//! an initialized OpenSpec workspace, a CodeGraph index and MCP configuration,
+//! and a project-specific `AGENTS.md` written by OpenCode's `/init` command.
+//!
+//! [`project_is_bootstrapped`] detects the five markers, and
+//! [`SystemProjectBootstrapper::ensure`] backfills only what is missing, in
+//! dependency order:
+//!
+//! 1. `git init` (`.git`)
+//! 2. `openspec init --tools opencode --no-animation --force .`
+//!    (`openspec/config.yaml`)
+//! 3. OpenCode session + `/init` command (`AGENTS.md`)
+//! 4. `codegraph install --yes --target opencode --location local`
+//!    (CodeGraph MCP entry in `opencode.json`/`opencode.jsonc`)
+//! 5. `codegraph init --yes` (`.codegraph`)
+//!
+//! The trait exists so the server can inject a deterministic test double;
+//! production wires [`SystemProjectBootstrapper`] with the authenticated
+//! OpenCode client and the configured default model.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use unicron_opencode_client::{CreateSessionRequest, ModelRef, OpenCodeClient, RunCommandRequest};
+
+/// Marker file OpenCode `/init` creates in a bootstrapped project.
+pub const PROJECT_AGENTS_FILE: &str = "AGENTS.md";
+/// The CodeGraph block appended to a project's `AGENTS.md` by `codegraph
+/// install`.
+pub const CODEGRAPH_AGENTS_MARKER: &str = "<!-- CODEGRAPH_START -->";
+/// Default timeout for each bootstrap tool command and the OpenCode `/init`
+/// turn.
+pub const DEFAULT_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(300);
+/// Poll interval for the OpenCode `/init` run's idle marker.
+const OPENCODE_POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// Cap on captured command output included in an error message.
+const OUTPUT_EXCERPT_LIMIT: usize = 2000;
+
+/// One bootstrap action, in dependency order. `BootstrapReport.performed`
+/// records the actions this run actually executed; already-present markers
+/// are skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BootstrapStep {
+    GitInit,
+    OpenspecInit,
+    OpencodeInit,
+    CodegraphSetup,
+    CodegraphIndex,
+}
+
+impl BootstrapStep {
+    /// Human-readable step name used in error messages and logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GitInit => "git init",
+            Self::OpenspecInit => "openspec init",
+            Self::OpencodeInit => "opencode /init",
+            Self::CodegraphSetup => "codegraph install",
+            Self::CodegraphIndex => "codegraph init",
+        }
+    }
+}
+
+impl fmt::Display for BootstrapStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Result of ensuring a project: the steps performed in this run (empty when
+/// every marker was already present).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootstrapReport {
+    pub performed: Vec<BootstrapStep>,
+}
+
+impl BootstrapReport {
+    pub fn changed(&self) -> bool {
+        !self.performed.is_empty()
+    }
+}
+
+/// A failed bootstrap step, naming the step and why it failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapError {
+    pub step: BootstrapStep,
+    pub message: String,
+}
+
+impl BootstrapError {
+    pub fn new(step: BootstrapStep, message: impl Into<String>) -> Self {
+        Self {
+            step,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for BootstrapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.step, self.message)
+    }
+}
+
+impl std::error::Error for BootstrapError {}
+
+/// Object-safe project bootstrapper injected into the server.
+pub trait ProjectBootstrapper: Send + Sync {
+    fn ensure<'a>(
+        &'a self,
+        project: &'a Path,
+    ) -> BoxFuture<'a, Result<BootstrapReport, BootstrapError>>;
+}
+
+/// Production bootstrapper: invokes the installed toolchain (`git`, `openspec`,
+/// `codegraph`) and OpenCode's authenticated `/api/session` + command API.
+#[derive(Clone)]
+pub struct SystemProjectBootstrapper {
+    client: OpenCodeClient,
+    model: ModelRef,
+    command_timeout: Duration,
+    opencode_timeout: Duration,
+    git_bin: String,
+    openspec_bin: String,
+    codegraph_bin: String,
+}
+
+impl SystemProjectBootstrapper {
+    /// Build with the default tool names (`git`, `openspec`, `codegraph` on
+    /// PATH) and timeout. `client` must already carry OpenCode auth.
+    pub fn new(client: OpenCodeClient, model: ModelRef) -> Self {
+        Self {
+            client,
+            model,
+            command_timeout: DEFAULT_BOOTSTRAP_TIMEOUT,
+            opencode_timeout: DEFAULT_BOOTSTRAP_TIMEOUT,
+            git_bin: "git".to_string(),
+            openspec_bin: "openspec".to_string(),
+            codegraph_bin: "codegraph".to_string(),
+        }
+    }
+
+    /// Build from configuration, using the instance default model for the
+    /// OpenCode `/init` session.
+    pub fn from_config(
+        config: &unicron_config::Config,
+        client: OpenCodeClient,
+    ) -> Result<Self, String> {
+        let model = parse_model_ref(config.default_model())?;
+        Ok(Self::new(client, model))
+    }
+
+    /// Override the tool and OpenCode timeouts (used by tests).
+    #[doc(hidden)]
+    pub fn with_timeouts(mut self, command: Duration, opencode: Duration) -> Self {
+        self.command_timeout = command;
+        self.opencode_timeout = opencode;
+        self
+    }
+
+    /// Override the tool binaries (used by tests and custom installs).
+    #[doc(hidden)]
+    pub fn with_binaries(
+        mut self,
+        git: impl Into<String>,
+        openspec: impl Into<String>,
+        codegraph: impl Into<String>,
+    ) -> Self {
+        self.git_bin = git.into();
+        self.openspec_bin = openspec.into();
+        self.codegraph_bin = codegraph.into();
+        self
+    }
+
+    async fn run_tool(
+        &self,
+        step: BootstrapStep,
+        program: &str,
+        args: &[&str],
+        project: &Path,
+    ) -> Result<(), BootstrapError> {
+        let mut command = tokio::process::Command::new(program);
+        command.current_dir(project).args(args).kill_on_drop(true);
+        let display = format!("`{program} {}`", args.join(" "));
+        let output = match tokio::time::timeout(self.command_timeout, command.output()).await {
+            Err(_) => {
+                return Err(BootstrapError::new(
+                    step,
+                    format!(
+                        "{display} timed out after {}s",
+                        self.command_timeout.as_secs()
+                    ),
+                ));
+            }
+            Ok(Err(error)) => {
+                return Err(BootstrapError::new(
+                    step,
+                    format!("failed to start {display}: {error}"),
+                ));
+            }
+            Ok(Ok(output)) => output,
+        };
+        if output.status.success() {
+            return Ok(());
+        }
+        let mut detail = String::new();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = stderr.trim();
+        let stdout = stdout.trim();
+        if !stderr.is_empty() {
+            detail.push_str(stderr);
+        }
+        if !stdout.is_empty() {
+            if !detail.is_empty() {
+                detail.push_str("; ");
+            }
+            detail.push_str(stdout);
+        }
+        if detail.is_empty() {
+            detail.push_str("no output");
+        }
+        Err(BootstrapError::new(
+            step,
+            format!(
+                "{display} exited with {}: {}",
+                output.status,
+                truncate_excerpt(&detail)
+            ),
+        ))
+    }
+
+    async fn run_opencode_init(&self, project: &Path) -> Result<(), BootstrapError> {
+        let deadline = tokio::time::Instant::now() + self.opencode_timeout;
+        let request =
+            CreateSessionRequest::new(format!("unicron bootstrap /init for {}", project.display()))
+                .with_model(self.model.clone())
+                .with_location(project.to_string_lossy().into_owned());
+        let session =
+            match tokio::time::timeout_at(deadline, self.client.create_session(&request)).await {
+                Err(_) => {
+                    return Err(BootstrapError::new(
+                        BootstrapStep::OpencodeInit,
+                        format!(
+                            "creating the OpenCode bootstrap session timed out after {}s",
+                            self.opencode_timeout.as_secs()
+                        ),
+                    ));
+                }
+                Ok(Err(error)) => {
+                    return Err(BootstrapError::new(
+                        BootstrapStep::OpencodeInit,
+                        format!("creating the OpenCode bootstrap session failed: {error}"),
+                    ));
+                }
+                Ok(Ok(session)) => session,
+            };
+        let session_id = session.id.clone();
+
+        let result = self
+            .drive_opencode_init(&session_id, project, deadline)
+            .await;
+        if let Err(error) = self.client.delete_session(&session_id).await {
+            tracing::debug!(
+                session = %session_id,
+                "deleting the OpenCode bootstrap session failed: {error}"
+            );
+        }
+        result
+    }
+
+    async fn drive_opencode_init(
+        &self,
+        session_id: &str,
+        project: &Path,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), BootstrapError> {
+        let baseline_idle =
+            match tokio::time::timeout_at(deadline, self.client.get_session(session_id)).await {
+                Err(_) => {
+                    return Err(BootstrapError::new(
+                        BootstrapStep::OpencodeInit,
+                        "probing the OpenCode bootstrap session before /init timed out",
+                    ));
+                }
+                Ok(Err(error)) => {
+                    return Err(BootstrapError::new(
+                        BootstrapStep::OpencodeInit,
+                        format!("probing the OpenCode bootstrap session failed: {error}"),
+                    ));
+                }
+                Ok(Ok(info)) => info.time.idle,
+            };
+
+        match tokio::time::timeout_at(
+            deadline,
+            self.client
+                .run_command(session_id, &RunCommandRequest::new("init", "")),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Err(BootstrapError::new(
+                    BootstrapStep::OpencodeInit,
+                    format!("running OpenCode `/init` failed: {error}"),
+                ));
+            }
+            Err(_) => {
+                return Err(BootstrapError::new(
+                    BootstrapStep::OpencodeInit,
+                    "running OpenCode `/init` timed out",
+                ));
+            }
+        }
+
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(BootstrapError::new(
+                    BootstrapStep::OpencodeInit,
+                    format!(
+                        "OpenCode `/init` did not finish within {}s",
+                        self.opencode_timeout.as_secs()
+                    ),
+                ));
+            }
+            let probe =
+                tokio::time::timeout_at(deadline, self.client.get_session(session_id)).await;
+            match probe {
+                Ok(Ok(info)) => {
+                    if idle_advanced(info.time.idle, baseline_idle) {
+                        match info.outcome.as_deref() {
+                            Some("failed") | Some("interrupted") => {
+                                return Err(BootstrapError::new(
+                                    BootstrapStep::OpencodeInit,
+                                    format!(
+                                        "OpenCode `/init` ended with outcome `{}`",
+                                        info.outcome.as_deref().unwrap_or_default()
+                                    ),
+                                ));
+                            }
+                            _ => {}
+                        }
+                        if has_agents_marker(project) {
+                            return Ok(());
+                        }
+                        return Err(BootstrapError::new(
+                            BootstrapStep::OpencodeInit,
+                            format!(
+                                "OpenCode `/init` finished but did not create `{}` in the project",
+                                PROJECT_AGENTS_FILE
+                            ),
+                        ));
+                    }
+                }
+                Ok(Err(error)) => {
+                    tracing::debug!(session = %session_id, "OpenCode bootstrap poll failed: {error}");
+                }
+                Err(_) => {
+                    // Deadline elapsed; the next iteration reports the timeout.
+                }
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(OPENCODE_POLL_INTERVAL.min(remaining)).await;
+        }
+    }
+}
+
+impl ProjectBootstrapper for SystemProjectBootstrapper {
+    fn ensure<'a>(
+        &'a self,
+        project: &'a Path,
+    ) -> BoxFuture<'a, Result<BootstrapReport, BootstrapError>> {
+        Box::pin(async move {
+            if !tokio::fs::metadata(project)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir())
+            {
+                return Err(BootstrapError::new(
+                    BootstrapStep::GitInit,
+                    format!(
+                        "project directory `{}` is not an accessible directory",
+                        project.display()
+                    ),
+                ));
+            }
+            let mut report = BootstrapReport::default();
+
+            if !has_git_marker(project) {
+                self.run_tool(BootstrapStep::GitInit, &self.git_bin, &["init"], project)
+                    .await?;
+                if !has_git_marker(project) {
+                    return Err(BootstrapError::new(
+                        BootstrapStep::GitInit,
+                        "`git init` did not create a `.git` marker",
+                    ));
+                }
+                report.performed.push(BootstrapStep::GitInit);
+            }
+
+            if !has_openspec_marker(project) {
+                self.run_tool(
+                    BootstrapStep::OpenspecInit,
+                    &self.openspec_bin,
+                    &[
+                        "init",
+                        "--tools",
+                        "opencode",
+                        "--no-animation",
+                        "--force",
+                        ".",
+                    ],
+                    project,
+                )
+                .await?;
+                if !has_openspec_marker(project) {
+                    return Err(BootstrapError::new(
+                        BootstrapStep::OpenspecInit,
+                        "`openspec init` did not create `openspec/config.yaml`",
+                    ));
+                }
+                report.performed.push(BootstrapStep::OpenspecInit);
+            }
+
+            if !has_agents_marker(project) {
+                self.run_opencode_init(project).await?;
+                if !has_agents_marker(project) {
+                    return Err(BootstrapError::new(
+                        BootstrapStep::OpencodeInit,
+                        format!("OpenCode `/init` did not create `{}`", PROJECT_AGENTS_FILE),
+                    ));
+                }
+                report.performed.push(BootstrapStep::OpencodeInit);
+            }
+
+            let codegraph_block_present =
+                std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE))
+                    .map(|content| content.contains(CODEGRAPH_AGENTS_MARKER))
+                    .unwrap_or(false);
+            if !has_codegraph_mcp_marker(project) || !codegraph_block_present {
+                self.run_tool(
+                    BootstrapStep::CodegraphSetup,
+                    &self.codegraph_bin,
+                    &[
+                        "install",
+                        "--yes",
+                        "--target",
+                        "opencode",
+                        "--location",
+                        "local",
+                    ],
+                    project,
+                )
+                .await?;
+                let mcp_present = has_codegraph_mcp_marker(project);
+                let block_present = std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE))
+                    .map(|content| content.contains(CODEGRAPH_AGENTS_MARKER))
+                    .unwrap_or(false);
+                if !mcp_present || !block_present {
+                    return Err(BootstrapError::new(
+                        BootstrapStep::CodegraphSetup,
+                        "`codegraph install` did not add the CodeGraph MCP configuration and AGENTS.md block",
+                    ));
+                }
+                report.performed.push(BootstrapStep::CodegraphSetup);
+            }
+
+            if !has_codegraph_index_marker(project) {
+                self.run_tool(
+                    BootstrapStep::CodegraphIndex,
+                    &self.codegraph_bin,
+                    &["init", "--yes"],
+                    project,
+                )
+                .await?;
+                if !has_codegraph_index_marker(project) {
+                    return Err(BootstrapError::new(
+                        BootstrapStep::CodegraphIndex,
+                        "`codegraph init` did not create `.codegraph/`",
+                    ));
+                }
+                report.performed.push(BootstrapStep::CodegraphIndex);
+            }
+
+            Ok(report)
+        })
+    }
+}
+
+/// Whether a project already carries every bootstrap marker.
+pub fn project_is_bootstrapped(project: &Path) -> bool {
+    has_git_marker(project)
+        && has_openspec_marker(project)
+        && has_agents_marker(project)
+        && has_codegraph_mcp_marker(project)
+        && has_codegraph_index_marker(project)
+        && std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE))
+            .map(|content| content.contains(CODEGRAPH_AGENTS_MARKER))
+            .unwrap_or(false)
+}
+
+fn has_git_marker(project: &Path) -> bool {
+    let path = project.join(".git");
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn has_openspec_marker(project: &Path) -> bool {
+    project.join("openspec").join("config.yaml").is_file()
+}
+
+fn has_agents_marker(project: &Path) -> bool {
+    std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE))
+        .map(|content| !content.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn has_codegraph_index_marker(project: &Path) -> bool {
+    let path = project.join(".codegraph");
+    std::fs::metadata(path)
+        .map(|metadata| metadata.is_dir())
+        .unwrap_or(false)
+}
+
+fn has_codegraph_mcp_marker(project: &Path) -> bool {
+    for name in ["opencode.json", "opencode.jsonc"] {
+        let path = project.join(name);
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if opencode_config_has_codegraph_mcp(&content) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an OpenCode config document wires the `codegraph` local MCP
+/// server. Standard JSON is parsed; JSONC falls back to requiring both the
+/// `mcp` and `codegraph` keys in the text.
+fn opencode_config_has_codegraph_mcp(content: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(content) {
+        Ok(value) => value
+            .get("mcp")
+            .and_then(|mcp| mcp.get("codegraph"))
+            .is_some(),
+        Err(_) => content.contains("\"mcp\"") && content.contains("\"codegraph\""),
+    }
+}
+
+/// Parse a config-shaped model id `<provider>/<model>` into the OpenCode wire
+/// type.
+pub fn parse_model_ref(model: &str) -> Result<ModelRef, String> {
+    let (provider, id) = model.split_once('/').ok_or_else(|| {
+        format!("model `{model}` is missing a provider prefix: expected `<provider>/<model>`")
+    })?;
+    if provider.is_empty() || id.is_empty() {
+        return Err(format!(
+            "model `{model}` must be `<provider>/<model>` with both parts non-empty"
+        ));
+    }
+    Ok(ModelRef {
+        id: id.to_string(),
+        provider_id: provider.to_string(),
+        variant: None,
+    })
+}
+
+/// Whether the session's `time.idle` marker names the run this `/init` command
+/// started. A fresh session normally has no baseline idle; an existing marker
+/// must advance. The command endpoint returns no message timestamp, so the
+/// fresh-session case completes on the first idle marker.
+fn idle_advanced(idle: Option<f64>, baseline_idle: Option<f64>) -> bool {
+    let Some(idle) = idle else {
+        return false;
+    };
+    match baseline_idle {
+        Some(previous) => idle > previous,
+        None => true,
+    }
+}
+
+fn truncate_excerpt(text: &str) -> String {
+    if text.chars().count() <= OUTPUT_EXCERPT_LIMIT {
+        return text.to_string();
+    }
+    let mut excerpt: String = text.chars().take(OUTPUT_EXCERPT_LIMIT).collect();
+    excerpt.push('…');
+    excerpt
+}
+
+/// Adapter making the server's project bootstrapper the orchestrator's
+/// work gate: a role step never runs against a project whose bootstrap
+/// failed.
+#[cfg(feature = "ssr")]
+impl unicron_orchestrator::WorkGate for crate::state::AppServices {
+    fn ensure_ready<'a>(
+        &'a self,
+        ticket: &'a unicron_core::Ticket,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.ensure_ticket_project_bootstrapped(ticket)
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("{}: {}", error.code, error.message))
+        })
+    }
+}
+
+/// Shared handle for the server's injectable bootstrapper.
+pub type SharedProjectBootstrapper = Arc<dyn ProjectBootstrapper>;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use axum::extract::{Path as AxumPath, State};
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct FakeSession {
+        directory: String,
+        idle: Option<f64>,
+        outcome: Option<String>,
+        command_started: bool,
+        polls_after_command: u32,
+        commands: Vec<(String, String)>,
+    }
+
+    #[derive(Clone)]
+    struct FakeOpencode {
+        sessions: Arc<Mutex<HashMap<String, FakeSession>>>,
+        next_id: Arc<Mutex<u32>>,
+        delete_calls: Arc<Mutex<Vec<String>>>,
+        create_calls: Arc<Mutex<Vec<Value>>>,
+        idle_after_polls: u32,
+        create_agents: bool,
+        fail_command: bool,
+    }
+
+    impl FakeOpencode {
+        fn new(idle_after_polls: u32, create_agents: bool, fail_command: bool) -> Self {
+            Self {
+                sessions: Arc::new(Mutex::new(HashMap::new())),
+                next_id: Arc::new(Mutex::new(0)),
+                delete_calls: Arc::new(Mutex::new(Vec::new())),
+                create_calls: Arc::new(Mutex::new(Vec::new())),
+                idle_after_polls,
+                create_agents,
+                fail_command,
+            }
+        }
+    }
+
+    fn fake_session_json(id: &str, session: &FakeSession) -> Value {
+        json!({
+            "id": id,
+            "projectID": "fake",
+            "cost": 0.0,
+            "tokens": {"input": 0.0, "output": 0.0, "reasoning": 0.0, "cache": {"read": 0.0, "write": 0.0}},
+            "time": {
+                "created": 1_797_000_000_000.0_f64,
+                "updated": 1_797_000_000_001.0_f64,
+                "idle": session.idle,
+            },
+            "location": {"directory": session.directory},
+            "title": "unicron bootstrap",
+            "model": {"id": "model", "providerID": "test"},
+            "outcome": session.outcome,
+        })
+    }
+
+    async fn fake_create_session(
+        State(state): State<FakeOpencode>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let mut next = state.next_id.lock().unwrap();
+        *next += 1;
+        let id = format!("ses_{}", *next);
+        let directory = body
+            .get("location")
+            .and_then(|location| location.get("directory"))
+            .and_then(Value::as_str)
+            .unwrap_or("/stub")
+            .to_string();
+        state.create_calls.lock().unwrap().push(body);
+        let session = FakeSession {
+            directory,
+            idle: None,
+            outcome: None,
+            command_started: false,
+            polls_after_command: 0,
+            commands: Vec::new(),
+        };
+        let response = fake_session_json(&id, &session);
+        state.sessions.lock().unwrap().insert(id, session);
+        Json(json!({"data": response}))
+    }
+
+    async fn fake_get_session(
+        State(state): State<FakeOpencode>,
+        AxumPath(id): AxumPath<String>,
+    ) -> Result<Json<Value>, StatusCode> {
+        let mut sessions = state.sessions.lock().unwrap();
+        let Some(session) = sessions.get_mut(&id) else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        if session.command_started {
+            session.polls_after_command += 1;
+            if session.polls_after_command >= state.idle_after_polls {
+                session.idle = Some(1_797_000_000_500.0 + session.polls_after_command as f64);
+                session.outcome = Some("succeeded".to_string());
+            }
+        }
+        Ok(Json(json!({"data": fake_session_json(&id, session)})))
+    }
+
+    async fn fake_command(
+        State(state): State<FakeOpencode>,
+        AxumPath(id): AxumPath<String>,
+        Json(body): Json<Value>,
+    ) -> StatusCode {
+        if state.fail_command {
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+        let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+        let text = body.get("text").and_then(Value::as_str).unwrap_or("");
+        let mut sessions = state.sessions.lock().unwrap();
+        let Some(session) = sessions.get_mut(&id) else {
+            return StatusCode::NOT_FOUND;
+        };
+        session.commands.push((name.to_string(), text.to_string()));
+        if name == "init" && state.create_agents {
+            let dir = PathBuf::from(&session.directory);
+            if dir.is_dir() {
+                let _ = std::fs::write(
+                    dir.join(PROJECT_AGENTS_FILE),
+                    "# Project Agents\n\nProject-specific guidance from OpenCode /init.\n",
+                );
+            }
+        }
+        session.command_started = true;
+        session.polls_after_command = 0;
+        StatusCode::NO_CONTENT
+    }
+
+    async fn fake_delete_session(
+        State(state): State<FakeOpencode>,
+        AxumPath(id): AxumPath<String>,
+    ) -> StatusCode {
+        state.delete_calls.lock().unwrap().push(id.clone());
+        state.sessions.lock().unwrap().remove(&id);
+        StatusCode::NO_CONTENT
+    }
+
+    async fn spawn_fake_opencode(state: FakeOpencode) -> String {
+        let app = Router::new()
+            .route("/api/session", post(fake_create_session))
+            .route(
+                "/api/session/{id}",
+                get(fake_get_session).delete(fake_delete_session),
+            )
+            .route("/api/session/{id}/command", post(fake_command))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake opencode");
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn write_tool_scripts(bin: &Path, log: &Path, fail_git: bool) {
+        std::fs::create_dir_all(bin).unwrap();
+        let log = log.display().to_string();
+        let git_body = if fail_git {
+            "echo 'git init failed' >&2\nexit 1\n".to_string()
+        } else {
+            "mkdir -p .git\n".to_string()
+        };
+        let git = format!("#!/bin/sh\necho \"git:$*\" >> '{log}'\n{git_body}");
+        let openspec = format!(
+            "#!/bin/sh\necho \"openspec:$*\" >> '{log}'\nmkdir -p openspec/changes openspec/specs\ntouch openspec/config.yaml openspec/specs/.gitkeep\n"
+        );
+        let codegraph = format!(
+            r#"#!/bin/sh
+echo "codegraph:$*" >> '{log}'
+case "$1" in
+  install)
+    mkdir -p .opencode
+    printf '{{\n  "mcp": {{\n    "codegraph": {{\n      "type": "local",\n      "command": ["codegraph", "serve", "--mcp"],\n      "enabled": true\n    }}\n  }}\n}}\n' > opencode.jsonc
+    printf '\n<!-- CODEGRAPH_START -->\n## CodeGraph\n<!-- CODEGRAPH_END -->\n' >> AGENTS.md
+    ;;
+  init)
+    mkdir -p .codegraph
+    touch .codegraph/codegraph.db .codegraph/.gitignore
+    ;;
+esac
+"#
+        );
+        for (name, body) in [
+            ("git", git),
+            ("openspec", openspec),
+            ("codegraph", codegraph),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn bootstrapper(base_url: &str, bin: &Path) -> SystemProjectBootstrapper {
+        let client = OpenCodeClient::new(base_url).unwrap();
+        SystemProjectBootstrapper::new(client, parse_model_ref("test/model").unwrap())
+            .with_timeouts(Duration::from_secs(5), Duration::from_secs(5))
+            .with_binaries(
+                bin.join("git").display().to_string(),
+                bin.join("openspec").display().to_string(),
+                bin.join("codegraph").display().to_string(),
+            )
+    }
+
+    #[tokio::test]
+    async fn bootstraps_missing_pieces_in_order_and_is_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let bin = root.path().join("bin");
+        let log = root.path().join("tool.log");
+        write_tool_scripts(&bin, &log, false);
+
+        let fake = FakeOpencode::new(1, true, false);
+        let base_url = spawn_fake_opencode(fake.clone()).await;
+        let bootstrap = bootstrapper(&base_url, &bin);
+
+        assert!(!project_is_bootstrapped(&project));
+        let report = bootstrap.ensure(&project).await.expect("bootstrap");
+        assert_eq!(
+            report.performed,
+            vec![
+                BootstrapStep::GitInit,
+                BootstrapStep::OpenspecInit,
+                BootstrapStep::OpencodeInit,
+                BootstrapStep::CodegraphSetup,
+                BootstrapStep::CodegraphIndex,
+            ]
+        );
+        assert!(project_is_bootstrapped(&project));
+        assert!(project.join(".git").is_dir());
+        assert!(project.join("openspec/config.yaml").is_file());
+        assert!(project.join(".codegraph/codegraph.db").is_file());
+        assert!(project.join("opencode.jsonc").is_file());
+        let agents = std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE)).unwrap();
+        assert!(agents.contains("Project-specific guidance from OpenCode /init"));
+        assert!(agents.contains(CODEGRAPH_AGENTS_MARKER));
+
+        {
+            let commands = fake.sessions.lock().unwrap();
+            assert!(commands.is_empty(), "bootstrap session deleted");
+        }
+        assert_eq!(fake.delete_calls.lock().unwrap().len(), 1);
+        {
+            let creates = fake.create_calls.lock().unwrap();
+            assert_eq!(creates.len(), 1);
+            let body = &creates[0];
+            assert_eq!(body["model"]["providerID"], "test");
+            assert_eq!(body["model"]["id"], "model");
+            assert_eq!(
+                body["location"]["directory"],
+                project.to_string_lossy().as_ref()
+            );
+        }
+
+        let log_before = std::fs::read_to_string(&log).unwrap();
+        let second = bootstrap.ensure(&project).await.expect("second bootstrap");
+        assert!(second.performed.is_empty(), "{second:?}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), log_before);
+        assert_eq!(fake.create_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn backfills_only_missing_pieces_and_preserves_existing_agents() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(project.join("openspec")).unwrap();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::write(project.join("openspec/config.yaml"), "existing\n").unwrap();
+        std::fs::write(
+            project.join(PROJECT_AGENTS_FILE),
+            "# Existing project guidance\n\nKeep me.\n",
+        )
+        .unwrap();
+        let bin = root.path().join("bin");
+        let log = root.path().join("tool.log");
+        write_tool_scripts(&bin, &log, false);
+
+        let fake = FakeOpencode::new(1, true, false);
+        let base_url = spawn_fake_opencode(fake.clone()).await;
+        let bootstrap = bootstrapper(&base_url, &bin);
+
+        let report = bootstrap.ensure(&project).await.expect("backfill");
+        assert_eq!(
+            report.performed,
+            vec![BootstrapStep::CodegraphSetup, BootstrapStep::CodegraphIndex,]
+        );
+        let agents = std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE)).unwrap();
+        assert!(agents.contains("Keep me."));
+        assert!(agents.contains(CODEGRAPH_AGENTS_MARKER));
+        let tool_log = std::fs::read_to_string(&log).unwrap();
+        assert!(!tool_log.contains("git:"), "{tool_log}");
+        assert!(!tool_log.contains("openspec:"), "{tool_log}");
+        assert!(
+            fake.create_calls.lock().unwrap().is_empty(),
+            "no /init session when AGENTS.md exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_failure_names_the_step_and_stops() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let bin = root.path().join("bin");
+        let log = root.path().join("tool.log");
+        write_tool_scripts(&bin, &log, true);
+        let fake = FakeOpencode::new(1, true, false);
+        let base_url = spawn_fake_opencode(fake).await;
+        let bootstrap = bootstrapper(&base_url, &bin);
+
+        let error = bootstrap.ensure(&project).await.expect_err("git fails");
+        assert_eq!(error.step, BootstrapStep::GitInit);
+        assert!(error.message.contains("git init failed"), "{error}");
+        let tool_log = std::fs::read_to_string(&log).unwrap();
+        assert!(!tool_log.contains("openspec:"), "{tool_log}");
+    }
+
+    #[tokio::test]
+    async fn opencode_init_must_finish_and_create_agents() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(project.join("openspec")).unwrap();
+        std::fs::write(project.join("openspec/config.yaml"), "config\n").unwrap();
+        let bin = root.path().join("bin");
+        let log = root.path().join("tool.log");
+        write_tool_scripts(&bin, &log, false);
+
+        let fake = FakeOpencode::new(2, false, false);
+        let base_url = spawn_fake_opencode(fake).await;
+        let bootstrap = bootstrapper(&base_url, &bin);
+
+        let error = bootstrap.ensure(&project).await.expect_err("no AGENTS");
+        assert_eq!(error.step, BootstrapStep::OpencodeInit);
+        assert!(error.message.contains("AGENTS.md"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn opencode_command_failure_and_failed_outcome_are_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(project.join("openspec")).unwrap();
+        std::fs::write(project.join("openspec/config.yaml"), "config\n").unwrap();
+        let bin = root.path().join("bin");
+        let log = root.path().join("tool.log");
+        write_tool_scripts(&bin, &log, false);
+
+        let fake = FakeOpencode::new(1, true, true);
+        let base_url = spawn_fake_opencode(fake).await;
+        let bootstrap = bootstrapper(&base_url, &bin);
+        let error = bootstrap.ensure(&project).await.expect_err("command fails");
+        assert_eq!(error.step, BootstrapStep::OpencodeInit);
+        assert!(error.message.contains("`/init`"), "{error}");
+    }
+
+    #[test]
+    fn model_ref_parsing_rejects_malformed_models() {
+        let parsed = parse_model_ref("litellm/deepseek-ai/DeepSeek").unwrap();
+        assert_eq!(parsed.provider_id, "litellm");
+        assert_eq!(parsed.id, "deepseek-ai/DeepSeek");
+        assert!(parse_model_ref("missing").is_err());
+        assert!(parse_model_ref("/model").is_err());
+        assert!(parse_model_ref("provider/").is_err());
+    }
+
+    #[test]
+    fn config_marker_parsing_handles_json_and_jsonc() {
+        assert!(opencode_config_has_codegraph_mcp(
+            r#"{"mcp":{"codegraph":{"type":"local"}}}"#
+        ));
+        assert!(!opencode_config_has_codegraph_mcp(
+            r#"{"mcp":{"other":{"type":"local"}}}"#
+        ));
+        assert!(opencode_config_has_codegraph_mcp(
+            "{\n // comment\n \"mcp\": {\"codegraph\": {}},\n}"
+        ));
+    }
+}

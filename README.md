@@ -29,12 +29,17 @@ CLI), and reuses an already-running one otherwise.
    nothing unicron-specific leaks into the projects the factory builds. Open
    the board at <http://localhost:8080> and create the first project from the
    create-project form: the name you type becomes the top-level folder
-   (`/projects/<name>`) that unicron works on, seeded only with an empty
-   OpenSpec root and the role agent definitions. The active project persists
-   across restarts; creating another project rebinds the factory at run time
-   (old tickets stay on the board and keep working against their own folder).
-   To pin an existing directory as the factory project instead, set
-   `UNICRON_PROJECT_PATH` and mount it into the `app` service.
+   (`/projects/<name>`) that unicron works on. Before any ticket work, unicron
+   bootstraps the project: installs the role agent definitions, initializes
+   git, initializes OpenSpec, indexes the project with CodeGraph and wires its
+   OpenCode MCP entry, and runs OpenCode `/init` to create the project's own
+   `AGENTS.md`. The active project persists across restarts; creating another
+   project rebinds the factory at run time (old tickets stay on the board and
+   keep working against their own folder). Existing projects missing any
+   bootstrap piece are backfilled before a ticket is created, a session opens,
+   a trigger is re-derived, or a role step runs; a failed bootstrap refuses
+   that work. To pin an existing directory as the factory project instead,
+   set `UNICRON_PROJECT_PATH` and mount it into the `app` service.
 
    The container runs its own OpenCode server (spawned by `unicron serve`),
    whose sessions address the project through its volume path. Set
@@ -147,9 +152,17 @@ offers project creation. With neither a binding nor a root, startup is
 refused naming both surfaces. Projects are created with the dashboard's
 create-project form or `unicron project create <name>`: the name is the
 top-level folder under the root, validated (`A-Za-z0-9._-`, no leading
-separator) and refused when the folder exists. Each created project holds
-only an empty `openspec/` root and the role agent definitions — no
-unicron-specific markdown, specs, or repo files ever enter it.
+separator) and refused when the folder exists. Each created project is
+bootstrapped before it binds: `.opencode/agents/` role definitions, an
+initialized OpenSpec workspace (`openspec/config.yaml`, commands/skills),
+`.git/`, `.codegraph/` (index) with a CodeGraph MCP entry in
+`opencode.jsonc`/`opencode.json`, and a project-specific `AGENTS.md` written
+by OpenCode `/init` (then CodeGraph's block appended). No unicron-specific
+markdown, specs, or repo files ever enter it: `AGENTS.md` comes from the
+project's own `/init` run, not from the unicron checkout or the bestpractices
+sidecar. Bootstrap failures roll a new folder back before it binds or
+persists; an existing project whose backfill fails refuses ticket creation,
+session opening, and agent work until the missing pieces can be created.
 
 OpenCode v2 always answers behind HTTP basic auth. A spawned server runs
 with the environment's `OPENCODE_PASSWORD` when one is set, and otherwise
@@ -178,9 +191,14 @@ when its direct URL is not published on this machine, they check it
 through the dashboard's proxy instead.
 
 `unicron init` writes `unicron.toml` (project binding, per-role models,
-endpoints) and the role agent definitions into the project's
-`.opencode/agents/`. With a server running, the CLI drives the same factory
-the board shows:
+endpoints), installs the role agent definitions into the project's
+`.opencode/agents/`, and bootstraps the project (git, OpenSpec, CodeGraph,
+and OpenCode `/init` for `AGENTS.md`); it therefore needs the toolchain
+(`git`, `openspec`, `codegraph` on `PATH`) and a reachable OpenCode server
+for the project-facing parts. The Compose image ships Node/npm with pinned
+`@fission-ai/openspec` and `@colbymchenry/codegraph` so project creation works
+out of the box. With a server running, the CLI drives the same factory the
+board shows:
 
 ```bash
 cargo run -- project create my-app   # create a project on the projects root
