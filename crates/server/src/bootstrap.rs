@@ -1,8 +1,9 @@
 //! Factory project bootstrap: before any ticket work runs, a project has git,
 //! an initialized OpenSpec workspace, a CodeGraph index and MCP configuration,
-//! and a project-specific `AGENTS.md` written by OpenCode's `/init` command.
+//! the `oh-my-opencode-slim` plugin registered in its OpenCode config, and a
+//! project-specific `AGENTS.md` written by OpenCode's `/init` command.
 //!
-//! [`project_is_bootstrapped`] detects the five markers, and
+//! [`project_is_bootstrapped`] detects the six markers, and
 //! [`SystemProjectBootstrapper::ensure`] backfills only what is missing, in
 //! dependency order:
 //!
@@ -12,7 +13,10 @@
 //! 3. OpenCode session + `/init` command (`AGENTS.md`)
 //! 4. `codegraph install --yes --target opencode --location local`
 //!    (CodeGraph MCP entry in `opencode.json`/`opencode.jsonc`)
-//! 5. `codegraph init --yes` (`.codegraph`)
+//! 5. Register `oh-my-opencode-slim` in the project's OpenCode config
+//!    (`plugins` or deprecated `plugin` array); OpenCode installs the package
+//!    from npm into its cache when the project location loads
+//! 6. `codegraph init --yes` (`.codegraph`)
 //!
 //! The trait exists so the server can inject a deterministic test double;
 //! production wires [`SystemProjectBootstrapper`] with the authenticated
@@ -28,6 +32,8 @@ use unicron_opencode_client::{CreateSessionRequest, ModelRef, OpenCodeClient, Ru
 
 /// Marker file OpenCode `/init` creates in a bootstrapped project.
 pub const PROJECT_AGENTS_FILE: &str = "AGENTS.md";
+/// OpenCode plugin package registered in every factory project.
+pub const OH_MY_OPENCODE_SLIM_PLUGIN: &str = "oh-my-opencode-slim";
 /// The CodeGraph block appended to a project's `AGENTS.md` by `codegraph
 /// install`.
 pub const CODEGRAPH_AGENTS_MARKER: &str = "<!-- CODEGRAPH_START -->";
@@ -48,6 +54,7 @@ pub enum BootstrapStep {
     OpenspecInit,
     OpencodeInit,
     CodegraphSetup,
+    OhMyOpencodeSlim,
     CodegraphIndex,
 }
 
@@ -59,6 +66,7 @@ impl BootstrapStep {
             Self::OpenspecInit => "openspec init",
             Self::OpencodeInit => "opencode /init",
             Self::CodegraphSetup => "codegraph install",
+            Self::OhMyOpencodeSlim => "oh-my-opencode-slim plugin",
             Self::CodegraphIndex => "codegraph init",
         }
     }
@@ -468,6 +476,19 @@ impl ProjectBootstrapper for SystemProjectBootstrapper {
                 report.performed.push(BootstrapStep::CodegraphSetup);
             }
 
+            if !has_oh_my_opencode_slim_marker(project) {
+                ensure_oh_my_opencode_slim_config(project)?;
+                if !has_oh_my_opencode_slim_marker(project) {
+                    return Err(BootstrapError::new(
+                        BootstrapStep::OhMyOpencodeSlim,
+                        format!(
+                            "adding the `{OH_MY_OPENCODE_SLIM_PLUGIN}` plugin did not update the project's OpenCode config"
+                        ),
+                    ));
+                }
+                report.performed.push(BootstrapStep::OhMyOpencodeSlim);
+            }
+
             if !has_codegraph_index_marker(project) {
                 self.run_tool(
                     BootstrapStep::CodegraphIndex,
@@ -496,6 +517,7 @@ pub fn project_is_bootstrapped(project: &Path) -> bool {
         && has_openspec_marker(project)
         && has_agents_marker(project)
         && has_codegraph_mcp_marker(project)
+        && has_oh_my_opencode_slim_marker(project)
         && has_codegraph_index_marker(project)
         && std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE))
             .map(|content| content.contains(CODEGRAPH_AGENTS_MARKER))
@@ -548,6 +570,229 @@ fn opencode_config_has_codegraph_mcp(content: &str) -> bool {
             .is_some(),
         Err(_) => content.contains("\"mcp\"") && content.contains("\"codegraph\""),
     }
+}
+
+/// Whether the project's OpenCode config (root or `.opencode/`) already
+/// registers `oh-my-opencode-slim` in its `plugins` or deprecated `plugin`
+/// array.
+fn has_oh_my_opencode_slim_marker(project: &Path) -> bool {
+    for path in [
+        "opencode.json",
+        "opencode.jsonc",
+        ".opencode/opencode.json",
+        ".opencode/opencode.jsonc",
+    ] {
+        let Ok(content) = std::fs::read_to_string(project.join(path)) else {
+            continue;
+        };
+        if opencode_config_has_oh_my_opencode_slim(&content) {
+            return true;
+        }
+    }
+    false
+}
+
+fn opencode_config_has_oh_my_opencode_slim(content: &str) -> bool {
+    let Some(value) = parse_opencode_config(content) else {
+        return false;
+    };
+    ["plugins", "plugin"].iter().any(|key| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|entries| entries.iter().any(plugin_entry_is_oh_my_opencode_slim))
+    })
+}
+
+fn plugin_entry_is_oh_my_opencode_slim(entry: &serde_json::Value) -> bool {
+    let spec = match entry {
+        serde_json::Value::String(spec) => spec.as_str(),
+        serde_json::Value::Object(map) => match map.get("package").and_then(|p| p.as_str()) {
+            Some(spec) => spec,
+            None => return false,
+        },
+        _ => return false,
+    };
+    let spec = spec.trim();
+    let path = spec
+        .strip_prefix("file://")
+        .unwrap_or(spec)
+        .trim_end_matches('/');
+    path == OH_MY_OPENCODE_SLIM_PLUGIN
+        || path.starts_with(&format!("{OH_MY_OPENCODE_SLIM_PLUGIN}@"))
+        || path.rsplit('/').next() == Some(OH_MY_OPENCODE_SLIM_PLUGIN)
+}
+
+/// Register `oh-my-opencode-slim` in the project's OpenCode config, merging
+/// into existing settings instead of replacing them. The project's root
+/// config is preferred (`opencode.jsonc` then `opencode.json`, matching
+/// CodeGraph's own selection); a JSONC document is parsed with comments and
+/// trailing commas tolerated. Existing comments are not retained when the
+/// document is rewritten.
+fn ensure_oh_my_opencode_slim_config(project: &Path) -> Result<(), BootstrapError> {
+    let jsonc = project.join("opencode.jsonc");
+    let json = project.join("opencode.json");
+    let path = if jsonc.is_file() {
+        jsonc
+    } else if json.is_file() {
+        json
+    } else {
+        jsonc
+    };
+    let mut document = if path.exists() {
+        let content = std::fs::read_to_string(&path).map_err(|error| {
+            BootstrapError::new(
+                BootstrapStep::OhMyOpencodeSlim,
+                format!("reading `{}`: {error}", path.display()),
+            )
+        })?;
+        parse_opencode_config(&content).ok_or_else(|| {
+            BootstrapError::new(
+                BootstrapStep::OhMyOpencodeSlim,
+                format!("`{}` is not valid JSON or JSONC", path.display()),
+            )
+        })?
+    } else {
+        serde_json::json!({ "$schema": "https://opencode.ai/config.json" })
+    };
+    let object = document.as_object_mut().ok_or_else(|| {
+        BootstrapError::new(
+            BootstrapStep::OhMyOpencodeSlim,
+            format!("`{}` must be a JSON object", path.display()),
+        )
+    })?;
+    match object.get_mut("plugins") {
+        Some(serde_json::Value::Array(entries)) => {
+            if !entries.iter().any(plugin_entry_is_oh_my_opencode_slim) {
+                entries.push(serde_json::Value::String(
+                    OH_MY_OPENCODE_SLIM_PLUGIN.to_string(),
+                ));
+            }
+        }
+        None | Some(serde_json::Value::Null) => {
+            object.insert(
+                "plugins".to_string(),
+                serde_json::json!([OH_MY_OPENCODE_SLIM_PLUGIN]),
+            );
+        }
+        Some(_) => {
+            return Err(BootstrapError::new(
+                BootstrapStep::OhMyOpencodeSlim,
+                format!("`plugins` in `{}` is not an array", path.display()),
+            ));
+        }
+    }
+    let rendered = serde_json::to_string_pretty(&document).map_err(|error| {
+        BootstrapError::new(
+            BootstrapStep::OhMyOpencodeSlim,
+            format!("serializing `{}`: {error}", path.display()),
+        )
+    })?;
+    std::fs::write(&path, rendered + "\n").map_err(|error| {
+        BootstrapError::new(
+            BootstrapStep::OhMyOpencodeSlim,
+            format!("writing `{}`: {error}", path.display()),
+        )
+    })
+}
+
+/// Parse a standard JSON or JSONC document after removing comments and
+/// trailing commas outside string literals.
+fn parse_opencode_config(content: &str) -> Option<serde_json::Value> {
+    if let Ok(value) = serde_json::from_str(content) {
+        return Some(value);
+    }
+    let stripped = strip_jsonc(content);
+    serde_json::from_str(&stripped).ok()
+}
+
+fn strip_jsonc(input: &str) -> String {
+    let mut without_comments = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if in_string {
+            without_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                without_comments.push(ch);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        without_comments.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut previous = '\0';
+                for next in chars.by_ref() {
+                    if previous == '*' && next == '/' {
+                        break;
+                    }
+                    if next == '\n' {
+                        without_comments.push('\n');
+                    }
+                    previous = next;
+                }
+            }
+            _ => without_comments.push(ch),
+        }
+    }
+
+    let chars: Vec<char> = without_comments.chars().collect();
+    let mut output = String::with_capacity(without_comments.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if in_string {
+            output.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            output.push(ch);
+            index += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut lookahead = index + 1;
+            while lookahead < chars.len() && chars[lookahead].is_whitespace() {
+                lookahead += 1;
+            }
+            if lookahead < chars.len() && matches!(chars[lookahead], '}' | ']') {
+                index += 1;
+                continue;
+            }
+        }
+        output.push(ch);
+        index += 1;
+    }
+    output
 }
 
 /// Parse a config-shaped model id `<provider>/<model>` into the OpenCode wire
@@ -854,6 +1099,7 @@ esac
                 BootstrapStep::OpenspecInit,
                 BootstrapStep::OpencodeInit,
                 BootstrapStep::CodegraphSetup,
+                BootstrapStep::OhMyOpencodeSlim,
                 BootstrapStep::CodegraphIndex,
             ]
         );
@@ -862,6 +1108,8 @@ esac
         assert!(project.join("openspec/config.yaml").is_file());
         assert!(project.join(".codegraph/codegraph.db").is_file());
         assert!(project.join("opencode.jsonc").is_file());
+        let config = std::fs::read_to_string(project.join("opencode.jsonc")).unwrap();
+        assert!(opencode_config_has_oh_my_opencode_slim(&config), "{config}");
         let agents = std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE)).unwrap();
         assert!(agents.contains("Project-specific guidance from OpenCode /init"));
         assert!(agents.contains(CODEGRAPH_AGENTS_MARKER));
@@ -913,7 +1161,11 @@ esac
         let report = bootstrap.ensure(&project).await.expect("backfill");
         assert_eq!(
             report.performed,
-            vec![BootstrapStep::CodegraphSetup, BootstrapStep::CodegraphIndex,]
+            vec![
+                BootstrapStep::CodegraphSetup,
+                BootstrapStep::OhMyOpencodeSlim,
+                BootstrapStep::CodegraphIndex,
+            ]
         );
         let agents = std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE)).unwrap();
         assert!(agents.contains("Keep me."));
@@ -1008,5 +1260,125 @@ esac
         assert!(opencode_config_has_codegraph_mcp(
             "{\n // comment\n \"mcp\": {\"codegraph\": {}},\n}"
         ));
+    }
+
+    #[test]
+    fn slim_plugin_marker_parsing_accepts_current_legacy_and_object_entries() {
+        for content in [
+            r#"{"plugins":["oh-my-opencode-slim"]}"#,
+            r#"{"plugins":["other","oh-my-opencode-slim@3.0.9"]}"#,
+            r#"{"plugin":["oh-my-opencode-slim"]}"#,
+            r#"{"plugins":[{"package":"oh-my-opencode-slim","options":{}}]}"#,
+            r#"{"plugins":["./plugins/oh-my-opencode-slim"]}"#,
+            "{\n // comment\n \"plugins\": [\"oh-my-opencode-slim\",],\n}",
+        ] {
+            assert!(
+                opencode_config_has_oh_my_opencode_slim(content),
+                "{content}"
+            );
+        }
+        for content in [
+            r#"{"plugins":[]}"#,
+            r#"{"plugins":["other"]}"#,
+            r#"{"mcp":{"oh-my-opencode-slim":{}}}"#,
+            r#"{"plugins":"oh-my-opencode-slim"}"#,
+            "not json",
+        ] {
+            assert!(
+                !opencode_config_has_oh_my_opencode_slim(content),
+                "{content}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn adds_slim_plugin_to_existing_config_without_clobbering_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(project.join("openspec")).unwrap();
+        std::fs::create_dir_all(project.join(".codegraph")).unwrap();
+        std::fs::write(project.join("openspec/config.yaml"), "config\n").unwrap();
+        std::fs::write(
+            project.join(PROJECT_AGENTS_FILE),
+            "# Project guidance\n\n<!-- CODEGRAPH_START -->\n<!-- CODEGRAPH_END -->\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("opencode.jsonc"),
+            r#"{
+  // Keep this setting.
+  "$schema": "https://opencode.ai/config.json",
+  "model": "test/model",
+  "plugins": ["existing-plugin",],
+  "mcp": {
+    "codegraph": {
+      "type": "local",
+      "command": ["codegraph", "serve", "--mcp"],
+      "enabled": true,
+    },
+  },
+}
+"#,
+        )
+        .unwrap();
+        let bin = root.path().join("bin");
+        let log = root.path().join("tool.log");
+        write_tool_scripts(&bin, &log, false);
+        let fake = FakeOpencode::new(1, true, false);
+        let base_url = spawn_fake_opencode(fake).await;
+        let bootstrap = bootstrapper(&base_url, &bin);
+
+        let report = bootstrap.ensure(&project).await.expect("plugin added");
+        assert_eq!(report.performed, vec![BootstrapStep::OhMyOpencodeSlim]);
+        assert!(project_is_bootstrapped(&project));
+        let config = std::fs::read_to_string(project.join("opencode.jsonc")).unwrap();
+        assert!(config.contains("existing-plugin"), "{config}");
+        assert!(config.contains("oh-my-opencode-slim"), "{config}");
+        assert!(config.contains("test/model"), "{config}");
+        assert!(
+            !std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("codegraph:")
+        );
+        let second = bootstrap.ensure(&project).await.expect("idempotent");
+        assert!(second.performed.is_empty(), "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn invalid_opencode_config_fails_the_slim_plugin_step() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(project.join("openspec")).unwrap();
+        std::fs::create_dir_all(project.join(".codegraph")).unwrap();
+        std::fs::write(project.join("openspec/config.yaml"), "config\n").unwrap();
+        std::fs::write(
+            project.join(PROJECT_AGENTS_FILE),
+            "# Project guidance\n\n<!-- CODEGRAPH_START -->\n<!-- CODEGRAPH_END -->\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("opencode.jsonc"),
+            r#"{
+  "mcp": {"codegraph": {}},
+  "plugins": ["unterminated
+}
+"#,
+        )
+        .unwrap();
+        let bin = root.path().join("bin");
+        let log = root.path().join("tool.log");
+        write_tool_scripts(&bin, &log, false);
+        let fake = FakeOpencode::new(1, true, false);
+        let base_url = spawn_fake_opencode(fake).await;
+        let bootstrap = bootstrapper(&base_url, &bin);
+
+        let error = bootstrap
+            .ensure(&project)
+            .await
+            .expect_err("invalid config");
+        assert_eq!(error.step, BootstrapStep::OhMyOpencodeSlim);
+        assert!(error.message.contains("not valid JSON or JSONC"), "{error}");
     }
 }
