@@ -27,7 +27,7 @@ use unicron_core::{
 use unicron_opencode_client::{
     AssistantContent, ClientError, CreateSessionRequest, KnownContent, KnownMessage,
     MessageListQuery, MessageOutcome, MessagesResponse, ModelRef, OpenCodeClient, PromptRequest,
-    SessionMessage,
+    SessionInfo, SessionMessage,
 };
 
 /// Safety cap on transcript pagination so a broken cursor cannot loop
@@ -41,8 +41,10 @@ const MAX_TRANSCRIPT_PAGES: usize = 50;
 /// live at ~8 ms on the shipped build), while older builds held the POST
 /// until the run finished. The transcript a step reads its verdict from is
 /// only complete once the run is, and `SessionInfo.time.idle` marks exactly
-/// that: absent until a run completes, set when one does (probed live), and
-/// every step runs in a fresh session. Sixty minutes: real steps take
+/// that: absent until a run completes, set when one does (probed live).
+/// A session may serve more than one prompt (a selection turn then the task
+/// prompt), so completion checks the idle marker against the delivered
+/// prompt's creation rather than mere presence. Sixty minutes: real steps take
 /// minutes (the live planner proof ran ~14), and a false timeout would
 /// discard a run that was still making progress.
 const PROMPT_COMPLETION_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -109,13 +111,42 @@ impl OpenCodeSessionGateway {
         self
     }
 
+    /// Whether the session detail reports the run this prompt started as
+    /// finished. A reused session keeps the previous run's `time.idle` until
+    /// the new run completes, so mere presence is not enough: the idle
+    /// timestamp must be at or after the prompt message's creation (or, when
+    /// the prompt response was lost to a delivery timeout, must have advanced
+    /// past the baseline idle marker captured before the prompt).
+    fn run_finished(
+        info: &SessionInfo,
+        prompt_created: Option<f64>,
+        baseline_idle: Option<f64>,
+    ) -> bool {
+        let Some(idle) = info.time.idle else {
+            return false;
+        };
+        if let Some(created) = prompt_created {
+            return idle >= created;
+        }
+        match baseline_idle {
+            Some(previous) => idle > previous,
+            None => true,
+        }
+    }
+
     /// Waits until the run the prompt started has finished: polls
-    /// `GET /api/session/{id}` until `time.idle` is present. A probe that
-    /// errors or times out is retried until the budget runs out (transient
-    /// server blips are not step failures); a 404 fails fast — the session
-    /// is gone and will not come back. After the budget, keep polling until
-    /// termination is known before returning the timeout failure.
-    async fn wait_for_completion(&self, session_id: &str) -> Result<(), GatewayError> {
+    /// `GET /api/session/{id}` until `time.idle` marks the end of this run
+    /// (see [`Self::run_finished`]). A probe that errors or times out is
+    /// retried until the budget runs out (transient server blips are not
+    /// step failures); a 404 fails fast — the session is gone and will not
+    /// come back. After the budget, keep polling until termination is known
+    /// before returning the timeout failure.
+    async fn wait_for_completion(
+        &self,
+        session_id: &str,
+        prompt_created: Option<f64>,
+        baseline_idle: Option<f64>,
+    ) -> Result<(), GatewayError> {
         let deadline = tokio::time::Instant::now() + self.timeouts.completion;
         let mut timed_out = false;
         loop {
@@ -126,7 +157,7 @@ impl OpenCodeSessionGateway {
             let probe =
                 tokio::time::timeout(self.timeouts.probe, self.client.get_session(session_id));
             match probe.await {
-                Ok(Ok(info)) if info.time.idle.is_some() => {
+                Ok(Ok(info)) if Self::run_finished(&info, prompt_created, baseline_idle) => {
                     if timed_out || tokio::time::Instant::now() >= deadline {
                         return Err(GatewayError::Backend(format!(
                             "session {session_id} did not go idle within {}s",
@@ -206,6 +237,23 @@ impl SessionGateway for OpenCodeSessionGateway {
     }
 
     async fn send_prompt(&self, session_id: &str, prompt: String) -> Result<(), GatewayError> {
+        // Capture the idle marker before delivering the prompt: a reused
+        // session (a selection turn followed by the task prompt) keeps the
+        // earlier run's `time.idle`, so its presence alone would look like
+        // the new run already finished before the task answer exists.
+        let baseline_idle = match self.client.get_session(session_id).await {
+            Ok(info) => info.time.idle,
+            Err(error) if error.status() == Some(404) => {
+                return Err(GatewayError::SessionNotFound(session_id.to_string()));
+            }
+            Err(error) => {
+                warn!(
+                    session = %session_id,
+                    "session detail probe before prompt failed; proceeding without a baseline: {error}"
+                );
+                None
+            }
+        };
         // Deliver the prompt, capped: a dropped connection must not park the
         // step forever (reqwest sets no total timeout by default). On expiry
         // the prompt was almost certainly delivered — the wait falls through
@@ -213,16 +261,20 @@ impl SessionGateway for OpenCodeSessionGateway {
         // the agent twice.
         let request = PromptRequest::new(prompt);
         let delivery = self.client.prompt(session_id, &request);
-        match tokio::time::timeout(self.timeouts.delivery, delivery).await {
-            Ok(Ok(_)) => {}
+        let prompt_created = match tokio::time::timeout(self.timeouts.delivery, delivery).await {
+            Ok(Ok(inbox)) => Some(inbox.time.created),
             Ok(Err(error)) => return Err(client_error(error, session_id)),
-            Err(_) => warn!(
-                session = %session_id,
-                delivery = ?self.timeouts.delivery,
-                "prompt POST did not return in time; polling for completion anyway"
-            ),
-        }
-        self.wait_for_completion(session_id).await
+            Err(_) => {
+                warn!(
+                    session = %session_id,
+                    delivery = ?self.timeouts.delivery,
+                    "prompt POST did not return in time; polling for completion anyway"
+                );
+                None
+            }
+        };
+        self.wait_for_completion(session_id, prompt_created, baseline_idle)
+            .await
     }
 
     async fn transcript(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, GatewayError> {
@@ -605,7 +657,9 @@ mod prompt_completion {
     }
 
     /// The POST returns while the run is in flight; `send_prompt` returns
-    /// only after the session reports idle.
+    /// only after the session reports idle. The first GET is the pre-prompt
+    /// baseline probe (busy, no idle marker); the post-prompt polls stay
+    /// busy for a turn before the session goes idle.
     #[tokio::test]
     async fn a_prompt_waits_for_the_session_to_go_idle() {
         let server = MockServer::start().await;
@@ -614,11 +668,20 @@ mod prompt_completion {
             .respond_with(prompt_response())
             .mount(&server)
             .await;
-        // The first detail probe still sees the run in flight; the second
-        // sees it finished.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls = calls.clone();
         Mock::given(method("GET"))
             .and(path(detail_route()))
-            .respond_with(session_detail(1))
+            .respond_with(move |request: &Request| {
+                let call = probe_calls.fetch_add(1, Ordering::SeqCst);
+                // Baseline probe and the first post-prompt poll are busy;
+                // the second poll sees the run finished.
+                if call >= 2 {
+                    session_detail(0)(request)
+                } else {
+                    session_detail(usize::MAX)(request)
+                }
+            })
             .mount(&server)
             .await;
 
@@ -627,6 +690,76 @@ mod prompt_completion {
             .send_prompt(SESSION, "do the step".to_string())
             .await
             .expect("the prompt completes once the session goes idle");
+        assert!(
+            calls.load(Ordering::SeqCst) >= 3,
+            "the prompt waited through the busy polls"
+        );
+    }
+
+    /// A reused session (the selection turn followed by the task prompt on
+    /// one OpenCode session) still carries the previous run's `time.idle`.
+    /// The second `send_prompt` must ignore that stale marker and wait for
+    /// the idle timestamp to reach the new prompt's creation, otherwise the
+    /// runner reads the transcript before the task answer exists and fails
+    /// the step with "the final assistant message has no verdict line".
+    #[tokio::test]
+    async fn a_reused_session_waits_for_its_new_run_not_the_stale_idle_marker() {
+        const STALE_IDLE: f64 = 1_797_000_000_900.0;
+        const NEW_PROMPT_CREATED: f64 = 1_797_000_001_000.0;
+        const NEW_IDLE: f64 = 1_797_000_001_500.0;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(prompt_route()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "id": "msg_u_2",
+                    "sessionID": SESSION,
+                    "time": {"created": NEW_PROMPT_CREATED},
+                    "type": "user",
+                    "payload": {"text": "do the step"},
+                    "delivery": "steer",
+                }
+            })))
+            .mount(&server)
+            .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls = calls.clone();
+        Mock::given(method("GET"))
+            .and(path(detail_route()))
+            .respond_with(move |_request: &Request| {
+                let call = probe_calls.fetch_add(1, Ordering::SeqCst);
+                let idle = if call >= 3 { NEW_IDLE } else { STALE_IDLE };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "data": {
+                        "id": SESSION,
+                        "projectID": "stub",
+                        "cost": 0.0,
+                        "tokens": {
+                            "input": 0.0, "output": 0.0, "reasoning": 0.0,
+                            "cache": {"read": 0.0, "write": 0.0},
+                        },
+                        "time": {
+                            "created": 1797000000000.0,
+                            "updated": 1797000000001.0,
+                            "busy": 1797000000002.0,
+                            "idle": idle,
+                        },
+                        "location": {"directory": "/tmp"},
+                    }
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let gateway = gateway(&server);
+        gateway
+            .send_prompt(SESSION, "do the step".to_string())
+            .await
+            .expect("the new run completes once its idle marker advances");
+        assert!(
+            calls.load(Ordering::SeqCst) >= 4,
+            "the stale idle marker did not complete the new run early"
+        );
     }
 
     /// A timed-out session must not become retryable until it reports idle.
@@ -687,9 +820,21 @@ mod prompt_completion {
             .respond_with(prompt_response().set_delay(Duration::from_millis(300)))
             .mount(&server)
             .await;
+        // The baseline probe sees the session busy; every poll after the
+        // delayed POST sees it idle, as when the run finishes before the
+        // POST response is abandoned.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls = calls.clone();
         Mock::given(method("GET"))
             .and(path(detail_route()))
-            .respond_with(session_detail(0))
+            .respond_with(move |request: &Request| {
+                let call = probe_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    session_detail(usize::MAX)(request)
+                } else {
+                    session_detail(0)(request)
+                }
+            })
             .mount(&server)
             .await;
 

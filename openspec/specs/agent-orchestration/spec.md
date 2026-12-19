@@ -74,17 +74,22 @@ For every automated action taken on a ticket, the system SHALL record which agen
 ### Requirement: A step waits for the agent run to finish
 
 When a role's step delivers its prompt, the system SHALL treat the run as
-finished only when the session reports idle (the session detail's
-`time.idle`), and SHALL read the step's verdict from the transcript only
-afterwards. When the completion budget expires, the system SHALL continue
-polling until termination is known before recording a timeout failure and
-allowing a retry. A prompt delivery that does not return in time SHALL fall
-through to the completion poll rather than re-deliver the prompt (a
-re-delivery would run the agent twice).
+finished only when the session reports idle for that run (the session
+detail's `time.idle` marks completion of the delivered prompt, not an
+earlier run on a reused session), and SHALL read the step's verdict from
+the transcript only afterwards. When the completion budget expires, the
+system SHALL continue polling until termination is known before recording a
+timeout failure and allowing a retry. A prompt delivery that does not
+return in time SHALL fall through to the completion poll rather than
+re-deliver the prompt (a re-delivery would run the agent twice).
 
 #### Scenario: Prompt response returns before the run finishes
 - **WHEN** the prompt request returns while the session is still running
-- **THEN** the runner polls the session detail until it reports idle, and only then reads the transcript and parses the verdict
+- **THEN** the runner polls the session detail until the delivered run reports idle, and only then reads the transcript and parses the verdict
+
+#### Scenario: A second prompt on a reused session
+- **WHEN** a role step delivers a second prompt to a session that already completed an earlier run (such as the section-selection turn followed by the task prompt)
+- **THEN** the earlier run's idle marker does not finish the second prompt, and the runner waits until the idle marker reflects the second run
 
 #### Scenario: Session never reports idle
 - **WHEN** the session does not report idle within the step's wait budget
