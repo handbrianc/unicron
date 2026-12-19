@@ -18,6 +18,42 @@ const STUB_PORT = Number(process.env.E2E_STUB_PORT ?? 4097);
 // DATABASE_URL keeps its own literal, with a comment pointing here.
 const e2eDatabase = "unicron_e2e";
 
+/**
+ * Seed the bootstrap markers for the compose fixture project: the full-flow
+ * e2e runs with the app image's toolchain, but the fixture starts pre-
+ * bootstrapped so the shared host directory stays writable and free of
+ * root-owned `.git` directories.
+ */
+function seedBootstrapMarkers(project: string) {
+  fs.mkdirSync(path.join(project, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(project, ".codegraph"), { recursive: true });
+  fs.mkdirSync(path.join(project, "openspec"), { recursive: true });
+  fs.writeFileSync(
+    path.join(project, "openspec", "config.yaml"),
+    "# Compose fixture OpenSpec configuration\n",
+  );
+  fs.writeFileSync(
+    path.join(project, "opencode.jsonc"),
+    JSON.stringify(
+      {
+        mcp: {
+          codegraph: {
+            type: "local",
+            command: ["codegraph", "serve", "--mcp"],
+            enabled: true,
+          },
+        },
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  fs.writeFileSync(
+    path.join(project, "AGENTS.md"),
+    "# Project Agents\n\nProject-specific guidance for the compose fixture project.\n\n<!-- CODEGRAPH_START -->\n## CodeGraph\n<!-- CODEGRAPH_END -->\n",
+  );
+}
+
 /** Run a docker compose command against the repo's stack. */
 function compose(args: string[]): void {
   execFileSync("docker", ["compose", ...args], {
@@ -54,6 +90,7 @@ export async function globalSetup() {
       { recursive: true },
     );
   }
+  seedBootstrapMarkers(factoryDir);
 
   let healthy = false;
   let ready = false;

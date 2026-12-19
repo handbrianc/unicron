@@ -10,6 +10,8 @@ use unicron_config::{
     ServerConfig, SidecarConfig, ValueSource, check_opencode, check_opencode_via_dashboard,
     check_sidecar, install_agent_definitions,
 };
+use unicron_opencode_client::OpenCodeClient;
+use unicron_server::bootstrap::{ProjectBootstrapper, SystemProjectBootstrapper};
 
 // The commands that talk to the running instance (design D3) live in cli.rs.
 mod cli;
@@ -126,7 +128,7 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Command::Init(args) => init(&args),
+        Command::Init(args) => init(&args).await,
         Command::Serve => serve().await,
         Command::Ticket { command } => match command {
             TicketCommand::Create(args) => {
@@ -162,7 +164,7 @@ const INIT_FILE_HEADER: &str = "\
 # `unicron init --force` to regenerate it.
 ";
 
-fn init(args: &InitArgs) -> anyhow::Result<()> {
+async fn init(args: &InitArgs) -> anyhow::Result<()> {
     let project = fs::canonicalize(&args.project).with_context(|| {
         format!(
             "factory project directory `{}` is not accessible",
@@ -189,35 +191,10 @@ fn init(args: &InitArgs) -> anyhow::Result<()> {
         sidecar.describe()
     );
 
-    // OpenCode being down is not fatal (the factory degrades gracefully
-    // without it), but init says so loudly instead of failing.
     let opencode_url =
         env_opt(ENV_OPENCODE_BASE_URL).unwrap_or_else(|| DEFAULT_OPENCODE_BASE_URL.to_string());
     let bind = env_opt(ENV_BIND).unwrap_or_else(|| DEFAULT_BIND.to_string());
     print_opencode_reachability("  opencode: ", &opencode_url, &cli::instance_url(&bind));
-
-    let openspec_dir = project.join("openspec");
-    if openspec_dir.exists() {
-        println!("  openspec: {} — present", openspec_dir.display());
-    } else {
-        fs::create_dir_all(&openspec_dir)
-            .with_context(|| format!("failed to create {}", openspec_dir.display()))?;
-        println!(
-            "  openspec: {} — created (empty OpenSpec root)",
-            openspec_dir.display()
-        );
-    }
-
-    let agents = install_agent_definitions(&project, args.force)?;
-    for path in &agents.written {
-        println!("  agent:    {} — written", path.display());
-    }
-    for path in &agents.skipped {
-        println!(
-            "  agent:    {} — already present (use --force to overwrite)",
-            path.display()
-        );
-    }
 
     let config_path = PathBuf::from(CONFIG_FILE_NAME);
     if config_path.exists() && !args.force {
@@ -238,7 +215,7 @@ fn init(args: &InitArgs) -> anyhow::Result<()> {
         endpoints: EndpointsConfig {
             postgres: Some(DEFAULT_POSTGRES_URL.to_string()),
             nats: Some(DEFAULT_NATS_URL.to_string()),
-            opencode: Some(opencode_url),
+            opencode: Some(opencode_url.clone()),
         },
         sidecar: SidecarConfig {
             source: Some(args.sidecar.clone()),
@@ -246,6 +223,45 @@ fn init(args: &InitArgs) -> anyhow::Result<()> {
         server: ServerConfig { bind: Some(bind) },
         ..Config::default()
     };
+
+    let agents = install_agent_definitions(&project, args.force)?;
+    for path in &agents.written {
+        println!("  agent:    {} — written", path.display());
+    }
+    for path in &agents.skipped {
+        println!(
+            "  agent:    {} — already present (use --force to overwrite)",
+            path.display()
+        );
+    }
+
+    // Every factory project is bootstrapped before any ticket work: git init,
+    // initialized OpenSpec, CodeGraph index + MCP config, and the project's
+    // `AGENTS.md` from OpenCode `/init`. Existing pieces are left untouched.
+    let opencode_client = OpenCodeClient::new(&opencode_url)
+        .with_context(|| format!("invalid OpenCode endpoint `{opencode_url}`"))?;
+    let opencode_client = unicron_server::state::apply_opencode_auth(opencode_client, None);
+    let bootstrap = SystemProjectBootstrapper::from_config(&config, opencode_client)
+        .map_err(|error| anyhow!("configuring project bootstrap: {error}"))?;
+    let report = bootstrap.ensure(&project).await.map_err(|error| {
+        anyhow!(
+            "bootstrapping project `{}` failed: {error}\n  hint: ensure git, openspec, \
+             codegraph, node/npm, and a reachable OpenCode server are available",
+            project.display()
+        )
+    })?;
+    if report.changed() {
+        for step in &report.performed {
+            println!("  bootstrap: {step} — done");
+        }
+    } else {
+        println!("  bootstrap: already complete");
+    }
+    let openspec_config = project.join("openspec/config.yaml");
+    if openspec_config.is_file() {
+        println!("  openspec: {} — initialized", openspec_config.display());
+    }
+
     let body = config
         .to_toml()
         .context("failed to serialize unicron.toml")?;

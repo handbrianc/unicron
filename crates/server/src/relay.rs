@@ -193,6 +193,7 @@ async fn announce_activity(services: &AppServices, session_id: &str, generating:
 mod tests {
     use std::sync::Arc;
 
+    use futures_util::future::BoxFuture;
     use serde_json::json;
     use unicron_core::memory::{
         InMemoryEscalationStore, InMemoryFactoryStateStore, InMemorySessionGateway,
@@ -202,7 +203,19 @@ mod tests {
     use unicron_opencode_client::OpenCodeClient;
 
     use super::*;
+    use crate::bootstrap::{BootstrapError, BootstrapReport, ProjectBootstrapper};
     use crate::state::{ProjectHandle, SessionRegistry};
+
+    struct ReadyBootstrapper;
+
+    impl ProjectBootstrapper for ReadyBootstrapper {
+        fn ensure<'a>(
+            &'a self,
+            _project: &'a std::path::Path,
+        ) -> BoxFuture<'a, Result<BootstrapReport, BootstrapError>> {
+            Box::pin(async { Ok(BootstrapReport::default()) })
+        }
+    }
 
     fn services(base_url: &str) -> AppServices {
         AppServices {
@@ -220,6 +233,8 @@ mod tests {
             binding_lock: Arc::new(tokio::sync::Mutex::new(())),
             projects_root: None,
             triggers: None,
+            project_bootstrapper: Arc::new(ReadyBootstrapper),
+            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
