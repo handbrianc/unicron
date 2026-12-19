@@ -252,7 +252,8 @@ project from a name supplied by the operator: unicron SHALL create
 `<projects root>/<name>` as the project's top-level folder, install the role
 agent definitions, bootstrap the project before binding it (git initialized,
 OpenSpec initialized via `openspec init --tools opencode`, CodeGraph indexed
-and wired into the project's OpenCode MCP config, and a project-specific
+and wired into the project's OpenCode MCP config, the `oh-my-opencode-slim`
+plugin registered in the project's OpenCode config, and a project-specific
 `AGENTS.md` created by OpenCode `/init`), persist it as the active project,
 and bind the running instance to it immediately. The name SHALL be validated
 (alphanumerics, `.`, `_`, `-`; no leading separator or dot; bounded length)
@@ -265,7 +266,8 @@ back and leave the binding and persisted state unchanged.
 - **WHEN** the operator submits a valid name in the create-project form
 - **THEN** the folder `<projects root>/<name>` exists, contains the role agent
   definitions and the full bootstrap (git, initialized OpenSpec, CodeGraph
-  index and MCP config, project `AGENTS.md`), and the instance is bound to it
+  index and MCP config, `oh-my-opencode-slim` plugin registration, project
+  `AGENTS.md`), and the instance is bound to it
 
 #### Scenario: Project bootstrap failure rolls back creation
 
@@ -294,9 +296,10 @@ A dashboard-created project SHALL NOT contain any unicron-specific markdown
 files, OpenSpec specifications, or repository files from the unicron checkout
 or the bestpractices sidecar: the seeded project-local content is the role
 agent definitions, an initialized OpenSpec workspace, git metadata, the
-CodeGraph index and MCP configuration, and a project-specific `AGENTS.md`
-created by OpenCode `/init` inside that project (with CodeGraph's block
-appended). The Compose deployment SHALL NOT mount the unicron checkout into
+CodeGraph index and MCP configuration, the `oh-my-opencode-slim` plugin
+registration in the project's OpenCode config, and a project-specific
+`AGENTS.md` created by OpenCode `/init` inside that project (with CodeGraph's
+block appended). The Compose deployment SHALL NOT mount the unicron checkout into
 the app container.
 
 #### Scenario: A fresh project contains only factory machinery
@@ -304,9 +307,10 @@ the app container.
 - **WHEN** a project is created on the projects root
 - **THEN** its tree holds the project's own bootstrapped files (`openspec/`,
   `.opencode/agents/` with the four role definitions, `.git/`, `.codegraph/`,
-  the CodeGraph MCP config in `opencode.json`/`opencode.jsonc`, and `AGENTS.md`
-  from OpenCode `/init`), and nothing copied from the unicron repository or
-  the bestpractices sidecar
+  the CodeGraph MCP config in `opencode.json`/`opencode.jsonc` with the
+  `oh-my-opencode-slim` plugin registered, and `AGENTS.md` from OpenCode
+  `/init`), and nothing copied from the unicron repository or the bestpractices
+  sidecar
 
 #### Scenario: No repository AGENTS.md leakage
 
@@ -372,8 +376,9 @@ Before any ticket work runs, every factory project SHALL have its bootstrap
 markers: a `.git` repository, an initialized OpenSpec workspace
 (`openspec/config.yaml`), a CodeGraph index (`.codegraph/`), a CodeGraph MCP
 entry in the project's `opencode.json` or `opencode.jsonc` with CodeGraph's
-block in `AGENTS.md`, and a non-empty project-specific `AGENTS.md` created by
-OpenCode `/init`. Existing projects missing any piece SHALL be backfilled
+block in `AGENTS.md`, the `oh-my-opencode-slim` plugin registered in the
+project's OpenCode config (`plugins` or the deprecated `plugin` array), and a
+non-empty project-specific `AGENTS.md` created by OpenCode `/init`. Existing projects missing any piece SHALL be backfilled
 before working the ticket under consideration: at server boot for the bound
 project and existing ticket projects, and before ticket creation, session
 opening, status-change triggers, reconcile re-derivation, and role steps. The
@@ -387,8 +392,9 @@ unbootstrapped project. `unicron init` SHALL bootstrap its project too.
 - **WHEN** a ticket is created in an existing project missing one or more
   bootstrap pieces
 - **THEN** the missing steps (git init, `openspec init --tools opencode`,
-  CodeGraph install/init, OpenCode `/init` for `AGENTS.md`) run first, and
-  the ticket is created only after bootstrap succeeds
+  CodeGraph install/init, `oh-my-opencode-slim` plugin registration, OpenCode
+  `/init` for `AGENTS.md`) run first, and the ticket is created only after
+  bootstrap succeeds
 
 #### Scenario: Existing project backfilled before sessions and steps
 
@@ -440,3 +446,26 @@ unbootstrapped project. `unicron init` SHALL bootstrap its project too.
 - **WHEN** the operator runs `unicron init --project <path>`
 - **THEN** the project is bootstrapped with the same missing-piece-only steps
   and installed role agent definitions before configuration is reported ready
+
+#### Scenario: oh-my-opencode-slim plugin is added when missing
+
+- **WHEN** a project lacks the `oh-my-opencode-slim` plugin in its OpenCode
+  configuration
+- **THEN** bootstrap registers `oh-my-opencode-slim` in the project's
+  `opencode.json` or `opencode.jsonc` `plugins` array while preserving
+  existing configuration settings, and marks the plugin as present
+
+#### Scenario: Existing oh-my-opencode-slim registration is preserved
+
+- **WHEN** the project's OpenCode configuration already registers
+  `oh-my-opencode-slim` (bare name, versioned specifier, object entry, local
+  path, or legacy `plugin` array)
+- **THEN** bootstrap performs no plugin step, leaves the configuration file
+  unchanged, and considers the marker present
+
+#### Scenario: Invalid project OpenCode configuration refuses work
+
+- **WHEN** adding `oh-my-opencode-slim` is needed but the project's existing
+  OpenCode configuration cannot be parsed
+- **THEN** bootstrap fails naming the invalid configuration, no partial
+  rewrite is written, and ticket work is refused

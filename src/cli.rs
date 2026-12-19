@@ -446,7 +446,7 @@ mod tests {
             .expect("openspec config");
         std::fs::write(
             dir.path().join("opencode.jsonc"),
-            r#"{"mcp":{"codegraph":{"type":"local","command":["codegraph","serve","--mcp"],"enabled":true}}}"#,
+            r#"{"plugins":["oh-my-opencode-slim"],"mcp":{"codegraph":{"type":"local","command":["codegraph","serve","--mcp"],"enabled":true}}}"#,
         )
         .expect("opencode config");
         std::fs::write(
