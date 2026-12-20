@@ -230,6 +230,8 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
     await expect(sessionPage.locator("#stub-session-page")).toContainText(
       sessionIdFrom(href!),
     );
+    await expect(sessionPage).toHaveURL(`${boardUrl()}${href}`);
+    await expect(sessionPage.locator("body")).toHaveAttribute("data-stub-started", "true");
 
     // The transcript pane opens (passive read; empty at first).
     await sessionRow.getByRole("button", { name: "Transcript" }).click();

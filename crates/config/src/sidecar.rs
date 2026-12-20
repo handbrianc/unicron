@@ -235,8 +235,13 @@ mod tests {
     }
 
     #[test]
-    fn role_foundations_volume_is_selectable_like_other_documents() {
+    fn charter_and_role_foundations_are_selectable_like_other_documents() {
         let root = temp_sidecar();
+        std::fs::write(
+            root.join("src/vol-00-charter.md"),
+            "# Charter\n\nCharter guidance.\n",
+        )
+        .unwrap();
         std::fs::write(
             root.join("src/vol-22-role-foundations.md"),
             "# 1. Scope\n\nRole foundations guidance.\n\n## 5.3 Software engineer\n\nOwn implementation.\n",
@@ -250,6 +255,13 @@ mod tests {
         let context = load_sidecar(root.to_str().expect("UTF-8 temp path")).expect("load sidecar");
 
         let document_catalog = context.library.document_catalog();
+        assert!(document_catalog.contains("[vol-00-charter]"));
+        let charter = context.library.resolve_pieces(
+            &["vol-00-charter".to_string()],
+            &["vol-00-charter#charter".to_string()],
+        );
+        assert_eq!(charter.len(), 1);
+        assert!(charter[0].text.contains("Charter guidance."));
         assert!(
             document_catalog
                 .contains("[vol-22-role-foundations] 1. Scope (src/vol-22-role-foundations.md)"),

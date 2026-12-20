@@ -26,8 +26,8 @@ use unicron_core::{
 };
 use unicron_opencode_client::{
     AssistantContent, ClientError, CreateSessionRequest, KnownContent, KnownMessage,
-    MessageListQuery, MessageOutcome, MessagesResponse, ModelRef, OpenCodeClient, PromptRequest,
-    SessionInfo, SessionMessage,
+    MessageListQuery, MessageOutcome, MessagesResponse, ModelRef, OpenCodeClient, PermissionRule,
+    PromptRequest, SessionInfo, SessionMessage,
 };
 
 /// Safety cap on transcript pagination so a broken cursor cannot loop
@@ -247,11 +247,9 @@ impl SessionGateway for OpenCodeSessionGateway {
                 return Err(GatewayError::SessionNotFound(session_id.to_string()));
             }
             Err(error) => {
-                warn!(
-                    session = %session_id,
-                    "session detail probe before prompt failed; proceeding without a baseline: {error}"
-                );
-                None
+                return Err(GatewayError::Backend(format!(
+                    "could not read session {session_id} before prompt delivery: {error}"
+                )));
             }
         };
         // Deliver the prompt, capped: a dropped connection must not park the
@@ -275,6 +273,59 @@ impl SessionGateway for OpenCodeSessionGateway {
         };
         self.wait_for_completion(session_id, prompt_created, baseline_idle)
             .await
+    }
+
+    async fn send_prompt_without_tools(
+        &self,
+        session_id: &str,
+        prompt: String,
+    ) -> Result<(), GatewayError> {
+        let original = self
+            .client
+            .get_session(session_id)
+            .await
+            .map_err(|error| client_error(error, session_id))?
+            .permissions
+            .unwrap_or_default();
+        let denied = vec![PermissionRule {
+            action: "*".to_string(),
+            resource: "*".to_string(),
+            effect: "deny".to_string(),
+        }];
+        self.client
+            .update_session_permissions(session_id, denied.clone())
+            .await
+            .map_err(|error| client_error(error, session_id))?;
+        let updated = self
+            .client
+            .get_session(session_id)
+            .await
+            .map_err(|error| client_error(error, session_id))?;
+        if updated.permissions.as_ref() != Some(&denied) {
+            return Err(GatewayError::Backend(
+                "session did not apply tool-denial permissions".to_string(),
+            ));
+        }
+
+        // On any uncertain delivery or completion error, leave the session
+        // denied: restoring while a run may still be active enables tools.
+        self.send_prompt(session_id, prompt).await?;
+
+        self.client
+            .update_session_permissions(session_id, original.clone())
+            .await
+            .map_err(|error| client_error(error, session_id))?;
+        let restored = self
+            .client
+            .get_session(session_id)
+            .await
+            .map_err(|error| client_error(error, session_id))?;
+        if restored.permissions.unwrap_or_default() != original {
+            return Err(GatewayError::Backend(
+                "session did not restore its original permissions".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     async fn transcript(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, GatewayError> {
@@ -580,6 +631,165 @@ mod tests {
 /// build does), so `send_prompt` polls the session detail until it reports
 /// idle before letting the step read the transcript (amendment task 4.1).
 #[cfg(test)]
+mod tool_free_selection {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Failure {
+        None,
+        DenyPatch,
+        DenyIgnored,
+        Prompt,
+        RestorePatch,
+        RestoreIgnored,
+    }
+
+    struct State {
+        permissions: Option<Value>,
+        patches: usize,
+        prompt_permissions: Vec<Option<Value>>,
+    }
+
+    fn info(permissions: &Option<Value>) -> Value {
+        let mut info = json!({
+            "id": "ses_selection", "projectID": "project", "cost": 0,
+            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            "time": {"created": 1, "updated": 3, "idle": 3},
+            "location": {"directory": "/work"}
+        });
+        if let Some(permissions) = permissions {
+            info["permissions"] = permissions.clone();
+        }
+        json!({"data": info})
+    }
+
+    async fn setup(
+        original: Option<Value>,
+        failure: Failure,
+    ) -> (MockServer, OpenCodeSessionGateway, Arc<Mutex<State>>) {
+        let server = MockServer::start().await;
+        let state = Arc::new(Mutex::new(State {
+            permissions: original,
+            patches: 0,
+            prompt_permissions: Vec::new(),
+        }));
+        let detail = state.clone();
+        Mock::given(method("GET"))
+            .and(path("/api/session/ses_selection"))
+            .respond_with(move |_: &Request| {
+                ResponseTemplate::new(200).set_body_json(info(&detail.lock().unwrap().permissions))
+            })
+            .mount(&server)
+            .await;
+        let changes = state.clone();
+        Mock::given(method("PATCH"))
+            .and(path("/api/session/ses_selection"))
+            .respond_with(move |request: &Request| {
+                let mut state = changes.lock().unwrap();
+                state.patches += 1;
+                if (state.patches == 1 && failure == Failure::DenyPatch)
+                    || (state.patches == 2 && failure == Failure::RestorePatch)
+                {
+                    return ResponseTemplate::new(500);
+                }
+                if !((state.patches == 1 && failure == Failure::DenyIgnored)
+                    || (state.patches == 2 && failure == Failure::RestoreIgnored))
+                {
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    state.permissions = Some(body["permissions"].clone());
+                }
+                ResponseTemplate::new(204)
+            })
+            .mount(&server)
+            .await;
+        let prompts = state.clone();
+        Mock::given(method("POST"))
+            .and(path("/api/session/ses_selection/prompt"))
+            .respond_with(move |_: &Request| {
+                let mut state = prompts.lock().unwrap();
+                let current = state.permissions.clone();
+                state.prompt_permissions.push(current);
+                if failure == Failure::Prompt {
+                    return ResponseTemplate::new(500);
+                }
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "data": {"id": "msg", "sessionID": "ses_selection",
+                        "time": {"created": 2}, "type": "user",
+                        "payload": {"text": "prompt"}, "delivery": "steer"}
+                }))
+            })
+            .mount(&server)
+            .await;
+        let gateway =
+            OpenCodeSessionGateway::new(OpenCodeClient::new(&server.uri()).unwrap(), "/work");
+        (server, gateway, state)
+    }
+
+    #[tokio::test]
+    async fn selection_denies_tools_and_restores_original_rules_before_task() {
+        let deny = json!([{"action":"*", "resource":"*", "effect":"deny"}]);
+        let original = json!([
+            {"action":"edit", "resource":"secret/*", "effect":"deny"},
+            {"action":"read", "resource":"*", "effect":"allow"}
+        ]);
+        for before in [None, Some(original.clone())] {
+            let (_server, gateway, state) = setup(before.clone(), Failure::None).await;
+            gateway
+                .send_prompt_without_tools("ses_selection", "select".into())
+                .await
+                .unwrap();
+            gateway
+                .send_prompt("ses_selection", "task".into())
+                .await
+                .unwrap();
+            let state = state.lock().unwrap();
+            assert_eq!(state.patches, 2);
+            assert_eq!(
+                state.prompt_permissions,
+                vec![Some(deny.clone()), Some(before.unwrap_or(json!([])))]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn selection_fails_closed_if_switch_delivery_or_restoration_fails() {
+        for failure in [
+            Failure::DenyPatch,
+            Failure::DenyIgnored,
+            Failure::Prompt,
+            Failure::RestorePatch,
+            Failure::RestoreIgnored,
+        ] {
+            let (_server, gateway, state) = setup(None, failure).await;
+            assert!(
+                gateway
+                    .send_prompt_without_tools("ses_selection", "select".into())
+                    .await
+                    .is_err()
+            );
+            let state = state.lock().unwrap();
+            match failure {
+                Failure::DenyPatch | Failure::DenyIgnored => {
+                    assert!(state.prompt_permissions.is_empty())
+                }
+                Failure::Prompt | Failure::RestorePatch | Failure::RestoreIgnored => {
+                    assert_eq!(state.prompt_permissions.len(), 1);
+                    assert_eq!(
+                        state.permissions,
+                        Some(json!([{"action":"*", "resource":"*", "effect":"deny"}]))
+                    );
+                }
+                Failure::None => unreachable!(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod prompt_completion {
     use super::*;
     use serde_json::json;
@@ -759,6 +969,47 @@ mod prompt_completion {
         assert!(
             calls.load(Ordering::SeqCst) >= 4,
             "the stale idle marker did not complete the new run early"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_baseline_probe_fails_closed_before_a_timed_out_prompt() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(detail_route()))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let prompt_calls = Arc::new(AtomicUsize::new(0));
+        let observed_prompt_calls = prompt_calls.clone();
+        Mock::given(method("POST"))
+            .and(path(prompt_route()))
+            .respond_with(move |_request: &Request| {
+                observed_prompt_calls.fetch_add(1, Ordering::SeqCst);
+                prompt_response().set_delay(Duration::from_millis(200))
+            })
+            .mount(&server)
+            .await;
+
+        let gateway = gateway(&server).with_timeouts(PromptTimeouts {
+            delivery: Duration::from_millis(50),
+            completion: Duration::from_millis(100),
+            poll: Duration::from_millis(10),
+            probe: Duration::from_millis(50),
+        });
+        let error = gateway
+            .send_prompt(SESSION, "task prompt".to_string())
+            .await
+            .expect_err("without a baseline, a stale idle marker cannot prove this run finished");
+
+        assert!(
+            error.to_string().contains("before prompt delivery"),
+            "{error}"
+        );
+        assert_eq!(
+            prompt_calls.load(Ordering::SeqCst),
+            0,
+            "the prompt is not delivered when the reused session's baseline is unknown"
         );
     }
 

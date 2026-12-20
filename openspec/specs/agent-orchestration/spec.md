@@ -290,8 +290,9 @@ document catalog in a document-selection turn, parse the agent's
 piece-pruning turn offering the piece catalog only for those selected
 documents. It SHALL parse the agent's `unicron-pieces:` line, read only the
 selected pieces' full text into the task prompt, and only then deliver the
-task prompt in the same session. The selection turns SHALL NOT perform the
-step or write files. The runner SHALL NOT inject the sidecar's repository
+task prompt in the same session. The selection turns SHALL run with tools
+disabled and SHALL NOT perform the step or write files. The runner SHALL NOT
+inject the sidecar's repository
 guidance (`AGENTS.md`) or any fixed baseline sidecar text outside the
 agent-selected pieces; the task prompt SHALL carry bestpractices text only
 from pieces selected for the current role and ticket.
@@ -332,7 +333,7 @@ from pieces selected for the current role and ticket.
 #### Scenario: Selection protocol violation fails the step
 
 - **WHEN** either selection turn ends without an assistant message, without
-  its selection line, or with a terminal run error
+  its selection line, with malformed ids, or with a terminal run error
 - **THEN** the step is recorded as failed with a summary naming the selection
   failure, and no later selection or task prompt is delivered
 
