@@ -352,6 +352,35 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
 });
 
 test.describe("project creation progress", () => {
+  test("an idle board discovers and clears a creation started elsewhere", async ({ page }) => {
+    const unique = `discovery-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 6)}`;
+    const projectDir = path.join(projectsRoot, unique);
+    const marker = path.join(projectsRoot, `.unicron-creation-pending-${unique}`);
+
+    try {
+      const initialRefresh = page.waitForResponse((response) =>
+        response.url().includes("/fn/board"),
+      );
+      await page.goto(boardUrl());
+      await initialRefresh;
+      const panel = page.getByTestId("project-creation-progress");
+      await expect(panel).toHaveCount(0);
+
+      fs.mkdirSync(projectDir, { recursive: true });
+      fs.writeFileSync(marker, "");
+      await expect(panel).toHaveAttribute("data-state", "paused", { timeout: 10_000 });
+      await expect(panel).toContainText(unique);
+
+      fs.rmSync(marker, { force: true });
+      await expect(panel).toHaveCount(0, { timeout: 10_000 });
+    } finally {
+      fs.rmSync(projectDir, { recursive: true, force: true });
+      fs.rmSync(marker, { force: true });
+    }
+  });
+
   test("a pending folder shows its paused step, follows markers without reload, and clears when removed", async ({
     page,
   }) => {

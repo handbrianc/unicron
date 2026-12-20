@@ -1857,6 +1857,47 @@ async fn board_reports_pending_project_creation_progress() {
 }
 
 #[tokio::test]
+async fn resuming_an_older_pending_project_shows_its_own_progress() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _) = project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for (name, offset) in [("alpha", 0), ("zeta", 60)] {
+        std::fs::create_dir(root.path().join(name)).unwrap();
+        let marker = root
+            .path()
+            .join(format!(".unicron-creation-pending-{name}"));
+        std::fs::write(&marker, "").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(marker)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(offset))
+            .unwrap();
+    }
+
+    let (_, board) = get(&app, "/api/board").await;
+    assert_eq!(board["project_creation"]["name"], "zeta");
+
+    let bootstrap_guard = app.services.bootstrap_lock.lock().await;
+    let services = app.services.clone();
+    let create = tokio::spawn(async move { services.create_project("alpha").await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (_, board) = get(&app, "/api/board").await;
+            if board["project_creation"]["name"] == "alpha" {
+                assert_eq!(board["project_creation"]["active"], true);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("resumed project should become active");
+    drop(bootstrap_guard);
+    create.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn creation_announces_start_and_tracks_the_actual_project() {
     struct BlockingBootstrap {
         started: tokio::sync::Semaphore,

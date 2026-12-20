@@ -706,9 +706,9 @@ fn connect_events(
     // it up; the read is the same passive transcript GET as the SSE refresh.
     const TRANSCRIPT_POLL_MS: i32 = 750;
     // Project creation progress is derived from markers on disk, with no SSE
-    // event per step: poll the board while creation is pending or the server
-    // reports a pending project, and stop otherwise.
+    // event per step. Poll more slowly while idle to discover other clients.
     const PROJECT_PROGRESS_POLL_MS: i32 = 1000;
+    const PROJECT_IDLE_POLL_TICKS: u8 = 5;
 
     Effect::new(move |_| {
         let Ok(source) = web_sys::EventSource::new(crate::EVENTS_PATH) else {
@@ -791,10 +791,13 @@ fn connect_events(
                 .ok()
         });
         poll.forget();
+        let mut idle_ticks = 0;
         let board_poll = Closure::<dyn FnMut()>::new(move || {
             let pending = project_pending.get_untracked();
             let progress = board.get_untracked().project_creation.is_some();
-            if pending || progress {
+            idle_ticks += 1;
+            if pending || progress || idle_ticks >= PROJECT_IDLE_POLL_TICKS {
+                idle_ticks = 0;
                 refetch_board(board);
             }
         });
