@@ -41,7 +41,7 @@ use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
 use crate::bootstrap::{
     BootstrapReport, SystemProjectBootstrapper, pending_project_creation,
-    pending_project_marker_name,
+    pending_project_marker_name, project_creation_step,
 };
 use crate::dto::{
     BoardData, BoardEvent, Doc, MutationError, ProjectCreationProgress, ProjectData, SessionInfo,
@@ -96,6 +96,25 @@ impl ProjectHandle {
     }
 }
 
+/// Serializes project creation and exposes the current attempt to board reads.
+#[derive(Default)]
+pub struct ProjectCreationLock {
+    lock: tokio::sync::Mutex<()>,
+    active: std::sync::RwLock<Option<String>>,
+}
+
+struct ProjectCreationActivity<'a> {
+    lock: &'a ProjectCreationLock,
+    fanout: &'a dyn EventFanout,
+}
+
+impl Drop for ProjectCreationActivity<'_> {
+    fn drop(&mut self) {
+        *self.lock.active.write().expect("creation state poisoned") = None;
+        self.fanout.publish(BoardEvent::Refresh);
+    }
+}
+
 /// Everything the board needs, behind ports. Cloned freely.
 #[derive(Clone)]
 pub struct AppServices {
@@ -123,13 +142,13 @@ pub struct AppServices {
     /// project's documents. `None` when the instance booted unbound; never
     /// rewritten after boot.
     pub boot_binding: Option<PathBuf>,
-    /// Serializes the persist+swap tail of [`Self::create_project`] (design
+    /// Serializes [`Self::create_project`] including its persist+swap tail (design
     /// D5): the atomic `create_dir` only makes same-name races produce one
     /// winner, so two creates with different names could otherwise
     /// interleave persist A, persist B, swap B, swap A — the live binding
     /// disagreeing with the persisted one until the next restart re-binds
     /// (design D2's `persisted` tier).
-    pub binding_lock: Arc<tokio::sync::Mutex<()>>,
+    pub binding_lock: Arc<ProjectCreationLock>,
     /// The configured projects root (design D1) — where
     /// [`Self::create_project`] builds new projects. Static per boot.
     pub projects_root: Option<PathBuf>,
@@ -177,7 +196,7 @@ impl AppServices {
             // The boot binding is the same resolved value (design D4): the
             // harness boots bound exactly as `real::start` would.
             boot_binding: config.project.path.as_ref().map(|_| config.project_path()),
-            binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+            binding_lock: Default::default(),
             projects_root: config.projects_root(),
             triggers: None,
             project_bootstrapper,
@@ -229,18 +248,28 @@ impl AppServices {
         let mut summaries: Vec<TicketSummary> =
             tickets.iter().map(|ticket| self.summary(ticket)).collect();
         summaries.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)));
-        let project_creation = self
-            .projects_root
-            .as_deref()
-            .and_then(pending_project_creation)
-            .map(|(name, step)| ProjectCreationProgress {
-                name,
-                step: step.to_string(),
-                // The lock guard from a successful try_lock drops at the end
-                // of this statement; an active create_project holds it for its
-                // whole lifetime.
-                active: self.binding_lock.try_lock().is_err(),
-            });
+        let active = self
+            .binding_lock
+            .active
+            .read()
+            .expect("creation state poisoned")
+            .clone();
+        let project_creation = self.projects_root.as_deref().and_then(|root| {
+            if let Some(name) = active {
+                let step = project_creation_step(&root.join(&name)).to_string();
+                Some(ProjectCreationProgress {
+                    name,
+                    step,
+                    active: true,
+                })
+            } else {
+                pending_project_creation(root).map(|(name, step)| ProjectCreationProgress {
+                    name,
+                    step: step.to_string(),
+                    active: false,
+                })
+            }
+        });
         Ok(BoardData {
             // The active binding's path; `None` while unbound — the board
             // renders the create-project form then (design D7).
@@ -907,7 +936,7 @@ impl AppServices {
         // OpenCode `/init` must never see unicron's internal bootstrap state
         // when it inspects the new project for `AGENTS.md`.
         let marker = root.join(pending_project_marker_name(name));
-        let _guard = self.binding_lock.lock().await;
+        let _guard = self.binding_lock.lock.lock().await;
         let created = match tokio::fs::create_dir(&target).await {
             Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -933,6 +962,16 @@ impl AppServices {
             }
             return Err(MutationError::new("storage", error.to_string()));
         }
+        *self
+            .binding_lock
+            .active
+            .write()
+            .expect("creation state poisoned") = Some(name.to_string());
+        let _activity = ProjectCreationActivity {
+            lock: &self.binding_lock,
+            fanout: self.fanout.as_ref(),
+        };
+        self.fanout.publish(BoardEvent::Refresh);
         // Scaffold and bootstrap run for both a freshly created folder and a
         // pending folder from an earlier interrupted create (resumable
         // because the marker survives a failed persistence attempt). Every

@@ -547,8 +547,7 @@ pub fn pending_project_marker_name(name: &str) -> String {
 /// name with its current bootstrap step code. Only a regular marker file
 /// (via `symlink_metadata`, not a directory or symlink) counts. When more than
 /// one interrupted marker is left behind, the most recently written one is
-/// reported (tie-broken by name) so an active create is not masked by an older
-/// pending folder.
+/// reported (tie-broken by name).
 pub fn pending_project_creation(projects_root: &Path) -> Option<(String, &'static str)> {
     let entries = std::fs::read_dir(projects_root).ok()?;
     let mut candidates: Vec<(std::time::SystemTime, String)> = entries
@@ -575,7 +574,7 @@ pub fn pending_project_creation(projects_root: &Path) -> Option<(String, &'stati
 }
 
 /// Current bootstrap step code for a project folder, in dependency order.
-fn project_creation_step(project: &Path) -> &'static str {
+pub(crate) fn project_creation_step(project: &Path) -> &'static str {
     if !has_git_marker(project) {
         return "preparing";
     }
