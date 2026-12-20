@@ -284,7 +284,9 @@ the task requested by the ticket. The runner SHALL provide the agent with the
 ticket's task context and the sidecar's section catalog, parse the agent's
 `unicron-sections:` selection line, read the selected full sections into the
 task prompt, and only then deliver the task prompt in the same session. The
-selection turn SHALL NOT perform the step or write files.
+selection turn SHALL run with tools disabled and SHALL NOT perform the step or
+write files. The sidecar charter SHALL be supplied as baseline context before
+selection and in the task prompt, regardless of the selected sections.
 
 #### Scenario: Agent selects sections for the ticket task
 
@@ -308,13 +310,13 @@ selection turn SHALL NOT perform the step or write files.
 #### Scenario: Selection protocol violation fails the step
 
 - **WHEN** the selection turn ends without an assistant message, without a
-  `unicron-sections:` line, or with a terminal run error
+  `unicron-sections:` line, with malformed section ids, or with a terminal run error
 - **THEN** the step is recorded as failed with a summary naming the selection
   failure, and no task prompt is delivered
 
 #### Scenario: Unknown section ids are ignored
 
-- **WHEN** the selection line names ids that are not in the loaded library
+- **WHEN** the selection line names well-formed ids that are not in the loaded library
 - **THEN** the unknown ids are ignored, the valid selected sections are loaded
   into the task prompt, and the step proceeds
 

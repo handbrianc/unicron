@@ -152,6 +152,20 @@ pub trait SessionGateway: Send + Sync {
         prompt: String,
     ) -> impl Future<Output = Result<(), GatewayError>> + Send;
 
+    /// Run a selection turn with every tool denied. Unsupported gateways
+    /// must fail rather than silently run the prompt with normal permissions.
+    fn send_prompt_without_tools(
+        &self,
+        _session_id: &str,
+        _prompt: String,
+    ) -> impl Future<Output = Result<(), GatewayError>> + Send {
+        async {
+            Err(GatewayError::Backend(
+                "tool-free prompts are not supported by this gateway".to_string(),
+            ))
+        }
+    }
+
     fn transcript(
         &self,
         session_id: &str,

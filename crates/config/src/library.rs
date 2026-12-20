@@ -204,27 +204,17 @@ fn parse_document(
 
 fn collect_headings(lines: &[&str]) -> Vec<Heading> {
     let mut headings = Vec::new();
-    let mut fence: Option<char> = None;
+    let mut fence: Option<(char, usize)> = None;
     for (line_index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        let fence_char = if trimmed.starts_with("```") {
-            Some('`')
-        } else if trimmed.starts_with("~~~") {
-            Some('~')
-        } else {
-            None
-        };
-        match (fence, fence_char) {
-            (None, Some(marker)) => {
-                fence = Some(marker);
-                continue;
-            }
-            (Some(open), Some(marker)) if open == marker => {
+        if let Some((open_char, open_len)) = fence {
+            if is_fence_close(line, open_char, open_len) {
                 fence = None;
-                continue;
             }
-            (Some(_), _) => continue,
-            (None, None) => {}
+            continue;
+        }
+        if let Some((marker, len)) = fence_open(line) {
+            fence = Some((marker, len));
+            continue;
         }
         if let Some((level, raw)) = parse_heading(line) {
             headings.push(Heading {
@@ -237,14 +227,61 @@ fn collect_headings(lines: &[&str]) -> Vec<Heading> {
     headings
 }
 
+fn fence_open(line: &str) -> Option<(char, usize)> {
+    let indent = leading_spaces(line);
+    if indent > 3 || line.as_bytes().get(indent) == Some(&b'\t') {
+        return None;
+    }
+    let rest = &line[indent..];
+    let marker = rest.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let len = rest
+        .bytes()
+        .take_while(|byte| *byte == marker as u8)
+        .count();
+    if len < 3 {
+        return None;
+    }
+    if marker == '`' && rest[len..].contains('`') {
+        return None;
+    }
+    Some((marker, len))
+}
+
+fn is_fence_close(line: &str, marker: char, open_len: usize) -> bool {
+    let indent = leading_spaces(line);
+    if indent > 3 || line.as_bytes().get(indent) == Some(&b'\t') {
+        return false;
+    }
+    let rest = &line[indent..];
+    let len = rest
+        .bytes()
+        .take_while(|byte| *byte == marker as u8)
+        .count();
+    len >= open_len && rest[len..].chars().all(|ch| ch == ' ' || ch == '\t')
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|byte| *byte == b' ').count()
+}
+
 fn parse_heading(line: &str) -> Option<(u8, &str)> {
-    let trimmed = line.trim_start();
-    let hashes = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+    let indent = leading_spaces(line);
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    if rest.starts_with('\t') {
+        return None;
+    }
+    let hashes = rest.bytes().take_while(|byte| *byte == b'#').count();
     if !(1..=6).contains(&hashes) {
         return None;
     }
-    let rest = &trimmed[hashes..];
-    let mut chars = rest.chars();
+    let raw_rest = &rest[hashes..];
+    let mut chars = raw_rest.chars();
     match chars.next() {
         Some(' ' | '\t') => Some((hashes as u8, chars.as_str().trim())),
         _ => None,
@@ -379,6 +416,44 @@ mod tests {
         assert_eq!(headings, vec!["1. Scope", "1.1 Real"]);
         assert!(library.sections()[0].text.contains("# not a heading"));
         assert_eq!(library.sections().len(), 2);
+    }
+
+    #[test]
+    fn fence_close_requires_matching_length() {
+        let content = "# 1. Scope\n\n````md\n# hidden\n```\n## still hidden\n````\n\n## 1.1 Real\n";
+        let library = SidecarLibrary::from_documents([document("src/vol-04-fences.md", content)]);
+        let headings: Vec<&str> = library
+            .sections()
+            .iter()
+            .map(|section| section.heading.as_str())
+            .collect();
+        assert_eq!(headings, vec!["1. Scope", "1.1 Real"]);
+    }
+
+    #[test]
+    fn fence_close_must_have_no_trailing_content() {
+        let content =
+            "# 1. Scope\n\n```md\n# hidden\n``` trailing\n## still hidden\n```\n\n## 1.1 Real\n";
+        let library = SidecarLibrary::from_documents([document("src/vol-05-fences.md", content)]);
+        let headings: Vec<&str> = library
+            .sections()
+            .iter()
+            .map(|section| section.heading.as_str())
+            .collect();
+        assert_eq!(headings, vec!["1. Scope", "1.1 Real"]);
+    }
+
+    #[test]
+    fn ignores_atx_headings_with_four_spaces_or_tab_indentation() {
+        let content =
+            "# 1. Scope\n\n    # Not a heading\n\t## Also not a heading\n\n   ## 1.1 Real\n";
+        let library = SidecarLibrary::from_documents([document("src/vol-06-headings.md", content)]);
+        let headings: Vec<&str> = library
+            .sections()
+            .iter()
+            .map(|section| section.heading.as_str())
+            .collect();
+        assert_eq!(headings, vec!["1. Scope", "1.1 Real"]);
     }
 
     #[test]

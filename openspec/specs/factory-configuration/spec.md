@@ -259,13 +259,13 @@ NOT mount the unicron checkout into the app container.
 ### Requirement: Sidecar documents are indexed as selectable sections
 
 The bestpractices sidecar loader SHALL parse the sidecar's Markdown documents
-under `src/` (excluding the role-foundations volume already loaded as shared
-role guidance) into selectable sections delimited by levels 1-2 Markdown
+under `src/` (excluding the charter and role-foundations volumes already loaded
+as shared role guidance) into selectable sections delimited by levels 1-2 Markdown
 headings outside fenced code blocks. Each section SHALL carry a stable id, its
 document path and title, its heading, and its verbatim hierarchical text, and
 the loader SHALL expose a deterministic catalog and id resolution for
 task-scoped context loading. The existing baseline role guidance SHALL remain
-loaded for every role.
+loaded for every role, including the complete charter.
 
 #### Scenario: Sidecar library exposes a section catalog
 

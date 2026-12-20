@@ -15,6 +15,7 @@ const CLONE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The sidecar file carrying the role foundations, relative to the sidecar
 /// root (`AGENTS.md` sits next to it at the root).
 const SIDECAR_FOUNDATIONS_PATH: &str = "src/vol-22-role-foundations.md";
+const SIDECAR_CHARTER_PATH: &str = "src/vol-00-charter.md";
 
 /// The loaded sidecar: the shared role guidance baseline plus the parsed
 /// section library used for task-scoped context loading.
@@ -24,9 +25,9 @@ pub struct SidecarContext {
     pub library: SidecarLibrary,
 }
 
-/// Loads the sidecar's repository guidance, role foundations, and selectable
-/// Markdown sections. Remote references are checked out temporarily for the
-/// read.
+/// Loads the sidecar's repository guidance, charter, role foundations, and
+/// selectable Markdown sections. Remote references are checked out
+/// temporarily for the read.
 pub fn load_sidecar(source: &str) -> Result<SidecarContext, String> {
     let (root, _checkout) = match classify_sidecar(source) {
         SidecarRef::Local(path) => {
@@ -46,8 +47,9 @@ pub fn load_sidecar(source: &str) -> Result<SidecarContext, String> {
     };
 
     let guidance = read_required(&root, "AGENTS.md")?;
+    let charter = read_required(&root, SIDECAR_CHARTER_PATH)?;
     let foundations = read_required(&root, SIDECAR_FOUNDATIONS_PATH)?;
-    let shared = format!("{guidance}\n\n{foundations}");
+    let shared = format!("{guidance}\n\n{charter}\n\n{foundations}");
     let instructions = ROLES
         .into_iter()
         .map(|role| (role, shared.clone()))
@@ -59,8 +61,8 @@ pub fn load_sidecar(source: &str) -> Result<SidecarContext, String> {
     })
 }
 
-/// Loads the sidecar's repository guidance and role foundations for every
-/// factory role. Remote references are checked out temporarily for the read.
+/// Loads the sidecar's repository guidance, charter, and role foundations for
+/// every factory role. Remote references are checked out temporarily.
 pub fn load_sidecar_instructions(source: &str) -> Result<HashMap<Role, String>, String> {
     load_sidecar(source).map(|context| context.instructions)
 }
@@ -77,7 +79,7 @@ fn load_library(root: &Path) -> Result<SidecarLibrary, String> {
             .strip_prefix(root)
             .map(|relative| relative.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.to_string_lossy().into_owned());
-        if relative == SIDECAR_FOUNDATIONS_PATH {
+        if relative == SIDECAR_FOUNDATIONS_PATH || relative == SIDECAR_CHARTER_PATH {
             continue;
         }
         let content = std::fs::read_to_string(&path)
@@ -196,6 +198,7 @@ mod tests {
         ));
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("AGENTS.md"), "shared guardrails").unwrap();
+        std::fs::write(root.join("src/vol-00-charter.md"), "charter rules").unwrap();
         std::fs::write(
             root.join("src/vol-22-role-foundations.md"),
             "role foundations",
@@ -214,6 +217,7 @@ mod tests {
         for role in ROLES {
             let guidance = &instructions[&role];
             assert!(guidance.contains("shared guardrails"));
+            assert!(guidance.contains("charter rules"));
             assert!(guidance.contains("role foundations"));
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -277,13 +281,28 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_sidecar_missing_charter() {
+        let root = temp_sidecar();
+        std::fs::remove_file(root.join("src/vol-00-charter.md")).unwrap();
+        let error = load_sidecar_instructions(root.to_str().expect("UTF-8 temp path"))
+            .expect_err("missing charter");
+        assert!(error.contains("vol-00-charter.md"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn checks_out_remote_sidecars_temporarily() {
         let root = temp_sidecar();
         for args in [
             vec!["init", "--quiet"],
             vec!["config", "user.email", "test@example.invalid"],
             vec!["config", "user.name", "Unicron Test"],
-            vec!["add", "AGENTS.md", "src/vol-22-role-foundations.md"],
+            vec![
+                "add",
+                "AGENTS.md",
+                "src/vol-00-charter.md",
+                "src/vol-22-role-foundations.md",
+            ],
             vec!["commit", "--quiet", "-m", "sidecar fixture"],
         ] {
             let output = Command::new("git")

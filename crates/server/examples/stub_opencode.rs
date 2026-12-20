@@ -10,6 +10,7 @@
 //!   and emits `session.text.ended` + `session.idle`,
 //! - `GET    /api/session/{id}` — the session detail (`time.busy`/`time.idle`
 //!   the runner's prompt completion poll reads),
+//! - `PATCH  /api/session/{id}` — replace the session's permission rules,
 //! - `DELETE /api/session/{id}` — closes a session (emits `session.deleted`),
 //! - `GET    /api/session/{id}/message` — the transcript (stored messages),
 //! - `POST   /stub/emit` — test hook: `{session_id, text?, status?, error?}`
@@ -53,6 +54,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio_stream::StreamExt;
+use unicron_opencode_client::PermissionRule;
 
 /// A session's binding: (ticket, role, factory directory) — the ticket/role
 /// parsed from the session title, the factory root from the creation
@@ -174,6 +176,14 @@ struct CreateSessionBody {
     model: Option<Value>,
     #[serde(default)]
     location: Option<LocationBody>,
+    #[serde(default)]
+    permissions: Option<Vec<PermissionRule>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateSessionBody {
+    #[serde(default)]
+    permissions: Option<Vec<PermissionRule>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,8 +207,22 @@ fn main() {
 }
 
 async fn async_main() {
+    let app = app(stub_state());
+
+    let bind = std::env::var("STUB_BIND").unwrap_or_else(|_| "127.0.0.1:0".to_string());
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await
+        .unwrap_or_else(|error| panic!("bind stub opencode on {bind}: {error}"));
+    let addr = listener.local_addr().expect("local addr");
+    println!("stub opencode listening on {addr}");
+    axum::serve(listener, app)
+        .await
+        .expect("serve stub opencode");
+}
+
+fn stub_state() -> StubState {
     let (tx, _) = broadcast::channel(64);
-    let state = StubState {
+    StubState {
         messages: Arc::new(Mutex::new(BTreeMap::new())),
         sessions: Arc::new(Mutex::new(BTreeMap::new())),
         details: Arc::new(Mutex::new(BTreeMap::new())),
@@ -206,9 +230,11 @@ async fn async_main() {
         shells: Arc::new(Mutex::new(BTreeMap::new())),
         active: Arc::new(Mutex::new(BTreeSet::new())),
         tx,
-    };
+    }
+}
 
-    let app = axum::Router::new()
+fn app(state: StubState) -> axum::Router {
+    axum::Router::new()
         .route("/api/event", axum::routing::get(events))
         .route("/api/session", axum::routing::post(create_session))
         .route(
@@ -217,7 +243,9 @@ async fn async_main() {
         )
         .route(
             "/api/session/{session_id}",
-            axum::routing::get(session_detail).delete(close_session),
+            axum::routing::get(session_detail)
+                .patch(update_session)
+                .delete(close_session),
         )
         .route(
             "/api/session/{session_id}/message",
@@ -239,17 +267,7 @@ async fn async_main() {
             axum::routing::get(session_page),
         )
         .route("/stub/emit", axum::routing::post(emit))
-        .with_state(state);
-
-    let bind = std::env::var("STUB_BIND").unwrap_or_else(|_| "127.0.0.1:0".to_string());
-    let listener = tokio::net::TcpListener::bind(&bind)
-        .await
-        .unwrap_or_else(|error| panic!("bind stub opencode on {bind}: {error}"));
-    let addr = listener.local_addr().expect("local addr");
-    println!("stub opencode listening on {addr}");
-    axum::serve(listener, app)
-        .await
-        .expect("serve stub opencode");
+        .with_state(state)
 }
 
 async fn events(
@@ -282,7 +300,7 @@ async fn create_session(
         .unwrap_or_default();
     lock(&state.sessions).insert(id.clone(), (binding.0, binding.1, directory.clone()));
 
-    let info = json!({
+    let mut info = json!({
         "id": id,
         "projectID": "stub",
         "cost": 0.0,
@@ -294,6 +312,9 @@ async fn create_session(
         "agent": body.agent,
         "model": body.model,
     });
+    if let Some(permissions) = body.permissions {
+        info["permissions"] = json!(permissions);
+    }
     // `session.created`: the transcript mirror binds ticket sessions here.
     let _ = state.tx.send(json!({
         "id": format!("evt_{}", nanos()),
@@ -320,6 +341,7 @@ async fn prompt(
     Path(session_id): Path<String>,
     Json(body): Json<PromptBody>,
 ) -> Json<Value> {
+    let prompt_created = now_ms();
     let binding = lock(&state.sessions)
         .get(&session_id)
         .cloned()
@@ -350,7 +372,7 @@ async fn prompt(
     transcript.push(json!({
         "id": user_id,
         "type": "user",
-        "time": { "created": now_ms() },
+        "time": { "created": prompt_created },
         "text": text,
     }));
     transcript.push(json!({
@@ -408,7 +430,7 @@ async fn prompt(
         "data": {
             "id": user_id,
             "sessionID": session_id,
-            "time": { "created": now_ms() },
+            "time": { "created": prompt_created },
             "type": "user",
             "payload": { "text": text },
             "delivery": "steer",
@@ -439,6 +461,21 @@ async fn session_detail(
         Some(info) => Json(json!({ "data": info })).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+async fn update_session(
+    State(state): State<StubState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<UpdateSessionBody>,
+) -> StatusCode {
+    let mut details = lock(&state.details);
+    let Some(info) = details.get_mut(&session_id) else {
+        return StatusCode::NOT_FOUND;
+    };
+    if let Some(permissions) = body.permissions {
+        info["permissions"] = json!(permissions);
+    }
+    StatusCode::NO_CONTENT
 }
 
 async fn messages(State(state): State<StubState>, Path(session_id): Path<String>) -> Json<Value> {
@@ -479,6 +516,128 @@ mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+    use unicron_core::{ActorRole, SessionGateway, SessionRequest, Ticket};
+    use unicron_opencode_client::OpenCodeClient;
+    use unicron_orchestrator::OpenCodeSessionGateway;
+
+    #[tokio::test]
+    async fn selection_restores_permissions_before_a_normal_task() {
+        let state = stub_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = app(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = OpenCodeClient::new(&format!("http://{address}")).unwrap();
+        let gateway = OpenCodeSessionGateway::new(client.clone(), "/stub");
+        let handle = gateway
+            .open(SessionRequest {
+                ticket_id: Ticket::new("stub selection").id,
+                role: ActorRole::Implementer,
+                model: None,
+                directory: None,
+            })
+            .await
+            .unwrap();
+        let original = vec![PermissionRule {
+            action: "edit".into(),
+            resource: "restricted/*".into(),
+            effect: "deny".into(),
+        }];
+        client
+            .update_session_permissions(&handle.session_id, original.clone())
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            gateway.send_prompt_without_tools(
+                &handle.session_id,
+                "You are selecting best practices context before acting as the implementer".into(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(lock(&state.attempts).is_empty());
+        assert_eq!(
+            client
+                .get_session(&handle.session_id)
+                .await
+                .unwrap()
+                .permissions,
+            Some(original)
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            gateway.send_prompt(&handle.session_id, "implement the task".into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(lock(&state.attempts).values().copied().sum::<u32>(), 1);
+        let transcript = gateway.transcript(&handle.session_id).await.unwrap();
+        assert!(
+            transcript
+                .iter()
+                .any(|entry| entry.content == "unicron-sections: none")
+        );
+        assert!(
+            transcript
+                .iter()
+                .any(|entry| entry.content.contains("unicron-verdict:"))
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn permission_patch_replaces_rules_and_missing_session_is_not_found() {
+        let state = stub_state();
+        let router = app(state.clone());
+        let created = create_session(
+            State(state),
+            Json(CreateSessionBody {
+                title: Some("example".into()),
+                agent: None,
+                model: None,
+                location: None,
+                permissions: Some(vec![PermissionRule {
+                    action: "read".into(),
+                    resource: "*".into(),
+                    effect: "allow".into(),
+                }]),
+            }),
+        )
+        .await;
+        let id = created.0["data"]["id"].as_str().unwrap();
+        let path = format!("/api/session/{id}");
+        let patch = |uri: &str, body: &str| {
+            Request::builder()
+                .method("PATCH")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let response = router
+            .clone()
+            .oneshot(patch(&path, r#"{"permissions":[]}"#))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let detail: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail["data"]["permissions"], json!([]));
+        assert_eq!(detail["data"]["title"], "example");
+        let missing = router
+            .oneshot(patch("/api/session/ses_missing", r#"{"permissions":[]}"#))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
 
     #[tokio::test]
     async fn session_page_escapes_decoded_path_segments() {

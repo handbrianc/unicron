@@ -272,8 +272,16 @@ fn parse_selection_ids(rest: &str) -> Result<Vec<String>, String> {
             .trim()
             .trim_matches(|ch| matches!(ch, '`' | '"' | '\'' | '[' | ']' | '.'))
             .trim();
-        if id.is_empty() || id.eq_ignore_ascii_case("none") {
-            continue;
+        let valid = id.split_once('#').is_some_and(|(document, heading)| {
+            !document.is_empty()
+                && !document.chars().any(|ch| ch.is_whitespace() || ch == '#')
+                && !heading.is_empty()
+                && heading
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        });
+        if !valid {
+            return Err(format!("invalid bestpractices section id: {id}"));
         }
         if !ids.iter().any(|existing| existing == id) {
             ids.push(id.to_string());
@@ -459,13 +467,23 @@ fn push_ticket_details(prompt: &mut String, ticket: &Ticket) {
 /// The selection prompt delivered before a role's task prompt: the ticket's
 /// task context and the sidecar section catalog, asking the role agent to
 /// name the bestpractices sections necessary for the ticket being worked.
-fn build_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &str) -> String {
+fn build_selection_prompt(
+    ticket: &Ticket,
+    role: ActorRole,
+    catalog: &str,
+    instructions: Option<&str>,
+) -> String {
     let mut prompt = String::new();
     prompt.push_str(&format!(
         "You are selecting best practices context before acting as the {role} for ticket {} \
          (\"{}\"), currently in status {}.\n",
         ticket.id, ticket.title, ticket.status
     ));
+    if let Some(instructions) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push('\n');
+        prompt.push_str(instructions);
+        prompt.push('\n');
+    }
     push_ticket_details(&mut prompt, ticket);
     prompt.push_str(&format!(
         "\n## Best practices section selection\n\
@@ -521,7 +539,7 @@ fn build_prompt_with_sections(
                 "\n---\n<!-- section {} | {} -->\n{}\n",
                 section.id,
                 section.document,
-                section.text.trim()
+                section.text
             ));
         }
         prompt.push('\n');
@@ -1388,10 +1406,11 @@ where
             .filter(|library| !library.is_empty())
         {
             Some(library) => {
-                let selection_prompt = build_selection_prompt(ticket, role, &library.catalog());
+                let selection_prompt =
+                    build_selection_prompt(ticket, role, &library.catalog(), instructions);
                 if let Err(error) = self
                     .gateway
-                    .send_prompt(&handle.session_id, selection_prompt)
+                    .send_prompt_without_tools(&handle.session_id, selection_prompt)
                     .await
                 {
                     return RoleOutcome::failed(
@@ -1446,6 +1465,11 @@ where
         };
 
         let prompt = build_prompt_with_sections(ticket, role, instructions, &selected_sections);
+        let task_prompt_to_match = self
+            .library
+            .as_deref()
+            .filter(|library| !library.is_empty())
+            .map(|_| prompt.clone());
         if let Err(error) = self.gateway.send_prompt(&handle.session_id, prompt).await {
             return RoleOutcome::failed(
                 Some(handle.session_id),
@@ -1465,7 +1489,29 @@ where
             }
         };
 
-        match parse_verdict(&transcript) {
+        // The reused session still contains the selection turn. Only messages
+        // after that turn may decide whether the task prompt completed or what
+        // verdict it returned; otherwise a selection reply that happens to
+        // include a verdict can make a silent task look successful.
+        let task_transcript = if let Some(task_prompt) = task_prompt_to_match {
+            match transcript
+                .iter()
+                .rposition(|entry| entry.speaker == "user" && entry.content == task_prompt)
+            {
+                Some(index) => &transcript[index + 1..],
+                None => {
+                    return RoleOutcome::failed(
+                        Some(handle.session_id),
+                        format!("the {role} transcript has no task-prompt message"),
+                        Vec::new(),
+                    );
+                }
+            }
+        } else {
+            &transcript
+        };
+
+        match parse_verdict(task_transcript) {
             Verdict::Completed { change_id } => {
                 // The planner's drafted change rides the verdict line (D3);
                 // when the verdict carries no id, the directory diff decides
@@ -1747,6 +1793,14 @@ mod tests {
     impl SessionGateway for DraftingGateway {
         async fn open(&self, request: SessionRequest) -> Result<SessionHandle, GatewayError> {
             self.inner.open(request).await
+        }
+
+        async fn send_prompt_without_tools(
+            &self,
+            session_id: &str,
+            prompt: String,
+        ) -> Result<(), GatewayError> {
+            self.inner.send_prompt_without_tools(session_id, prompt).await
         }
 
         async fn send_prompt(&self, session_id: &str, prompt: String) -> Result<(), GatewayError> {
@@ -4231,6 +4285,26 @@ mod tests {
             )]),
             Ok(vec!["vol-01-code#1-scope".to_string()])
         );
+        for invalid in [
+            "some prose",
+            ",",
+            "vol-01-code#1-scope,",
+            "none, vol-01-code#1-scope",
+            "vol-01-code#",
+            "vol-01-code#1-scope#extra",
+        ] {
+            assert!(
+                parse_section_selection(&[assistant_entry(&format!(
+                    "unicron-sections: {invalid}"
+                ))])
+                .is_err(),
+                "{invalid}"
+            );
+        }
+        assert_eq!(
+            parse_section_selection(&[assistant_entry("unicron-sections: unknown#valid")]),
+            Ok(vec!["unknown#valid".to_string()])
+        );
 
         let missing = parse_section_selection(&[assistant_entry("unicron-verdict: ok")])
             .expect_err("missing selection line");
@@ -4265,7 +4339,12 @@ mod tests {
             vec!["test suite passes".to_string()],
         );
         let library = section_library();
-        let prompt = build_selection_prompt(&ticket, ActorRole::Verifier, &library.catalog());
+        let prompt = build_selection_prompt(
+            &ticket,
+            ActorRole::Verifier,
+            &library.catalog(),
+            Some("charter rules"),
+        );
 
         assert!(
             prompt.starts_with(
@@ -4281,6 +4360,7 @@ mod tests {
         assert!(prompt.contains("## Proposal"), "{prompt}");
         assert!(prompt.contains("vol-01-code#1-scope"), "{prompt}");
         assert!(prompt.contains("unicron-sections:"), "{prompt}");
+        assert!(prompt.contains("charter rules"), "{prompt}");
         assert!(prompt.contains("Do not perform the step yet"), "{prompt}");
         assert!(!prompt.contains("unicron-verdict:"), "{prompt}");
     }
@@ -4325,12 +4405,136 @@ mod tests {
         assert!(prompt.contains("## Your step"), "{prompt}");
     }
 
+    #[test]
+    fn task_prompt_preserves_selected_section_whitespace() {
+        let library = SidecarLibrary::from_documents([(
+            "src/example.md".to_string(),
+            "    code example\n\n  more text".to_string(),
+        )]);
+        let section = &library.sections()[0];
+        let prompt = build_prompt_with_sections(
+            &ticket_in(Status::Verifying),
+            ActorRole::Verifier,
+            None,
+            &[section],
+        );
+        assert!(prompt.contains("\n    code example\n\n  more text\n"), "{prompt}");
+    }
+
+    struct TurnScriptedGateway {
+        inner: StubSessionGateway,
+        selection_reply: String,
+        task_reply: Option<String>,
+        transcript_reads: Mutex<usize>,
+    }
+
+    impl TurnScriptedGateway {
+        fn new(selection_reply: &str, task_reply: Option<&str>) -> Self {
+            Self {
+                inner: StubSessionGateway::new(),
+                selection_reply: selection_reply.to_string(),
+                task_reply: task_reply.map(str::to_string),
+                transcript_reads: Mutex::new(0),
+            }
+        }
+
+        fn prompts(&self) -> Vec<(String, String)> {
+            self.inner.prompts()
+        }
+
+        fn tool_free_prompts(&self) -> Vec<String> {
+            self.inner.tool_free_prompts()
+        }
+    }
+
+    impl SessionGateway for TurnScriptedGateway {
+        async fn open(&self, request: SessionRequest) -> Result<SessionHandle, GatewayError> {
+            self.inner.open(request).await
+        }
+
+        async fn send_prompt_without_tools(
+            &self,
+            session_id: &str,
+            prompt: String,
+        ) -> Result<(), GatewayError> {
+            self.inner.send_prompt_without_tools(session_id, prompt).await
+        }
+
+        async fn send_prompt(&self, session_id: &str, prompt: String) -> Result<(), GatewayError> {
+            self.inner.send_prompt(session_id, prompt).await
+        }
+
+        async fn transcript(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, GatewayError> {
+            let read = {
+                let mut reads = self.transcript_reads.lock().unwrap();
+                let read = *reads;
+                *reads += 1;
+                read
+            };
+            if read == 0 {
+                return Ok(vec![
+                    assistant_entry(&self.selection_reply),
+                    idle_entry("run succeeded"),
+                ]);
+            }
+
+            let prompts = self.inner.prompts();
+            let task_prompt = prompts.last().expect("task prompt was delivered").1.clone();
+            let mut transcript = vec![
+                assistant_entry(&self.selection_reply),
+                idle_entry("run succeeded"),
+                TranscriptEntry {
+                    speaker: "user".to_string(),
+                    content: task_prompt,
+                    at: unicron_core::time::now(),
+                },
+            ];
+            if let Some(reply) = &self.task_reply {
+                transcript.push(assistant_entry(reply));
+            }
+            transcript.push(idle_entry("run succeeded"));
+            if prompts
+                .last()
+                .is_none_or(|(prompt_session, _)| prompt_session != session_id)
+            {
+                return Err(GatewayError::SessionNotFound(session_id.to_string()));
+            }
+            Ok(transcript)
+        }
+
+        async fn close(&self, session_id: &str) -> Result<(), GatewayError> {
+            self.inner.close(session_id).await
+        }
+    }
+
+    type TurnScriptedRunner = RoleRunner<
+        InMemoryWorkQueue,
+        TurnScriptedGateway,
+        InMemoryTicketRepository,
+        CollectorFanout,
+    >;
+
+    fn turn_scripted_runner(selection_reply: &str, task_reply: Option<&str>) -> TurnScriptedRunner {
+        RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            TurnScriptedGateway::new(selection_reply, task_reply),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                library: Some(Arc::new(section_library())),
+                proof_verifier: Some(fake_verified_proof),
+                ..RunnerOptions::default()
+            },
+        )
+    }
+
     #[tokio::test]
     async fn a_role_step_selects_and_reads_task_relevant_sections_in_the_same_session() {
-        let runner = test_runner_with_library(section_library());
-        runner.gateway().set_transcript(vec![assistant_entry(
+        let runner = turn_scripted_runner(
             "unicron-sections: vol-01-code#1-1-clarity\nunicron-verdict: ok",
-        )]);
+            Some("task work complete\nunicron-verdict: ok"),
+        );
         let ticket = ticket_in(Status::Verifying);
 
         let outcome = runner
@@ -4341,6 +4545,11 @@ mod tests {
         let prompts = runner.gateway().prompts();
         assert_eq!(prompts.len(), 2, "selection prompt then task prompt");
         assert_eq!(prompts[0].0, prompts[1].0, "both turns share one session");
+        assert_eq!(
+            runner.gateway().tool_free_prompts(),
+            vec![prompts[0].0.clone()],
+            "only the selection prompt uses tool-free permissions"
+        );
         assert!(
             prompts[0].1.starts_with(
                 "You are selecting best practices context before acting as the verifier"
@@ -4375,10 +4584,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_none_selection_proceeds_without_extra_sections() {
-        let runner = test_runner_with_library(section_library());
-        runner.gateway().set_transcript(vec![assistant_entry(
+        let runner = turn_scripted_runner(
             "unicron-sections: none\nunicron-verdict: ok",
-        )]);
+            Some("task work complete\nunicron-verdict: ok"),
+        );
         let ticket = ticket_in(Status::Verifying);
 
         let outcome = runner
@@ -4394,6 +4603,26 @@ mod tests {
             "{}",
             prompts[1].1
         );
+    }
+
+    #[tokio::test]
+    async fn a_silent_task_fails_even_when_selection_returned_a_verdict() {
+        let runner = turn_scripted_runner("unicron-sections: none\nunicron-verdict: ok", None);
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+
+        match outcome.kind {
+            OutcomeKind::Failed { summary, .. } => {
+                assert!(
+                    summary.contains("transcript has no assistant message"),
+                    "{summary}"
+                );
+            }
+            other => panic!("a selection verdict cannot complete a silent task: {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -4426,6 +4655,19 @@ mod tests {
             "{}",
             prompts[0].1
         );
+    }
+
+    #[tokio::test]
+    async fn a_tool_free_selection_failure_never_delivers_a_task_prompt() {
+        let runner = test_runner_with_library(section_library());
+        runner
+            .gateway()
+            .fail_tool_free_prompt(GatewayError::Backend("permission switch failed".into()));
+        let outcome = runner
+            .run_step(&ticket_in(Status::Verifying), ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert!(matches!(outcome.kind, OutcomeKind::Failed { .. }));
+        assert!(runner.gateway().prompts().is_empty());
     }
 
     #[tokio::test]
