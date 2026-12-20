@@ -7,11 +7,15 @@
  * through the public API / the UI itself.
  */
 
+import fs from "node:fs";
+import path from "node:path";
+
 import { expect, test } from "@playwright/test";
 
-import { cardInColumn, makeApi, state } from "./helpers";
+import { cardInColumn, e2eDir, makeApi, state } from "./helpers";
 
 const stateFile = ".state.json";
+const projectsRoot = path.join(e2eDir, ".projects");
 
 const boardUrl = () => `http://127.0.0.1:${state(stateFile).serverPort}`;
 const stubUrl = () => `http://127.0.0.1:${state(stateFile).stubPort!}`;
@@ -344,6 +348,74 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
     await expect(
       detail.locator(".missing-proposal a.link"),
     ).toHaveAttribute("href", "/api/files/openspec/config.yaml");
+  });
+});
+
+test.describe("project creation progress", () => {
+  test("a pending folder shows its paused step, follows markers without reload, and clears when removed", async ({
+    page,
+  }) => {
+    const unique = `progress-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 6)}`;
+    const projectDir = path.join(projectsRoot, unique);
+    const marker = path.join(projectsRoot, `.unicron-creation-pending-${unique}`);
+    const cleanup = () => {
+      fs.rmSync(projectDir, { recursive: true, force: true });
+      fs.rmSync(marker, { force: true });
+    };
+    cleanup();
+
+    try {
+      fs.mkdirSync(projectDir, { recursive: true });
+      fs.writeFileSync(marker, "");
+
+      await page.goto(boardUrl());
+      // The fixture server boots bound; reveal the create-project form as an
+      // operator would. The progress panel is visible regardless.
+      const toggle = page.getByTestId("new-project-toggle");
+      if ((await toggle.count()) > 0) {
+        await toggle.click();
+      }
+
+      const panel = page.getByTestId("project-creation-progress");
+      await expect(panel).toBeVisible();
+      await expect(panel).toHaveAttribute("role", "status");
+      await expect(panel).toHaveAttribute("aria-live", "polite");
+      // No active create request holds the lock for a seeded pending folder:
+      // the panel shows the paused/resume state at the first bootstrap step.
+      await expect(panel).toHaveAttribute("data-state", "paused");
+      await expect(panel).toHaveAttribute("data-step", "preparing");
+      await expect(panel).toContainText(unique);
+      await expect(panel).toContainText(/paused/i);
+      await expect(panel).toContainText("Preparing project folder and initializing git");
+      await expect(panel).toContainText("Submit the same project name again to resume");
+
+      // Advance bootstrap markers on disk one at a time: the open board polls
+      // the pending project and updates the step without a reload.
+      fs.mkdirSync(path.join(projectDir, ".git"), { recursive: true });
+      await expect(panel).toHaveAttribute("data-step", "openspec_init", {
+        timeout: 10_000,
+      });
+      await expect(panel).toContainText("Initializing OpenSpec workspace");
+
+      fs.mkdirSync(path.join(projectDir, "openspec"), { recursive: true });
+      fs.writeFileSync(
+        path.join(projectDir, "openspec", "config.yaml"),
+        "# Pending project OpenSpec configuration\n",
+      );
+      await expect(panel).toHaveAttribute("data-step", "opencode_init", {
+        timeout: 10_000,
+      });
+      await expect(panel).toContainText("Running OpenCode /init to generate AGENTS.md");
+      await expect(panel).toContainText("few minutes");
+
+      // Removing the marker clears the progress panel on the next board poll.
+      fs.rmSync(marker, { force: true });
+      await expect(panel).toHaveCount(0, { timeout: 10_000 });
+    } finally {
+      cleanup();
+    }
   });
 });
 

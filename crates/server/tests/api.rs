@@ -1811,6 +1811,68 @@ async fn create_project_creates_the_folder_binds_and_persists() {
     assert_eq!(status, StatusCode::CREATED, "{ticket}");
 }
 
+/// The board reports in-flight or paused project-creation progress derived
+/// from the sibling pending marker, the project folder's bootstrap markers,
+/// and the creation lock. Holding `binding_lock` marks it active; an
+/// interrupted creation (lock free) is paused; removing the marker clears it.
+#[tokio::test]
+async fn board_reports_pending_project_creation_progress() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+
+    // No pending marker: no progress entry.
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert!(board["project_creation"].is_null(), "{board}");
+
+    // A pending marker beside its project folder is reported as paused while
+    // no creation holds the lock.
+    let project = root.path().join("demo");
+    std::fs::create_dir(&project).unwrap();
+    let marker = root.path().join(".unicron-creation-pending-demo");
+    std::fs::write(&marker, "").unwrap();
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert_eq!(
+        board["project_creation"],
+        json!({"name": "demo", "step": "preparing", "active": false}),
+        "{board}"
+    );
+
+    // Markers added to the project folder advance the step without a reload.
+    std::fs::create_dir(project.join(".git")).unwrap();
+    let (_, board) = get(&app, "/api/board").await;
+    assert_eq!(
+        board["project_creation"],
+        json!({"name": "demo", "step": "openspec_init", "active": false}),
+        "{board}"
+    );
+
+    // A held creation lock marks the pending creation active; dropping the
+    // guard returns it to paused at the current step.
+    let guard = app.services.binding_lock.lock().await;
+    let (_, board) = get(&app, "/api/board").await;
+    assert_eq!(
+        board["project_creation"],
+        json!({"name": "demo", "step": "openspec_init", "active": true}),
+        "{board}"
+    );
+    drop(guard);
+    let (_, board) = get(&app, "/api/board").await;
+    assert_eq!(
+        board["project_creation"],
+        json!({"name": "demo", "step": "openspec_init", "active": false}),
+        "{board}"
+    );
+
+    // Removing the pending marker clears the progress payload.
+    std::fs::remove_file(&marker).unwrap();
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert!(board["project_creation"].is_null(), "{board}");
+}
+
 /// A bootstrap failure during project creation rolls the new folder back:
 /// nothing is bound, nothing is persisted, and no partial project remains.
 #[tokio::test]

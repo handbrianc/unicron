@@ -275,6 +275,16 @@ pub struct TranscriptData {
     pub error: Option<String>,
 }
 
+/// Progress of an in-flight or resumable project creation, derived from the
+/// pending marker and bootstrap markers on disk plus the creation lock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProjectCreationProgress {
+    pub name: String,
+    /// Stable step code: preparing | openspec_init | opencode_init | codegraph_setup | oh_my_opencode_slim | codegraph_index | finalizing
+    pub step: String,
+    pub active: bool,
+}
+
 /// The whole board payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct BoardData {
@@ -283,6 +293,10 @@ pub struct BoardData {
     #[serde(default)]
     pub project: Option<String>,
     pub tickets: Vec<TicketSummary>,
+    /// In-flight or resumable project completion progress; `None` when no
+    /// creation is pending.
+    #[serde(default)]
+    pub project_creation: Option<ProjectCreationProgress>,
 }
 
 /// A created factory project (design D5): the name is the top-level folder

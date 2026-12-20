@@ -39,10 +39,13 @@ use unicron_core::{
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
-use crate::bootstrap::{BootstrapReport, SystemProjectBootstrapper};
+use crate::bootstrap::{
+    BootstrapReport, SystemProjectBootstrapper, pending_project_creation,
+    pending_project_marker_name,
+};
 use crate::dto::{
-    BoardData, BoardEvent, Doc, MutationError, ProjectData, SessionInfo, TestResultsDto,
-    TicketDetail, TicketSummary, TranscriptData,
+    BoardData, BoardEvent, Doc, MutationError, ProjectCreationProgress, ProjectData, SessionInfo,
+    TestResultsDto, TicketDetail, TicketSummary, TranscriptData,
 };
 use crate::events::{EventFanout, InMemoryFanout};
 use mapping::{
@@ -226,6 +229,18 @@ impl AppServices {
         let mut summaries: Vec<TicketSummary> =
             tickets.iter().map(|ticket| self.summary(ticket)).collect();
         summaries.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)));
+        let project_creation = self
+            .projects_root
+            .as_deref()
+            .and_then(pending_project_creation)
+            .map(|(name, step)| ProjectCreationProgress {
+                name,
+                step: step.to_string(),
+                // The lock guard from a successful try_lock drops at the end
+                // of this statement; an active create_project holds it for its
+                // whole lifetime.
+                active: self.binding_lock.try_lock().is_err(),
+            });
         Ok(BoardData {
             // The active binding's path; `None` while unbound — the board
             // renders the create-project form then (design D7).
@@ -234,6 +249,7 @@ impl AppServices {
                 .get()
                 .map(|project| project.to_string_lossy().into_owned()),
             tickets: summaries,
+            project_creation,
         })
     }
 
@@ -890,7 +906,7 @@ impl AppServices {
         // The pending marker lives beside the project folder, not inside it:
         // OpenCode `/init` must never see unicron's internal bootstrap state
         // when it inspects the new project for `AGENTS.md`.
-        let marker = root.join(format!(".unicron-creation-pending-{name}"));
+        let marker = root.join(pending_project_marker_name(name));
         let _guard = self.binding_lock.lock().await;
         let created = match tokio::fs::create_dir(&target).await {
             Ok(()) => true,
