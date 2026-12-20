@@ -40,9 +40,16 @@ FROM debian:trixie-slim
 # Node/npm carry the two project-bootstrap CLIs: OpenSpec (`openspec init`)
 # and CodeGraph (`codegraph install`/`codegraph init`), both pinned. Lean
 # 4.37.0 machine-checks intent proofs in the dedicated verifier container;
-# the worker resolves UNICRON_LEAN_BIN or `lean` on PATH.
+# the worker resolves UNICRON_LEAN_BIN or `lean` on PATH. OpenJDK 21 and
+# Maven 3.9 let Java factory projects build and test inside the app container
+# (verified at image build time).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git nodejs npm openssh-client util-linux zstd \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl git nodejs npm openssh-client \
+        openjdk-21-jdk-headless maven util-linux zstd \
+    && java -version \
+    && javac -version \
+    && mvn -version \
     && npm install -g @fission-ai/openspec@1.13.2 @colbymchenry/codegraph@1.6.0 \
     && openspec --version \
     && codegraph --version \
