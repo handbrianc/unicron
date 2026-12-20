@@ -48,6 +48,10 @@ impl TestBootstrap {
     fn fail(&self, step: BootstrapStep, message: &str) {
         *self.failing.lock().unwrap() = Some(BootstrapError::new(step, message));
     }
+
+    fn clear_failure(&self) {
+        *self.failing.lock().unwrap() = None;
+    }
 }
 
 impl ProjectBootstrapper for TestBootstrap {
@@ -2319,5 +2323,71 @@ async fn a_failed_persistence_can_be_retried_even_if_it_committed() {
         );
         let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_create_preserves_the_folder_when_bootstrap_fails() {
+    for committed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(FailingSetActive {
+            inner: InMemoryFactoryStateStore::new(),
+            fail: std::sync::atomic::AtomicBool::new(true),
+            commit_before_error: committed,
+        });
+        let bootstrap = Arc::new(TestBootstrap::default());
+        let services = AppServices {
+            tickets: Arc::new(InMemoryTicketRepository::new()),
+            sessions: Arc::new(InMemorySessionGateway::new()),
+            session_store: Arc::new(InMemorySessionStore::new()),
+            transcripts: Arc::new(InMemoryTranscriptStore::new()),
+            escalations: Arc::new(InMemoryEscalationStore::new()),
+            factory_state: store.clone(),
+            fanout: InMemoryFanout::shared(64),
+            client: Arc::new(OpenCodeClient::new("http://127.0.0.1:1").expect("client")),
+            registry: SessionRegistry::new(),
+            project: ProjectHandle::new(None),
+            boot_binding: None,
+            binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+            projects_root: Some(root.path().to_path_buf()),
+            triggers: None,
+            project_bootstrapper: bootstrap.clone(),
+            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+        };
+        let app = TestApp {
+            router: build_router(services.clone()),
+            services,
+            transcripts: Arc::new(InMemoryTranscriptStore::new()),
+            bootstrap,
+        };
+
+        let (status, refusal) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refusal}");
+        assert_eq!(refusal["code"], "storage", "{refusal}");
+
+        let project_dir = root.path().join("alpha");
+        let marker = root.path().join(".unicron-creation-pending-alpha");
+        assert!(project_dir.join("openspec").is_dir());
+        assert!(marker.is_file());
+
+        app.bootstrap
+            .fail(BootstrapStep::OpencodeInit, "resumed bootstrap failed");
+        let (status, refusal) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refusal}");
+        assert_eq!(refusal["code"], "project_bootstrap", "{refusal}");
+        assert!(project_dir.join("openspec").is_dir());
+        assert!(
+            marker.is_file(),
+            "resumed bootstrap failure kept the pending folder"
+        );
+
+        app.bootstrap.clear_failure();
+        let (status, project) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+        assert_eq!(status, StatusCode::CREATED, "{project}");
+        assert!(!marker.exists());
+        assert_eq!(
+            store.inner.get_active().await.unwrap(),
+            Some(project_dir.to_string_lossy().into_owned())
+        );
     }
 }

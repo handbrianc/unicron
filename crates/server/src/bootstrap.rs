@@ -36,6 +36,7 @@ pub const CODEGRAPH_AGENTS_MARKER: &str = "<!-- CODEGRAPH_START -->";
 pub const DEFAULT_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(300);
 /// Poll interval for the OpenCode `/init` run's idle marker.
 const OPENCODE_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const OPENCODE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Cap on captured command output included in an error message.
 const OUTPUT_EXCERPT_LIMIT: usize = 2000;
 
@@ -263,11 +264,23 @@ impl SystemProjectBootstrapper {
         let result = self
             .drive_opencode_init(&session_id, project, deadline)
             .await;
-        if let Err(error) = self.client.delete_session(&session_id).await {
-            tracing::debug!(
+        match tokio::time::timeout(
+            self.opencode_timeout.min(OPENCODE_CLEANUP_TIMEOUT),
+            self.client.delete_session(&session_id),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    session = %session_id,
+                    "deleting the OpenCode bootstrap session failed: {error}"
+                );
+            }
+            Err(_) => tracing::debug!(
                 session = %session_id,
-                "deleting the OpenCode bootstrap session failed: {error}"
-            );
+                "deleting the OpenCode bootstrap session timed out"
+            ),
         }
         result
     }
@@ -538,16 +551,112 @@ fn has_codegraph_mcp_marker(project: &Path) -> bool {
 }
 
 /// Whether an OpenCode config document wires the `codegraph` local MCP
-/// server. Standard JSON is parsed; JSONC falls back to requiring both the
-/// `mcp` and `codegraph` keys in the text.
+/// server. JSONC comments and trailing commas are removed before parsing so
+/// the same structural check applies to both formats.
 fn opencode_config_has_codegraph_mcp(content: &str) -> bool {
-    match serde_json::from_str::<serde_json::Value>(content) {
-        Ok(value) => value
-            .get("mcp")
-            .and_then(|mcp| mcp.get("codegraph"))
-            .is_some(),
-        Err(_) => content.contains("\"mcp\"") && content.contains("\"codegraph\""),
+    let json = jsonc_to_json(content);
+    json.as_deref()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .is_some_and(|value| {
+            value
+                .get("mcp")
+                .and_then(|mcp| mcp.get("codegraph"))
+                .is_some_and(serde_json::Value::is_object)
+        })
+}
+
+fn jsonc_to_json(content: &str) -> Option<String> {
+    let bytes = content.as_bytes();
+    let mut without_comments = Vec::with_capacity(bytes.len());
+    let (mut index, mut in_string, mut escaped) = (0, false, false);
+
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            without_comments.push(byte);
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+        } else if byte == b'"' {
+            in_string = true;
+            without_comments.push(byte);
+            index += 1;
+        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            index += 2;
+            while index < bytes.len() && !matches!(bytes[index], b'\n' | b'\r') {
+                index += 1;
+            }
+        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index += 2;
+            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
+                index += 1;
+            }
+            if index + 1 >= bytes.len() {
+                return None;
+            }
+            index += 2;
+            without_comments.push(b' ');
+        } else {
+            without_comments.push(byte);
+            index += 1;
+        }
     }
+
+    let mut json = Vec::with_capacity(without_comments.len());
+    let (mut index, mut in_string, mut escaped) = (0, false, false);
+    while index < without_comments.len() {
+        let byte = without_comments[index];
+        if in_string {
+            json.push(byte);
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+        } else if byte == b'"' {
+            in_string = true;
+            json.push(byte);
+            index += 1;
+        } else if byte == b',' {
+            let mut lookahead = index + 1;
+            while lookahead < without_comments.len()
+                && without_comments[lookahead].is_ascii_whitespace()
+            {
+                lookahead += 1;
+            }
+            let significant_end = json
+                .iter()
+                .rposition(|byte| !byte.is_ascii_whitespace())
+                .map_or(0, |index| index + 1);
+            let significant = &json[..significant_end];
+            let previous = significant.last().copied();
+            let follows_value = matches!(previous, Some(b'}' | b']' | b'"' | b'0'..=b'9'))
+                || (previous == Some(b'e')
+                    && (significant.ends_with(b"true") || significant.ends_with(b"false")))
+                || (previous == Some(b'l') && significant.ends_with(b"null"));
+            if !without_comments
+                .get(lookahead)
+                .is_some_and(|byte| matches!(*byte, b'}' | b']'))
+                || !follows_value
+            {
+                json.push(byte);
+            }
+            index += 1;
+        } else {
+            json.push(byte);
+            index += 1;
+        }
+    }
+
+    String::from_utf8(json).ok()
 }
 
 /// Parse a config-shaped model id `<provider>/<model>` into the OpenCode wire
@@ -646,6 +755,7 @@ mod tests {
         idle_after_polls: u32,
         create_agents: bool,
         fail_command: bool,
+        hang_delete: bool,
     }
 
     impl FakeOpencode {
@@ -658,6 +768,7 @@ mod tests {
                 idle_after_polls,
                 create_agents,
                 fail_command,
+                hang_delete: false,
             }
         }
     }
@@ -759,6 +870,9 @@ mod tests {
         AxumPath(id): AxumPath<String>,
     ) -> StatusCode {
         state.delete_calls.lock().unwrap().push(id.clone());
+        if state.hang_delete {
+            std::future::pending::<()>().await;
+        }
         state.sessions.lock().unwrap().remove(&id);
         StatusCode::NO_CONTENT
     }
@@ -987,6 +1101,30 @@ esac
         assert!(error.message.contains("`/init`"), "{error}");
     }
 
+    #[tokio::test]
+    async fn stalled_session_cleanup_preserves_init_result() {
+        let project = tempfile::tempdir().unwrap();
+        for fail_command in [false, true] {
+            let mut fake = FakeOpencode::new(1, true, fail_command);
+            fake.hang_delete = true;
+            let base_url = spawn_fake_opencode(fake.clone()).await;
+            let bootstrap = bootstrapper(&base_url, project.path())
+                .with_timeouts(Duration::from_secs(1), Duration::from_millis(200));
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                bootstrap.run_opencode_init(project.path()),
+            )
+            .await
+            .expect("cleanup is bounded");
+            if fail_command {
+                assert!(result.unwrap_err().message.contains("`/init`"));
+            } else {
+                result.expect("successful init remains successful");
+            }
+            assert_eq!(fake.delete_calls.lock().unwrap().len(), 1);
+        }
+    }
+
     #[test]
     fn model_ref_parsing_rejects_malformed_models() {
         let parsed = parse_model_ref("litellm/deepseek-ai/DeepSeek").unwrap();
@@ -1007,6 +1145,39 @@ esac
         ));
         assert!(opencode_config_has_codegraph_mcp(
             "{\n // comment\n \"mcp\": {\"codegraph\": {}},\n}"
+        ));
+        assert!(opencode_config_has_codegraph_mcp(
+            "{\r // comment\r \"mcp\": {\"codegraph\": {}}\r}"
+        ));
+        assert!(opencode_config_has_codegraph_mcp(
+            r#"{
+                "note": "text containing // and /* comment-like text */",
+                /* JSONC permits comments and trailing commas. */
+                "mcp": {
+                    "codegraph": {"command": ["codegraph", "serve"], "enabled": false ,},
+                },
+            }"#
+        ));
+        assert!(!opencode_config_has_codegraph_mcp(
+            r#"{"mcp":{"other":{}},"other":{"codegraph":{}}}"#
+        ));
+        assert!(!opencode_config_has_codegraph_mcp(
+            r#"{"mcp":{"codegraph":false}}"#
+        ));
+        assert!(!opencode_config_has_codegraph_mcp(
+            r#"{"mcp":{"codegraph":null}}"#
+        ));
+        assert!(!opencode_config_has_codegraph_mcp(
+            r#"{"description":"\"mcp\" and \"codegraph\""}"#
+        ));
+        assert!(!opencode_config_has_codegraph_mcp(
+            r#"{"mcp":{"codegraph":{,}}}"#
+        ));
+        assert!(!opencode_config_has_codegraph_mcp(
+            r#"{"mcp":{"other":{}} /* "codegraph" */}"#
+        ));
+        assert!(!opencode_config_has_codegraph_mcp(
+            r#"{"mcp":{"codegraph":{}} /* unterminated"#
         ));
     }
 }

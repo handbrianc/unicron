@@ -920,7 +920,8 @@ impl AppServices {
         // Scaffold and bootstrap run for both a freshly created folder and a
         // pending folder from an earlier interrupted create (resumable
         // because the marker survives a failed persistence attempt). Every
-        // step is idempotent; any failure rolls the unpersisted folder back.
+        // step is idempotent; failures roll back only a folder newly created
+        // by this call, preserving pending folders until persistence succeeds.
         let init = async {
             tokio::fs::create_dir_all(target.join("openspec"))
                 .await
@@ -932,19 +933,21 @@ impl AppServices {
         }
         .await;
         if let Err(error) = init {
-            if let Err(rollback) = tokio::fs::remove_dir_all(&target).await {
-                tracing::warn!(
-                    project = %target.display(),
-                    "rolling back the failed project creation failed: {rollback}"
-                );
-            }
-            if let Err(rollback) = tokio::fs::remove_file(&marker).await
-                && rollback.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(
-                    project = %target.display(),
-                    "rolling back the failed project marker failed: {rollback}"
-                );
+            if created {
+                if let Err(rollback) = tokio::fs::remove_dir_all(&target).await {
+                    tracing::warn!(
+                        project = %target.display(),
+                        "rolling back the failed project creation failed: {rollback}"
+                    );
+                }
+                if let Err(rollback) = tokio::fs::remove_file(&marker).await
+                    && rollback.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(
+                        project = %target.display(),
+                        "rolling back the failed project marker failed: {rollback}"
+                    );
+                }
             }
             return Err(error);
         }
