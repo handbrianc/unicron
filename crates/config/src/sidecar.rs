@@ -1,6 +1,11 @@
-//! Loading the bestpractices sidecar used as shared role instruction context.
+//! Loading the bestpractices sidecar library used for task-scoped context.
+//!
+//! The loader indexes every Markdown document under the sidecar's `src/`
+//! tree as selectable documents and pieces. The sidecar repository's own
+//! root `AGENTS.md` (contributor guidance for the bestpractices project
+//! itself) is never read or injected; role agents choose relevant documents
+//! and pieces from the library for their role and ticket.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,26 +13,20 @@ use std::time::Duration;
 
 use crate::library::SidecarLibrary;
 use crate::reachability::{ChildWait, SidecarRef, classify_sidecar, wait_with_deadline};
-use crate::role::{ROLES, Role};
 
 const CLONE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The sidecar file carrying the role foundations, relative to the sidecar
-/// root (`AGENTS.md` sits next to it at the root).
-const SIDECAR_FOUNDATIONS_PATH: &str = "src/vol-22-role-foundations.md";
-const SIDECAR_CHARTER_PATH: &str = "src/vol-00-charter.md";
-
-/// The loaded sidecar: the shared role guidance baseline plus the parsed
-/// section library used for task-scoped context loading.
+/// The loaded sidecar: the parsed document and piece library used for
+/// task-scoped context loading.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidecarContext {
-    pub instructions: HashMap<Role, String>,
     pub library: SidecarLibrary,
 }
 
-/// Loads the sidecar's repository guidance, charter, role foundations, and
-/// selectable Markdown sections. Remote references are checked out
-/// temporarily for the read.
+/// Loads the sidecar's selectable Markdown library. Remote references are
+/// checked out temporarily for the read. The sidecar's root `AGENTS.md` is
+/// deliberately not read: it is repository guidance for the sidecar project,
+/// not task guidance for factory agents.
 pub fn load_sidecar(source: &str) -> Result<SidecarContext, String> {
     let (root, _checkout) = match classify_sidecar(source) {
         SidecarRef::Local(path) => {
@@ -46,25 +45,8 @@ pub fn load_sidecar(source: &str) -> Result<SidecarContext, String> {
         }
     };
 
-    let guidance = read_required(&root, "AGENTS.md")?;
-    let charter = read_required(&root, SIDECAR_CHARTER_PATH)?;
-    let foundations = read_required(&root, SIDECAR_FOUNDATIONS_PATH)?;
-    let shared = format!("{guidance}\n\n{charter}\n\n{foundations}");
-    let instructions = ROLES
-        .into_iter()
-        .map(|role| (role, shared.clone()))
-        .collect();
     let library = load_library(&root)?;
-    Ok(SidecarContext {
-        instructions,
-        library,
-    })
-}
-
-/// Loads the sidecar's repository guidance, charter, and role foundations for
-/// every factory role. Remote references are checked out temporarily.
-pub fn load_sidecar_instructions(source: &str) -> Result<HashMap<Role, String>, String> {
-    load_sidecar(source).map(|context| context.instructions)
+    Ok(SidecarContext { library })
 }
 
 fn load_library(root: &Path) -> Result<SidecarLibrary, String> {
@@ -79,9 +61,6 @@ fn load_library(root: &Path) -> Result<SidecarLibrary, String> {
             .strip_prefix(root)
             .map(|relative| relative.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.to_string_lossy().into_owned());
-        if relative == SIDECAR_FOUNDATIONS_PATH || relative == SIDECAR_CHARTER_PATH {
-            continue;
-        }
         let content = std::fs::read_to_string(&path)
             .map_err(|error| format!("reading sidecar file `{}`: {error}", path.display()))?;
         documents.push((relative, content));
@@ -111,16 +90,6 @@ fn collect_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Stri
         }
     }
     Ok(())
-}
-
-fn read_required(root: &Path, relative: &str) -> Result<String, String> {
-    let path = root.join(relative);
-    let content = std::fs::read_to_string(&path)
-        .map_err(|error| format!("reading sidecar file `{}`: {error}", path.display()))?;
-    if content.trim().is_empty() {
-        return Err(format!("sidecar file `{}` is empty", path.display()));
-    }
-    Ok(content)
 }
 
 struct TemporaryCheckout(PathBuf);
@@ -197,35 +166,17 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("AGENTS.md"), "shared guardrails").unwrap();
-        std::fs::write(root.join("src/vol-00-charter.md"), "charter rules").unwrap();
-        std::fs::write(
-            root.join("src/vol-22-role-foundations.md"),
-            "role foundations",
-        )
-        .unwrap();
         root
     }
 
     #[test]
-    fn loads_sidecar_guidance_for_each_role() {
+    fn loads_sidecar_documents_without_root_agents_guidance() {
         let root = temp_sidecar();
-        let instructions =
-            load_sidecar_instructions(root.to_str().expect("UTF-8 temp path")).unwrap();
-
-        assert_eq!(instructions.len(), ROLES.len());
-        for role in ROLES {
-            let guidance = &instructions[&role];
-            assert!(guidance.contains("shared guardrails"));
-            assert!(guidance.contains("charter rules"));
-            assert!(guidance.contains("role foundations"));
-        }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn loads_sidecar_documents_into_the_section_library() {
-        let root = temp_sidecar();
+        std::fs::write(
+            root.join("AGENTS.md"),
+            "SIDECAR-CONTRIBUTOR-GUIDANCE-SENTINEL",
+        )
+        .unwrap();
         std::fs::write(
             root.join("src/vol-01-software-engineering-foundations.md"),
             "# 1. Scope\n\nCode guidance.\n\n## 1.1 Clarity\n\nBe clear.\n",
@@ -238,7 +189,6 @@ mod tests {
         .unwrap();
         let context = load_sidecar(root.to_str().expect("UTF-8 temp path")).expect("load sidecar");
 
-        assert_eq!(context.instructions.len(), ROLES.len());
         let ids: Vec<&str> = context
             .library
             .sections()
@@ -259,50 +209,89 @@ mod tests {
                 .catalog()
                 .contains("vol-01-software-engineering-foundations#1-1-clarity")
         );
-        assert!(
-            !context
-                .library
-                .catalog()
-                .contains("vol-22-role-foundations"),
-            "the baseline role-foundations volume is not offered as a selectable piece"
-        );
         let document_catalog = context.library.document_catalog();
         assert!(document_catalog.contains(
             "[vol-01-software-engineering-foundations] 1. Scope \
              (src/vol-01-software-engineering-foundations.md)"
         ));
         assert!(document_catalog.contains("Code guidance."));
+        // The sidecar repository's own guidance is never loaded as a document,
+        // piece, catalog entry, or prompt baseline.
+        assert!(!document_catalog.contains("SIDECAR-CONTRIBUTOR-GUIDANCE-SENTINEL"));
         assert!(
-            !document_catalog.contains("vol-22-role-foundations"),
-            "the baseline role-foundations volume is not offered as a selectable document"
+            !context
+                .library
+                .catalog()
+                .contains("SIDECAR-CONTRIBUTOR-GUIDANCE-SENTINEL")
+        );
+        assert!(
+            context
+                .library
+                .documents()
+                .iter()
+                .all(|document| document.path != "AGENTS.md" && document.path != "src/AGENTS.md")
         );
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn refuses_a_sidecar_missing_role_foundations() {
+    fn charter_and_role_foundations_are_selectable_like_other_documents() {
         let root = temp_sidecar();
-        std::fs::remove_file(root.join("src/vol-22-role-foundations.md")).unwrap();
-        let error = load_sidecar_instructions(root.to_str().expect("UTF-8 temp path"))
-            .expect_err("missing role foundations");
+        std::fs::write(
+            root.join("src/vol-00-charter.md"),
+            "# Charter\n\nCharter guidance.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/vol-22-role-foundations.md"),
+            "# 1. Scope\n\nRole foundations guidance.\n\n## 5.3 Software engineer\n\nOwn implementation.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/vol-01-software-engineering-foundations.md"),
+            "# 1. Scope\n\nCode guidance.\n",
+        )
+        .unwrap();
+        let context = load_sidecar(root.to_str().expect("UTF-8 temp path")).expect("load sidecar");
 
-        assert!(error.contains("vol-22-role-foundations.md"));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn refuses_a_sidecar_missing_charter() {
-        let root = temp_sidecar();
-        std::fs::remove_file(root.join("src/vol-00-charter.md")).unwrap();
-        let error = load_sidecar_instructions(root.to_str().expect("UTF-8 temp path"))
-            .expect_err("missing charter");
-        assert!(error.contains("vol-00-charter.md"));
+        let document_catalog = context.library.document_catalog();
+        assert!(document_catalog.contains("[vol-00-charter]"));
+        let charter = context.library.resolve_pieces(
+            &["vol-00-charter".to_string()],
+            &["vol-00-charter#charter".to_string()],
+        );
+        assert_eq!(charter.len(), 1);
+        assert!(charter[0].text.contains("Charter guidance."));
+        assert!(
+            document_catalog
+                .contains("[vol-22-role-foundations] 1. Scope (src/vol-22-role-foundations.md)"),
+            "{document_catalog}"
+        );
+        assert!(document_catalog.contains("Role foundations guidance."));
+        assert!(
+            context
+                .library
+                .catalog()
+                .contains("vol-22-role-foundations#5-3-software-engineer")
+        );
+        let selected = context.library.resolve_pieces(
+            &["vol-22-role-foundations".to_string()],
+            &["vol-22-role-foundations#5-3-software-engineer".to_string()],
+        );
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0].text.contains("Own implementation."));
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn checks_out_remote_sidecars_temporarily() {
         let root = temp_sidecar();
+        std::fs::write(
+            root.join("src/vol-01-software-engineering-foundations.md"),
+            "# 1. Scope\n\nRemote sidecar guidance.\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("AGENTS.md"), "sidecar contributor guidance").unwrap();
         for args in [
             vec!["init", "--quiet"],
             vec!["config", "user.email", "test@example.invalid"],
@@ -310,8 +299,7 @@ mod tests {
             vec![
                 "add",
                 "AGENTS.md",
-                "src/vol-00-charter.md",
-                "src/vol-22-role-foundations.md",
+                "src/vol-01-software-engineering-foundations.md",
             ],
             vec!["commit", "--quiet", "-m", "sidecar fixture"],
         ] {
@@ -325,11 +313,18 @@ mod tests {
         }
 
         let source = format!("file://{}", root.display());
-        let instructions = load_sidecar_instructions(&source).expect("load cloned sidecar");
+        let context = load_sidecar(&source).expect("load cloned sidecar");
         assert!(
-            instructions
-                .values()
-                .all(|text| text.contains("shared guardrails"))
+            context
+                .library
+                .document_catalog()
+                .contains("Remote sidecar guidance.")
+        );
+        assert!(
+            !context
+                .library
+                .document_catalog()
+                .contains("sidecar contributor guidance")
         );
         std::fs::remove_dir_all(root).unwrap();
     }

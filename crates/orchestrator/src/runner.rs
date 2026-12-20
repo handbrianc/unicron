@@ -20,7 +20,7 @@
 //! it drafted (`unicron-verdict: ok: <change-id>`), which the runner attaches
 //! to the ticket before the advance attempt (D3–D5).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -495,32 +495,23 @@ fn push_ticket_details(prompt: &mut String, ticket: &Ticket) {
 /// task prompts: the ticket's task context and the sidecar document catalog,
 /// asking the role agent to name only the bestpractices documents necessary
 /// for the ticket being worked.
-fn build_document_selection_prompt(
-    ticket: &Ticket,
-    role: ActorRole,
-    catalog: &str,
-    instructions: Option<&str>,
-) -> String {
+fn build_document_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &str) -> String {
     let mut prompt = String::new();
     prompt.push_str(&format!(
         "You are selecting best practices documents before acting as the {role} for ticket {} \
          (\"{}\"), currently in status {}.\n",
         ticket.id, ticket.title, ticket.status
     ));
-    if let Some(instructions) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        prompt.push('\n');
-        prompt.push_str(instructions);
-        prompt.push('\n');
-    }
     push_ticket_details(&mut prompt, ticket);
     prompt.push_str(&format!(
         "\n## Best practices document selection\n\
          Your step is: {}\n\n\
-         Before performing that step, determine only which bestpractices documents must be read \
-         into your context to do the task this ticket requests as the {role}. Choose only the \
-         documents genuinely necessary for this agent's role and this ticket; do not select \
-         unrelated documents. You will next prune the selected documents to only the pieces \
-         your context needs, and those pieces will be provided in a later message.\n\n\
+         Before performing that step, evaluate each bestpractices document in the catalog for \
+         relevance to your role as the {role} and to the task this ticket requests. Choose only \
+         the documents genuinely necessary for this agent's role and this ticket; do not select \
+         unrelated documents or repository-level guidance. You will next prune the selected \
+         documents to only the pieces your context needs, and those pieces will be provided in \
+         a later message.\n\n\
          ## Best practices document catalog\n{}\n\n\
          Reply with a single line in exactly this format:\n\
          `{DOCUMENTS_PREFIX} <document-id>, <document-id>, ...`\n\
@@ -549,11 +540,12 @@ fn build_piece_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &str)
     prompt.push_str(&format!(
         "\n## Best practices piece selection\n\
          Your step is: {}\n\n\
-         Using the ticket context already in this session, prune the selected documents below \
-         to only the pieces needed for the current {role}'s context on this ticket. Select only \
-         the pieces genuinely necessary for this agent's role and this ticket; do not include \
-         unrelated pieces from those documents. The full text of the pieces you select will \
-         be provided in the next message.\n\n\
+         Using the ticket context already in this session, evaluate each piece in the selected \
+         documents below for relevance to the current {role}'s role and this ticket, and prune \
+         to only the pieces needed for that context. Select only the pieces genuinely necessary \
+         for this agent's role and this ticket; do not include unrelated pieces from those \
+         documents. The full text of the pieces you select will be provided in the next \
+         message.\n\n\
          ## Selected documents and pieces\n{}\n\n\
          Reply with a single line in exactly this format:\n\
          `{PIECES_PREFIX} <piece-id>, <piece-id>, ...`\n\
@@ -569,27 +561,24 @@ fn build_piece_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &str)
     prompt
 }
 
-/// The prompt delivered to a role's session: instruction context (sidecar
-/// guardrails, when configured), the ticket's proposal and documentation, the
-/// step's ask, and the verdict protocol.
+/// The prompt delivered to a role's session: the ticket's proposal and
+/// documentation, the step's ask, and the verdict protocol. Bestpractices
+/// content reaches a task prompt only through pieces the agent selected as
+/// relevant to its role and ticket.
 #[cfg(test)]
-fn build_prompt(ticket: &Ticket, role: ActorRole, instructions: Option<&str>) -> String {
-    build_prompt_with_sections(ticket, role, instructions, &[])
+fn build_prompt(ticket: &Ticket, role: ActorRole) -> String {
+    build_prompt_with_sections(ticket, role, &[])
 }
 
 /// The task prompt with the agent-selected bestpractices pieces read into
-/// context ahead of the ticket context and step ask.
+/// context ahead of the ticket context and step ask. No fixed baseline sidecar
+/// text is prepended.
 fn build_prompt_with_sections(
     ticket: &Ticket,
     role: ActorRole,
-    instructions: Option<&str>,
     sections: &[&SidecarSection],
 ) -> String {
     let mut prompt = String::new();
-    if let Some(instructions) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        prompt.push_str(instructions);
-        prompt.push_str("\n\n");
-    }
     if !sections.is_empty() {
         prompt.push_str(
             "## Best practices pieces selected for this task\n\
@@ -680,9 +669,6 @@ fn build_prompt_with_sections(
 /// Tuning for a [`RoleRunner`].
 #[derive(Debug, Clone)]
 pub struct RunnerOptions {
-    /// Role instruction context (sidecar guardrails/guidance) injected into
-    /// each role's prompt at session creation (design D6).
-    pub instructions: HashMap<Role, String>,
     /// Parsed bestpractices sidecar library used to let each role agent first
     /// select the documents necessary for its ticket and then prune them to
     /// the pieces it needs (task-scoped-bestpractices-sections,
@@ -721,7 +707,6 @@ pub struct RunnerOptions {
 impl Default for RunnerOptions {
     fn default() -> Self {
         Self {
-            instructions: HashMap::new(),
             library: None,
             poll_interval: DEFAULT_RUNNER_POLL_MS,
             failure_threshold: DEFAULT_FAILURE_THRESHOLD,
@@ -747,7 +732,6 @@ pub struct RoleRunner<Q, G, R, F> {
     fanout: F,
     models: RoleModels,
     engine: EscalationEngine,
-    instructions: HashMap<Role, String>,
     library: Option<Arc<SidecarLibrary>>,
     poll_interval: Duration,
     factory_root: Option<PathBuf>,
@@ -779,7 +763,6 @@ where
             fanout,
             models,
             engine,
-            instructions: options.instructions,
             library: options.library,
             poll_interval: options.poll_interval,
             factory_root: options.factory_root,
@@ -1420,10 +1403,9 @@ where
         &self,
         ticket: &Ticket,
         role: ActorRole,
-        config_role: Role,
+        _config_role: Role,
         change_snapshot: Option<HashSet<String>>,
     ) -> RoleOutcome {
-        let instructions = self.instructions.get(&config_role).map(String::as_str);
         let model = match self.models.for_actor(role) {
             Some(model) => model.to_string(),
             None => {
@@ -1469,12 +1451,8 @@ where
             .filter(|library| !library.is_empty())
         {
             Some(library) => {
-                let document_prompt = build_document_selection_prompt(
-                    ticket,
-                    role,
-                    &library.document_catalog(),
-                    instructions,
-                );
+                let document_prompt =
+                    build_document_selection_prompt(ticket, role, &library.document_catalog());
                 if let Err(error) = self
                     .gateway
                     .send_prompt_without_tools(&handle.session_id, document_prompt)
@@ -1601,7 +1579,7 @@ where
             None => Vec::new(),
         };
 
-        let prompt = build_prompt_with_sections(ticket, role, instructions, &selected_sections);
+        let prompt = build_prompt_with_sections(ticket, role, &selected_sections);
         let task_prompt_to_match = self
             .library
             .as_deref()
@@ -4202,20 +4180,20 @@ mod tests {
     }
 
     #[test]
-    fn prompts_carry_context_instructions_and_the_protocol() {
+    fn prompts_carry_ticket_context_and_the_protocol_without_a_fixed_baseline() {
         let mut ticket = ticket_in(Status::Verifying);
         ticket
             .openspec
             .as_mut()
             .expect("fixture links a change")
             .supplemental_docs = vec!["notes: cookies only".into()];
-        let prompt = build_prompt(
-            &ticket,
-            ActorRole::Verifier,
-            Some("Never touch the auth middleware."),
+        let prompt = build_prompt(&ticket, ActorRole::Verifier);
+        assert!(
+            prompt.starts_with("You are acting as the verifier"),
+            "the task prompt carries no fixed baseline sidecar text: {prompt}"
         );
         assert!(
-            prompt.starts_with("Never touch the auth middleware."),
+            !prompt.contains("## Best practices pieces selected for this task"),
             "{prompt}"
         );
         assert!(prompt.contains("## Proposal"), "{prompt}");
@@ -4227,22 +4205,14 @@ mod tests {
         );
         assert!(prompt.contains("Run the test suites"), "{prompt}");
 
-        // Without instructions the prompt starts straight with the ticket.
-        let prompt = build_prompt(&ticket, ActorRole::Verifier, None);
-        assert!(
-            prompt.starts_with("You are acting as the verifier"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("Run the test suites"), "{prompt}");
-
         // The planner's verdict line carries the drafted change id.
-        let prompt = build_prompt(&ticket, ActorRole::Planner, None);
+        let prompt = build_prompt(&ticket, ActorRole::Planner);
         assert!(
             prompt.contains(&format!("{VERDICT_PREFIX} ok: <change-id>")),
             "{prompt}"
         );
         // Every other role keeps the bare `ok`.
-        let prompt = build_prompt(&ticket, ActorRole::Gatekeeper, None);
+        let prompt = build_prompt(&ticket, ActorRole::Gatekeeper);
         assert!(
             !prompt.contains("ok: <change-id>"),
             "only the planner names the change id: {prompt}"
@@ -4254,7 +4224,7 @@ mod tests {
         // itself and reported `failed`, which the escalation engine counts
         // as a failed review step).
         let proposed = ticket_in(Status::Proposed);
-        let prompt = build_prompt(&proposed, ActorRole::Gatekeeper, None);
+        let prompt = build_prompt(&proposed, ActorRole::Gatekeeper);
         assert!(prompt.contains("not yours to enforce"), "{prompt}");
     }
 
@@ -4263,7 +4233,7 @@ mod tests {
         for dashboard_facing in [false, true] {
             let mut ticket = ticket_in(Status::Verifying);
             ticket.dashboard_facing = dashboard_facing;
-            let prompt = build_prompt(&ticket, ActorRole::Verifier, None);
+            let prompt = build_prompt(&ticket, ActorRole::Verifier);
             assert!(prompt.contains("docs-only change"), "{prompt}");
             assert!(
                 prompt.contains("each required inapplicable suite"),
@@ -4331,7 +4301,7 @@ mod tests {
             vec!["the user stays logged in across restarts".to_string()],
         );
 
-        let prompt = build_prompt(&ticket, ActorRole::Planner, None);
+        let prompt = build_prompt(&ticket, ActorRole::Planner);
 
         assert!(prompt.contains("## Details and context"), "{prompt}");
         assert!(
@@ -4371,7 +4341,7 @@ mod tests {
     #[test]
     fn a_prompt_without_intake_content_has_no_details_and_context_section() {
         let ticket = ticket_in(Status::Verifying);
-        let prompt = build_prompt(&ticket, ActorRole::Verifier, None);
+        let prompt = build_prompt(&ticket, ActorRole::Verifier);
         assert!(!prompt.contains("Details and context"), "{prompt}");
 
         // An intake object that is present but empty is no content either.
@@ -4381,7 +4351,7 @@ mod tests {
             constraints: Vec::new(),
             acceptance: Vec::new(),
         });
-        let prompt = build_prompt(&ticket, ActorRole::Planner, None);
+        let prompt = build_prompt(&ticket, ActorRole::Planner);
         assert!(!prompt.contains("Details and context"), "{prompt}");
     }
 
@@ -4393,7 +4363,7 @@ mod tests {
         ticket.intake =
             Intake::from_parts(None, vec!["must ship this quarter".to_string()], Vec::new());
 
-        let prompt = build_prompt(&ticket, ActorRole::Planner, None);
+        let prompt = build_prompt(&ticket, ActorRole::Planner);
 
         // The intake still reaches the planner, goal-less.
         assert!(prompt.contains("## Details and context"), "{prompt}");
@@ -4540,7 +4510,6 @@ mod tests {
             &ticket,
             ActorRole::Verifier,
             &library.document_catalog(),
-            Some("charter rules"),
         );
 
         assert!(
@@ -4555,7 +4524,6 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("## Proposal"), "{prompt}");
-        assert!(prompt.contains("charter rules"), "{prompt}");
         assert!(prompt.contains("[vol-01-code]"), "{prompt}");
         assert!(prompt.contains("src/vol-02-deps.md"), "{prompt}");
         assert!(prompt.contains("Dependency body."), "{prompt}");
@@ -4567,6 +4535,12 @@ mod tests {
         assert!(prompt.contains("Do not perform the step yet"), "{prompt}");
         assert!(!prompt.contains("unicron-pieces:"), "{prompt}");
         assert!(!prompt.contains("unicron-verdict:"), "{prompt}");
+        assert!(
+            prompt.contains(
+                "relevance to your role as the verifier and to the task this ticket requests"
+            ),
+            "selection turns direct the agent to evaluate relevance to its role and ticket: {prompt}"
+        );
     }
 
     #[test]
@@ -4590,6 +4564,10 @@ mod tests {
         assert!(prompt.contains("unicron-pieces:"), "{prompt}");
         assert!(prompt.contains("Do not perform the step yet"), "{prompt}");
         assert!(!prompt.contains("unicron-verdict:"), "{prompt}");
+        assert!(
+            prompt.contains("relevance to the current verifier's role and this ticket"),
+            "piece-pruning turns direct the agent to evaluate relevance to its role and ticket: {prompt}"
+        );
     }
 
     #[test]
@@ -4604,14 +4582,12 @@ mod tests {
             .into_iter()
             .next()
             .expect("selected piece");
-        let prompt = build_prompt_with_sections(
-            &ticket,
-            ActorRole::Verifier,
-            Some("baseline guardrails"),
-            &[child],
-        );
+        let prompt = build_prompt_with_sections(&ticket, ActorRole::Verifier, &[child]);
 
-        assert!(prompt.starts_with("baseline guardrails"), "{prompt}");
+        assert!(
+            prompt.starts_with("## Best practices pieces selected for this task"),
+            "selected pieces lead the task prompt and no baseline is prepended: {prompt}"
+        );
         assert!(
             prompt.contains("## Best practices pieces selected for this task"),
             "{prompt}"
@@ -4645,7 +4621,6 @@ mod tests {
         let prompt = build_prompt_with_sections(
             &ticket_in(Status::Verifying),
             ActorRole::Verifier,
-            None,
             &[section],
         );
         assert!(

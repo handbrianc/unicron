@@ -28,6 +28,7 @@
 //! outcome hands it back for the client's `with_basic_auth`. Passwords are
 //! never printed.
 
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
@@ -214,6 +215,41 @@ pub fn ensure_opencode_with(
     }
     let port = port.to_string();
 
+    let executable = match resolve_executable(bin) {
+        Ok(executable) => executable,
+        Err(error) => {
+            return ProvisionedOpenCode {
+                outcome: OpenCodeProvisioned::Unavailable {
+                    reason: format!(
+                        "failed to resolve `{bin}` against the current directory: {error}"
+                    ),
+                },
+                child: None,
+            };
+        }
+    };
+
+    // Spawn the server from a neutral, empty working directory: when
+    // `unicron serve` runs inside a repository checkout, letting the child
+    // inherit that directory would expose the checkout's `AGENTS.md` as
+    // ambient instructions. Sessions address their project through their
+    // explicit location, so the child's own cwd carries no project context.
+    let neutral_dir = std::env::temp_dir().join(format!(
+        "unicron-opencode-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(error) = std::fs::create_dir_all(&neutral_dir) {
+        return ProvisionedOpenCode {
+            outcome: OpenCodeProvisioned::Unavailable {
+                reason: format!(
+                    "failed to create a neutral working directory `{}` for `{bin} serve`: {error}",
+                    neutral_dir.display()
+                ),
+            },
+            child: None,
+        };
+    }
+
     // stdio stays inherited on purpose (OpenCode's banner and errors land in
     // unicron's terminal) and the child joins unicron's process group, so
     // Ctrl-C reaches both. No `kill_on_drop`: the server outlives the handle
@@ -223,7 +259,8 @@ pub fn ensure_opencode_with(
     // generated one), so the server unicron talks to is never one whose
     // password nobody knows.
     let password = spawn_password(env_password);
-    let mut child = match Command::new(bin)
+    let mut child = match Command::new(executable)
+        .current_dir(&neutral_dir)
         .args([
             "serve",
             "--hostname",
@@ -298,6 +335,15 @@ pub fn ensure_opencode_with(
             };
         }
         std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn resolve_executable(bin: &str) -> std::io::Result<PathBuf> {
+    let path = Path::new(bin);
+    if path.is_relative() && bin.chars().any(std::path::is_separator) {
+        Ok(std::env::current_dir()?.join(path))
+    } else {
+        Ok(path.to_path_buf())
     }
 }
 
@@ -446,7 +492,8 @@ mod tests {
         std::fs::write(
             &script,
             "#!/usr/bin/env python3\n\
-             import argparse, http.server\n\
+             import argparse, http.server, os\n\
+             open(__file__ + '.cwd', 'w').write(os.getcwd())\n\
              parser = argparse.ArgumentParser()\n\
              parser.add_argument('--hostname', default='127.0.0.1')\n\
              parser.add_argument('--port', type=int, default=4096)\n\
@@ -603,6 +650,21 @@ mod tests {
             panic!("expected Spawned, got {:?}", provisioned.outcome);
         };
         assert_eq!(base_url, "http://localhost:4096");
+        let recorded_cwd = std::fs::read_to_string(format!("{}.cwd", script.display()))
+            .expect("stub records its working directory");
+        let caller_cwd = std::env::current_dir().expect("current dir");
+        assert_ne!(
+            std::path::Path::new(&recorded_cwd),
+            caller_cwd.as_path(),
+            "the spawned server must not inherit the caller's checkout directory"
+        );
+        assert!(
+            !std::path::Path::new(&recorded_cwd)
+                .join("AGENTS.md")
+                .exists(),
+            "the spawned server's working directory must not expose a checkout AGENTS.md"
+        );
+        let _ = std::fs::remove_file(format!("{}.cwd", script.display()));
         assert!(generated, "no environment password: unicron generated one");
         assert!(
             !password.is_empty(),
@@ -613,6 +675,64 @@ mod tests {
             let _ = child.wait();
         }
         let _ = std::fs::remove_file(&script);
+    }
+
+    #[test]
+    fn relative_executable_path_spawns_from_neutral_directory() {
+        if !python3_available() {
+            eprintln!("skipping: python3 is unavailable");
+            return;
+        }
+        let script = write_serving_stub();
+        let cwd = std::env::current_dir().expect("current dir");
+        let mut relative = PathBuf::from(".");
+        for component in cwd.components() {
+            if matches!(component, std::path::Component::Normal(_)) {
+                relative.push("..");
+            }
+        }
+        relative.push(script.strip_prefix("/").expect("absolute temp path"));
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let provisioned = ensure_opencode_with(
+            &format!("http://127.0.0.1:{port}"),
+            true,
+            relative.to_str().unwrap(),
+            Duration::from_secs(10),
+            None,
+        );
+        assert!(
+            matches!(provisioned.outcome, OpenCodeProvisioned::Spawned { .. }),
+            "expected Spawned, got {:?}",
+            provisioned.outcome
+        );
+        let recorded_cwd = std::fs::read_to_string(format!("{}.cwd", script.display()))
+            .expect("stub records its working directory");
+        assert_ne!(Path::new(&recorded_cwd), cwd);
+        assert!(!Path::new(&recorded_cwd).join("AGENTS.md").exists());
+        if let Some(mut child) = provisioned.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_file(format!("{}.cwd", script.display()));
+        let _ = std::fs::remove_file(script);
+    }
+
+    #[test]
+    fn executable_resolution_preserves_path_search_and_absolute_paths() {
+        assert_eq!(
+            resolve_executable("opencode").unwrap(),
+            Path::new("opencode")
+        );
+        assert_eq!(
+            resolve_executable("/usr/bin/opencode").unwrap(),
+            Path::new("/usr/bin/opencode")
+        );
+        assert_eq!(
+            resolve_executable("./tools/opencode").unwrap(),
+            std::env::current_dir().unwrap().join("./tools/opencode")
+        );
     }
 
     #[test]
