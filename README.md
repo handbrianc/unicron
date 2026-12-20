@@ -65,7 +65,9 @@ with an actionable error otherwise. It binds `127.0.0.1:8080` by default
 the configured endpoint
 (default `http://localhost:4096`) when none is reachable there — set
 `UNICRON_OPENCODE_AUTOSTART=0` to opt out and `UNICRON_OPENCODE_BIN` to
-choose another binary. An already-running OpenCode is reused as-is.
+choose another binary. Bare names use `PATH`; relative paths are resolved
+against the directory where `unicron serve` starts. An already-running
+OpenCode is reused as-is.
 
 Two more knobs tune the running factory without a rebuild:
 `UNICRON_PG_MAX_CONNECTIONS` (Postgres connection-pool size, default 5) and
