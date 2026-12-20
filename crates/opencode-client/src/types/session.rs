@@ -65,6 +65,12 @@ pub struct PermissionRule {
     pub effect: String,
 }
 
+/// Request body for `PATCH /api/session/{id}`.
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateSessionPermissionsRequest {
+    pub permissions: Vec<PermissionRule>,
+}
+
 /// A session as returned by the OpenCode server (`Session.Info`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {

@@ -10,6 +10,7 @@
 pub mod agents;
 pub mod config;
 pub mod error;
+pub mod library;
 pub mod opencode;
 pub mod reachability;
 pub mod role;
@@ -26,6 +27,7 @@ pub use config::{
     pg_max_connections, runner_poll_ms,
 };
 pub use error::ConfigError;
+pub use library::{SidecarLibrary, SidecarSection};
 pub use opencode::{
     DEFAULT_OPENCODE_BIN, DEFAULT_OPENCODE_USERNAME, DEFAULT_OPENCODE_WAIT, ENV_OPENCODE_AUTOSTART,
     ENV_OPENCODE_BIN, ENV_OPENCODE_PASSWORD, ENV_OPENCODE_SERVER_PASSWORD, ENV_OPENCODE_USERNAME,
@@ -36,4 +38,4 @@ pub use reachability::{
     check_sidecar, classify_sidecar,
 };
 pub use role::{ROLES, Role};
-pub use sidecar::load_sidecar_instructions;
+pub use sidecar::{SidecarContext, load_sidecar, load_sidecar_instructions};

@@ -12,6 +12,7 @@
 //! | GET | `/api/session` | [`OpenCodeClient::list_sessions`] |
 //! | GET | `/api/session/active` | [`OpenCodeClient::list_active_sessions`] |
 //! | GET | `/api/session/{id}` | [`OpenCodeClient::get_session`] |
+//! | PATCH | `/api/session/{id}` | [`OpenCodeClient::update_session_permissions`] |
 //! | DELETE | `/api/session/{id}` | [`OpenCodeClient::delete_session`] |
 //! | POST | `/api/session/{id}/prompt` | [`OpenCodeClient::prompt`] |
 //! | POST | `/api/session/{id}/agent` | [`OpenCodeClient::switch_agent`] |
@@ -32,6 +33,7 @@ use futures_util::{Stream, StreamExt};
 use reqwest::Method;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use types::session::UpdateSessionPermissionsRequest;
 
 pub mod error;
 pub mod types;
@@ -220,6 +222,19 @@ impl OpenCodeClient {
     pub async fn get_session(&self, session_id: &str) -> Result<SessionInfo, ClientError> {
         self.send_json(self.request(Method::GET, &format!("/api/session/{session_id}")))
             .await
+    }
+
+    /// Replace the session's permission rules (`PATCH /api/session/{id}`).
+    pub async fn update_session_permissions(
+        &self,
+        session_id: &str,
+        permissions: Vec<PermissionRule>,
+    ) -> Result<(), ClientError> {
+        self.send_empty(
+            self.request(Method::PATCH, &format!("/api/session/{session_id}"))
+                .json(&UpdateSessionPermissionsRequest { permissions }),
+        )
+        .await
     }
 
     /// Delete a session (`DELETE /api/session/{id}`).

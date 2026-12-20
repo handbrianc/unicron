@@ -36,6 +36,7 @@ pub use queue::{
     trigger_subject,
 };
 pub use runner::{
-    DEFAULT_RUNNER_POLL_MS, RoleRunner, RunnerOptions, VERDICT_PREFIX, Verdict, parse_verdict,
+    DEFAULT_RUNNER_POLL_MS, RoleRunner, RunnerOptions, SECTIONS_PREFIX, VERDICT_PREFIX, Verdict,
+    parse_section_selection, parse_verdict,
 };
 pub use stub::StubSessionGateway;
