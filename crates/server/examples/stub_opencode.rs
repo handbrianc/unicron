@@ -234,6 +234,8 @@ async fn async_main() {
         // `/opencode` and forwards to `/` with the `session` query; the E2E
         // follows one end-to-end. The real OpenCode web UI renders its own.
         .route("/", axum::routing::get(session_page))
+        .route("/boot.js", axum::routing::get(session_script))
+        .route("/app_bg.wasm", axum::routing::get(session_wasm))
         .route("/stub/emit", axum::routing::post(emit))
         .with_state(state);
 
@@ -464,8 +466,23 @@ struct SessionPageQuery {
 async fn session_page(Query(query): Query<SessionPageQuery>) -> Html<String> {
     let session_id = escape_html(query.session.as_deref().unwrap_or_default());
     Html(format!(
-        "<!doctype html><html><body><h1 id=\"stub-session-page\">session {session_id}</h1></body></html>"
+        "<!doctype html><html><body><h1 id=\"stub-session-page\">session {session_id}</h1><script type=\"module\" src=\"boot.js\"></script></body></html>"
     ))
+}
+
+async fn session_script() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/javascript")],
+        r#"await WebAssembly.instantiateStreaming(fetch("app_bg.wasm"));
+document.body.dataset.stubStarted = "true";"#,
+    )
+}
+
+async fn session_wasm() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/wasm")],
+        &b"\0asm\x01\0\0\0"[..],
+    )
 }
 
 fn escape_html(value: &str) -> String {
