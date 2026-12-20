@@ -193,20 +193,22 @@ context: |
     `SessionInfo.parentID` and streaming tool/job event kinds are typed.
   - Task-scoped bestpractices context (task-scoped-bestpractices-sections,
     prune-bestpractices-document-pieces): the sidecar loader indexes the
-    library's `src/*.md` documents (excluding the role-foundations baseline)
+    library's `src/*.md` documents (excluding the charter and
+    role-foundations baselines)
     into documents with stable ids, titles, and first-paragraph summaries, and
     into selectable pieces delimited by Markdown headings at all levels with
     stable ids, hierarchical text, deterministic document/piece catalogs, and
     id resolution scoped to selected documents (ancestor selection subsumes
     descendants). Before a role's task prompt, when the library is loaded, the
-    role agent receives the ticket task context plus the document catalog and
+    role agent receives the baseline instructions, ticket task context and
+    document catalog with tools disabled, and
     answers a `unicron-documents:` line naming only the documents necessary
     for the ticket. For those selected documents, the agent then receives a
-    piece-pruning prompt with the ticket step context and a piece catalog
+    tool-free piece-pruning prompt with the ticket step context and a piece catalog
     limited to the selected documents, and answers a `unicron-pieces:` line
     naming only the pieces needed for its role and ticket context; the runner
     reads only those pieces into the task prompt in the same session, then
-    sends the task prompt and parses the verdict as before.
+    sends the task prompt and parses the verdict only from the task turn.
     `unicron-documents: none` skips the piece turn, `unicron-pieces: none` is
     a valid empty piece selection, unknown/out-of-scope ids are ignored with a
     warning, malformed/missing selections fail the step, and no/empty library

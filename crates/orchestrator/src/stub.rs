@@ -18,8 +18,10 @@ use crate::runner::VERDICT_PREFIX;
 struct Inner {
     requests: Vec<SessionRequest>,
     prompts: Vec<(String, String)>,
+    tool_free_prompts: Vec<String>,
     transcript: Vec<TranscriptEntry>,
     open_error: Option<GatewayError>,
+    tool_free_error: Option<GatewayError>,
     sessions: HashSet<String>,
     closed: Vec<String>,
     next_id: u32,
@@ -68,6 +70,11 @@ impl StubSessionGateway {
         lock(&self.inner).prompts.clone()
     }
 
+    /// Session IDs receiving tool-free selection prompts.
+    pub fn tool_free_prompts(&self) -> Vec<String> {
+        lock(&self.inner).tool_free_prompts.clone()
+    }
+
     /// Scripts the transcript every session reports (the stub "agent" always
     /// answers the same way).
     pub fn set_transcript(&self, transcript: Vec<TranscriptEntry>) {
@@ -78,6 +85,11 @@ impl StubSessionGateway {
     /// down, misconfigured, …).
     pub fn fail_open(&self, error: GatewayError) {
         lock(&self.inner).open_error = Some(error);
+    }
+
+    /// Simulate a failure to enforce tool-free permissions.
+    pub fn fail_tool_free_prompt(&self, error: GatewayError) {
+        lock(&self.inner).tool_free_error = Some(error);
     }
 
     /// The sessions closed so far.
@@ -110,6 +122,23 @@ impl SessionGateway for StubSessionGateway {
         if !inner.sessions.contains(session_id) {
             return Err(GatewayError::SessionNotFound(session_id.to_string()));
         }
+        inner.prompts.push((session_id.to_string(), prompt));
+        Ok(())
+    }
+
+    async fn send_prompt_without_tools(
+        &self,
+        session_id: &str,
+        prompt: String,
+    ) -> Result<(), GatewayError> {
+        let mut inner = lock(&self.inner);
+        if !inner.sessions.contains(session_id) {
+            return Err(GatewayError::SessionNotFound(session_id.to_string()));
+        }
+        if let Some(error) = inner.tool_free_error.clone() {
+            return Err(error);
+        }
+        inner.tool_free_prompts.push(session_id.to_string());
         inner.prompts.push((session_id.to_string(), prompt));
         Ok(())
     }

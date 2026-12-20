@@ -267,10 +267,10 @@ fn parse_selection_marker(
         return Err(format!("the assistant message has no {label} line"));
     };
     let rest = line.trim().strip_prefix(prefix).unwrap_or_default().trim();
-    parse_selection_ids(rest)
+    parse_selection_ids(rest, prefix == PIECES_PREFIX)
 }
 
-fn parse_selection_ids(rest: &str) -> Result<Vec<String>, String> {
+fn parse_selection_ids(rest: &str, pieces: bool) -> Result<Vec<String>, String> {
     let trimmed = rest
         .trim()
         .trim_matches(|ch| matches!(ch, '`' | '"' | '\''));
@@ -291,8 +291,24 @@ fn parse_selection_ids(rest: &str) -> Result<Vec<String>, String> {
             .trim()
             .trim_matches(|ch| matches!(ch, '`' | '"' | '\'' | '[' | ']' | '.'))
             .trim();
-        if id.is_empty() || id.eq_ignore_ascii_case("none") {
-            continue;
+        let valid_document = |document: &str| {
+            !document.is_empty()
+                && !document.chars().any(|ch| ch.is_whitespace() || ch == '#')
+                && !document.eq_ignore_ascii_case("none")
+        };
+        let valid = if pieces {
+            id.split_once('#').is_some_and(|(document, heading)| {
+                valid_document(document)
+                    && !heading.is_empty()
+                    && heading
+                        .chars()
+                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+            })
+        } else {
+            valid_document(id)
+        };
+        if !valid {
+            return Err(format!("invalid bestpractices selection id: {id}"));
         }
         if !ids.iter().any(|existing| existing == id) {
             ids.push(id.to_string());
@@ -479,13 +495,23 @@ fn push_ticket_details(prompt: &mut String, ticket: &Ticket) {
 /// task prompts: the ticket's task context and the sidecar document catalog,
 /// asking the role agent to name only the bestpractices documents necessary
 /// for the ticket being worked.
-fn build_document_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &str) -> String {
+fn build_document_selection_prompt(
+    ticket: &Ticket,
+    role: ActorRole,
+    catalog: &str,
+    instructions: Option<&str>,
+) -> String {
     let mut prompt = String::new();
     prompt.push_str(&format!(
         "You are selecting best practices documents before acting as the {role} for ticket {} \
          (\"{}\"), currently in status {}.\n",
         ticket.id, ticket.title, ticket.status
     ));
+    if let Some(instructions) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push('\n');
+        prompt.push_str(instructions);
+        prompt.push('\n');
+    }
     push_ticket_details(&mut prompt, ticket);
     prompt.push_str(&format!(
         "\n## Best practices document selection\n\
@@ -573,9 +599,7 @@ fn build_prompt_with_sections(
         for section in sections {
             prompt.push_str(&format!(
                 "\n---\n<!-- piece {} | {} -->\n{}\n",
-                section.id,
-                section.document,
-                section.text.trim()
+                section.id, section.document, section.text
             ));
         }
         prompt.push('\n');
@@ -1445,11 +1469,15 @@ where
             .filter(|library| !library.is_empty())
         {
             Some(library) => {
-                let document_prompt =
-                    build_document_selection_prompt(ticket, role, &library.document_catalog());
+                let document_prompt = build_document_selection_prompt(
+                    ticket,
+                    role,
+                    &library.document_catalog(),
+                    instructions,
+                );
                 if let Err(error) = self
                     .gateway
-                    .send_prompt(&handle.session_id, document_prompt)
+                    .send_prompt_without_tools(&handle.session_id, document_prompt)
                     .await
                 {
                     return RoleOutcome::failed(
@@ -1505,7 +1533,7 @@ where
                     let piece_prompt = build_piece_selection_prompt(ticket, role, &piece_catalog);
                     if let Err(error) = self
                         .gateway
-                        .send_prompt(&handle.session_id, piece_prompt)
+                        .send_prompt_without_tools(&handle.session_id, piece_prompt.clone())
                         .await
                     {
                         return RoleOutcome::failed(
@@ -1526,16 +1554,26 @@ where
                             );
                         }
                     };
-                    let piece_ids = match parse_piece_selection(&transcript) {
-                        Ok(ids) => ids,
-                        Err(error) => {
-                            return RoleOutcome::failed(
-                                Some(handle.session_id),
-                                format!("bestpractices piece selection failed: {error}"),
-                                Vec::new(),
-                            );
-                        }
+                    let Some(piece_prompt_index) = transcript.iter().rposition(|entry| {
+                        entry.speaker == "user" && entry.content == piece_prompt
+                    }) else {
+                        return RoleOutcome::failed(
+                            Some(handle.session_id),
+                            format!("the {role} transcript has no piece-selection prompt message"),
+                            Vec::new(),
+                        );
                     };
+                    let piece_ids =
+                        match parse_piece_selection(&transcript[piece_prompt_index + 1..]) {
+                            Ok(ids) => ids,
+                            Err(error) => {
+                                return RoleOutcome::failed(
+                                    Some(handle.session_id),
+                                    format!("bestpractices piece selection failed: {error}"),
+                                    Vec::new(),
+                                );
+                            }
+                        };
                     let allowed_documents: HashSet<&str> =
                         selected_document_ids.iter().map(String::as_str).collect();
                     let known: HashSet<&str> = library
@@ -1564,6 +1602,11 @@ where
         };
 
         let prompt = build_prompt_with_sections(ticket, role, instructions, &selected_sections);
+        let task_prompt_to_match = self
+            .library
+            .as_deref()
+            .filter(|library| !library.is_empty())
+            .map(|_| prompt.clone());
         if let Err(error) = self.gateway.send_prompt(&handle.session_id, prompt).await {
             return RoleOutcome::failed(
                 Some(handle.session_id),
@@ -1583,7 +1626,29 @@ where
             }
         };
 
-        match parse_verdict(&transcript) {
+        // The reused session still contains the selection turn. Only messages
+        // after that turn may decide whether the task prompt completed or what
+        // verdict it returned; otherwise a selection reply that happens to
+        // include a verdict can make a silent task look successful.
+        let task_transcript = if let Some(task_prompt) = task_prompt_to_match {
+            match transcript
+                .iter()
+                .rposition(|entry| entry.speaker == "user" && entry.content == task_prompt)
+            {
+                Some(index) => &transcript[index + 1..],
+                None => {
+                    return RoleOutcome::failed(
+                        Some(handle.session_id),
+                        format!("the {role} transcript has no task-prompt message"),
+                        Vec::new(),
+                    );
+                }
+            }
+        } else {
+            &transcript
+        };
+
+        match parse_verdict(task_transcript) {
             Verdict::Completed { change_id } => {
                 // The planner's drafted change rides the verdict line (D3);
                 // when the verdict carries no id, the directory diff decides
@@ -1879,6 +1944,16 @@ mod tests {
     impl SessionGateway for DraftingGateway {
         async fn open(&self, request: SessionRequest) -> Result<SessionHandle, GatewayError> {
             self.inner.open(request).await
+        }
+
+        async fn send_prompt_without_tools(
+            &self,
+            session_id: &str,
+            prompt: String,
+        ) -> Result<(), GatewayError> {
+            self.inner
+                .send_prompt_without_tools(session_id, prompt)
+                .await
         }
 
         async fn send_prompt(&self, session_id: &str, prompt: String) -> Result<(), GatewayError> {
@@ -4378,6 +4453,39 @@ mod tests {
             parse_piece_selection(&[assistant_entry("unicron-pieces:")]),
             Ok(Vec::new())
         );
+        for invalid in [
+            "some prose",
+            ",",
+            "vol-01-code#1-scope,",
+            "none, vol-01-code#1-scope",
+            "vol-01-code#",
+            "vol-01-code#1-scope#extra",
+        ] {
+            assert!(
+                parse_piece_selection(&[assistant_entry(&format!("unicron-pieces: {invalid}"))])
+                    .is_err(),
+                "{invalid}"
+            );
+        }
+        assert_eq!(
+            parse_piece_selection(&[assistant_entry("unicron-pieces: unknown#valid")]),
+            Ok(vec!["unknown#valid".to_string()])
+        );
+        for invalid in [
+            "some prose",
+            ",",
+            "vol-01-code,",
+            "none, vol-01-code",
+            "doc#piece",
+        ] {
+            assert!(
+                parse_document_selection(&[assistant_entry(&format!(
+                    "unicron-documents: {invalid}"
+                ))])
+                .is_err(),
+                "{invalid}"
+            );
+        }
 
         let missing_doc = parse_document_selection(&[assistant_entry("unicron-verdict: ok")])
             .expect_err("missing document selection line");
@@ -4432,6 +4540,7 @@ mod tests {
             &ticket,
             ActorRole::Verifier,
             &library.document_catalog(),
+            Some("charter rules"),
         );
 
         assert!(
@@ -4446,6 +4555,7 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("## Proposal"), "{prompt}");
+        assert!(prompt.contains("charter rules"), "{prompt}");
         assert!(prompt.contains("[vol-01-code]"), "{prompt}");
         assert!(prompt.contains("src/vol-02-deps.md"), "{prompt}");
         assert!(prompt.contains("Dependency body."), "{prompt}");
@@ -4525,12 +4635,154 @@ mod tests {
         assert!(prompt.contains("## Your step"), "{prompt}");
     }
 
+    #[test]
+    fn task_prompt_preserves_selected_section_whitespace() {
+        let library = SidecarLibrary::from_documents([(
+            "src/example.md".to_string(),
+            "    code example\n\n  more text".to_string(),
+        )]);
+        let section = &library.sections()[0];
+        let prompt = build_prompt_with_sections(
+            &ticket_in(Status::Verifying),
+            ActorRole::Verifier,
+            None,
+            &[section],
+        );
+        assert!(
+            prompt.contains("\n    code example\n\n  more text\n"),
+            "{prompt}"
+        );
+    }
+
+    struct TurnScriptedGateway {
+        inner: StubSessionGateway,
+        selection_reply: String,
+        piece_reply: Option<String>,
+        task_reply: Option<String>,
+    }
+
+    impl TurnScriptedGateway {
+        fn new(selection_reply: &str, task_reply: Option<&str>) -> Self {
+            Self {
+                inner: StubSessionGateway::new(),
+                selection_reply: selection_reply.to_string(),
+                piece_reply: Some(selection_reply.to_string()),
+                task_reply: task_reply.map(str::to_string),
+            }
+        }
+
+        fn prompts(&self) -> Vec<(String, String)> {
+            self.inner.prompts()
+        }
+
+        fn tool_free_prompts(&self) -> Vec<String> {
+            self.inner.tool_free_prompts()
+        }
+    }
+
+    impl SessionGateway for TurnScriptedGateway {
+        async fn open(&self, request: SessionRequest) -> Result<SessionHandle, GatewayError> {
+            self.inner.open(request).await
+        }
+
+        async fn send_prompt_without_tools(
+            &self,
+            session_id: &str,
+            prompt: String,
+        ) -> Result<(), GatewayError> {
+            self.inner
+                .send_prompt_without_tools(session_id, prompt)
+                .await
+        }
+
+        async fn send_prompt(&self, session_id: &str, prompt: String) -> Result<(), GatewayError> {
+            self.inner.send_prompt(session_id, prompt).await
+        }
+
+        async fn transcript(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, GatewayError> {
+            let prompts = self.inner.prompts();
+            if prompts.len() == self.inner.tool_free_prompts().len() {
+                let mut transcript = Vec::new();
+                for (index, (_, prompt)) in prompts.iter().enumerate() {
+                    transcript.push(TranscriptEntry {
+                        speaker: "user".to_string(),
+                        content: prompt.clone(),
+                        at: unicron_core::time::now(),
+                    });
+                    let reply = if index == 0 {
+                        Some(&self.selection_reply)
+                    } else {
+                        self.piece_reply.as_ref()
+                    };
+                    if let Some(reply) = reply {
+                        transcript.push(assistant_entry(reply));
+                    }
+                    transcript.push(idle_entry("run succeeded"));
+                }
+                return Ok(transcript);
+            }
+
+            let task_prompt = prompts.last().expect("task prompt was delivered").1.clone();
+            let mut transcript = vec![
+                assistant_entry(&self.selection_reply),
+                idle_entry("run succeeded"),
+                TranscriptEntry {
+                    speaker: "user".to_string(),
+                    content: task_prompt,
+                    at: unicron_core::time::now(),
+                },
+            ];
+            if let Some(reply) = &self.task_reply {
+                transcript.push(assistant_entry(reply));
+            }
+            transcript.push(idle_entry("run succeeded"));
+            if prompts
+                .last()
+                .is_none_or(|(prompt_session, _)| prompt_session != session_id)
+            {
+                return Err(GatewayError::SessionNotFound(session_id.to_string()));
+            }
+            Ok(transcript)
+        }
+
+        async fn close(&self, session_id: &str) -> Result<(), GatewayError> {
+            self.inner.close(session_id).await
+        }
+    }
+
+    type TurnScriptedRunner = RoleRunner<
+        InMemoryWorkQueue,
+        TurnScriptedGateway,
+        InMemoryTicketRepository,
+        CollectorFanout,
+    >;
+
+    fn turn_scripted_runner(
+        library: SidecarLibrary,
+        selection_reply: &str,
+        task_reply: Option<&str>,
+    ) -> TurnScriptedRunner {
+        RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            TurnScriptedGateway::new(selection_reply, task_reply),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                library: Some(Arc::new(library)),
+                proof_verifier: Some(fake_verified_proof),
+                ..RunnerOptions::default()
+            },
+        )
+    }
+
     #[tokio::test]
     async fn a_role_step_selects_documents_and_prunes_pieces_in_the_same_session() {
-        let runner = test_runner_with_library(section_library());
-        runner.gateway().set_transcript(vec![assistant_entry(
+        let runner = turn_scripted_runner(
+            section_library(),
             "unicron-documents: vol-01-code\nunicron-pieces: vol-01-code#1-1-clarity\nunicron-verdict: ok",
-        )]);
+            Some("task work complete\nunicron-verdict: ok"),
+        );
         let ticket = ticket_in(Status::Verifying);
 
         let outcome = runner
@@ -4546,6 +4798,11 @@ mod tests {
         );
         assert_eq!(prompts[0].0, prompts[1].0, "turns share one session");
         assert_eq!(prompts[1].0, prompts[2].0, "turns share one session");
+        assert_eq!(
+            runner.gateway().tool_free_prompts(),
+            vec![prompts[0].0.clone(), prompts[1].0.clone()],
+            "both selection prompts use tool-free permissions"
+        );
         assert!(
             prompts[0].1.starts_with(
                 "You are selecting best practices documents before acting as the verifier"
@@ -4588,10 +4845,11 @@ mod tests {
 
     #[tokio::test]
     async fn document_none_skips_piece_selection_and_proceeds_without_pieces() {
-        let runner = test_runner_with_library(section_library());
-        runner.gateway().set_transcript(vec![assistant_entry(
+        let runner = turn_scripted_runner(
+            section_library(),
             "unicron-documents: none\nunicron-verdict: ok",
-        )]);
+            Some("unicron-verdict: ok"),
+        );
         let ticket = ticket_in(Status::Verifying);
 
         let outcome = runner
@@ -4618,10 +4876,11 @@ mod tests {
 
     #[tokio::test]
     async fn piece_none_proceeds_without_extra_pieces() {
-        let runner = test_runner_with_library(section_library());
-        runner.gateway().set_transcript(vec![assistant_entry(
+        let runner = turn_scripted_runner(
+            section_library(),
             "unicron-documents: vol-01-code\nunicron-pieces: none\nunicron-verdict: ok",
-        )]);
+            Some("task work complete\nunicron-verdict: ok"),
+        );
         let ticket = ticket_in(Status::Verifying);
 
         let outcome = runner
@@ -4637,6 +4896,30 @@ mod tests {
             "{}",
             prompts[2].1
         );
+    }
+
+    #[tokio::test]
+    async fn a_silent_task_fails_even_when_selection_returned_a_verdict() {
+        let runner = turn_scripted_runner(
+            section_library(),
+            "unicron-documents: none\nunicron-verdict: ok",
+            None,
+        );
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+
+        match outcome.kind {
+            OutcomeKind::Failed { summary, .. } => {
+                assert!(
+                    summary.contains("transcript has no assistant message"),
+                    "{summary}"
+                );
+            }
+            other => panic!("a selection verdict cannot complete a silent task: {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -4673,10 +4956,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_piece_selection_line_fails_the_step_without_a_task_prompt() {
-        let runner = test_runner_with_library(section_library());
-        runner.gateway().set_transcript(vec![assistant_entry(
+        let runner = turn_scripted_runner(
+            section_library(),
             "unicron-documents: vol-01-code\nunicron-verdict: ok",
-        )]);
+            Some("unicron-verdict: ok"),
+        );
         let ticket = ticket_in(Status::Verifying);
 
         let outcome = runner
@@ -4704,11 +4988,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_silent_piece_turn_cannot_reuse_the_document_turn_reply() {
+        let mut runner = turn_scripted_runner(
+            section_library(),
+            "unicron-documents: vol-01-code\nunicron-pieces: vol-01-code#1-1-clarity",
+            Some("unicron-verdict: ok"),
+        );
+        runner.gateway.piece_reply = None;
+        let outcome = runner
+            .run_step(
+                &ticket_in(Status::Verifying),
+                ActorRole::Verifier,
+                Role::Verifier,
+                None,
+            )
+            .await;
+        match outcome.kind {
+            OutcomeKind::Failed { summary, .. } => {
+                assert!(summary.contains("no assistant message"), "{summary}");
+            }
+            other => panic!("a silent piece turn must fail: {other:?}"),
+        }
+        assert_eq!(runner.gateway().prompts().len(), 2);
+    }
+
+    #[tokio::test]
     async fn unknown_and_out_of_scope_ids_are_ignored_while_selected_pieces_load() {
-        let runner = test_runner_with_library(two_document_library());
-        runner.gateway().set_transcript(vec![assistant_entry(
+        let runner = turn_scripted_runner(
+            two_document_library(),
             "unicron-documents: missing-doc, vol-01-code\nunicron-pieces: vol-02-deps#1-scope, bogus#id, vol-01-code#1-1-clarity\nunicron-verdict: ok",
-        )]);
+            Some("unicron-verdict: ok"),
+        );
         let ticket = ticket_in(Status::Verifying);
 
         let outcome = runner
@@ -4723,6 +5033,24 @@ mod tests {
             "piece from an unselected document must not load: {}",
             prompts[2].1
         );
+    }
+
+    #[tokio::test]
+    async fn a_tool_free_selection_failure_never_delivers_a_task_prompt() {
+        let runner = test_runner_with_library(section_library());
+        runner
+            .gateway()
+            .fail_tool_free_prompt(GatewayError::Backend("permission switch failed".into()));
+        let outcome = runner
+            .run_step(
+                &ticket_in(Status::Verifying),
+                ActorRole::Verifier,
+                Role::Verifier,
+                None,
+            )
+            .await;
+        assert!(matches!(outcome.kind, OutcomeKind::Failed { .. }));
+        assert!(runner.gateway().prompts().is_empty());
     }
 
     #[tokio::test]
