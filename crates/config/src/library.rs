@@ -270,13 +270,14 @@ fn parse_document(
     let doc_key = unique_id(base_key, used_document_ids);
 
     let headings = collect_headings(&lines);
-    let document_title = headings
+    let title_heading = headings
         .iter()
         .find(|heading| heading.level == 1)
-        .or_else(|| headings.first())
+        .or_else(|| headings.first());
+    let document_title = title_heading
         .map(|heading| heading.text.clone())
         .unwrap_or_else(|| doc_key.clone());
-    let summary = document_summary(&lines, headings.first().map(|heading| heading.line));
+    let summary = document_summary(&lines, title_heading.map(|heading| heading.line));
     documents.push(SidecarDocument {
         id: doc_key.clone(),
         path: document.clone(),
@@ -347,7 +348,14 @@ fn parse_document(
 fn document_summary(lines: &[&str], title_line: Option<usize>) -> String {
     let start = title_line.map(|line| line + 1).unwrap_or(0);
     let mut summary_lines = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
     for line in &lines[start..] {
+        if let Some((marker, len)) = fence {
+            if is_fence_close(line, marker, len) {
+                fence = None;
+            }
+            continue;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             if !summary_lines.is_empty() {
@@ -355,8 +363,14 @@ fn document_summary(lines: &[&str], title_line: Option<usize>) -> String {
             }
             continue;
         }
-        if parse_heading(line).is_some() || trimmed.starts_with("```") || trimmed.starts_with("~~~")
-        {
+        if let Some(open_fence) = fence_open(line) {
+            if !summary_lines.is_empty() {
+                break;
+            }
+            fence = Some(open_fence);
+            continue;
+        }
+        if parse_heading(line).is_some() {
             if !summary_lines.is_empty() {
                 break;
             }
@@ -623,6 +637,64 @@ mod tests {
         assert!(all.contains("vol-01-code#1-1-clarity"));
         assert!(all.contains("vol-01-code#1-1-1-detail"));
         assert!(all.contains("vol-02-deps#2-1-selection"));
+    }
+
+    #[test]
+    fn summary_follows_the_selected_title_heading() {
+        let library = SidecarLibrary::from_documents([document(
+            "src/guide.md",
+            "## Navigation\n\nNavigation prose.\n\n# Title\n\nActual overview.\n",
+        )]);
+        assert_eq!(library.documents()[0].title, "Title");
+        assert_eq!(library.documents()[0].summary, "Actual overview.");
+        for catalog in [
+            library.document_catalog(),
+            library.catalog_for_documents(&["guide".to_string()]),
+        ] {
+            assert!(catalog.contains("Actual overview."), "{catalog}");
+            assert!(!catalog.contains("Navigation prose."), "{catalog}");
+        }
+
+        let fallback = SidecarLibrary::from_documents([document(
+            "src/fallback.md",
+            "## First heading\n\nFallback overview.\n",
+        )]);
+        assert_eq!(fallback.documents()[0].title, "First heading");
+        assert_eq!(fallback.documents()[0].summary, "Fallback overview.");
+    }
+
+    #[test]
+    fn summary_skips_complete_fenced_blocks() {
+        let library = SidecarLibrary::from_documents([document(
+            "src/guide.md",
+            "# Title\n\n````md\nExample code.\n```\nStill code.\n````\n\n~~~rust\nlet example = 1;\n~~~\n\nReal overview\ncontinues here.\n\nLater paragraph.\n",
+        )]);
+        assert_eq!(
+            library.documents()[0].summary,
+            "Real overview continues here."
+        );
+        for catalog in [
+            library.document_catalog(),
+            library.catalog_for_documents(&["guide".to_string()]),
+        ] {
+            assert!(
+                catalog.contains("Real overview continues here."),
+                "{catalog}"
+            );
+            assert!(!catalog.contains("Example code."), "{catalog}");
+            assert!(!catalog.contains("let example"), "{catalog}");
+        }
+
+        let unclosed = SidecarLibrary::from_documents([document(
+            "src/unclosed.md",
+            "# Title\n\n~~~\nNot prose.\n",
+        )]);
+        assert_eq!(unclosed.documents()[0].summary, "");
+        let no_heading = SidecarLibrary::from_documents([document(
+            "src/no-heading.md",
+            "```\nNot prose.\n```\n\nOverview.\n",
+        )]);
+        assert_eq!(no_heading.documents()[0].summary, "Overview.");
     }
 
     #[test]
