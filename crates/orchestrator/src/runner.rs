@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use unicron_config::{Role, SidecarLibrary, SidecarSection};
@@ -666,6 +667,33 @@ fn build_prompt_with_sections(
     prompt
 }
 
+/// A pre-step gate for ticket work: before a role step runs, the runner asks
+/// whether the ticket's project is ready (for example, bootstrapped with git,
+/// OpenSpec, CodeGraph, and project `AGENTS.md`). A refusal consumes the
+/// trigger without opening a session or touching the ticket; the reconcile
+/// loop re-derives the trigger once the project becomes ready.
+pub trait WorkGate: Send + Sync {
+    fn ensure_ready<'a>(&'a self, ticket: &'a Ticket) -> BoxFuture<'a, Result<(), String>>;
+}
+
+/// Debug-friendly shared handle around a [`WorkGate`]; `RunnerOptions` keeps
+/// its `Debug` derive without requiring every gate implementation to be
+/// `Debug`.
+#[derive(Clone)]
+pub struct SharedWorkGate(Arc<dyn WorkGate>);
+
+impl SharedWorkGate {
+    pub fn new(gate: Arc<dyn WorkGate>) -> Self {
+        Self(gate)
+    }
+}
+
+impl std::fmt::Debug for SharedWorkGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedWorkGate(..)")
+    }
+}
+
 /// Tuning for a [`RoleRunner`].
 #[derive(Debug, Clone)]
 pub struct RunnerOptions {
@@ -680,6 +708,9 @@ pub struct RunnerOptions {
     /// (the `[orchestration]` `failure_threshold` override, else core's
     /// default).
     pub failure_threshold: u32,
+    /// Pre-step readiness gate; `None` leaves the step ungated (the
+    /// in-memory test stacks).
+    pub work_gate: Option<SharedWorkGate>,
     /// The boot-time factory project binding (config `project.path`, when
     /// one was resolved at startup): the fallback for tickets that carry no
     /// project stamp — legacy rows created before per-ticket stamps (D4 of
@@ -708,6 +739,7 @@ impl Default for RunnerOptions {
     fn default() -> Self {
         Self {
             library: None,
+            work_gate: None,
             poll_interval: DEFAULT_RUNNER_POLL_MS,
             failure_threshold: DEFAULT_FAILURE_THRESHOLD,
             factory_root: None,
@@ -733,6 +765,7 @@ pub struct RoleRunner<Q, G, R, F> {
     models: RoleModels,
     engine: EscalationEngine,
     library: Option<Arc<SidecarLibrary>>,
+    work_gate: Option<SharedWorkGate>,
     poll_interval: Duration,
     factory_root: Option<PathBuf>,
     lean_bin: PathBuf,
@@ -764,6 +797,7 @@ where
             models,
             engine,
             library: options.library,
+            work_gate: options.work_gate,
             poll_interval: options.poll_interval,
             factory_root: options.factory_root,
             lean_bin: options.lean_bin,
@@ -872,6 +906,45 @@ where
                 "stale trigger; skipping"
             );
             return Ok(());
+        }
+        if let Some(gate) = &self.work_gate {
+            match gate.0.ensure_ready(&ticket).await {
+                Ok(()) => {
+                    let Some(fresh) = self.repo.get(trigger.ticket_id).await? else {
+                        debug!(
+                            ticket = %trigger.ticket_id,
+                            "ticket vanished while the bootstrap gate ran; dropping the trigger"
+                        );
+                        return Ok(());
+                    };
+                    if fresh.status != trigger.status {
+                        debug!(
+                            ticket = %fresh.id,
+                            trigger_status = %trigger.status,
+                            ticket_status = %fresh.status,
+                            "ticket moved during bootstrap wait; skipping stale trigger"
+                        );
+                        return Ok(());
+                    }
+                    if fresh.project != ticket.project {
+                        debug!(
+                            ticket = %fresh.id,
+                            checked_project = ?ticket.project,
+                            fresh_project = ?fresh.project,
+                            "ticket project changed during bootstrap wait; skipping unchecked project"
+                        );
+                        return Ok(());
+                    }
+                    ticket = fresh;
+                }
+                Err(error) => {
+                    warn!(
+                        ticket = %ticket.id,
+                        "project bootstrap gate refused the step; skipping: {error}"
+                    );
+                    return Ok(());
+                }
+            }
         }
 
         // Definition-of-ready gate for a Ready implementer ticket: the entry
@@ -2092,6 +2165,193 @@ mod tests {
             .map(|event| event.kind.name())
             .collect();
         assert!(fanout_names.contains(&"agent_action"), "{fanout_names:?}");
+    }
+
+    #[tokio::test]
+    async fn work_gate_refusal_skips_the_step_without_opening_a_session() {
+        struct DenyGate;
+
+        impl WorkGate for DenyGate {
+            fn ensure_ready<'a>(
+                &'a self,
+                _ticket: &'a Ticket,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Err("project bootstrap failed".to_string()) })
+            }
+        }
+
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                work_gate: Some(SharedWorkGate::new(Arc::new(DenyGate))),
+                ..RunnerOptions::default()
+            },
+        );
+        let mut ticket = ticket_in(Status::Verifying);
+        let id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(id, Status::Verifying))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        assert!(
+            runner.gateway().requests().is_empty(),
+            "the refused project never opened a session"
+        );
+        assert!(
+            runner.gateway().prompts().is_empty(),
+            "no prompt was sent for the refused project"
+        );
+        let saved = runner.repo().get(id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Verifying);
+        assert!(
+            !saved
+                .events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::AgentAction { .. })),
+            "the gate refusal leaves the ticket untouched: {:?}",
+            saved.events
+        );
+    }
+
+    #[tokio::test]
+    async fn work_gate_success_rechecks_ticket_status_before_dispatch() {
+        struct BlockingGate {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        impl WorkGate for BlockingGate {
+            fn ensure_ready<'a>(
+                &'a self,
+                _ticket: &'a Ticket,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async move {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    Ok(())
+                })
+            }
+        }
+
+        let gate = Arc::new(BlockingGate {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        });
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                work_gate: Some(SharedWorkGate::new(gate.clone())),
+                ..RunnerOptions::default()
+            },
+        );
+        let mut ticket = ticket_in(Status::Verifying);
+        let id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(id, Status::Verifying))
+            .await
+            .unwrap();
+
+        let processing = runner.run_once();
+        let move_ticket = async {
+            gate.started.notified().await;
+            ticket.status = Status::Blocked;
+            runner.repo().save(&mut ticket).await.unwrap();
+            gate.release.notify_one();
+        };
+        let (processed, ()) = tokio::join!(processing, move_ticket);
+
+        assert!(processed.unwrap());
+        assert!(
+            runner.gateway().requests().is_empty(),
+            "a ticket moved during bootstrap must not open a session"
+        );
+        assert!(
+            runner.gateway().prompts().is_empty(),
+            "a ticket moved during bootstrap must not receive prompts"
+        );
+        let saved = runner.repo().get(id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Blocked);
+    }
+
+    #[tokio::test]
+    async fn work_gate_success_rechecks_ticket_project_before_dispatch() {
+        struct BlockingGate {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        impl WorkGate for BlockingGate {
+            fn ensure_ready<'a>(
+                &'a self,
+                _ticket: &'a Ticket,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async move {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    Ok(())
+                })
+            }
+        }
+
+        let gate = Arc::new(BlockingGate {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        });
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                work_gate: Some(SharedWorkGate::new(gate.clone())),
+                ..RunnerOptions::default()
+            },
+        );
+        let mut ticket = ticket_in(Status::Verifying);
+        ticket.project = Some("/checked/project".to_string());
+        let id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(id, Status::Verifying))
+            .await
+            .unwrap();
+
+        let processing = runner.run_once();
+        let move_ticket = async {
+            gate.started.notified().await;
+            ticket.project = Some("/different/project".to_string());
+            runner.repo().save(&mut ticket).await.unwrap();
+            gate.release.notify_one();
+        };
+        let (processed, ()) = tokio::join!(processing, move_ticket);
+
+        assert!(processed.unwrap());
+        assert!(
+            runner.gateway().requests().is_empty(),
+            "a ticket whose project changed during bootstrap must not open a session"
+        );
+        assert!(
+            runner.gateway().prompts().is_empty(),
+            "a ticket whose project changed during bootstrap must not receive prompts"
+        );
+        let saved = runner.repo().get(id).await.unwrap().unwrap();
+        assert_eq!(saved.project.as_deref(), Some("/different/project"));
     }
 
     #[tokio::test]

@@ -39,6 +39,7 @@ use unicron_core::{
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
+use crate::bootstrap::{BootstrapReport, SystemProjectBootstrapper};
 use crate::dto::{
     BoardData, BoardEvent, Doc, MutationError, ProjectData, SessionInfo, TestResultsDto,
     TicketDetail, TicketSummary, TranscriptData,
@@ -131,6 +132,13 @@ pub struct AppServices {
     pub projects_root: Option<PathBuf>,
     /// The orchestrator's trigger sink (`None` on the in-memory stack).
     pub triggers: Option<Arc<dyn TriggerSink>>,
+    /// Bootstraps factory projects (git, OpenSpec, CodeGraph, project
+    /// `AGENTS.md`) on creation and before ticket work. Tests inject a
+    /// deterministic double; production wires [`SystemProjectBootstrapper`].
+    pub project_bootstrapper: crate::bootstrap::SharedProjectBootstrapper,
+    /// Serializes project bootstrap runs: concurrent ticket actions must not
+    /// launch duplicate tool commands or OpenCode `/init` sessions.
+    pub bootstrap_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppServices {
@@ -140,11 +148,13 @@ impl AppServices {
     /// password of the OpenCode server unicron talks to — the spawned
     /// instance's, when serve started one; `None` falls back to the
     /// environment's `OPENCODE_PASSWORD`/`OPENCODE_SERVER_PASSWORD`.
-    pub fn in_memory(
-        config: &Config,
-        opencode_password: Option<&str>,
-    ) -> Result<Self, unicron_opencode_client::ClientError> {
+    pub fn in_memory(config: &Config, opencode_password: Option<&str>) -> anyhow::Result<Self> {
         let client = OpenCodeClient::new(config.opencode_base_url())?;
+        let client = apply_opencode_auth(client, opencode_password);
+        let project_bootstrapper: crate::bootstrap::SharedProjectBootstrapper = Arc::new(
+            SystemProjectBootstrapper::from_config(config, client.clone())
+                .map_err(|error| anyhow::anyhow!("configuring project bootstrap: {error}"))?,
+        );
         Ok(Self {
             tickets: Arc::new(InMemoryTicketRepository::new()),
             sessions: Arc::new(InMemorySessionGateway::new()),
@@ -153,7 +163,7 @@ impl AppServices {
             escalations: Arc::new(InMemoryEscalationStore::new()),
             factory_state: Arc::new(InMemoryFactoryStateStore::new()),
             fanout: InMemoryFanout::shared(FANOUT_CAPACITY),
-            client: Arc::new(apply_opencode_auth(client, opencode_password)),
+            client: Arc::new(client),
             registry: SessionRegistry::new(),
             // The harness binds the configured `[project] path` (resolved);
             // a config that binds no path starts unbound — the
@@ -167,7 +177,41 @@ impl AppServices {
             binding_lock: Arc::new(tokio::sync::Mutex::new(())),
             projects_root: config.projects_root(),
             triggers: None,
+            project_bootstrapper,
+            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    /// Ensures a factory project has the bootstrap markers (git, initialized
+    /// OpenSpec, CodeGraph index + MCP config, project `AGENTS.md`), running
+    /// only the missing setup steps. Serialized by [`Self::bootstrap_lock`].
+    pub async fn ensure_project_bootstrapped(
+        &self,
+        project: &Path,
+    ) -> Result<BootstrapReport, MutationError> {
+        let _guard = self.bootstrap_lock.lock().await;
+        self.project_bootstrapper
+            .ensure(project)
+            .await
+            .map_err(|error| {
+                MutationError::new(
+                    "project_bootstrap",
+                    format!(
+                        "bootstrapping project `{}` failed: {error}",
+                        project.display()
+                    ),
+                )
+            })
+    }
+
+    /// Ensures the project a ticket addresses is bootstrapped (its own
+    /// project stamp, falling back to the boot binding for legacy rows).
+    pub async fn ensure_ticket_project_bootstrapped(
+        &self,
+        ticket: &Ticket,
+    ) -> Result<BootstrapReport, MutationError> {
+        let project = self.project_dir_for(ticket)?;
+        self.ensure_project_bootstrapped(&project).await
     }
 
     // --- reads --------------------------------------------------------------
@@ -479,8 +523,16 @@ impl AppServices {
         })?;
         // An explicit id keeps today's behavior byte-for-byte (validation and
         // the proposal-on-disk → proposed path); only a missing id is derived.
-        let change_id = match change_id.map(str::trim).filter(|id| !id.is_empty()) {
-            Some(explicit) => valid_change_id(explicit)?,
+        let explicit_change_id = match change_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(explicit) => Some(valid_change_id(explicit)?),
+            None => None,
+        };
+        // Existing projects missing any bootstrap piece are backfilled before
+        // the ticket is created; a bootstrap failure refuses the ticket
+        // rather than allowing work on an uninitialized project.
+        self.ensure_project_bootstrapped(&binding).await?;
+        let change_id = match explicit_change_id {
+            Some(explicit) => explicit,
             None => self.derive_change_id(&binding, title).await?,
         };
 
@@ -794,9 +846,10 @@ impl AppServices {
     /// D5) and bind the instance to it. The name is the top-level folder
     /// name — the directory every session, draft, and spec lookup for that
     /// project addresses — so it is validated strictly (see
-    /// [`valid_project_name`]); the created folder receives exactly the
-    /// factory machinery (design D9): an empty `openspec/` root (parity with
-    /// `unicron init`) and the role agent definitions.
+    /// [`valid_project_name`]). The created folder is bootstrapped before it
+    /// binds: role agent definitions installed, git initialized, OpenSpec
+    /// initialized, CodeGraph indexed and wired into OpenCode MCP config, and
+    /// a project-specific `AGENTS.md` written by OpenCode `/init`.
     ///
     /// No ticket/board precondition (the operator chose always-allowed
     /// switching): creating a project rebinds the instance, and old tickets
@@ -834,7 +887,10 @@ impl AppServices {
             )
         })?;
         let target = root.join(name);
-        let marker = target.join(".unicron-creation-pending");
+        // The pending marker lives beside the project folder, not inside it:
+        // OpenCode `/init` must never see unicron's internal bootstrap state
+        // when it inspects the new project for `AGENTS.md`.
+        let marker = root.join(format!(".unicron-creation-pending-{name}"));
         let _guard = self.binding_lock.lock().await;
         let created = match tokio::fs::create_dir(&target).await {
             Ok(()) => true,
@@ -852,27 +908,48 @@ impl AppServices {
             }
             Err(error) => return Err(MutationError::new("storage", error.to_string())),
         };
-        if created {
-            let scaffold = async {
-                tokio::fs::create_dir_all(target.join("openspec"))
-                    .await
-                    .map_err(|error| MutationError::new("storage", error.to_string()))?;
-                unicron_config::install_agent_definitions(&target, false)
-                    .map_err(|error| MutationError::new("storage", error.to_string()))?;
-                tokio::fs::write(&marker, "")
-                    .await
-                    .map_err(|error| MutationError::new("storage", error.to_string()))
+        if created && let Err(error) = tokio::fs::write(&marker, "").await {
+            if let Err(rollback) = tokio::fs::remove_dir_all(&target).await {
+                tracing::warn!(
+                    project = %target.display(),
+                    "rolling back the failed project creation failed: {rollback}"
+                );
             }
-            .await;
-            if let Err(error) = scaffold {
+            return Err(MutationError::new("storage", error.to_string()));
+        }
+        // Scaffold and bootstrap run for both a freshly created folder and a
+        // pending folder from an earlier interrupted create (resumable
+        // because the marker survives a failed persistence attempt). Every
+        // step is idempotent; failures roll back only a folder newly created
+        // by this call, preserving pending folders until persistence succeeds.
+        let init = async {
+            tokio::fs::create_dir_all(target.join("openspec"))
+                .await
+                .map_err(|error| MutationError::new("storage", error.to_string()))?;
+            unicron_config::install_agent_definitions(&target, false)
+                .map_err(|error| MutationError::new("storage", error.to_string()))?;
+            self.ensure_project_bootstrapped(&target).await?;
+            Ok::<(), MutationError>(())
+        }
+        .await;
+        if let Err(error) = init {
+            if created {
                 if let Err(rollback) = tokio::fs::remove_dir_all(&target).await {
                     tracing::warn!(
                         project = %target.display(),
                         "rolling back the failed project creation failed: {rollback}"
                     );
                 }
-                return Err(error);
+                if let Err(rollback) = tokio::fs::remove_file(&marker).await
+                    && rollback.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(
+                        project = %target.display(),
+                        "rolling back the failed project marker failed: {rollback}"
+                    );
+                }
             }
+            return Err(error);
         }
         self.factory_state
             .set_active(Some(target.to_string_lossy().as_ref()))
@@ -903,6 +980,10 @@ impl AppServices {
                 format!("status {} invokes no agent role", ticket.status),
             ));
         };
+        // An existing project missing bootstrap pieces is backfilled before
+        // the session opens; failure refuses the session.
+        let project = self.project_dir_for(&ticket)?;
+        self.ensure_project_bootstrapped(&project).await?;
         let handle = self
             .sessions
             .open(SessionRequest {
@@ -911,7 +992,7 @@ impl AppServices {
                 model,
                 // Per-ticket addressing (design D4): the session opens in the
                 // ticket's own project, not wherever the boot binding points.
-                directory: ticket.project.clone(),
+                directory: Some(project.to_string_lossy().into_owned()),
             })
             .await
             .map_err(|e| MutationError::new("gateway", e.to_string()))?;
@@ -1029,6 +1110,14 @@ impl AppServices {
             Ok(stored) => stored.map(|stored| stored.status),
             Err(error) => return Err(MutationError::new("storage", error.to_string())),
         };
+        let will_trigger = prior_status.is_some_and(|prior| prior != ticket.status)
+            && ticket.status.default_role().is_some();
+        if will_trigger {
+            // A transition that delegates to an agent works the ticket's
+            // project: backfill any missing bootstrap pieces first and refuse
+            // the transition if that fails, before anything is persisted.
+            self.ensure_ticket_project_bootstrapped(ticket).await?;
+        }
         self.tickets
             .save(ticket)
             .await

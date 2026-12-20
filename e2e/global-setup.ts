@@ -20,6 +20,42 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
 const stateFile = path.join(here, ".state.json");
 
+/**
+ * Seed the non-source bootstrap markers the dashboard's project bootstrap
+ * expects, so the e2e harness runs without host-side openspec/codegraph CLIs
+ * and without touching the checked-in fixture. Integration tests and the
+ * live stack cover the real bootstrap path.
+ */
+function seedBootstrapMarkers(project: string) {
+  fs.mkdirSync(path.join(project, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(project, ".codegraph"), { recursive: true });
+  fs.mkdirSync(path.join(project, "openspec"), { recursive: true });
+  fs.writeFileSync(
+    path.join(project, "openspec", "config.yaml"),
+    "# Fixture OpenSpec configuration\n",
+  );
+  fs.writeFileSync(
+    path.join(project, "opencode.jsonc"),
+    JSON.stringify(
+      {
+        mcp: {
+          codegraph: {
+            type: "local",
+            command: ["codegraph", "serve", "--mcp"],
+            enabled: true,
+          },
+        },
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  fs.writeFileSync(
+    path.join(project, "AGENTS.md"),
+    "# Project Agents\n\nProject-specific guidance for the board fixture.\n\n<!-- CODEGRAPH_START -->\n## CodeGraph\n<!-- CODEGRAPH_END -->\n",
+  );
+}
+
 function run(cmd: string, args: string[], cwd = repoRoot) {
   const result = spawnSync(cmd, args, { cwd, stdio: "inherit" });
   if (result.status !== 0) {
@@ -106,14 +142,21 @@ export async function globalSetup() {
       children,
     );
 
-    // 3. The dashboard, pointed at the stub; the factory project is the cwd.
-    // The board suite runs the in-memory test server — `unicron serve` runs
-    // the persisted stack and requires Postgres + NATS, which this suite
-    // deliberately does not need (the compose harness covers that path).
+    // 3. The dashboard, pointed at the stub; the factory project is a fresh
+    // copy of the fixture under the gitignored `.factory/` directory, seeded
+    // with the bootstrap markers. The board suite runs the in-memory test
+    // server — `unicron serve` runs the persisted stack and requires Postgres
+    // + NATS, which this suite deliberately does not need (the compose
+    // harness covers that path).
+    const fixtureDir = path.join(here, "fixtures/factory");
+    const factoryDir = path.join(here, ".factory");
+    fs.rmSync(factoryDir, { recursive: true, force: true });
+    fs.cpSync(fixtureDir, factoryDir, { recursive: true });
+    seedBootstrapMarkers(factoryDir);
     const server = await waitLine(
       path.join(repoRoot, "target/debug/examples/test_server"),
       [],
-      path.join(here, "fixtures/factory"),
+      factoryDir,
       {
         UNICRON_BIND: "127.0.0.1:0",
         OPENCODE_BASE_URL: `http://127.0.0.1:${stub.port}`,

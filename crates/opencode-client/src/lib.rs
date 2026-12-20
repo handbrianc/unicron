@@ -15,6 +15,7 @@
 //! | PATCH | `/api/session/{id}` | [`OpenCodeClient::update_session_permissions`] |
 //! | DELETE | `/api/session/{id}` | [`OpenCodeClient::delete_session`] |
 //! | POST | `/api/session/{id}/prompt` | [`OpenCodeClient::prompt`] |
+//! | POST | `/api/session/{id}/command` | [`OpenCodeClient::run_command`] |
 //! | POST | `/api/session/{id}/agent` | [`OpenCodeClient::switch_agent`] |
 //! | GET | `/api/session/{id}/message` | [`OpenCodeClient::list_messages`] |
 //! | GET | `/api/session/{id}/message/{mid}` | [`OpenCodeClient::get_message`] |
@@ -254,6 +255,21 @@ impl OpenCodeClient {
     ) -> Result<InboxUser, ClientError> {
         self.send_json(
             self.request(Method::POST, &format!("/api/session/{session_id}/prompt"))
+                .json(request),
+        )
+        .await
+    }
+
+    /// Run a named OpenCode command in a session
+    /// (`POST /api/session/{id}/command`). The server answers 204 with no
+    /// body; run progress arrives on the session detail and event stream.
+    pub async fn run_command(
+        &self,
+        session_id: &str,
+        request: &RunCommandRequest,
+    ) -> Result<(), ClientError> {
+        self.send_empty(
+            self.request(Method::POST, &format!("/api/session/{session_id}/command"))
                 .json(request),
         )
         .await

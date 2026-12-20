@@ -162,10 +162,11 @@ services:
       OPENCODE_BASE_URL: http://stub-opencode:4096
       RUST_LOG: info
     volumes:
-      # The same shared factory the stub writes into — read-only here: the
-      # app only reads the change artifacts and the verifier's recorded
-      # results.
-      - ./e2e/.compose-factory:/app/factory:ro
+      # The same shared factory the stub writes into. The fixture is seeded
+      # already bootstrapped (global setup writes the git/OpenSpec/CodeGraph/
+      # AGENTS.md markers), so the app's boot backfill sees a ready project;
+      # the mount stays writable so bootstrap could backfill a real fixture.
+      - ./e2e/.compose-factory:/app/factory
       - e2e-lean-verifier-socket:/run/lean-verifier
     ports:
       # The e2e harness reads the app's published port from E2E_APP_PORT

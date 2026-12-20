@@ -9,7 +9,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use unicron_opencode_client::{
     ClientError, CreateSessionRequest, MessageListQuery, OpenCodeClient, PromptRequest,
-    SessionListQuery, SessionMessage,
+    RunCommandRequest, SessionListQuery, SessionMessage,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -283,6 +283,32 @@ async fn prompt_error_paths() {
         .await
         .expect_err("500");
     assert_eq!(err.status(), Some(500));
+}
+
+#[tokio::test]
+async fn run_command_posts_name_and_text_and_maps_errors() {
+    let (server, client) = stub().await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_a/command"))
+        .and(body_partial_json(json!({"name": "init", "text": ""})))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_missing/command"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+        .mount(&server)
+        .await;
+
+    client
+        .run_command("ses_a", &RunCommandRequest::new("init", ""))
+        .await
+        .expect("204 command ok");
+    let err = client
+        .run_command("ses_missing", &RunCommandRequest::new("init", ""))
+        .await
+        .expect_err("404");
+    assert_eq!(err.status(), Some(404));
 }
 
 #[tokio::test]

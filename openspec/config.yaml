@@ -143,8 +143,13 @@ context: |
     Projects are created by name from the board's create-project form (or
     `unicron project create <name>`): the name is validated
     (`A-Za-z0-9._-`, no leading separator/dot) and becomes the top-level
-    folder `<root>/<name>`, seeded only with an empty `openspec/` root and
-    the four role agent definitions. The active binding resolves at boot:
+    folder `<root>/<name>`, seeded with the four role agent definitions and
+    bootstrapped before binding: initialized git, initialized OpenSpec
+    (`openspec/config.yaml`), CodeGraph index plus its OpenCode MCP entry,
+    and a project-specific `AGENTS.md` written by OpenCode `/init` (then
+    CodeGraph's block appended). Bootstrap failures roll the folder back;
+    existing projects missing any piece are backfilled before ticket work.
+    The active binding resolves at boot:
     `UNICRON_PROJECT_PATH` (pin) > the persisted active project
     (`factory_state` single-row table) > `[project] path` > unbound — legal
     when a root is configured, and the board then offers creation. Tickets
@@ -218,6 +223,19 @@ context: |
     agent selected as relevant to its role and ticket. A locally spawned
     OpenCode server runs from a neutral empty working directory so a repository
     checkout's `AGENTS.md` is not discovered as ambient instructions.
+  - Project bootstrap (bootstrap-factory-projects): before ticket work, a
+    factory project is bootstrapped with `.git` (git init), initialized
+    OpenSpec (`openspec/config.yaml` via `openspec init --tools opencode`),
+    CodeGraph index (`.codegraph`) plus its OpenCode MCP entry in
+    `opencode.json`/`opencode.jsonc` (`codegraph install --target opencode`),
+    and a project-specific `AGENTS.md` written by OpenCode `/init` (run
+    through `POST /api/session/{id}/command` with the configured default
+    model). Missing pieces on an existing project are backfilled before
+    ticket creation, session opening, status-transition triggers, reconcile
+    retries, and role steps; a failed bootstrap rolls back a new project and
+    refuses work on an existing one. `unicron init` bootstraps too. The image
+    ships Node/npm + pinned `@fission-ai/openspec` and
+    `@colbymchenry/codegraph`.
 
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.

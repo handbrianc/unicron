@@ -154,6 +154,28 @@ impl CreateSessionRequest {
     }
 }
 
+/// Request body for `POST /api/session/{id}/command`.
+///
+/// Matches the server schema: `name` and `text` are required, and the body
+/// rejects unknown properties — the builder form sends only those two fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunCommandRequest {
+    pub name: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+impl RunCommandRequest {
+    /// A command invocation; `text` carries the command's arguments (empty
+    /// for commands such as `init` that take none).
+    pub fn new(name: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            text: text.into(),
+        }
+    }
+}
+
 /// Request body for `POST /api/session/{id}/agent`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwitchAgentRequest {

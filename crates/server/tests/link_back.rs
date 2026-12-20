@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use unicron_config::{Config, DefaultsConfig, ProjectConfig, RolesConfig};
 use unicron_core::memory::{
     InMemoryEscalationStore, InMemoryFactoryStateStore, InMemorySessionGateway,
@@ -26,9 +27,37 @@ use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
     CollectorFanout, RoleModels, RoleRunner, RunnerOptions, StubSessionGateway,
 };
+use unicron_server::bootstrap::{BootstrapError, BootstrapReport, ProjectBootstrapper};
 use unicron_server::events::InMemoryFanout;
 use unicron_server::real::reconcile_once;
 use unicron_server::state::{AppServices, ProjectHandle, SessionRegistry, TriggerSink};
+
+struct ReadyBootstrapper;
+
+impl ProjectBootstrapper for ReadyBootstrapper {
+    fn ensure<'a>(
+        &'a self,
+        _project: &'a Path,
+    ) -> BoxFuture<'a, Result<BootstrapReport, BootstrapError>> {
+        Box::pin(async { Ok(BootstrapReport::default()) })
+    }
+}
+
+struct FailingBootstrapper;
+
+impl ProjectBootstrapper for FailingBootstrapper {
+    fn ensure<'a>(
+        &'a self,
+        _project: &'a Path,
+    ) -> BoxFuture<'a, Result<BootstrapReport, BootstrapError>> {
+        Box::pin(async {
+            Err(BootstrapError::new(
+                unicron_server::bootstrap::BootstrapStep::GitInit,
+                "git init failed",
+            ))
+        })
+    }
+}
 
 /// The proposal the "planner" drafts (the gate only checks presence).
 const DRAFTED_PROPOSAL: &str = "# Proposal\n\nINVEST: add cookie-based login as one deliverable\n";
@@ -134,6 +163,8 @@ fn services_with(
         binding_lock: Arc::new(tokio::sync::Mutex::new(())),
         projects_root: None,
         triggers,
+        project_bootstrapper: Arc::new(ReadyBootstrapper),
+        bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }
 
@@ -701,4 +732,40 @@ async fn concurrent_generated_ids_claim_distinct_directories() {
     for id in ids {
         assert!(dir.path().join("openspec/changes").join(id).is_dir());
     }
+}
+
+/// The reconcile loop refuses to re-derive a work trigger for a ticket whose
+/// project bootstrap fails — existing projects must be backfilled before
+/// work.
+#[tokio::test]
+async fn reconcile_refuses_trigger_when_project_bootstrap_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sink = Arc::new(RecordingSink::default());
+    let repo = SharedRepo(Arc::new(InMemoryTicketRepository::new()));
+    let mut services = services_with(dir.path(), repo, Some(sink.clone()));
+    services.project_bootstrapper = Arc::new(FailingBootstrapper);
+
+    let ticket = Ticket::new("waiting for bootstrap");
+    let id = ticket.id;
+    let mut saved = ticket;
+    services
+        .tickets
+        .save(&mut saved)
+        .await
+        .expect("seed ticket");
+
+    reconcile_once(&services, std::time::Duration::from_secs(0))
+        .await
+        .expect("reconcile");
+    assert!(
+        sink.triggers().is_empty(),
+        "no trigger is published when project bootstrap fails"
+    );
+    let stored = services
+        .tickets
+        .get(id)
+        .await
+        .expect("get")
+        .expect("ticket");
+    assert_eq!(stored.status, Status::Idea);
 }
