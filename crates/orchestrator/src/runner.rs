@@ -495,11 +495,7 @@ fn push_ticket_details(prompt: &mut String, ticket: &Ticket) {
 /// task prompts: the ticket's task context and the sidecar document catalog,
 /// asking the role agent to name only the bestpractices documents necessary
 /// for the ticket being worked.
-fn build_document_selection_prompt(
-    ticket: &Ticket,
-    role: ActorRole,
-    catalog: &str,
-) -> String {
+fn build_document_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &str) -> String {
     let mut prompt = String::new();
     prompt.push_str(&format!(
         "You are selecting best practices documents before acting as the {role} for ticket {} \
@@ -1455,11 +1451,8 @@ where
             .filter(|library| !library.is_empty())
         {
             Some(library) => {
-                let document_prompt = build_document_selection_prompt(
-                    ticket,
-                    role,
-                    &library.document_catalog(),
-                );
+                let document_prompt =
+                    build_document_selection_prompt(ticket, role, &library.document_catalog());
                 if let Err(error) = self
                     .gateway
                     .send_prompt_without_tools(&handle.session_id, document_prompt)
@@ -4628,7 +4621,6 @@ mod tests {
         let prompt = build_prompt_with_sections(
             &ticket_in(Status::Verifying),
             ActorRole::Verifier,
-            None,
             &[section],
         );
         assert!(
