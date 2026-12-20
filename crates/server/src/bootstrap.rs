@@ -30,6 +30,9 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use unicron_opencode_client::{CreateSessionRequest, ModelRef, OpenCodeClient, RunCommandRequest};
 
+/// Prefix of the sibling marker file that records a pending project creation;
+/// the marker name appends the project name.
+pub const PENDING_PROJECT_MARKER_PREFIX: &str = ".unicron-creation-pending-";
 /// Marker file OpenCode `/init` creates in a bootstrapped project.
 pub const PROJECT_AGENTS_FILE: &str = "AGENTS.md";
 /// OpenCode plugin package registered in every factory project.
@@ -463,11 +466,7 @@ impl ProjectBootstrapper for SystemProjectBootstrapper {
                 report.performed.push(BootstrapStep::OpencodeInit);
             }
 
-            let codegraph_block_present =
-                std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE))
-                    .map(|content| content.contains(CODEGRAPH_AGENTS_MARKER))
-                    .unwrap_or(false);
-            if !has_codegraph_mcp_marker(project) || !codegraph_block_present {
+            if !has_codegraph_mcp_marker(project) || !has_codegraph_agents_block(project) {
                 self.run_tool(
                     BootstrapStep::CodegraphSetup,
                     &self.codegraph_bin,
@@ -483,9 +482,7 @@ impl ProjectBootstrapper for SystemProjectBootstrapper {
                 )
                 .await?;
                 let mcp_present = has_codegraph_mcp_marker(project);
-                let block_present = std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE))
-                    .map(|content| content.contains(CODEGRAPH_AGENTS_MARKER))
-                    .unwrap_or(false);
+                let block_present = has_codegraph_agents_block(project);
                 if !mcp_present || !block_present {
                     return Err(BootstrapError::new(
                         BootstrapStep::CodegraphSetup,
@@ -538,9 +535,71 @@ pub fn project_is_bootstrapped(project: &Path) -> bool {
         && has_codegraph_mcp_marker(project)
         && has_oh_my_opencode_slim_marker(project)
         && has_codegraph_index_marker(project)
-        && std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE))
-            .map(|content| content.contains(CODEGRAPH_AGENTS_MARKER))
-            .unwrap_or(false)
+        && has_codegraph_agents_block(project)
+}
+
+/// Name of the sibling pending marker file for a project.
+pub fn pending_project_marker_name(name: &str) -> String {
+    format!("{PENDING_PROJECT_MARKER_PREFIX}{name}")
+}
+
+/// Find a pending project marker under `projects_root` and return the project
+/// name with its current bootstrap step code. Only a regular marker file
+/// (via `symlink_metadata`, not a directory or symlink) counts. When more than
+/// one interrupted marker is left behind, the most recently written one is
+/// reported (tie-broken by name).
+pub fn pending_project_creation(projects_root: &Path) -> Option<(String, &'static str)> {
+    let entries = std::fs::read_dir(projects_root).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, String)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            let name = file_name.strip_prefix(PENDING_PROJECT_MARKER_PREFIX)?;
+            if name.is_empty() {
+                return None;
+            }
+            let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, name.to_string()))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let name = candidates.into_iter().next()?.1;
+    let step = project_creation_step(&projects_root.join(&name));
+    Some((name, step))
+}
+
+/// Current bootstrap step code for a project folder, in dependency order.
+pub(crate) fn project_creation_step(project: &Path) -> &'static str {
+    if !has_git_marker(project) {
+        return "preparing";
+    }
+    if !has_openspec_marker(project) {
+        return "openspec_init";
+    }
+    if !has_agents_marker(project) {
+        return "opencode_init";
+    }
+    if !has_codegraph_mcp_marker(project) || !has_codegraph_agents_block(project) {
+        return "codegraph_setup";
+    }
+    if !has_oh_my_opencode_slim_marker(project) {
+        return "oh_my_opencode_slim";
+    }
+    if !has_codegraph_index_marker(project) {
+        return "codegraph_index";
+    }
+    "finalizing"
+}
+
+fn has_codegraph_agents_block(project: &Path) -> bool {
+    std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE))
+        .map(|content| content.contains(CODEGRAPH_AGENTS_MARKER))
+        .unwrap_or(false)
 }
 
 fn has_git_marker(project: &Path) -> bool {
@@ -1544,5 +1603,133 @@ esac
             .expect_err("invalid config");
         assert_eq!(error.step, BootstrapStep::OhMyOpencodeSlim);
         assert!(error.message.contains("not valid JSON or JSONC"), "{error}");
+    }
+
+    #[test]
+    fn pending_creation_step_advances_through_every_bootstrap_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("demo");
+        std::fs::create_dir(&project).unwrap();
+        let marker = root.path().join(pending_project_marker_name("demo"));
+        assert_eq!(
+            pending_project_marker_name("demo"),
+            ".unicron-creation-pending-demo"
+        );
+        std::fs::write(&marker, "").unwrap();
+
+        let step = |root: &Path| {
+            let (name, step) = pending_project_creation(root).expect("pending project");
+            assert_eq!(name, "demo");
+            step
+        };
+
+        // No .git yet, even with the folder present: preparing.
+        assert_eq!(step(root.path()), "preparing");
+
+        std::fs::create_dir(project.join(".git")).unwrap();
+        assert_eq!(step(root.path()), "openspec_init");
+
+        std::fs::create_dir_all(project.join("openspec")).unwrap();
+        std::fs::write(project.join("openspec/config.yaml"), "config\n").unwrap();
+        assert_eq!(step(root.path()), "opencode_init");
+
+        // Whitespace-only AGENTS.md does not count as the agent marker.
+        std::fs::write(project.join(PROJECT_AGENTS_FILE), "  \n").unwrap();
+        assert_eq!(step(root.path()), "opencode_init");
+
+        std::fs::write(project.join(PROJECT_AGENTS_FILE), "# Project guidance\n").unwrap();
+        assert_eq!(step(root.path()), "codegraph_setup");
+
+        // MCP config alone still lacks the AGENTS.md CodeGraph block.
+        std::fs::write(
+            project.join("opencode.json"),
+            r#"{"mcp":{"codegraph":{"type":"local"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(step(root.path()), "codegraph_setup");
+
+        // The AGENTS.md block alone still lacks the MCP config.
+        std::fs::write(
+            project.join(PROJECT_AGENTS_FILE),
+            "# Project guidance\n\n<!-- CODEGRAPH_START -->\n<!-- CODEGRAPH_END -->\n",
+        )
+        .unwrap();
+        std::fs::remove_file(project.join("opencode.json")).unwrap();
+        assert_eq!(step(root.path()), "codegraph_setup");
+
+        std::fs::write(
+            project.join("opencode.json"),
+            r#"{"mcp":{"codegraph":{"type":"local"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(step(root.path()), "oh_my_opencode_slim");
+
+        std::fs::write(
+            project.join("opencode.json"),
+            r#"{"mcp":{"codegraph":{"type":"local"}},"plugins":["oh-my-opencode-slim"]}"#,
+        )
+        .unwrap();
+        assert_eq!(step(root.path()), "codegraph_index");
+
+        std::fs::create_dir_all(project.join(".codegraph")).unwrap();
+        assert_eq!(step(root.path()), "finalizing");
+
+        std::fs::remove_file(&marker).unwrap();
+        assert!(pending_project_creation(root.path()).is_none());
+    }
+
+    #[test]
+    fn pending_creation_scan_ignores_directories_symlinks_and_absent_roots() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(pending_project_creation(root.path()).is_none());
+        assert!(pending_project_creation(&root.path().join("missing")).is_none());
+
+        // A directory using the marker name is not a pending marker file.
+        let marker_dir = root.path().join(pending_project_marker_name("dir"));
+        std::fs::create_dir(&marker_dir).unwrap();
+        assert!(pending_project_creation(root.path()).is_none());
+
+        // A symlink to a regular file is also rejected by symlink_metadata.
+        let target = root.path().join("target");
+        std::fs::write(&target, "").unwrap();
+        let marker_link = root.path().join(pending_project_marker_name("link"));
+        std::os::unix::fs::symlink(&target, &marker_link).unwrap();
+        assert!(pending_project_creation(root.path()).is_none());
+
+        let real_marker = root.path().join(pending_project_marker_name("solo"));
+        std::fs::write(&real_marker, "").unwrap();
+        std::fs::create_dir(root.path().join("solo")).unwrap();
+        assert_eq!(
+            pending_project_creation(root.path()),
+            Some(("solo".to_string(), "preparing"))
+        );
+    }
+
+    #[test]
+    fn pending_creation_prefers_the_most_recently_written_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let old_marker = root.path().join(pending_project_marker_name("alpha"));
+        let new_marker = root.path().join(pending_project_marker_name("zeta"));
+        std::fs::create_dir(root.path().join("alpha")).unwrap();
+        std::fs::create_dir(root.path().join("zeta")).unwrap();
+        std::fs::write(&old_marker, "").unwrap();
+        std::fs::write(&new_marker, "").unwrap();
+        let base = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&old_marker)
+            .unwrap()
+            .set_modified(base)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&new_marker)
+            .unwrap()
+            .set_modified(base + Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(
+            pending_project_creation(root.path()),
+            Some(("zeta".to_string(), "preparing"))
+        );
     }
 }

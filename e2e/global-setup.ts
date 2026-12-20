@@ -5,7 +5,8 @@
  *  1. builds the binaries + the WASM islands bundle (trunk),
  *  2. starts the stub OpenCode server (SSE feed + transcripts),
  *  3. starts the unicron dashboard against it (ephemeral port, tmp project
- *     = e2e/fixtures/factory, OPENCODE_BASE_URL -> stub),
+ *     = e2e/fixtures/factory, OPENCODE_BASE_URL -> stub, UNICRON_PROJECTS_ROOT
+ *     -> e2e/.projects so pending creation markers can be seeded),
  *  4. writes the discovered ports to e2e/.state.json for the tests.
  */
 
@@ -154,12 +155,19 @@ export async function globalSetup() {
     fs.rmSync(factoryDir, { recursive: true, force: true });
     fs.cpSync(fixtureDir, factoryDir, { recursive: true });
     seedBootstrapMarkers(factoryDir);
+    // The projects root for pending-creation markers: cleaned on every run so
+    // progress tests start from a known-empty root (tests seed and clean up
+    // their own unique project folders/markers inside it).
+    const projectsRoot = path.join(here, ".projects");
+    fs.rmSync(projectsRoot, { recursive: true, force: true });
+    fs.mkdirSync(projectsRoot, { recursive: true });
     const server = await waitLine(
       path.join(repoRoot, "target/debug/examples/test_server"),
       [],
       factoryDir,
       {
         UNICRON_BIND: "127.0.0.1:0",
+        UNICRON_PROJECTS_ROOT: projectsRoot,
         OPENCODE_BASE_URL: `http://127.0.0.1:${stub.port}`,
         RUST_LOG: "warn",
       },

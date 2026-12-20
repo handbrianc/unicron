@@ -40,6 +40,10 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let new_project_name = RwSignal::new(String::new());
     let show_project_form = RwSignal::new(false);
     let project_pending = RwSignal::new(false);
+    // The submitted name while the local create call is in flight: the status
+    // panel can name the project before the first poll response carries the
+    // server-derived progress.
+    let project_pending_name = RwSignal::new(None::<String>);
     let project_error = RwSignal::new(None::<String>);
     let project_notice = RwSignal::new(None::<String>);
 
@@ -50,6 +54,7 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
         transcript_ticket,
         transcript,
         transcript_refresh.clone(),
+        project_pending,
     );
     let detail_refresh = transcript_refresh.clone();
     let pane_refresh = transcript_refresh.clone();
@@ -132,15 +137,17 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                         class="input"
                         placeholder="Project name"
                         data-testid="create-project-name"
+                        disabled=move || project_creation_controls_locked(project_pending, board)
                         bind:value=new_project_name
                     />
                     <button
                         class="button primary"
                         data-testid="create-project-submit"
-                        disabled=move || project_pending.get()
+                        disabled=move || project_creation_controls_locked(project_pending, board)
                         on:click=move |_| create_project_action(
                             new_project_name,
                             project_pending,
+                            project_pending_name,
                             show_project_form,
                             project_error,
                             project_notice,
@@ -150,6 +157,111 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                         "Create project"
                     </button>
                 </div>
+
+                {move || {
+                    let local_pending = project_pending.get();
+                    let Some(progress) = board.get().project_creation else {
+                        if !local_pending {
+                            return None;
+                        }
+                        let name = project_pending_name.get().unwrap_or_else(|| {
+                            new_project_name.get().trim().to_string()
+                        });
+                        let name_line = (!name.is_empty()).then(|| {
+                            view! {
+                                <p class="creation-step">{format!("Project: \"{name}\"")}</p>
+                            }
+                        });
+                        return Some(
+                            view! {
+                                <div
+                                    class="project-creation-progress"
+                                    data-testid="project-creation-progress"
+                                    data-step="preparing"
+                                    data-state="starting"
+                                    role="status"
+                                    aria-live="polite"
+                                >
+                                    <span class="creation-spinner" aria-hidden="true"></span>
+                                    <div class="creation-body">
+                                        <p class="creation-title">
+                                            "Starting project creation…"
+                                        </p>
+                                        {name_line}
+                                    </div>
+                                </div>
+                            }
+                            .into_any(),
+                        );
+                    };
+                    let active = progress.active;
+                    let name = progress.name;
+                    let step = progress.step;
+                    let step_label = creation_step_label(&step);
+                    let init_hint = (step == "opencode_init").then_some(
+                        "OpenCode /init writes AGENTS.md and can take a few minutes.",
+                    );
+                    if active || local_pending {
+                        Some(
+                            view! {
+                                <div
+                                    class="project-creation-progress"
+                                    data-testid="project-creation-progress"
+                                    data-step=step
+                                    data-state="active"
+                                    role="status"
+                                    aria-live="polite"
+                                >
+                                    <span class="creation-spinner" aria-hidden="true"></span>
+                                    <div class="creation-body">
+                                        <p class="creation-title">
+                                            {format!("Creating project \"{name}\"…")}
+                                        </p>
+                                        <p class="creation-step">{step_label}</p>
+                                        {init_hint.map(|hint| {
+                                            view! {
+                                                <p class="creation-hint muted">{hint}</p>
+                                            }
+                                        })}
+                                    </div>
+                                </div>
+                            }
+                            .into_any(),
+                        )
+                    } else {
+                        Some(
+                            view! {
+                                <div
+                                    class="project-creation-progress"
+                                    data-testid="project-creation-progress"
+                                    data-step=step
+                                    data-state="paused"
+                                    role="status"
+                                    aria-live="polite"
+                                >
+                                    <span class="creation-pause" aria-hidden="true"></span>
+                                    <div class="creation-body">
+                                        <p class="creation-title">
+                                            {format!("Project \"{name}\" creation paused")}
+                                        </p>
+                                        <p class="creation-step">
+                                            {format!("Paused at: {step_label}")}
+                                        </p>
+                                        {init_hint.map(|hint| {
+                                            view! {
+                                                <p class="creation-hint muted">{hint}</p>
+                                            }
+                                        })}
+                                        <p class="creation-hint muted">
+                                            "Submit the same project name again to resume."
+                                        </p>
+                                    </div>
+                                </div>
+                            }
+                            .into_any(),
+                        )
+                    }
+                }}
 
                 {move || {
                     project_error.get().map(|text| view! { <p class="error-line">{text}</p> })
@@ -294,6 +406,41 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     }
 }
 
+// --- project creation progress -------------------------------------------------
+
+/// User-facing copy for a server step code. Unknown codes fall back to the raw
+/// code so a newly added server step is still visible before the UI maps it;
+/// an empty code shows a generic bootstrapping label.
+fn creation_step_label(step: &str) -> String {
+    match step {
+        "preparing" => "Preparing project folder and initializing git".to_string(),
+        "openspec_init" => "Initializing OpenSpec workspace".to_string(),
+        "opencode_init" => "Running OpenCode /init to generate AGENTS.md".to_string(),
+        "codegraph_setup" => "Configuring CodeGraph MCP server".to_string(),
+        "oh_my_opencode_slim" => "Registering the oh-my-opencode-slim plugin".to_string(),
+        "codegraph_index" => "Indexing the project with CodeGraph".to_string(),
+        "finalizing" => "Binding project to the factory".to_string(),
+        "" => "Bootstrapping project".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Whether the create-project controls must stay locked: a local create call
+/// is in flight, or the server reports an active creation holding the binding
+/// lock. A paused marker (`active == false`) leaves the form usable so the
+/// operator can submit the same name again to resume.
+fn project_creation_controls_locked(
+    project_pending: RwSignal<bool>,
+    board: RwSignal<BoardData>,
+) -> bool {
+    project_pending.get()
+        || board
+            .get()
+            .project_creation
+            .as_ref()
+            .is_some_and(|progress| progress.active)
+}
+
 // --- actions ------------------------------------------------------------------
 
 /// Runs one ticket mutation and updates the UI around it: on success the
@@ -374,6 +521,7 @@ fn create_ticket_action(
 fn create_project_action(
     new_project_name: RwSignal<String>,
     project_pending: RwSignal<bool>,
+    project_pending_name: RwSignal<Option<String>>,
     show_project_form: RwSignal<bool>,
     project_error: RwSignal<Option<String>>,
     project_notice: RwSignal<Option<String>>,
@@ -393,9 +541,11 @@ fn create_project_action(
             project_error.set(Some("Enter a project name.".to_string()));
             return;
         }
+        project_pending_name.set(Some(name.clone()));
         project_pending.set(true);
         let result = crate::app::fns::create_project(name).await;
         project_pending.set(false);
+        project_pending_name.set(None);
         match result {
             Ok(project) => {
                 new_project_name.set(String::new());
@@ -404,7 +554,12 @@ fn create_project_action(
                 project_notice.set(Some(format!("Project created at {}", project.path)));
                 refetch_board(board);
             }
-            Err(error) => project_error.set(Some(error.to_string())),
+            Err(error) => {
+                project_error.set(Some(error.to_string()));
+                // Refetch too: an attempt can leave progress the server has
+                // since cleared (or a paused pending folder to resume).
+                refetch_board(board);
+            }
         }
     });
 }
@@ -540,6 +695,7 @@ fn connect_events(
     transcript_ticket: RwSignal<Option<String>>,
     transcript: RwSignal<Option<TranscriptData>>,
     refresh: Arc<TranscriptRefreshState>,
+    project_pending: RwSignal<bool>,
 ) {
     use wasm_bindgen::prelude::*;
 
@@ -549,6 +705,10 @@ fn connect_events(
     // shell output has no per-line SSE event, so only a periodic read picks
     // it up; the read is the same passive transcript GET as the SSE refresh.
     const TRANSCRIPT_POLL_MS: i32 = 750;
+    // Project creation progress is derived from markers on disk, with no SSE
+    // event per step: poll the board while creation is pending or the server
+    // reports a pending project, and stop otherwise.
+    const PROJECT_PROGRESS_POLL_MS: i32 = 1000;
 
     Effect::new(move |_| {
         let Ok(source) = web_sys::EventSource::new(crate::EVENTS_PATH) else {
@@ -631,12 +791,31 @@ fn connect_events(
                 .ok()
         });
         poll.forget();
+        let board_poll = Closure::<dyn FnMut()>::new(move || {
+            let pending = project_pending.get_untracked();
+            let progress = board.get_untracked().project_creation.is_some();
+            if pending || progress {
+                refetch_board(board);
+            }
+        });
+        let project_interval_id = web_sys::window().and_then(|window| {
+            window
+                .set_interval_with_callback_and_timeout_and_arguments_0(
+                    board_poll.as_ref().unchecked_ref(),
+                    PROJECT_PROGRESS_POLL_MS,
+                )
+                .ok()
+        });
+        board_poll.forget();
         on_cleanup(move || {
             source.close();
-            if let Some(interval_id) = interval_id
-                && let Some(window) = web_sys::window()
-            {
-                window.clear_interval_with_handle(interval_id);
+            if let Some(window) = web_sys::window() {
+                if let Some(interval_id) = interval_id {
+                    window.clear_interval_with_handle(interval_id);
+                }
+                if let Some(project_interval_id) = project_interval_id {
+                    window.clear_interval_with_handle(project_interval_id);
+                }
             }
         });
     });
@@ -649,6 +828,7 @@ fn connect_events(
     _transcript_ticket: RwSignal<Option<String>>,
     _transcript: RwSignal<Option<TranscriptData>>,
     _refresh: Arc<TranscriptRefreshState>,
+    _project_pending: RwSignal<bool>,
 ) {
 }
 
@@ -1522,7 +1702,7 @@ fn opencode_session_link(session_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{TranscriptRefreshState, opencode_session_link};
+    use super::{TranscriptRefreshState, creation_step_label, opencode_session_link};
 
     #[test]
     fn session_link_targets_the_proxied_opencode_ui_mount() {
@@ -1530,6 +1710,29 @@ mod tests {
             opencode_session_link("ses_abc123"),
             "/opencode/?session=ses_abc123"
         );
+    }
+
+    #[test]
+    fn creation_steps_map_to_user_facing_copy() {
+        for (step, label) in [
+            ("preparing", "Preparing project folder and initializing git"),
+            ("openspec_init", "Initializing OpenSpec workspace"),
+            (
+                "opencode_init",
+                "Running OpenCode /init to generate AGENTS.md",
+            ),
+            ("codegraph_setup", "Configuring CodeGraph MCP server"),
+            (
+                "oh_my_opencode_slim",
+                "Registering the oh-my-opencode-slim plugin",
+            ),
+            ("codegraph_index", "Indexing the project with CodeGraph"),
+            ("finalizing", "Binding project to the factory"),
+        ] {
+            assert_eq!(creation_step_label(step), label);
+        }
+        assert_eq!(creation_step_label("custom_step"), "custom_step");
+        assert_eq!(creation_step_label(""), "Bootstrapping project");
     }
 
     #[test]

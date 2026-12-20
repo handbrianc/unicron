@@ -208,6 +208,109 @@ body {
   margin: var(--space-2) 0 0;
 }
 
+/* Project creation progress: a compact status card near the create-project
+   form while a pending marker exists or a create request is locally in
+   flight. Same card language as the project panel, with an accent edge while
+   running and a muted edge when paused awaiting a resume submission. */
+.project-creation-progress {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius);
+}
+
+.project-creation-progress[data-state="paused"] {
+  border-left-color: var(--muted);
+}
+
+.creation-spinner,
+.creation-pause {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  border-radius: 50%;
+}
+
+.creation-spinner {
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  animation: creation-spin 0.8s linear infinite;
+}
+
+@keyframes creation-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.creation-pause {
+  position: relative;
+  border: 2px solid var(--muted);
+}
+
+.creation-pause::before,
+.creation-pause::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  width: 2px;
+  height: 6px;
+  background: var(--muted);
+}
+
+.creation-pause::before {
+  left: 3px;
+}
+
+.creation-pause::after {
+  right: 3px;
+}
+
+.creation-body {
+  min-width: 0;
+}
+
+.creation-title {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.creation-step {
+  margin: var(--space-1) 0 0;
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.creation-hint {
+  margin: var(--space-1) 0 0;
+  font-size: 0.82rem;
+}
+
+@media (max-width: 520px) {
+  .project-creation-progress {
+    gap: var(--space-2);
+    padding: var(--space-2);
+  }
+
+  .creation-title {
+    font-size: 0.93rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .creation-spinner {
+    animation: none;
+  }
+}
+
 /* --- columns and cards -------------------------------------------------- */
 
 .board {
