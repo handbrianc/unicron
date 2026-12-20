@@ -59,6 +59,7 @@ services:
       # generates one and prints it once at startup (`docker compose logs
       # app`).
       OPENCODE_PASSWORD: ${OPENCODE_PASSWORD:-}
+      OPENCODE_USERNAME: ${OPENCODE_USERNAME:-}
       # Set UNICRON_DEFAULT_MODEL in a .env file to override the baked
       # unicron.toml without rebuilding. Unset or empty keeps the file value.
       # A gateway model (e.g. litellm/...) also requires the container's

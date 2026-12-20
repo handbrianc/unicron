@@ -62,16 +62,47 @@ run inside whichever OpenCode server executes the session, so the project's
 stack belongs to that execution environment:
 
 - **Host toolchain** — run OpenCode on the host with the project's SDKs on
-  `PATH` (the local development flow below does this directly). For Compose,
-  point `OPENCODE_BASE_URL` at the host's OpenCode server, for example
-  `http://host.docker.internal:4096`. Mount the project root at the same
-  absolute path in the app container and on the host: sessions address
-  projects by absolute path, so path-addressed requests and bootstrap checks
-  must agree.
+  `PATH`. For Compose, choose an `OPENCODE_PASSWORD` and start OpenCode on
+  an interface reachable from Docker, not just `localhost`:
+
+  ```bash
+  read -r -s -p "OpenCode password: " OPENCODE_PASSWORD; echo
+  export OPENCODE_PASSWORD
+  opencode serve --hostname 0.0.0.0 --port 4096
+  ```
+
+  Restrict access to that port with a firewall; `0.0.0.0` listens on all
+  host interfaces. Set the same `OPENCODE_PASSWORD` in Compose's `.env`
+  and set `OPENCODE_BASE_URL=http://host.docker.internal:4096`. The local
+  development flow below binds to localhost and cannot be reused for this
+  route on Linux.
 - **Project image** — run OpenCode inside a container built from the
   project's own Dockerfile/image with its toolchain installed, mounting the
   project root at the same absolute path Unicron uses, and set
   `OPENCODE_BASE_URL` to that server.
+
+For either route, mount the same project root at the same absolute path in
+OpenCode, `app`, and `lean-verifier`: sessions and proof requests use absolute
+paths. For example, for `/home/user/projects`, replace the existing project
+volume entries in `docker-compose.yml` and update both root settings:
+
+```yaml
+# app
+environment:
+  UNICRON_PROJECTS_ROOT: /home/user/projects
+volumes:
+  - /home/user/projects:/home/user/projects
+
+# lean-verifier
+environment:
+  UNICRON_LEAN_VERIFIER_ROOTS: /home/user/projects
+volumes:
+  - /home/user/projects:/home/user/projects:ro
+```
+
+Keep the other environment settings and socket mounts in both services. The
+verifier mount must remain read-only, and its allowlist must include the
+project paths.
 
 `docker-compose.yml` interpolates `OPENCODE_BASE_URL` from the environment
 (default `http://0.0.0.0:4096`, its own spawned server) and maps
