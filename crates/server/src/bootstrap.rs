@@ -34,6 +34,12 @@ use unicron_opencode_client::{CreateSessionRequest, ModelRef, OpenCodeClient, Ru
 pub const PROJECT_AGENTS_FILE: &str = "AGENTS.md";
 /// OpenCode plugin package registered in every factory project.
 pub const OH_MY_OPENCODE_SLIM_PLUGIN: &str = "oh-my-opencode-slim";
+const OPENCODE_CONFIG_PATHS: [&str; 4] = [
+    "opencode.json",
+    "opencode.jsonc",
+    ".opencode/opencode.json",
+    ".opencode/opencode.jsonc",
+];
 /// The CodeGraph block appended to a project's `AGENTS.md` by `codegraph
 /// install`.
 pub const CODEGRAPH_AGENTS_MARKER: &str = "<!-- CODEGRAPH_START -->";
@@ -685,12 +691,7 @@ fn jsonc_to_json(content: &str) -> Option<String> {
 /// registers `oh-my-opencode-slim` in its `plugins` or deprecated `plugin`
 /// array.
 fn has_oh_my_opencode_slim_marker(project: &Path) -> bool {
-    for path in [
-        "opencode.json",
-        "opencode.jsonc",
-        ".opencode/opencode.json",
-        ".opencode/opencode.jsonc",
-    ] {
+    for path in OPENCODE_CONFIG_PATHS {
         let Ok(content) = std::fs::read_to_string(project.join(path)) else {
             continue;
         };
@@ -729,7 +730,7 @@ fn plugin_entry_is_oh_my_opencode_slim(entry: &serde_json::Value) -> bool {
         .trim_end_matches('/');
     path == OH_MY_OPENCODE_SLIM_PLUGIN
         || path.starts_with(&format!("{OH_MY_OPENCODE_SLIM_PLUGIN}@"))
-        || path.rsplit('/').next() == Some(OH_MY_OPENCODE_SLIM_PLUGIN)
+        || (!spec.starts_with('@') && path.rsplit('/').next() == Some(OH_MY_OPENCODE_SLIM_PLUGIN))
 }
 
 /// Register `oh-my-opencode-slim` in the project's OpenCode config, merging
@@ -748,22 +749,37 @@ fn ensure_oh_my_opencode_slim_config(project: &Path) -> Result<(), BootstrapErro
     } else {
         jsonc
     };
-    let mut document = if path.exists() {
-        let content = std::fs::read_to_string(&path).map_err(|error| {
+    let mut selected_document = None;
+    for name in OPENCODE_CONFIG_PATHS {
+        let config_path = project.join(name);
+        let content = match std::fs::read_to_string(&config_path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(BootstrapError::new(
+                    BootstrapStep::OhMyOpencodeSlim,
+                    format!("reading `{}`: {error}", config_path.display()),
+                ));
+            }
+        };
+        let document = parse_opencode_config(&content).ok_or_else(|| {
             BootstrapError::new(
                 BootstrapStep::OhMyOpencodeSlim,
-                format!("reading `{}`: {error}", path.display()),
+                format!("`{}` is not valid JSON or JSONC", config_path.display()),
             )
         })?;
-        parse_opencode_config(&content).ok_or_else(|| {
-            BootstrapError::new(
+        if !document.is_object() {
+            return Err(BootstrapError::new(
                 BootstrapStep::OhMyOpencodeSlim,
-                format!("`{}` is not valid JSON or JSONC", path.display()),
-            )
-        })?
-    } else {
-        serde_json::json!({ "$schema": "https://opencode.ai/config.json" })
-    };
+                format!("`{}` must be a JSON object", config_path.display()),
+            ));
+        }
+        if config_path == path {
+            selected_document = Some(document);
+        }
+    }
+    let mut document = selected_document
+        .unwrap_or_else(|| serde_json::json!({ "$schema": "https://opencode.ai/config.json" }));
     let object = document.as_object_mut().ok_or_else(|| {
         BootstrapError::new(
             BootstrapStep::OhMyOpencodeSlim,
@@ -808,100 +824,8 @@ fn ensure_oh_my_opencode_slim_config(project: &Path) -> Result<(), BootstrapErro
 /// Parse a standard JSON or JSONC document after removing comments and
 /// trailing commas outside string literals.
 fn parse_opencode_config(content: &str) -> Option<serde_json::Value> {
-    if let Ok(value) = serde_json::from_str(content) {
-        return Some(value);
-    }
-    let stripped = strip_jsonc(content);
+    let stripped = jsonc_to_json(content)?;
     serde_json::from_str(&stripped).ok()
-}
-
-fn strip_jsonc(input: &str) -> String {
-    let mut without_comments = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    let mut in_string = false;
-    let mut escaped = false;
-    while let Some(ch) = chars.next() {
-        if in_string {
-            without_comments.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_string = true;
-                without_comments.push(ch);
-            }
-            '/' if chars.peek() == Some(&'/') => {
-                chars.next();
-                for next in chars.by_ref() {
-                    if next == '\n' {
-                        without_comments.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut previous = '\0';
-                for next in chars.by_ref() {
-                    if previous == '*' && next == '/' {
-                        break;
-                    }
-                    if next == '\n' {
-                        without_comments.push('\n');
-                    }
-                    previous = next;
-                }
-            }
-            _ => without_comments.push(ch),
-        }
-    }
-
-    let chars: Vec<char> = without_comments.chars().collect();
-    let mut output = String::with_capacity(without_comments.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut index = 0;
-    while index < chars.len() {
-        let ch = chars[index];
-        if in_string {
-            output.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            index += 1;
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            output.push(ch);
-            index += 1;
-            continue;
-        }
-        if ch == ',' {
-            let mut lookahead = index + 1;
-            while lookahead < chars.len() && chars[lookahead].is_whitespace() {
-                lookahead += 1;
-            }
-            if lookahead < chars.len() && matches!(chars[lookahead], '}' | ']') {
-                index += 1;
-                continue;
-            }
-        }
-        output.push(ch);
-        index += 1;
-    }
-    output
 }
 
 /// Parse a config-shaped model id `<provider>/<model>` into the OpenCode wire
@@ -1441,6 +1365,8 @@ esac
             r#"{"plugin":["oh-my-opencode-slim"]}"#,
             r#"{"plugins":[{"package":"oh-my-opencode-slim","options":{}}]}"#,
             r#"{"plugins":["./plugins/oh-my-opencode-slim"]}"#,
+            r#"{"plugins":["./node_modules/@acme/oh-my-opencode-slim"]}"#,
+            r#"{"plugins":["file:///opt/oh-my-opencode-slim"]}"#,
             "{\n // comment\n \"plugins\": [\"oh-my-opencode-slim\",],\n}",
         ] {
             assert!(
@@ -1453,6 +1379,8 @@ esac
             r#"{"plugins":["other"]}"#,
             r#"{"mcp":{"oh-my-opencode-slim":{}}}"#,
             r#"{"plugins":"oh-my-opencode-slim"}"#,
+            r#"{"plugins":["@acme/oh-my-opencode-slim"]}"#,
+            r#"{"plugins":[{"package":"@acme/oh-my-opencode-slim"}]}"#,
             "not json",
         ] {
             assert!(
@@ -1460,6 +1388,70 @@ esac
                 "{content}"
             );
         }
+    }
+
+    #[test]
+    fn slim_plugin_config_rejects_malformed_jsonc_without_rewriting() {
+        for content in [
+            "{} /* unfinished",
+            r#"{"maxSteps":1/* comment */2}"#,
+            r#"{"maxSteps":{,}}"#,
+            r#"{"maxSteps":[1,,]}"#,
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let path = project.path().join("opencode.jsonc");
+            std::fs::write(&path, content).unwrap();
+            let error = ensure_oh_my_opencode_slim_config(project.path()).unwrap_err();
+            assert!(error.message.contains("not valid JSON or JSONC"), "{error}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+        }
+        assert!(
+            parse_opencode_config(
+                "{\r// comment\r\"note\":\"/* text */\",/* comment */\"steps\":1,\r}"
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn slim_plugin_config_validates_every_existing_location_before_writing() {
+        for invalid_name in OPENCODE_CONFIG_PATHS {
+            let project = tempfile::tempdir().unwrap();
+            std::fs::create_dir(project.path().join(".opencode")).unwrap();
+            let root_path = project.path().join("opencode.jsonc");
+            let root_content = r#"{"model":"test/model"}"#;
+            std::fs::write(&root_path, root_content).unwrap();
+            let invalid_path = project.path().join(invalid_name);
+            let invalid_content = "{} /* unfinished";
+            std::fs::write(&invalid_path, invalid_content).unwrap();
+            let error = ensure_oh_my_opencode_slim_config(project.path()).unwrap_err();
+            assert!(
+                error.message.contains(&invalid_path.display().to_string()),
+                "{error}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&invalid_path).unwrap(),
+                invalid_content
+            );
+            if invalid_path != root_path {
+                assert_eq!(std::fs::read_to_string(root_path).unwrap(), root_content);
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_plugin_does_not_prevent_registering_unscoped_plugin() {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("opencode.jsonc");
+        std::fs::write(&path, r#"{"plugins":["@acme/oh-my-opencode-slim"]}"#).unwrap();
+        assert!(!has_oh_my_opencode_slim_marker(project.path()));
+        ensure_oh_my_opencode_slim_config(project.path()).unwrap();
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(
+            document["plugins"],
+            serde_json::json!(["@acme/oh-my-opencode-slim", "oh-my-opencode-slim"])
+        );
     }
 
     #[tokio::test]
@@ -1529,6 +1521,7 @@ esac
             "# Project guidance\n\n<!-- CODEGRAPH_START -->\n<!-- CODEGRAPH_END -->\n",
         )
         .unwrap();
+        std::fs::write(project.join("opencode.json"), r#"{"mcp":{"codegraph":{}}}"#).unwrap();
         std::fs::write(
             project.join("opencode.jsonc"),
             r#"{
