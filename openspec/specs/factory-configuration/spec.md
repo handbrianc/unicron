@@ -479,3 +479,14 @@ can compile and test inside the app container.
 #### Scenario: Java toolchain is available in the app container
 - **WHEN** the Compose app image is built
 - **THEN** the build verifies `java`, `javac`, and `mvn` report Java 17+ and Maven 3.9+, and factory agents can run them without installing packages at runtime
+
+### Requirement: CodeGraph index is built before MCP exposure
+
+Bootstrap SHALL complete the CodeGraph index (`codegraph init --yes`) before
+writing the project's CodeGraph MCP configuration or registering the
+`oh-my-opencode-slim` plugin, so OpenCode's config watcher cannot spawn the
+CodeGraph MCP server while the initial index is still building.
+
+#### Scenario: Project creation builds the index before OpenCode connects the MCP server
+- **WHEN** a new project is created on the projects root
+- **THEN** `codegraph init --yes` runs while the project has no CodeGraph MCP entry in its OpenCode config, and only after the index completes are the MCP entry and plugin registered

@@ -11,12 +11,14 @@
 //! 2. `openspec init --tools opencode --no-animation --force .`
 //!    (`openspec/config.yaml`)
 //! 3. OpenCode session + `/init` command (`AGENTS.md`)
-//! 4. `codegraph install --yes --target opencode --location local`
+//! 4. `codegraph init --yes` (`.codegraph`) — built before any OpenCode config
+//!    change that would make OpenCode spawn the CodeGraph MCP server and open
+//!    the fresh database while the initial index is still being written
+//! 5. `codegraph install --yes --target opencode --location local`
 //!    (CodeGraph MCP entry in `opencode.json`/`opencode.jsonc`)
-//! 5. Register `oh-my-opencode-slim` in the project's OpenCode config
+//! 6. Register `oh-my-opencode-slim` in the project's OpenCode config
 //!    (`plugins` or deprecated `plugin` array); OpenCode installs the package
 //!    from npm into its cache when the project location loads
-//! 6. `codegraph init --yes` (`.codegraph`)
 //!
 //! The trait exists so the server can inject a deterministic test double;
 //! production wires [`SystemProjectBootstrapper`] with the authenticated
@@ -63,9 +65,9 @@ pub enum BootstrapStep {
     GitInit,
     OpenspecInit,
     OpencodeInit,
+    CodegraphIndex,
     CodegraphSetup,
     OhMyOpencodeSlim,
-    CodegraphIndex,
 }
 
 impl BootstrapStep {
@@ -466,6 +468,27 @@ impl ProjectBootstrapper for SystemProjectBootstrapper {
                 report.performed.push(BootstrapStep::OpencodeInit);
             }
 
+            // Build the index before exposing CodeGraph in the project's
+            // OpenCode config: OpenCode watches that config and starts the
+            // CodeGraph MCP server as soon as the entry appears, which opens
+            // the fresh database while `codegraph init` is still writing it.
+            if !has_codegraph_index_marker(project) {
+                self.run_tool(
+                    BootstrapStep::CodegraphIndex,
+                    &self.codegraph_bin,
+                    &["init", "--yes"],
+                    project,
+                )
+                .await?;
+                if !has_codegraph_index_marker(project) {
+                    return Err(BootstrapError::new(
+                        BootstrapStep::CodegraphIndex,
+                        "`codegraph init` did not create `.codegraph/`",
+                    ));
+                }
+                report.performed.push(BootstrapStep::CodegraphIndex);
+            }
+
             if !has_codegraph_mcp_marker(project) || !has_codegraph_agents_block(project) {
                 self.run_tool(
                     BootstrapStep::CodegraphSetup,
@@ -503,23 +526,6 @@ impl ProjectBootstrapper for SystemProjectBootstrapper {
                     ));
                 }
                 report.performed.push(BootstrapStep::OhMyOpencodeSlim);
-            }
-
-            if !has_codegraph_index_marker(project) {
-                self.run_tool(
-                    BootstrapStep::CodegraphIndex,
-                    &self.codegraph_bin,
-                    &["init", "--yes"],
-                    project,
-                )
-                .await?;
-                if !has_codegraph_index_marker(project) {
-                    return Err(BootstrapError::new(
-                        BootstrapStep::CodegraphIndex,
-                        "`codegraph init` did not create `.codegraph/`",
-                    ));
-                }
-                report.performed.push(BootstrapStep::CodegraphIndex);
             }
 
             Ok(report)
@@ -585,14 +591,14 @@ fn project_creation_step(project: &Path) -> &'static str {
     if !has_agents_marker(project) {
         return "opencode_init";
     }
+    if !has_codegraph_index_marker(project) {
+        return "codegraph_index";
+    }
     if !has_codegraph_mcp_marker(project) || !has_codegraph_agents_block(project) {
         return "codegraph_setup";
     }
     if !has_oh_my_opencode_slim_marker(project) {
         return "oh_my_opencode_slim";
-    }
-    if !has_codegraph_index_marker(project) {
-        return "codegraph_index";
     }
     "finalizing"
 }
@@ -1196,9 +1202,9 @@ esac
                 BootstrapStep::GitInit,
                 BootstrapStep::OpenspecInit,
                 BootstrapStep::OpencodeInit,
+                BootstrapStep::CodegraphIndex,
                 BootstrapStep::CodegraphSetup,
                 BootstrapStep::OhMyOpencodeSlim,
-                BootstrapStep::CodegraphIndex,
             ]
         );
         assert!(project_is_bootstrapped(&project));
@@ -1208,6 +1214,16 @@ esac
         assert!(project.join("opencode.jsonc").is_file());
         let config = std::fs::read_to_string(project.join("opencode.jsonc")).unwrap();
         assert!(opencode_config_has_oh_my_opencode_slim(&config), "{config}");
+        // The initial index runs before the MCP config write that makes
+        // OpenCode spawn the CodeGraph server for the project.
+        let tool_log = std::fs::read_to_string(&log).unwrap();
+        let init_pos = tool_log
+            .find("codegraph:init --yes")
+            .expect("codegraph init ran");
+        let install_pos = tool_log
+            .find("codegraph:install")
+            .expect("codegraph install ran");
+        assert!(init_pos < install_pos, "{tool_log}");
         let agents = std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE)).unwrap();
         assert!(agents.contains("Project-specific guidance from OpenCode /init"));
         assert!(agents.contains(CODEGRAPH_AGENTS_MARKER));
@@ -1260,9 +1276,9 @@ esac
         assert_eq!(
             report.performed,
             vec![
+                BootstrapStep::CodegraphIndex,
                 BootstrapStep::CodegraphSetup,
                 BootstrapStep::OhMyOpencodeSlim,
-                BootstrapStep::CodegraphIndex,
             ]
         );
         let agents = std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE)).unwrap();
@@ -1639,6 +1655,9 @@ esac
         assert_eq!(step(root.path()), "opencode_init");
 
         std::fs::write(project.join(PROJECT_AGENTS_FILE), "# Project guidance\n").unwrap();
+        assert_eq!(step(root.path()), "codegraph_index");
+
+        std::fs::create_dir_all(project.join(".codegraph")).unwrap();
         assert_eq!(step(root.path()), "codegraph_setup");
 
         // MCP config alone still lacks the AGENTS.md CodeGraph block.
@@ -1649,12 +1668,15 @@ esac
         .unwrap();
         assert_eq!(step(root.path()), "codegraph_setup");
 
-        // The AGENTS.md block alone still lacks the MCP config.
+        // The AGENTS.md block completes CodeGraph setup.
         std::fs::write(
             project.join(PROJECT_AGENTS_FILE),
             "# Project guidance\n\n<!-- CODEGRAPH_START -->\n<!-- CODEGRAPH_END -->\n",
         )
         .unwrap();
+        assert_eq!(step(root.path()), "oh_my_opencode_slim");
+
+        // The AGENTS.md block alone still lacks the MCP config.
         std::fs::remove_file(project.join("opencode.json")).unwrap();
         assert_eq!(step(root.path()), "codegraph_setup");
 
@@ -1670,9 +1692,6 @@ esac
             r#"{"mcp":{"codegraph":{"type":"local"}},"plugins":["oh-my-opencode-slim"]}"#,
         )
         .unwrap();
-        assert_eq!(step(root.path()), "codegraph_index");
-
-        std::fs::create_dir_all(project.join(".codegraph")).unwrap();
         assert_eq!(step(root.path()), "finalizing");
 
         std::fs::remove_file(&marker).unwrap();

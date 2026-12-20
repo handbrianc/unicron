@@ -280,7 +280,7 @@ pub struct TranscriptData {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ProjectCreationProgress {
     pub name: String,
-    /// Stable step code: preparing | openspec_init | opencode_init | codegraph_setup | oh_my_opencode_slim | codegraph_index | finalizing
+    /// Stable step code: preparing | openspec_init | opencode_init | codegraph_index | codegraph_setup | oh_my_opencode_slim | finalizing
     pub step: String,
     pub active: bool,
 }
