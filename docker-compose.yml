@@ -48,11 +48,12 @@ services:
       # nothing answers there. 0.0.0.0, not localhost, on purpose: Docker
       # forwards the published port to the container's interface, which a
       # loopback-only bind never answers. Sessions carry the project
-      # directory, so agents work on the mounted factory project. To reuse
-      # a host-installed server instead, point this at
-      # http://host.docker.internal:4096 and add the extra_hosts mapping
-      # back.
-      OPENCODE_BASE_URL: http://0.0.0.0:4096
+      # directory, so agents work on the mounted factory project. To use a
+      # host OpenCode server (with the host's project toolchain) or a
+      # project-image OpenCode container instead, set OPENCODE_BASE_URL in
+      # .env or a compose override; host.docker.internal resolves to the
+      # host via extra_hosts below.
+      OPENCODE_BASE_URL: ${OPENCODE_BASE_URL:-http://0.0.0.0:4096}
       # The spawned OpenCode requires basic auth. Set OPENCODE_PASSWORD in
       # a .env file to choose the browser password; when unset, unicron
       # generates one and prints it once at startup (`docker compose logs
@@ -64,6 +65,8 @@ services:
       # OpenCode to know that provider — mount a provider-only opencode.json
       # (see README, "When the effective default names a gateway model").
       UNICRON_DEFAULT_MODEL: ${UNICRON_DEFAULT_MODEL:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       # The projects root (UNICRON_PROJECTS_ROOT): dashboard-created projects
       # live here as <root>/<name>, one folder per project, durable across

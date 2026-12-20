@@ -40,7 +40,10 @@ FROM debian:trixie-slim
 # Node/npm carry the two project-bootstrap CLIs: OpenSpec (`openspec init`)
 # and CodeGraph (`codegraph install`/`codegraph init`), both pinned. Lean
 # 4.37.0 machine-checks intent proofs in the dedicated verifier container;
-# the worker resolves UNICRON_LEAN_BIN or `lean` on PATH.
+# the worker resolves UNICRON_LEAN_BIN or `lean` on PATH. Application-project
+# language stacks (JDK, Maven, Node, Python, Go, ...) are intentionally not
+# baked here: project commands run in the host or project-image OpenCode
+# environment (see README "Project toolchains").
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git nodejs npm openssh-client util-linux zstd \
     && npm install -g @fission-ai/openspec@1.13.2 @colbymchenry/codegraph@1.6.0 \

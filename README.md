@@ -52,6 +52,34 @@ CLI), and reuses an already-running one otherwise.
 
 2. Open the board at <http://localhost:8080>.
 
+### Project toolchains
+
+The `app` image is deliberately stack-agnostic: it carries Unicron itself,
+the OpenCode CLI, and Unicron's own bootstrap and verification tooling
+(`git`, `openspec`, `codegraph`, Lean). It does not bake application-project
+SDKs or build tools (JDK, Maven, Node, Python, Go, ...). Agent shell commands
+run inside whichever OpenCode server executes the session, so the project's
+stack belongs to that execution environment:
+
+- **Host toolchain** — run OpenCode on the host with the project's SDKs on
+  `PATH` (the local development flow below does this directly). For Compose,
+  point `OPENCODE_BASE_URL` at the host's OpenCode server, for example
+  `http://host.docker.internal:4096`. Mount the project root at the same
+  absolute path in the app container and on the host: sessions address
+  projects by absolute path, so path-addressed requests and bootstrap checks
+  must agree.
+- **Project image** — run OpenCode inside a container built from the
+  project's own Dockerfile/image with its toolchain installed, mounting the
+  project root at the same absolute path Unicron uses, and set
+  `OPENCODE_BASE_URL` to that server.
+
+`docker-compose.yml` interpolates `OPENCODE_BASE_URL` from the environment
+(default `http://0.0.0.0:4096`, its own spawned server) and maps
+`host.docker.internal` to the host, so an operator override or `.env` can
+point the app at a host or project-image OpenCode without rebuilding the
+Unicron image. An external OpenCode server requires matching credentials
+(`OPENCODE_USERNAME`/`OPENCODE_PASSWORD`) as described below.
+
 For development against a factory project on your machine, run only the
 infrastructure in Docker and the app locally:
 

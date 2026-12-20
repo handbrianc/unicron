@@ -137,6 +137,16 @@ context: |
     The app communicates with the worker over a private Unix socket.
     Lean subprocesses share a 120-second total deadline and run off Tokio
     executor threads.
+  - Project toolchains (externalize-project-toolchains): the Compose app
+    image stays stack-agnostic — it carries Unicron, OpenCode, and Unicron's
+    bootstrap/verifier tooling only, never application-project SDKs such as
+    JDK/Maven. Project build/test commands execute in the OpenCode server's
+    environment, so the project stack lives on the host running OpenCode or
+    in the project's own Docker image (or both). `docker-compose.yml`
+    interpolates `OPENCODE_BASE_URL` from the environment and maps
+    `host.docker.internal` to the host so the app can target a host or
+    project-image OpenCode server; project paths must match the app's
+    absolute project root because sessions address projects by path.
   - Compose: `app` serves the real stack on :8080; the `e2e` profile adds
     `stub-opencode` (STUB_OK_DELAY_MS widens transient board columns) and
     `e2e-app` on :8081 against database `unicron_e2e`.
