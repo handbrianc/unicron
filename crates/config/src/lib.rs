@@ -27,7 +27,7 @@ pub use config::{
     pg_max_connections, runner_poll_ms,
 };
 pub use error::ConfigError;
-pub use library::{SidecarLibrary, SidecarSection};
+pub use library::{SidecarDocument, SidecarLibrary, SidecarPiece, SidecarSection};
 pub use opencode::{
     DEFAULT_OPENCODE_BIN, DEFAULT_OPENCODE_USERNAME, DEFAULT_OPENCODE_WAIT, ENV_OPENCODE_AUTOSTART,
     ENV_OPENCODE_BIN, ENV_OPENCODE_PASSWORD, ENV_OPENCODE_SERVER_PASSWORD, ENV_OPENCODE_USERNAME,
