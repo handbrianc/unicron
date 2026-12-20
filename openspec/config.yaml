@@ -146,7 +146,9 @@ context: |
     folder `<root>/<name>`, seeded with the four role agent definitions and
     bootstrapped before binding: initialized git, initialized OpenSpec
     (`openspec/config.yaml`), CodeGraph index plus its OpenCode MCP entry,
-    and a project-specific `AGENTS.md` written by OpenCode `/init` (then
+    the `oh-my-opencode-slim` plugin registered in the project's OpenCode
+    config (`plugins` array; OpenCode auto-installs it from npm), and a
+    project-specific `AGENTS.md` written by OpenCode `/init` (then
     CodeGraph's block appended). Bootstrap failures roll the folder back;
     existing projects missing any piece are backfilled before ticket work.
     The active binding resolves at boot:
@@ -228,9 +230,13 @@ context: |
     OpenSpec (`openspec/config.yaml` via `openspec init --tools opencode`),
     CodeGraph index (`.codegraph`) plus its OpenCode MCP entry in
     `opencode.json`/`opencode.jsonc` (`codegraph install --target opencode`),
-    and a project-specific `AGENTS.md` written by OpenCode `/init` (run
-    through `POST /api/session/{id}/command` with the configured default
-    model). Missing pieces on an existing project are backfilled before
+    the `oh-my-opencode-slim` plugin registered in the project's OpenCode
+    config (`plugins` or legacy `plugin` array, added only when absent while
+    preserving existing settings; OpenCode installs the npm package when the
+    project location loads), and a project-specific `AGENTS.md` written by
+    OpenCode `/init` (run through `POST /api/session/{id}/command` with the
+    configured default model). Missing pieces on an existing project are
+    backfilled before
     ticket creation, session opening, status-transition triggers, reconcile
     retries, and role steps; a failed bootstrap rolls back a new project and
     refuses work on an existing one. `unicron init` bootstraps too. The image

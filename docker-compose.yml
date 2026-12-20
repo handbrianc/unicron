@@ -164,7 +164,8 @@ services:
     volumes:
       # The same shared factory the stub writes into. The fixture is seeded
       # already bootstrapped (global setup writes the git/OpenSpec/CodeGraph/
-      # AGENTS.md markers), so the app's boot backfill sees a ready project;
+      # AGENTS.md/plugin config markers), so the app's boot backfill sees a
+      # ready project;
       # the mount stays writable so bootstrap could backfill a real fixture.
       - ./e2e/.compose-factory:/app/factory
       - e2e-lean-verifier-socket:/run/lean-verifier

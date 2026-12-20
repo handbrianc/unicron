@@ -36,6 +36,7 @@ function seedBootstrapMarkers(project: string) {
     path.join(project, "opencode.jsonc"),
     JSON.stringify(
       {
+        plugins: ["oh-my-opencode-slim"],
         mcp: {
           codegraph: {
             type: "local",
