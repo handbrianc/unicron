@@ -44,6 +44,18 @@ async function emitStub(payload: Record<string, unknown>): Promise<void> {
 const card = (page: import("@playwright/test").Page, id: string) =>
   page.locator(`.card[data-ticket-id="${id}"]`);
 
+/**
+ * Load the board and wait for the hydrated island's first SSE-open board
+ * refetch, so live-update assertions start after the event stream connected.
+ */
+async function gotoHydratedBoard(page: import("@playwright/test").Page): Promise<void> {
+  const initialRefresh = page.waitForResponse((response) =>
+    response.url().includes("/fn/board"),
+  );
+  await page.goto(boardUrl());
+  await initialRefresh;
+}
+
 test.describe("7.2 — the board renders", () => {
   test("all seven pipeline columns render server-side, without JS", async ({
     browser,
@@ -94,6 +106,240 @@ test.describe("7.3 — live updates over SSE", () => {
     await expect(card(page, ticket.id)).toHaveClass(/card-blocked/);
     await expect(card(page, ticket.id)).toContainText("failing tests");
     await expect(card(page, ticket.id)).toContainText("suite red on main");
+    await expect(page.locator(".detail")).toHaveCount(0);
+  });
+
+  test("an open drill-down follows external API state changes without reopening or reload", async ({
+    page,
+  }) => {
+    const created = await api("POST", "/api/tickets", { title: "live drill-down work" });
+    expect(created.status).toBe(201);
+    const { id } = (await created.json()) as { id: string };
+
+    await gotoHydratedBoard(page);
+    await expect(cardInColumn(page, id, "idea")).toBeVisible();
+
+    await card(page, id).locator(".card-title").click();
+    const detail = page.locator(".detail");
+    await expect(detail).toBeVisible();
+    await expect(detail.locator(".detail-head .chip")).toHaveText("idea");
+    await expect(detail.locator(".escalation")).toHaveCount(0);
+
+    // The ticket changes outside the page; the already-open drawer and card
+    // update in place from the live event.
+    const escalated = await api("POST", `/api/tickets/${id}/escalate`, {
+      case: "failing_tests",
+      reason: "suite red while the drawer is open",
+      evidence: ["test.log"],
+    });
+    expect(escalated.status).toBe(200);
+
+    await expect(detail).toBeVisible();
+    await expect(detail.locator(".detail-head .chip")).toHaveText("blocked");
+    const escalation = detail.locator(".escalation");
+    await expect(escalation).toBeVisible();
+    await expect(escalation).toContainText("Blocked — failing tests");
+    await expect(escalation).toContainText("suite red while the drawer is open");
+    await expect(escalation.locator(".evidence")).toContainText("test.log");
+
+    const blockedCard = cardInColumn(page, id, "blocked");
+    await expect(blockedCard).toBeVisible();
+    await expect(card(page, id)).toHaveClass(/card-blocked/);
+    await expect(card(page, id)).toContainText("failing tests");
+    await expect(card(page, id)).toContainText("suite red while the drawer is open");
+
+    // Resuming via the API likewise refreshes the same open drawer: the
+    // escalation clears and the status returns to idea.
+    const resumed = await api("POST", `/api/tickets/${id}/resume`, {});
+    expect(resumed.status).toBe(200);
+    await expect(detail.locator(".detail-head .chip")).toHaveText("idea");
+    await expect(detail.locator(".escalation")).toHaveCount(0);
+    await expect(cardInColumn(page, id, "idea")).toBeVisible();
+    await expect(cardInColumn(page, id, "blocked")).toHaveCount(0);
+    await expect(card(page, id)).not.toHaveClass(/card-blocked/);
+  });
+
+  test("a state change during the initial open is revalidated", async ({ page }) => {
+    const created = await api("POST", "/api/tickets", { title: "pending open work" });
+    const { id } = (await created.json()) as { id: string };
+    await gotoHydratedBoard(page);
+    await expect(cardInColumn(page, id, "idea")).toBeVisible();
+
+    let release!: () => void;
+    let captured!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const responseCaptured = new Promise<void>((resolve) => { captured = resolve; });
+    let first = true;
+    await page.route("**/fn/ticket_detail", async (route) => {
+      if (!first) {
+        await route.continue();
+        return;
+      }
+      first = false;
+      const response = await route.fetch();
+      captured();
+      await held;
+      await route.fulfill({ response });
+    });
+
+    try {
+      await card(page, id).locator(".card-title").click();
+      await responseCaptured;
+      const escalated = await api("POST", `/api/tickets/${id}/escalate`, {
+        case: "failing_tests",
+        reason: "changed during open",
+      });
+      expect(escalated.status).toBe(200);
+      await expect(cardInColumn(page, id, "blocked")).toBeVisible();
+      release();
+      await expect(page.locator(".detail .detail-head .chip")).toHaveText("blocked");
+      await expect(page.locator(".detail .escalation")).toContainText("changed during open");
+    } finally {
+      release();
+    }
+  });
+
+  for (const staleError of [false, true]) {
+    test(`a stale refresh ${staleError ? "error" : "response"} cannot affect a reopened drawer`, async ({ page }) => {
+      const created = await api("POST", "/api/tickets", { title: `reopened drawer ${staleError}` });
+      const { id } = (await created.json()) as { id: string };
+      await gotoHydratedBoard(page);
+      await expect(cardInColumn(page, id, "idea")).toBeVisible();
+
+      let completed = 0;
+      let holdNext = false;
+      let holdFollowup = false;
+      let release!: () => void;
+      let captured!: () => void;
+      let releaseFollowup!: () => void;
+      let capturedFollowup!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const responseCaptured = new Promise<void>((resolve) => { captured = resolve; });
+      const followupHeld = new Promise<void>((resolve) => { releaseFollowup = resolve; });
+      const followupCaptured = new Promise<void>((resolve) => { capturedFollowup = resolve; });
+      await page.route("**/fn/ticket_detail", async (route) => {
+        if (holdNext) {
+          holdNext = false;
+          const response = await route.fetch();
+          captured();
+          await held;
+          if (staleError) {
+            await route.fulfill({ status: 500, body: "stale error" });
+          } else {
+            await route.fulfill({ response });
+          }
+        } else if (holdFollowup) {
+          holdFollowup = false;
+          const response = await route.fetch();
+          capturedFollowup();
+          await followupHeld;
+          await route.fulfill({ response });
+        } else {
+          await route.continue();
+          completed++;
+        }
+      });
+
+      try {
+        await card(page, id).locator(".card-title").click();
+        await expect(page.locator(".detail .detail-head .chip")).toHaveText("idea");
+        await expect.poll(() => completed).toBeGreaterThanOrEqual(2);
+
+        holdNext = true;
+        const escalated = await api("POST", `/api/tickets/${id}/escalate`, {
+          case: "failing_tests",
+          reason: "stale refresh",
+        });
+        expect(escalated.status).toBe(200);
+        await responseCaptured;
+        await page.locator(".detail button.close").click();
+        const resumed = await api("POST", `/api/tickets/${id}/resume`, {});
+        expect(resumed.status).toBe(200);
+        await expect(cardInColumn(page, id, "idea")).toBeVisible();
+        await card(page, id).locator(".card-title").click();
+        await expect(page.locator(".detail .detail-head .chip")).toHaveText("idea");
+        await expect.poll(() => completed).toBeGreaterThanOrEqual(3);
+
+        holdFollowup = true;
+        release();
+        await followupCaptured;
+        await expect(page.locator(".detail .detail-head .chip")).toHaveText("idea");
+        await expect(page.locator(".detail .escalation")).toHaveCount(0);
+      } finally {
+        release();
+        releaseFollowup();
+      }
+    });
+  }
+
+  test("a state change with no drill-down open updates the card without opening the pane", async ({
+    page,
+  }) => {
+    await gotoHydratedBoard(page);
+
+    const created = await api("POST", "/api/tickets", { title: "closed drawer work" });
+    expect(created.status).toBe(201);
+    const { id } = (await created.json()) as { id: string };
+    await expect(cardInColumn(page, id, "idea")).toBeVisible();
+    await expect(page.locator(".detail")).toHaveCount(0);
+
+    const escalated = await api("POST", `/api/tickets/${id}/escalate`, {
+      case: "failing_tests",
+      reason: "no drawer is open",
+    });
+    expect(escalated.status).toBe(200);
+
+    await expect(cardInColumn(page, id, "blocked")).toBeVisible();
+    await expect(card(page, id)).toHaveClass(/card-blocked/);
+    await expect(card(page, id)).toContainText("failing tests");
+    await expect(card(page, id)).toContainText("no drawer is open");
+    await expect(page.locator(".detail")).toHaveCount(0);
+  });
+
+  test("a rapid burst of API state changes converges on the latest state", async ({
+    page,
+  }) => {
+    await gotoHydratedBoard(page);
+
+    const created = await api("POST", "/api/tickets", { title: "burst work" });
+    expect(created.status).toBe(201);
+    const { id } = (await created.json()) as { id: string };
+    await expect(cardInColumn(page, id, "idea")).toBeVisible();
+
+    await card(page, id).locator(".card-title").click();
+    const detail = page.locator(".detail");
+    await expect(detail).toBeVisible();
+    await expect(detail.locator(".detail-head .chip")).toHaveText("idea");
+
+    // A tight escalate → resume → escalate sequence, with no intermediate UI
+    // waits: the board and open drawer must coalesce and land on the latest
+    // state rather than an older snapshot.
+    const first = await api("POST", `/api/tickets/${id}/escalate`, {
+      case: "failing_tests",
+      reason: "burst first blocker",
+    });
+    expect(first.status).toBe(200);
+    const resumed = await api("POST", `/api/tickets/${id}/resume`, {});
+    expect(resumed.status).toBe(200);
+    const latest = await api("POST", `/api/tickets/${id}/escalate`, {
+      case: "contradictory_requirements",
+      reason: "burst latest blocker",
+    });
+    expect(latest.status).toBe(200);
+
+    const blockedCard = cardInColumn(page, id, "blocked");
+    await expect(blockedCard).toBeVisible();
+    await expect(card(page, id)).toHaveClass(/card-blocked/);
+    await expect(card(page, id)).toContainText("contradictory requirements");
+    await expect(card(page, id)).toContainText("burst latest blocker");
+    await expect(card(page, id)).not.toContainText("burst first blocker");
+    await expect(cardInColumn(page, id, "idea")).toHaveCount(0);
+
+    await expect(detail.locator(".detail-head .chip")).toHaveText("blocked");
+    const escalation = detail.locator(".escalation");
+    await expect(escalation).toContainText("Blocked — contradictory requirements");
+    await expect(escalation).toContainText("burst latest blocker");
+    await expect(escalation).not.toContainText("burst first blocker");
   });
 
   test("the active-work indicator tracks the session's generating state", async ({
