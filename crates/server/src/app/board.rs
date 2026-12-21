@@ -18,6 +18,118 @@ use crate::dto::{
     TranscriptPart,
 };
 
+/// Accessible theme toggle in the topbar. Its first render is deterministic on
+/// both server and client; after hydration an effect reads the effective
+/// appearance from the root `data-theme` attribute / `matchMedia` and keeps the
+/// accessible name and `aria-pressed` accurate. Clicking flips the appearance
+/// immediately, marks the root, and tries to persist the explicit choice.
+#[island]
+pub fn ThemeToggle() -> impl IntoView {
+    let dark = RwSignal::new(false);
+    let ready = RwSignal::new(false);
+
+    #[cfg(feature = "hydrate")]
+    sync_theme_toggle(dark, ready);
+
+    view! {
+        <button
+            type="button"
+            class="button theme-toggle"
+            data-testid="theme-toggle"
+            data-theme-ready=move || if ready.get() { "true" } else { "false" }
+            aria-pressed=move || if dark.get() { "true" } else { "false" }.to_string()
+            on:click=move |_| toggle_theme_action(dark)
+        >
+            <span class="theme-toggle-icon" aria-hidden="true"></span>
+            <span class="theme-toggle-text">"Dark mode"</span>
+        </button>
+    }
+}
+
+#[cfg(feature = "hydrate")]
+fn root_element() -> Option<web_sys::Element> {
+    web_sys::window()?.document()?.document_element()
+}
+
+#[cfg(feature = "hydrate")]
+fn explicit_theme() -> Option<String> {
+    let value = root_element()?.get_attribute("data-theme")?;
+    matches!(value.as_str(), "light" | "dark").then_some(value)
+}
+
+#[cfg(feature = "hydrate")]
+fn system_prefers_dark() -> bool {
+    web_sys::window()
+        .and_then(|window| {
+            window
+                .match_media("(prefers-color-scheme: dark)")
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|query| query.matches())
+}
+
+#[cfg(feature = "hydrate")]
+fn effective_theme() -> &'static str {
+    match explicit_theme().as_deref() {
+        Some("dark") => "dark",
+        Some("light") => "light",
+        _ if system_prefers_dark() => "dark",
+        _ => "light",
+    }
+}
+
+#[cfg(feature = "hydrate")]
+fn sync_theme_toggle(dark: RwSignal<bool>, ready: RwSignal<bool>) {
+    use wasm_bindgen::prelude::*;
+
+    Effect::new(move |_| {
+        dark.set(effective_theme() == "dark");
+        ready.set(true);
+
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let Ok(Some(query)) = window.match_media("(prefers-color-scheme: dark)") else {
+            return;
+        };
+        // Keep the toggle accurate when the OS preference changes, but only
+        // while no explicit choice is set on the root (CSS listens to that
+        // attribute itself when it is present).
+        let listener = Closure::<dyn FnMut()>::new(move || {
+            if explicit_theme().is_none() {
+                dark.set(system_prefers_dark());
+            }
+        });
+        query.set_onchange(Some(listener.as_ref().unchecked_ref()));
+        // Page-lifetime control: the browser needs the callback to stay alive.
+        listener.forget();
+    });
+}
+
+#[cfg(feature = "hydrate")]
+fn toggle_theme_action(dark: RwSignal<bool>) {
+    let next = if effective_theme() == "dark" {
+        "light"
+    } else {
+        "dark"
+    };
+    if let Some(root) = root_element() {
+        let _ = root.set_attribute("data-theme", next);
+    }
+    if let Some(window) = web_sys::window()
+        && let Ok(Some(storage)) = window.local_storage()
+    {
+        // Storage failures (private mode, blocked cookies) only lose
+        // persistence; the in-page attribute above still switches the theme.
+        let _ = storage.set_item(crate::app::THEME_STORAGE_KEY, next);
+    }
+    dark.set(next == "dark");
+}
+
+#[cfg(not(feature = "hydrate"))]
+fn toggle_theme_action(_dark: RwSignal<bool>) {}
+
 /// The board: columns left to right, one card per ticket.
 #[island]
 pub fn BoardIsland(initial: BoardData) -> impl IntoView {

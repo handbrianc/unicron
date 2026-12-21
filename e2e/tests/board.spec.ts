@@ -10,7 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 import { cardInColumn, e2eDir, makeApi, state } from "./helpers";
 
@@ -742,6 +742,380 @@ test.describe("7.5 — blocked UX", () => {
 
     // Sanity: the session id was used above.
     expect(sessionId).toBeTruthy();
+  });
+});
+
+// --- board theme -----------------------------------------------------------
+
+interface Appearance {
+  theme: string | null;
+  colorScheme: string;
+  bodyBg: string;
+  bodyText: string;
+  surface: string;
+}
+
+async function readAppearance(page: Page): Promise<Appearance> {
+  return page.evaluate(() => {
+    const root = document.documentElement;
+    const bodyStyle = getComputedStyle(document.body);
+    const rootStyle = getComputedStyle(root);
+    const column = document.querySelector(".column");
+    return {
+      theme: root.getAttribute("data-theme"),
+      colorScheme: rootStyle.colorScheme,
+      bodyBg: bodyStyle.backgroundColor,
+      bodyText: bodyStyle.color,
+      surface: column ? getComputedStyle(column).backgroundColor : "rgba(0, 0, 0, 0)",
+    };
+  });
+}
+
+function rgbChannels(color: string): [number, number, number] {
+  const match = color.match(/rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/);
+  if (!match) {
+    throw new Error(`unsupported color: ${color}`);
+  }
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function luminance(color: string): number {
+  const [r, g, b] = rgbChannels(color).map((value) => {
+    const channel = value / 255;
+    return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const first = luminance(foreground);
+  const second = luminance(background);
+  const lighter = Math.max(first, second);
+  const darker = Math.min(first, second);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+async function waitForThemeHydration(page: Page): Promise<void> {
+  await expect(page.getByTestId("theme-toggle")).toHaveAttribute("data-theme-ready", "true", {
+    timeout: 45_000,
+  });
+}
+
+test.describe("board theme", () => {
+  test.describe.configure({ timeout: 120_000 });
+
+  test("system color-scheme selects light and dark appearances by default", async ({
+    browser,
+  }) => {
+    const lightContext = await browser.newContext({ colorScheme: "light" });
+    const lightPage = await lightContext.newPage();
+    await lightPage.goto(boardUrl());
+    await expect
+      .poll(() => lightPage.evaluate(() => document.documentElement.getAttribute("data-theme")))
+      .toBeNull();
+    const light = await readAppearance(lightPage);
+    expect(light.colorScheme).toContain("light");
+    expect(luminance(light.bodyBg)).toBeGreaterThan(0.8);
+    expect(luminance(light.bodyText)).toBeLessThan(0.2);
+    expect(contrastRatio(light.bodyText, light.bodyBg)).toBeGreaterThan(7);
+    const lightToggle = lightPage.getByTestId("theme-toggle");
+    await expect(lightToggle).toHaveAttribute("aria-pressed", "false");
+    await expect(lightToggle).toHaveAccessibleName("Dark mode");
+    await lightContext.close();
+
+    const darkContext = await browser.newContext({ colorScheme: "dark" });
+    const darkPage = await darkContext.newPage();
+    await darkPage.goto(boardUrl());
+    await expect
+      .poll(() => darkPage.evaluate(() => document.documentElement.getAttribute("data-theme")))
+      .toBeNull();
+    const dark = await readAppearance(darkPage);
+    expect(dark.colorScheme).toContain("dark");
+    expect(luminance(dark.bodyBg)).toBeLessThan(0.15);
+    expect(luminance(dark.surface)).toBeLessThan(0.15);
+    expect(luminance(dark.bodyText)).toBeGreaterThan(0.6);
+    expect(contrastRatio(dark.bodyText, dark.bodyBg)).toBeGreaterThan(7);
+    const darkToggle = darkPage.getByTestId("theme-toggle");
+    await expect(darkToggle).toHaveAttribute("aria-pressed", "true");
+    await expect(darkToggle).toHaveAccessibleName("Dark mode");
+    await darkContext.close();
+  });
+
+  test("the toggle flips the computed appearance and persists across reloads", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.goto(boardUrl());
+    await waitForThemeHydration(page);
+    const toggle = page.getByTestId("theme-toggle");
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(toggle).toHaveAccessibleName("Dark mode");
+    const before = await readAppearance(page);
+    expect(luminance(before.bodyBg)).toBeGreaterThan(0.8);
+    expect(before.colorScheme).toContain("light");
+
+    await toggle.click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAccessibleName("Dark mode");
+    const after = await readAppearance(page);
+    expect(luminance(after.bodyBg)).toBeLessThan(0.15);
+    expect(luminance(after.surface)).toBeLessThan(0.15);
+    expect(after.colorScheme).toContain("dark");
+    expect(contrastRatio(after.bodyText, after.bodyBg)).toBeGreaterThan(7);
+    expect(await page.evaluate(() => localStorage.getItem("unicron-board-theme"))).toBe("dark");
+
+    await page.reload();
+    await waitForThemeHydration(page);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAccessibleName("Dark mode");
+    expect(luminance((await readAppearance(page)).bodyBg)).toBeLessThan(0.15);
+  });
+
+  test("an explicit light choice overrides a dark system preference across reloads", async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({ colorScheme: "dark" });
+    const page = await context.newPage();
+    await page.goto(boardUrl());
+    await waitForThemeHydration(page);
+    const toggle = page.getByTestId("theme-toggle");
+    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAccessibleName("Dark mode");
+    expect(luminance((await readAppearance(page)).bodyBg)).toBeLessThan(0.15);
+
+    await toggle.click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(toggle).toHaveAccessibleName("Dark mode");
+    const light = await readAppearance(page);
+    expect(luminance(light.bodyBg)).toBeGreaterThan(0.8);
+    expect(light.colorScheme).toContain("light");
+    expect(await page.evaluate(() => localStorage.getItem("unicron-board-theme"))).toBe("light");
+
+    await page.reload();
+    await waitForThemeHydration(page);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(toggle).toHaveAccessibleName("Dark mode");
+    expect(luminance((await readAppearance(page)).bodyBg)).toBeGreaterThan(0.8);
+    await context.close();
+  });
+
+  test("toggle state follows system preference changes without an explicit choice", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.goto(boardUrl());
+    await waitForThemeHydration(page);
+    const toggle = page.getByTestId("theme-toggle");
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(toggle).toHaveAccessibleName("Dark mode");
+
+    await page.emulateMedia({ colorScheme: "dark" });
+    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAccessibleName("Dark mode");
+    expect(luminance((await readAppearance(page)).bodyBg)).toBeLessThan(0.15);
+
+    // Once an explicit choice exists, later OS changes do not override it.
+    await toggle.click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(toggle).toHaveAccessibleName("Dark mode");
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.emulateMedia({ colorScheme: "dark" });
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(toggle).toHaveAccessibleName("Dark mode");
+    expect(luminance((await readAppearance(page)).bodyBg)).toBeGreaterThan(0.8);
+  });
+
+  test("a stored dark choice is applied before the board paints", async ({ page }) => {
+    await page.goto(boardUrl());
+    await page.evaluate(() => localStorage.setItem("unicron-board-theme", "dark"));
+    await page.addInitScript(() => {
+      const timeline: string[] = [];
+      (window as unknown as { __themeTimeline?: string[] }).__themeTimeline = timeline;
+      const record = () => {
+        if (document.documentElement?.getAttribute("data-theme") === "dark") {
+          const state = `${document.readyState}:${
+            document.querySelector(".board-wrap") ? "board" : "no-board"
+          }`;
+          if (!timeline.includes(state)) {
+            timeline.push(state);
+          }
+        }
+      };
+      new MutationObserver(record).observe(document, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ["data-theme"],
+      });
+      document.addEventListener("readystatechange", record);
+      record();
+    });
+    await page.goto(boardUrl());
+    await waitForThemeHydration(page);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    const timeline = await page.evaluate(
+      () => (window as unknown as { __themeTimeline?: string[] }).__themeTimeline ?? [],
+    );
+    expect(timeline.some((entry) => entry.startsWith("loading:no-board"))).toBe(true);
+    expect(luminance((await readAppearance(page)).bodyBg)).toBeLessThan(0.15);
+  });
+
+  test("dark appearance works without JavaScript", async ({ browser }) => {
+    const context = await browser.newContext({
+      colorScheme: "dark",
+      javaScriptEnabled: false,
+    });
+    const page = await context.newPage();
+    await page.goto(boardUrl());
+    const appearance = await readAppearance(page);
+    expect(appearance.theme).toBeNull();
+    expect(appearance.colorScheme).toContain("dark");
+    expect(luminance(appearance.bodyBg)).toBeLessThan(0.15);
+    expect(luminance(appearance.surface)).toBeLessThan(0.15);
+    expect(luminance(appearance.bodyText)).toBeGreaterThan(0.6);
+    expect(contrastRatio(appearance.bodyText, appearance.bodyBg)).toBeGreaterThan(7);
+    const toggle = page.getByTestId("theme-toggle");
+    await expect(toggle).toBeVisible();
+    await expect(toggle).toContainText("Dark mode");
+    const controlColors = await toggle.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return { color: style.color, background: style.backgroundColor };
+    });
+    expect(contrastRatio(controlColors.color, controlColors.background)).toBeGreaterThan(4.5);
+    await context.close();
+  });
+
+  test("the toggle still works when storage rejects access", async ({ page }) => {
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.addInitScript(() => {
+      const reject = () => {
+        throw new DOMException("storage blocked", "SecurityError");
+      };
+      Storage.prototype.getItem = reject;
+      Storage.prototype.setItem = reject;
+    });
+    await page.goto(boardUrl());
+    await waitForThemeHydration(page);
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.getAttribute("data-theme")))
+      .toBeNull();
+    const toggle = page.getByTestId("theme-toggle");
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+
+    await toggle.click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(luminance((await readAppearance(page)).bodyBg)).toBeLessThan(0.15);
+    await expect(page.locator(".column")).toHaveCount(7);
+  });
+
+  test("blocked cards and active work remain distinct in dark appearance", async ({ page }) => {
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.goto(boardUrl());
+
+    const activeResponse = await api("POST", "/api/tickets", { title: "dark active work" });
+    const { id: activeId } = (await activeResponse.json()) as { id: string };
+    const sessionResponse = await api("POST", `/api/tickets/${activeId}/sessions`, {});
+    const { session_id: activeSessionId } = (await sessionResponse.json()) as {
+      session_id: string;
+    };
+    await expect(cardInColumn(page, activeId, "idea")).toBeVisible();
+    await emitStub({ session_id: activeSessionId, status: "busy" });
+    await expect(card(page, activeId).locator(".dot.active")).toBeVisible();
+
+    const blockedResponse = await api("POST", "/api/tickets", { title: "dark blocked work" });
+    const { id: blockedId } = (await blockedResponse.json()) as { id: string };
+    const escalated = await api("POST", `/api/tickets/${blockedId}/escalate`, {
+      case: "failing_tests",
+      reason: "suite red on main",
+    });
+    expect(escalated.status).toBe(200);
+    const blockedCard = cardInColumn(page, blockedId, "blocked");
+    await expect(blockedCard).toBeVisible();
+    await expect(blockedCard).toHaveClass(/card-blocked/);
+
+    expect(luminance((await readAppearance(page)).bodyBg)).toBeLessThan(0.15);
+
+    const styles = await page.evaluate(
+      ({ activeTicketId, blockedTicketId }) => {
+        const blocked = document.querySelector(`.card[data-ticket-id="${blockedTicketId}"]`)!;
+        const flowing = document.querySelector(`.card[data-ticket-id="${activeTicketId}"]`)!;
+        const dot = flowing.querySelector(".dot.active")!;
+        const blockedLine = blocked.querySelector(".blocked-line")!;
+        const blockedStyle = getComputedStyle(blocked);
+        const flowingStyle = getComputedStyle(flowing);
+        const dotStyle = getComputedStyle(dot);
+        const lineStyle = getComputedStyle(blockedLine);
+        return {
+          blockedBackground: blockedStyle.backgroundColor,
+          blockedBorder: blockedStyle.borderLeftColor,
+          blockedBorderWidth: blockedStyle.borderLeftWidth,
+          blockedLineColor: lineStyle.color,
+          flowingBackground: flowingStyle.backgroundColor,
+          flowingBorder: flowingStyle.borderLeftColor,
+          flowingBorderWidth: flowingStyle.borderLeftWidth,
+          dotColor: dotStyle.backgroundColor,
+          dotShadow: dotStyle.boxShadow,
+        };
+      },
+      { activeTicketId: activeId, blockedTicketId: blockedId },
+    );
+
+    expect(styles.blockedBackground).not.toBe(styles.flowingBackground);
+    expect(luminance(styles.blockedBackground)).toBeLessThan(0.15);
+    expect(styles.blockedBorder).not.toBe(styles.flowingBorder);
+    expect(parseFloat(styles.blockedBorderWidth)).toBeGreaterThanOrEqual(4);
+    expect(parseFloat(styles.flowingBorderWidth)).toBeLessThan(4);
+    expect(contrastRatio(styles.blockedLineColor, styles.blockedBackground)).toBeGreaterThan(4.5);
+    expect(styles.dotColor).not.toBe(styles.flowingBackground);
+    expect(styles.dotShadow).not.toBe("none");
+  });
+
+  test("drill-down and transcript panes use dark surfaces", async ({ page }) => {
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.goto(boardUrl());
+
+    const created = await api("POST", "/api/tickets", {
+      title: "dark panes",
+      change_id: "add-search",
+    });
+    const { id } = (await created.json()) as { id: string };
+    await expect(cardInColumn(page, id, "proposed")).toBeVisible();
+
+    await card(page, id).locator(".card-title").click();
+    const detail = page.locator(".detail");
+    await expect(detail).toBeVisible();
+    const detailColors = await detail.evaluate((element) => {
+      const style = getComputedStyle(element);
+      const doc = element.querySelector(".doc");
+      return {
+        background: style.backgroundColor,
+        shadow: style.boxShadow,
+        docBackground: doc ? getComputedStyle(doc).backgroundColor : null,
+      };
+    });
+    expect(luminance(detailColors.background)).toBeLessThan(0.15);
+    expect(detailColors.shadow).not.toBe("none");
+    expect(detailColors.docBackground).not.toBeNull();
+    expect(luminance(detailColors.docBackground!)).toBeLessThan(0.15);
+
+    await detail.getByRole("button", { name: "Start session" }).click();
+    const sessionRow = detail.locator(".session");
+    await expect(sessionRow).toHaveCount(1);
+    await sessionRow.getByRole("button", { name: "Transcript" }).click();
+    const transcript = page.locator(".transcript");
+    await expect(transcript).toBeVisible();
+    const transcriptColors = await transcript.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return { background: style.backgroundColor, shadow: style.boxShadow };
+    });
+    expect(luminance(transcriptColors.background)).toBeLessThan(0.15);
+    expect(transcriptColors.shadow).not.toBe("none");
   });
 });
 

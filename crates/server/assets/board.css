@@ -2,6 +2,7 @@
    pass can retheme the board without touching components. */
 
 :root {
+  color-scheme: light;
   --bg: #f5f6f8;
   --surface: #ffffff;
   --surface-muted: #eef0f3;
@@ -10,9 +11,13 @@
   --muted: #67707e;
   --accent: #2f6fed;
   --accent-text: #ffffff;
+  --accent-soft: #e8f0fe;
   --blocked: #b42318;
   --blocked-bg: #fdf0ef;
   --ok: #12805c;
+  --active-ring: rgba(18, 128, 92, 0.2);
+  --focus-ring: #2f6fed;
+  --shadow: rgba(0, 0, 0, 0.08);
   --radius: 8px;
   --space-1: 4px;
   --space-2: 8px;
@@ -20,6 +25,54 @@
   --space-4: 16px;
   --font: system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+/* Explicit light wins over a dark OS preference: the dark media block below
+   excludes `[data-theme="light"]`, so the :root defaults keep applying. */
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+/* The dark palette is defined once for the system preference and once for an
+   explicit dark choice, so the toggle attribute can override the OS. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0f1419;
+    --surface: #171e27;
+    --surface-muted: #1e2833;
+    --border: #2d3a48;
+    --text: #e7edf4;
+    --muted: #9aa8b8;
+    --accent: #7aa7ff;
+    --accent-text: #0b1220;
+    --accent-soft: #1c2c44;
+    --blocked: #ff8b80;
+    --blocked-bg: #321a1c;
+    --ok: #3fb950;
+    --active-ring: rgba(63, 185, 80, 0.35);
+    --focus-ring: #8ab4ff;
+    --shadow: rgba(0, 0, 0, 0.55);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f1419;
+  --surface: #171e27;
+  --surface-muted: #1e2833;
+  --border: #2d3a48;
+  --text: #e7edf4;
+  --muted: #9aa8b8;
+  --accent: #7aa7ff;
+  --accent-text: #0b1220;
+  --accent-soft: #1c2c44;
+  --blocked: #ff8b80;
+  --blocked-bg: #321a1c;
+  --ok: #3fb950;
+  --active-ring: rgba(63, 185, 80, 0.35);
+  --focus-ring: #8ab4ff;
+  --shadow: rgba(0, 0, 0, 0.55);
 }
 
 body {
@@ -40,6 +93,7 @@ body {
 .topbar {
   display: flex;
   align-items: baseline;
+  flex-wrap: wrap;
   gap: var(--space-4);
   margin-bottom: var(--space-4);
 }
@@ -48,6 +102,73 @@ body {
   font-size: 1.25rem;
   margin: 0;
   letter-spacing: 0.02em;
+}
+
+.topbar-theme {
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+/* Native theme toggle: a normal `.button` that shows the active dark mode
+   through pressed styling, with a filled/outlined indicator. */
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 4px 10px;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.theme-toggle-icon {
+  box-sizing: border-box;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  background: transparent;
+}
+
+.theme-toggle[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.theme-toggle[aria-pressed="true"] .theme-toggle-icon {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--active-ring);
+}
+
+@media (max-width: 520px) {
+  .topbar {
+    gap: var(--space-2);
+  }
+
+  .topbar .muted {
+    flex: 1 1 100%;
+  }
+}
+
+/* Keyboard focus stays visible in both appearances. */
+.button:focus-visible,
+.input:focus-visible,
+.card:focus-visible,
+.link:focus-visible,
+.doc-details summary:focus-visible,
+.part-reasoning summary:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.card:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.input:focus-visible {
+  border-color: var(--accent);
 }
 
 .muted {
@@ -368,6 +489,10 @@ body {
   cursor: default;
 }
 
+.card.card-blocked:hover {
+  border-color: var(--blocked);
+}
+
 .card-title {
   font-weight: 600;
 }
@@ -428,7 +553,7 @@ body {
 
 .dot.active {
   background: var(--ok);
-  box-shadow: 0 0 0 3px rgba(18, 128, 92, 0.2);
+  box-shadow: 0 0 0 3px var(--active-ring);
   animation: pulse 1.2s ease-in-out infinite;
 }
 
@@ -460,7 +585,7 @@ body {
   width: min(560px, 92vw);
   background: var(--surface);
   border-left: 1px solid var(--border);
-  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.08);
+  box-shadow: -8px 0 24px var(--shadow);
   padding: var(--space-4);
   overflow-y: auto;
   z-index: 20;
@@ -584,7 +709,7 @@ body {
   width: min(480px, 92vw);
   background: var(--surface);
   border-left: 1px solid var(--border);
-  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.08);
+  box-shadow: -8px 0 24px var(--shadow);
   padding: var(--space-4);
   overflow-y: auto;
   z-index: 30;
@@ -615,7 +740,7 @@ body {
 }
 
 .msg-user .msg-text {
-  background: #e8f0fe;
+  background: var(--accent-soft);
 }
 
 /* Structured assistant parts: reasoning, tool calls, and inline subagents. */

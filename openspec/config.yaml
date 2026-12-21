@@ -272,6 +272,16 @@ context: |
     refuses work on an existing one. `unicron init` bootstraps too. The image
     ships Node/npm + pinned `@fission-ai/openspec` and
     `@colbymchenry/codegraph`.
+  - Board themes (add-kanban-board-dark-mode): the dashboard renders the full
+    board — shell, toolbar, project and creation-progress panels, columns,
+    cards, blocked/escalation states, drill-down, docs, transcript, and parts —
+    from light and dark CSS token palettes. With no stored choice it follows
+    `prefers-color-scheme` (including without JavaScript); an explicit
+    topbar toggle (`data-theme="light"|"dark"` on `<html>`) overrides the OS,
+    persists in `localStorage["unicron-board-theme"]` with storage failures
+    tolerated, and is applied by a pre-paint head bootstrap so reloads do not
+    flash light. `ThemeToggle` is a hydrated island; all color literals live in
+    the token blocks of `crates/server/assets/board.css`.
 
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.

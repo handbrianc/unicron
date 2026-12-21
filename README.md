@@ -47,6 +47,10 @@ CLI), and reuses an already-running one otherwise.
    that work. To pin an existing directory as the factory project instead,
    set `UNICRON_PROJECT_PATH` and mount it into the `app` service.
 
+   The board follows your operating system's light/dark color-scheme preference
+   by default; use the **Dark mode** toggle in the topbar to override it. The
+   choice is remembered in the browser across reloads and applied before paint.
+
    The container runs its own OpenCode server (spawned by `unicron serve`),
    whose sessions address the project through its volume path. Set
    `OPENCODE_PASSWORD` in a `.env` file to choose its browser password;
