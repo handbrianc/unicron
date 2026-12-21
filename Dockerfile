@@ -103,7 +103,7 @@ RUN set -eux; \
 FROM debian:trixie-slim AS app-toolchain
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates curl git nodejs npm openssh-client util-linux \
+        ca-certificates curl diffutils git nodejs npm openssh-client util-linux \
     && npm install -g @fission-ai/openspec@1.13.2 @colbymchenry/codegraph@1.6.0 \
     && openspec --version \
     && codegraph --version \
@@ -119,7 +119,11 @@ RUN tar -xzf /tmp/opencode.tar.gz -C /usr/local/bin \
     && rm /tmp/opencode.tar.gz
 # Assemble a self-contained rootfs for the scratch runtime: binaries, Node's
 # shared libraries, npm's module tree, git's helpers, CA certificates, and
-# the few base-system files glibc/NSS and git expect.
+# the few base-system files glibc/NSS and git expect. OpenCode also downloads
+# its opencode-pty helper at runtime; that binary declares glibc's compatibility
+# shims librt.so.1 and libutil.so.1 as NEEDED, which no ldd pass over the baked
+# toolchain pulls in, so they are copied explicitly (otherwise the helper cannot
+# start and terminal creation fails with a missing service.json).
 RUN set -eux; \
     root=/out/rootfs; \
     install -d -m 0755 "$root" "$root/etc" "$root/etc/ssl/certs" "$root/etc/ssh" \
@@ -146,7 +150,7 @@ RUN set -eux; \
     install -D -m 0755 /bin/bash "$root/bin/bash"; \
     install -D -m 0755 /bin/dash "$root/bin/dash"; \
     ln -s dash "$root/bin/sh"; \
-    for tool in awk basename cat chmod chown cp cut date dirname echo false find grep head id install ln ls mkdir mktemp mv pwd readlink realpath rm rmdir sed sha256sum sleep sort stat tail test touch tr true uniq wc xargs; do \
+    for tool in awk base64 basename cat chmod chown cmp cp cut date dirname echo false find grep head id install ln ls mkdir mktemp mv od pwd readlink realpath rm rmdir sed sha256sum sleep sort stat tail test touch tr true uname uniq wc xargs; do \
         if [ -x "/usr/bin/$tool" ]; then install -D -m 0755 "/usr/bin/$tool" "$root/usr/bin/$tool"; fi; \
     done; \
     copy_elf_deps() { \
@@ -161,14 +165,15 @@ RUN set -eux; \
     }; \
     copy_elf_deps /usr/bin/git /usr/bin/node /usr/bin/env /bin/bash /bin/dash \
         /usr/bin/ssh /usr/local/bin/opencode /usr/lib/git-core/* \
-        /usr/bin/awk /usr/bin/basename /usr/bin/cat /usr/bin/chmod /usr/bin/chown \
-        /usr/bin/cp /usr/bin/cut /usr/bin/date /usr/bin/dirname /usr/bin/echo \
-        /usr/bin/false /usr/bin/find /usr/bin/grep /usr/bin/head /usr/bin/id \
-        /usr/bin/install /usr/bin/ln /usr/bin/ls /usr/bin/mkdir /usr/bin/mktemp \
-        /usr/bin/mv /usr/bin/pwd /usr/bin/readlink /usr/bin/realpath /usr/bin/rm \
-        /usr/bin/rmdir /usr/bin/sed /usr/bin/sha256sum /usr/bin/sleep /usr/bin/sort \
-        /usr/bin/stat /usr/bin/tail /usr/bin/test /usr/bin/touch /usr/bin/tr \
-        /usr/bin/true /usr/bin/uniq /usr/bin/wc /usr/bin/xargs; \
+        /usr/bin/awk /usr/bin/base64 /usr/bin/basename /usr/bin/cat /usr/bin/chmod \
+        /usr/bin/chown /usr/bin/cmp /usr/bin/cp /usr/bin/cut /usr/bin/date \
+        /usr/bin/dirname /usr/bin/echo /usr/bin/false /usr/bin/find /usr/bin/grep \
+        /usr/bin/head /usr/bin/id /usr/bin/install /usr/bin/ln /usr/bin/ls \
+        /usr/bin/mkdir /usr/bin/mktemp /usr/bin/mv /usr/bin/od /usr/bin/pwd \
+        /usr/bin/readlink /usr/bin/realpath /usr/bin/rm /usr/bin/rmdir /usr/bin/sed \
+        /usr/bin/sha256sum /usr/bin/sleep /usr/bin/sort /usr/bin/stat /usr/bin/tail \
+        /usr/bin/test /usr/bin/touch /usr/bin/tr /usr/bin/true /usr/bin/uname \
+        /usr/bin/uniq /usr/bin/wc /usr/bin/xargs; \
     find /usr/local/lib/node_modules -name '*.node' -print0 \
         | xargs -0 -r ldd 2>/dev/null \
         | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^\//) print $i}' \
@@ -176,7 +181,11 @@ RUN set -eux; \
         | while read -r lib; do \
             install -D -m 0755 "$(readlink -f "$lib")" "$root$lib"; \
         done; \
-    cp -a /lib/x86_64-linux-gnu/libnss_*.so.2 "$root/lib/x86_64-linux-gnu/" 2>/dev/null || true
+    cp -a /lib/x86_64-linux-gnu/libnss_*.so.2 "$root/lib/x86_64-linux-gnu/" 2>/dev/null || true; \
+    install -D -m 0755 "$(readlink -f /usr/lib/x86_64-linux-gnu/librt.so.1)" \
+        "$root/lib/x86_64-linux-gnu/librt.so.1"; \
+    install -D -m 0755 "$(readlink -f /usr/lib/x86_64-linux-gnu/libutil.so.1)" \
+        "$root/lib/x86_64-linux-gnu/libutil.so.1"
 
 # ---------------------------------------------------------------------------
 # 5. Pruned Lean toolchain for the isolated verifier. Lean is the verifier's

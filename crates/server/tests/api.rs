@@ -740,18 +740,27 @@ async fn session_lifecycle_and_transcript_link_check() {
         "{transcript}"
     );
 
-    // The fallback store mirrors entries when OpenCode is unreachable.
-    app.transcripts
-        .append(
-            &session_id,
-            &unicron_core::TranscriptEntry {
-                speaker: "user".to_string(),
-                content: "hello".to_string(),
-                at: unicron_core::time::now(),
-            },
-        )
-        .await
-        .unwrap();
+    // The fallback store mirrors entries when OpenCode is unreachable. Old
+    // sessions may still carry pre-existing reasoning rows; the fallback
+    // omits them while keeping prompts, assistant text, and run markers.
+    for (speaker, content) in [
+        ("user", "hello"),
+        ("assistant", "working on it"),
+        ("idle", "Run succeeded"),
+        ("reasoning", "deep private thoughts"),
+    ] {
+        app.transcripts
+            .append(
+                &session_id,
+                &unicron_core::TranscriptEntry {
+                    speaker: speaker.to_string(),
+                    content: content.to_string(),
+                    at: unicron_core::time::now(),
+                },
+            )
+            .await
+            .unwrap();
+    }
     let (status, transcript) = get(
         &app,
         &format!("/api/tickets/{id}/sessions/{session_id}/transcript"),
@@ -759,7 +768,24 @@ async fn session_lifecycle_and_transcript_link_check() {
     .await;
     assert_eq!(status, StatusCode::OK, "{transcript}");
     assert!(transcript["error"].is_null(), "{transcript}");
-    assert_eq!(transcript["messages"][0]["text"], "hello");
+    let messages = transcript["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3, "{transcript}");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["text"], "hello");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["text"], "working on it");
+    assert_eq!(messages[2]["role"], "idle");
+    assert_eq!(messages[2]["text"], "Run succeeded");
+    assert!(
+        messages
+            .iter()
+            .all(|message| message["role"] != "reasoning"),
+        "{transcript}"
+    );
+    assert!(
+        !transcript.to_string().contains("deep private thoughts"),
+        "{transcript}"
+    );
 
     // Stop closes every open session and reports the count.
     let (status, stopped) = post(&app, &format!("/api/tickets/{id}/stop"), json!({})).await;

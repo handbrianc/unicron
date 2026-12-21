@@ -22,13 +22,17 @@
 //! # Event filtering
 //!
 //! Only tracked sessions are mirrored (the registry is keyed by the
-//! OpenCode session id). Within a tracked session, completed text and
-//! reasoning streams map to one entry each — `session.*.ended` carries the
-//! full text, so deltas need no buffering and never flood the append-only
-//! transcripts table — and execution outcomes map to run markers, matching
-//! the gateway's message-level rendering. Steps, tools, permissions, and
-//! heartbeats are not part of the rendered transcript. Unknown event kinds
-//! are ignored gracefully: forward compatibility is a stated policy.
+//! OpenCode session id). Within a tracked session, completed assistant text
+//! streams map to one entry each — `session.text.ended` carries the full text,
+//! so deltas need no buffering and never flood the append-only transcripts
+//! table — and execution outcomes map to run markers, matching the gateway's
+//! message-level rendering. Raw reasoning streams (`session.reasoning.ended`)
+//! are NOT persisted by the mirror (session-linkage spec, design D5): live
+//! OpenCode transcripts still expose reasoning separately, while the persisted
+//! mirror omits it to avoid storing the bulk of the transcript as raw
+//! reasoning. Steps, tools, permissions, and heartbeats are not part of the
+//! rendered transcript. Unknown event kinds are ignored gracefully: forward
+//! compatibility is a stated policy.
 //!
 //! # Shutdown and reconnection
 //!
@@ -518,14 +522,14 @@ fn model_id(model: &ModelRef) -> String {
 
 /// Maps one session-scoped event onto a persisted transcript entry,
 /// mirroring the gateway's message-level rendering (see the module docs).
+/// Reasoning streams are not mirrored: only assistant text and run markers
+/// persist.
 fn transcript_entry(event: &KnownEvent) -> Option<TranscriptEntry> {
     let (speaker, content, created) = match event {
         KnownEvent::SessionTextEnded(e) => {
             (SPEAKER_ASSISTANT, e.data.text.clone(), e.envelope.created)
         }
-        KnownEvent::SessionReasoningEnded(e) => {
-            ("reasoning", e.data.text.clone(), e.envelope.created)
-        }
+        KnownEvent::SessionReasoningEnded(_) => return None,
         KnownEvent::SessionExecutionSucceeded(e) => (
             SPEAKER_IDLE,
             run_marker(MessageOutcome::Succeeded, None),
@@ -610,9 +614,10 @@ mod tests {
             panic!("expected a typed reasoning.ended, got {reasoning:?}")
         };
         assert!(matches!(kind, KnownEvent::SessionReasoningEnded(_)));
-        let entry = transcript_entry(kind).expect("entry");
-        assert_eq!(entry.speaker, "reasoning");
-        assert_eq!(entry.content, "thinking");
+        assert!(
+            transcript_entry(kind).is_none(),
+            "raw reasoning streams are not persisted by the mirror"
+        );
     }
 
     #[test]
@@ -664,6 +669,66 @@ mod tests {
             };
             assert!(transcript_entry(kind).is_none(), "{kind:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn reasoning_streams_are_not_mirrored_while_text_and_run_markers_are() {
+        let mirror = TranscriptMirror::new(
+            OpenCodeClient::new("http://127.0.0.1:9").unwrap(),
+            InMemorySessionStore::new(),
+            InMemoryTranscriptStore::new(),
+        );
+        let handle = SessionHandle {
+            session_id: "ses_reason".to_string(),
+            ticket_id: unicron_core::Ticket::new("t").id,
+            role: ActorRole::Implementer,
+            model: None,
+            opened_at: Utc::now(),
+        };
+        mirror.watch(&handle).await.unwrap();
+
+        let reasoning: Event = serde_json::from_value(json!({
+            "id":"e1","created":1.0,"type":"session.reasoning.ended",
+            "data":{"sessionID":"ses_reason","assistantMessageID":"m","ordinal":0,"text":"hidden thought"}
+        }))
+        .expect("typed reasoning.ended");
+        mirror.handle_event(&reasoning).await;
+        assert!(
+            mirror
+                .transcripts()
+                .read("ses_reason")
+                .await
+                .unwrap()
+                .is_empty(),
+            "reasoning event must append no stored entry"
+        );
+
+        let text: Event = serde_json::from_value(json!({
+            "id":"e2","created":2.0,"type":"session.text.ended",
+            "data":{"sessionID":"ses_reason","assistantMessageID":"m","ordinal":1,"text":"visible answer"}
+        }))
+        .expect("typed text.ended");
+        mirror.handle_event(&text).await;
+        let succeeded: Event = serde_json::from_value(json!({
+            "id":"e3","created":3.0,"type":"session.execution.succeeded",
+            "data":{"sessionID":"ses_reason"}
+        }))
+        .expect("typed execution.succeeded");
+        mirror.handle_event(&succeeded).await;
+
+        let transcript = mirror.transcripts().read("ses_reason").await.unwrap();
+        assert_eq!(transcript.len(), 2, "text and run marker still mirror");
+        assert_eq!(transcript[0].speaker, "assistant");
+        assert_eq!(transcript[0].content, "visible answer");
+        assert_eq!(transcript[1].speaker, "idle");
+        assert_eq!(transcript[1].content, "run succeeded");
+        assert!(
+            transcript
+                .iter()
+                .all(|entry| entry.speaker != "reasoning"
+                    && !entry.content.contains("hidden thought")),
+            "no reasoning entry or text is persisted"
+        );
     }
 
     #[tokio::test]

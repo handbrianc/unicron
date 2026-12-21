@@ -12,6 +12,13 @@
 //! `OPENCODE_BASE_URL`, optionally with basic auth via `OPENCODE_USERNAME` +
 //! `OPENCODE_PASSWORD`.
 //!
+//! Deployment knobs are environment-only and resolved before any backing
+//! service is touched: `UNICRON_PG_MAX_CONNECTIONS`,
+//! `UNICRON_RUNNER_POLL_MS`, and
+//! `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` (positive integer character
+//! count, default 12,000). An unparsable or zero value refuses startup naming
+//! the variable.
+//!
 //! What runs beside the board:
 //!
 //! - the transcript mirror (binds runner sessions by title into the session
@@ -40,7 +47,8 @@ use async_nats::jetstream;
 use futures_util::StreamExt;
 use tracing::{debug, error, info, warn};
 use unicron_config::{
-    Config, ProcessEnv, ROLES, ValueSource, load_sidecar, pg_max_connections, runner_poll_ms,
+    Config, ProcessEnv, ROLES, ValueSource, load_sidecar, pg_max_connections, piece_budget_chars,
+    runner_poll_ms,
 };
 use unicron_core::gate::{
     GateKind, GateResult, check_definition_of_done, check_definition_of_ready,
@@ -57,8 +65,9 @@ use unicron_core::{
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
-    DEFAULT_RUNNER_POLL_MS, NatsEventFanout, NatsWorkQueue, OpenCodeSessionGateway, RoleModels,
-    RoleRunner, RunnerOptions, SessionObserver, SharedWorkGate, TranscriptMirror, trigger_subject,
+    DEFAULT_PIECE_BUDGET_CHARS, DEFAULT_RUNNER_POLL_MS, NatsEventFanout, NatsWorkQueue,
+    OpenCodeSessionGateway, RoleModels, RoleRunner, RunnerOptions, SessionObserver, SharedWorkGate,
+    TranscriptMirror, trigger_subject,
 };
 
 use crate::bootstrap::SystemProjectBootstrapper;
@@ -128,6 +137,7 @@ pub async fn start(
     // error naming the variable.
     let max_connections = pg_max_connections(&ProcessEnv)?;
     let poll_interval = runner_poll_ms(&ProcessEnv, DEFAULT_RUNNER_POLL_MS)?;
+    let piece_budget = piece_budget_chars(&ProcessEnv, DEFAULT_PIECE_BUDGET_CHARS)?;
     let sidecar = load_sidecar(config.sidecar_source())
         .map_err(|error| anyhow::anyhow!("loading configured bestpractices sidecar: {error}"))?;
     let library = Arc::new(sidecar.library);
@@ -292,6 +302,7 @@ pub async fn start(
         library: Some(library),
         work_gate: Some(SharedWorkGate::new(Arc::new(services.clone()))),
         poll_interval,
+        piece_budget_chars: piece_budget,
         failure_threshold: config
             .failure_threshold()
             .unwrap_or(DEFAULT_FAILURE_THRESHOLD),

@@ -7,7 +7,7 @@
 //! a transcript without a verdict line is a failed step, so an empty default
 //! would turn every unscripted test into a failure test.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use unicron_core::{GatewayError, SessionGateway, SessionHandle, SessionRequest, TranscriptEntry};
@@ -22,6 +22,10 @@ struct Inner {
     transcript: Vec<TranscriptEntry>,
     open_error: Option<GatewayError>,
     tool_free_error: Option<GatewayError>,
+    model_switches: Vec<(String, String)>,
+    active_models: HashMap<String, String>,
+    switch_error: Option<GatewayError>,
+    next_switch_error: Option<GatewayError>,
     sessions: HashSet<String>,
     closed: Vec<String>,
     next_id: u32,
@@ -92,6 +96,27 @@ impl StubSessionGateway {
         lock(&self.inner).tool_free_error = Some(error);
     }
 
+    /// The `(session_id, model)` switches accepted so far, in order.
+    pub fn model_switches(&self) -> Vec<(String, String)> {
+        lock(&self.inner).model_switches.clone()
+    }
+
+    /// The model currently assigned to the session: the opened request's
+    /// model, updated by every successful switch.
+    pub fn active_model(&self, session_id: &str) -> Option<String> {
+        lock(&self.inner).active_models.get(session_id).cloned()
+    }
+
+    /// Makes every subsequent model switch fail with the given error.
+    pub fn fail_switch_model(&self, error: GatewayError) {
+        lock(&self.inner).switch_error = Some(error);
+    }
+
+    /// Makes the next model switch fail once; later switches succeed.
+    pub fn fail_next_switch_model(&self, error: GatewayError) {
+        lock(&self.inner).next_switch_error = Some(error);
+    }
+
     /// The sessions closed so far.
     pub fn closed(&self) -> Vec<String> {
         lock(&self.inner).closed.clone()
@@ -108,6 +133,11 @@ impl SessionGateway for StubSessionGateway {
         let session_id = format!("stub-{}-{}", inner.next_id, request.role);
         inner.requests.push(request.clone());
         inner.sessions.insert(session_id.clone());
+        if let Some(model) = &request.model {
+            inner
+                .active_models
+                .insert(session_id.clone(), model.clone());
+        }
         Ok(SessionHandle {
             session_id,
             ticket_id: request.ticket_id,
@@ -143,6 +173,26 @@ impl SessionGateway for StubSessionGateway {
         Ok(())
     }
 
+    async fn switch_model(&self, session_id: &str, model: &str) -> Result<(), GatewayError> {
+        let mut inner = lock(&self.inner);
+        if !inner.sessions.contains(session_id) {
+            return Err(GatewayError::SessionNotFound(session_id.to_string()));
+        }
+        if let Some(error) = inner.switch_error.clone() {
+            return Err(error);
+        }
+        if let Some(error) = inner.next_switch_error.take() {
+            return Err(error);
+        }
+        inner
+            .model_switches
+            .push((session_id.to_string(), model.to_string()));
+        inner
+            .active_models
+            .insert(session_id.to_string(), model.to_string());
+        Ok(())
+    }
+
     async fn transcript(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, GatewayError> {
         let inner = lock(&self.inner);
         if !inner.sessions.contains(session_id) {
@@ -156,7 +206,108 @@ impl SessionGateway for StubSessionGateway {
         if !inner.sessions.remove(session_id) {
             return Err(GatewayError::SessionNotFound(session_id.to_string()));
         }
+        inner.active_models.remove(session_id);
         inner.closed.push(session_id.to_string());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unicron_core::Ticket;
+
+    fn request(model: Option<&str>) -> SessionRequest {
+        SessionRequest {
+            ticket_id: Ticket::new("stub switch").id,
+            role: unicron_core::ActorRole::Implementer,
+            model: model.map(str::to_string),
+            directory: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_model_records_switches_and_tracks_the_active_model() {
+        let gateway = StubSessionGateway::new();
+        let handle = gateway.open(request(Some("task/model#low"))).await.unwrap();
+        assert_eq!(
+            gateway.active_model(&handle.session_id).as_deref(),
+            Some("task/model#low")
+        );
+        assert!(gateway.model_switches().is_empty());
+
+        gateway
+            .switch_model(&handle.session_id, "selection/model#fast")
+            .await
+            .unwrap();
+        gateway
+            .switch_model(&handle.session_id, "task/model#low")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            gateway.model_switches(),
+            vec![
+                (
+                    handle.session_id.clone(),
+                    "selection/model#fast".to_string()
+                ),
+                (handle.session_id.clone(), "task/model#low".to_string()),
+            ]
+        );
+        assert_eq!(
+            gateway.active_model(&handle.session_id).as_deref(),
+            Some("task/model#low")
+        );
+        assert!(matches!(
+            gateway.switch_model("missing", "p/m").await,
+            Err(GatewayError::SessionNotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn switch_model_failures_leave_the_record_and_active_model_unchanged() {
+        let gateway = StubSessionGateway::new();
+        let handle = gateway.open(request(Some("task/model"))).await.unwrap();
+
+        gateway.fail_next_switch_model(GatewayError::Backend("one-shot failure".into()));
+        let error = gateway
+            .switch_model(&handle.session_id, "selection/model")
+            .await
+            .expect_err("next switch fails");
+        assert!(matches!(error, GatewayError::Backend(message) if message == "one-shot failure"));
+        assert!(gateway.model_switches().is_empty());
+        assert_eq!(
+            gateway.active_model(&handle.session_id).as_deref(),
+            Some("task/model")
+        );
+
+        // The one-shot failure was consumed: the next switch succeeds.
+        gateway
+            .switch_model(&handle.session_id, "selection/model")
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway.model_switches(),
+            vec![(handle.session_id.clone(), "selection/model".to_string())]
+        );
+        assert_eq!(
+            gateway.active_model(&handle.session_id).as_deref(),
+            Some("selection/model")
+        );
+
+        // A persistent failure rejects every switch without recording them.
+        gateway.fail_switch_model(GatewayError::Backend("switch down".into()));
+        assert!(matches!(
+            gateway
+                .switch_model(&handle.session_id, "restored/model")
+                .await,
+            Err(GatewayError::Backend(message)) if message == "switch down"
+        ));
+        assert_eq!(gateway.model_switches().len(), 1);
+        assert_eq!(
+            gateway.active_model(&handle.session_id).as_deref(),
+            Some("selection/model")
+        );
     }
 }

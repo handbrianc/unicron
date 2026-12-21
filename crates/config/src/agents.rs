@@ -21,6 +21,22 @@ const AGENT_DEFINITIONS: [(Role, &str); 4] = [
         r#"---
 description: Turns ideas and OpenSpec changes into atomic, ready-to-implement proposals
 mode: primary
+permissions:
+  - action: generate_image
+    resource: "*"
+    effect: deny
+  - action: generate_video
+    resource: "*"
+    effect: deny
+  - action: browser
+    resource: "*"
+    effect: deny
+  - action: question
+    resource: "*"
+    effect: deny
+  - action: subagent
+    resource: "*"
+    effect: deny
 ---
 
 You are the planner in the unicron software factory.
@@ -46,6 +62,22 @@ Ground rules:
         r#"---
 description: Implements approved OpenSpec proposals as atomic, fully tested changes
 mode: primary
+permissions:
+  - action: generate_image
+    resource: "*"
+    effect: deny
+  - action: generate_video
+    resource: "*"
+    effect: deny
+  - action: browser
+    resource: "*"
+    effect: deny
+  - action: question
+    resource: "*"
+    effect: deny
+  - action: subagent
+    resource: "*"
+    effect: deny
 ---
 
 You are the implementer in the unicron software factory.
@@ -66,6 +98,22 @@ Ground rules:
         r#"---
 description: Proves implemented work against its proposal with tests and evidence
 mode: primary
+permissions:
+  - action: generate_image
+    resource: "*"
+    effect: deny
+  - action: generate_video
+    resource: "*"
+    effect: deny
+  - action: browser
+    resource: "*"
+    effect: deny
+  - action: question
+    resource: "*"
+    effect: deny
+  - action: subagent
+    resource: "*"
+    effect: deny
 ---
 
 You are the verifier in the unicron software factory.
@@ -85,6 +133,22 @@ Ground rules:
         r#"---
 description: Enforces the Definition of Ready and Done gates and escalates to humans
 mode: primary
+permissions:
+  - action: generate_image
+    resource: "*"
+    effect: deny
+  - action: generate_video
+    resource: "*"
+    effect: deny
+  - action: browser
+    resource: "*"
+    effect: deny
+  - action: question
+    resource: "*"
+    effect: deny
+  - action: subagent
+    resource: "*"
+    effect: deny
 ---
 
 You are the gatekeeper in the unicron software factory.
@@ -173,6 +237,40 @@ mod tests {
                 "{path:?} not a primary agent"
             );
             assert!(!content.trim().is_empty());
+            // Fresh definitions deny unused high-cost capabilities.
+            for action in [
+                "generate_image",
+                "generate_video",
+                "browser",
+                "question",
+                "subagent",
+            ] {
+                let rule = format!("- action: {action}\n    resource: \"*\"\n    effect: deny");
+                assert!(
+                    content.contains(&rule),
+                    "{path:?} missing denial for `{action}`:\n{content}"
+                );
+            }
+            // Working tools remain allowed: no denial rule is emitted for them.
+            for action in [
+                "read",
+                "edit",
+                "shell",
+                "skill",
+                "webfetch",
+                "websearch",
+                "execute",
+            ] {
+                let rule = format!("- action: {action}\n");
+                assert!(
+                    !content.contains(&rule),
+                    "{path:?} must not deny `{action}`:\n{content}"
+                );
+            }
+            assert!(
+                !content.contains("- action: \"*\"\n"),
+                "{path:?} must not emit a generic `*` permission rule:\n{content}"
+            );
         }
         assert!(project.join(AGENT_DIR).join("planner.md").exists());
         assert!(project.join(AGENT_DIR).join("implementer.md").exists());
@@ -186,6 +284,32 @@ mod tests {
         let forced = install_agent_definitions(&project, true).expect("forced install");
         assert_eq!(forced.written.len(), ROLES.len());
         assert!(forced.skipped.is_empty());
+    }
+
+    #[test]
+    fn existing_role_definitions_are_preserved_without_force() {
+        let project = temp_dir("preserve");
+        let agents_dir = project.join(AGENT_DIR);
+        std::fs::create_dir_all(&agents_dir).expect("create agents dir");
+        for role in ROLES {
+            std::fs::write(
+                agents_dir.join(format!("{}.md", role.as_str())),
+                "hand-tuned definition\n",
+            )
+            .expect("write existing definition");
+        }
+
+        let report = install_agent_definitions(&project, false).expect("install");
+        assert!(report.written.is_empty());
+        assert_eq!(report.skipped.len(), ROLES.len());
+        for role in ROLES {
+            let path = agents_dir.join(format!("{}.md", role.as_str()));
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("read existing definition"),
+                "hand-tuned definition\n",
+                "{path:?} must be preserved without force"
+            );
+        }
     }
 
     /// A fresh install writes the planner definition with the OpenSpec

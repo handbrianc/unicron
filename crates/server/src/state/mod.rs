@@ -412,7 +412,10 @@ impl AppServices {
 
     /// The transcript of a linked session, read passively from OpenCode
     /// (`list_messages`); closed or unreachable sessions fall back to the
-    /// mirrored transcript store.
+    /// mirrored transcript store. Live reads retain reasoning visibility
+    /// from OpenCode, while the mirrored fallback omits `speaker =
+    /// "reasoning"` entries (including pre-existing rows from older
+    /// sessions), keeping prompts, assistant text, and run markers.
     pub async fn transcript(
         &self,
         ticket_id: TicketId,
@@ -454,6 +457,7 @@ impl AppServices {
                         session_id: session_id.to_string(),
                         messages: entries
                             .iter()
+                            .filter(|entry| entry.speaker != "reasoning")
                             .map(|entry| crate::dto::TranscriptMessage {
                                 id: None,
                                 role: entry.speaker.clone(),

@@ -1,5 +1,6 @@
 //! Typed client for the OpenCode server HTTP API: session creation, prompts,
-//! agent switching, transcripts, active sessions, and the event stream.
+//! agent and model switching, transcripts, active sessions, and the event
+//! stream.
 //!
 //! See `openspec/changes/establish-factory-baseline/design.md` (D5)
 //! and `openspec/changes/establish-factory-baseline/specs/session-linkage/`.
@@ -17,6 +18,7 @@
 //! | POST | `/api/session/{id}/prompt` | [`OpenCodeClient::prompt`] |
 //! | POST | `/api/session/{id}/command` | [`OpenCodeClient::run_command`] |
 //! | POST | `/api/session/{id}/agent` | [`OpenCodeClient::switch_agent`] |
+//! | POST | `/api/session/{id}/model` | [`OpenCodeClient::switch_model`] |
 //! | GET | `/api/session/{id}/message` | [`OpenCodeClient::list_messages`] |
 //! | GET | `/api/session/{id}/message/{mid}` | [`OpenCodeClient::get_message`] |
 //! | GET | `/api/event` | [`OpenCodeClient::subscribe`] |
@@ -34,7 +36,7 @@ use futures_util::{Stream, StreamExt};
 use reqwest::Method;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use types::session::UpdateSessionPermissionsRequest;
+use types::session::{SwitchModelRequest, UpdateSessionPermissionsRequest};
 
 pub mod error;
 pub mod types;
@@ -282,6 +284,23 @@ impl OpenCodeClient {
             self.request(Method::POST, &format!("/api/session/{session_id}/agent"))
                 .json(&SwitchAgentRequest {
                     agent: agent.to_string(),
+                }),
+        )
+        .await
+    }
+
+    /// Switch the model used by the session's next model call
+    /// (`POST /api/session/{id}/model`). The server answers 204 with no body;
+    /// an optional variant travels inside [`ModelRef`].
+    pub async fn switch_model(
+        &self,
+        session_id: &str,
+        model: &ModelRef,
+    ) -> Result<(), ClientError> {
+        self.send_empty(
+            self.request(Method::POST, &format!("/api/session/{session_id}/model"))
+                .json(&SwitchModelRequest {
+                    model: model.clone(),
                 }),
         )
         .await

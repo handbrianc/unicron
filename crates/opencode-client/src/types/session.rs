@@ -182,6 +182,13 @@ pub struct SwitchAgentRequest {
     pub agent: String,
 }
 
+/// Request body for `POST /api/session/{id}/model`: the server schema
+/// requires `model` (`Model.Ref`) and rejects unknown properties.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwitchModelRequest {
+    pub model: ModelRef,
+}
+
 /// Query parameters for `GET /api/session`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SessionListQuery {
