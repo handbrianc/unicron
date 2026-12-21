@@ -682,9 +682,15 @@ fn build_prompt_with_sections(
              file fails verification. Unicron generates the evidence/claims module from the \
              actual file digests and recorded suites, runs Lean, and rejects missing \
              theorems, metadata mismatches, `sorry`, and any axiom outside `propext`, \
-             `Quot.sound`, and `Classical.choice`. Report \
-             `{VERDICT_PREFIX} failing-tests: <summary>` when suites fail and \
-             `{VERDICT_PREFIX} failed: <summary>` when an applicable suite cannot run.\n",
+             `Quot.sound`, and `Classical.choice`. Lean verification is project-agnostic: \
+             Unicron's dedicated verifier service supplies Lean and the embedded \
+             `Unicron.Intent` and generated `UnicronGenerated` modules for any project \
+             regardless of its language or toolchain — they are not project dependencies. \
+             Do not search the project or host toolchain for `lean`, `lake`, `Unicron.Intent`, \
+             or `UnicronGenerated`, and do not try to run Lean yourself; Unicron runs Lean \
+             after your step. Report `{VERDICT_PREFIX} failing-tests: <summary>` when suites \
+             fail and `{VERDICT_PREFIX} failed: <summary>` when an applicable suite cannot \
+             run.\n",
             if ticket.dashboard_facing {
                 " (this ticket is dashboard-facing)"
             } else {
@@ -4564,6 +4570,56 @@ mod tests {
             assert_eq!(
                 prompt.contains("(this ticket is dashboard-facing)"),
                 dashboard_facing
+            );
+        }
+    }
+
+    #[test]
+    fn verifier_prompt_states_lean_verification_is_project_agnostic() {
+        let ticket = ticket_in(Status::Verifying);
+        let prompt = build_prompt(&ticket, ActorRole::Verifier);
+        assert!(
+            prompt.contains("Lean verification is project-agnostic"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("dedicated verifier service supplies Lean"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("regardless of its language or toolchain"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("not project dependencies"), "{prompt}");
+        assert!(
+            prompt.contains(
+                "Do not search the project or host toolchain for `lean`, `lake`, \
+                 `Unicron.Intent`, or `UnicronGenerated`"
+            ),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("do not try to run Lean yourself"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Unicron runs Lean after your step"),
+            "{prompt}"
+        );
+
+        for role in [
+            ActorRole::Planner,
+            ActorRole::Implementer,
+            ActorRole::Gatekeeper,
+        ] {
+            let other = build_prompt(&ticket, role);
+            assert!(
+                !other.contains("Lean verification is project-agnostic"),
+                "{role}: {other}"
+            );
+            assert!(
+                !other.contains("Do not search the project or host toolchain"),
+                "{role}: {other}"
             );
         }
     }
