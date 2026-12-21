@@ -261,9 +261,11 @@ the OpenCode server — the web UI, its API, and its SSE event feed all work
 through it, from any machine that can reach the board, with OpenCode's port
 left unpublished. The `/opencode/` mount's trailing slash keeps OpenCode's
 relative UI assets under that prefix; the proxy strips the prefix before
-forwarding so the session page and its scripts/WASM load fully. Limits: an unreachable OpenCode answers 502, and
-OpenCode's interactive terminal (a WebSocket) does not tunnel through the
-proxy — the proxy refuses it with an explicit 501. The factory project's
+forwarding so the session page and its scripts/WASM load fully. WebSocket
+upgrades are tunneled too, with the same mount-prefix and credential handling,
+so OpenCode's interactive terminal works through the dashboard origin;
+non-WebSocket upgrades are refused with an explicit 501, and an unreachable
+OpenCode answers 502. The factory project's
 OpenSpec documents are served too, read-only and confined to `openspec/`,
 at `/api/files/openspec/{path}` — where the board's factory-rule links
 point. `unicron init` and `unicron status` report OpenCode the same way:
