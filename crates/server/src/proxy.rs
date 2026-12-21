@@ -43,6 +43,9 @@ use crate::state::AppServices;
 /// event feeds live as long as the page showing them.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Bound the time spent completing both WebSocket close handshakes.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The largest request body the proxy buffers before forwarding. Browser
 /// generated proxied requests are small JSON/forms; a cap bounds memory.
 const MAX_PROXY_BODY: usize = 8 * 1024 * 1024;
@@ -211,6 +214,10 @@ impl OpenCodeProxy {
 
     async fn proxy_websocket(self, request: Request<Body>) -> Response<Body> {
         let (mut parts, _body) = request.into_parts();
+        let mut upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+            Ok(upgrade) => upgrade,
+            Err(rejection) => return rejection.into_response(),
+        };
         let upstream_path = strip_opencode_mount(parts.uri.path());
         let base = websocket_base(&self.base);
         let url = match parts.uri.query() {
@@ -285,10 +292,6 @@ impl OpenCodeProxy {
         };
         let (upstream_socket, upstream_response) = upstream;
 
-        let mut upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
-            Ok(upgrade) => upgrade,
-            Err(rejection) => return rejection.into_response(),
-        };
         if let Some(protocol) = upstream_response
             .headers()
             .get(header::SEC_WEBSOCKET_PROTOCOL)
@@ -306,66 +309,90 @@ async fn relay(
     client: WebSocket,
     upstream: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
 ) {
+    enum Closing {
+        Client(Option<AxumCloseFrame>),
+        Upstream(Option<TsCloseFrame>),
+        Disconnected,
+    }
+
     let (mut client_tx, mut client_rx) = client.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
 
-    let client_to_upstream = async {
-        while let Some(message) = client_rx.next().await {
-            let Ok(message) = message else {
-                break;
-            };
-            let forward = match message {
-                AxumMessage::Text(text) => Some(TsMessage::Text(text.to_string().into())),
-                AxumMessage::Binary(bytes) => Some(TsMessage::Binary(bytes)),
-                AxumMessage::Close(frame) => {
-                    let frame = frame.map(|frame| TsCloseFrame {
-                        code: CloseCode::from(frame.code),
-                        reason: frame.reason.to_string().into(),
-                    });
-                    let _ = upstream_tx.send(TsMessage::Close(frame)).await;
+    let closing = tokio::select! {
+        result = async {
+            while let Some(Ok(message)) = client_rx.next().await {
+                let forward = match message {
+                    AxumMessage::Text(text) => Some(TsMessage::Text(text.to_string().into())),
+                    AxumMessage::Binary(bytes) => Some(TsMessage::Binary(bytes)),
+                    AxumMessage::Close(frame) => return Closing::Client(frame),
+                    AxumMessage::Ping(_) | AxumMessage::Pong(_) => None,
+                };
+                if let Some(forward) = forward
+                    && upstream_tx.send(forward).await.is_err()
+                {
                     break;
                 }
-                // Each endpoint answers pings automatically.
-                AxumMessage::Ping(_) | AxumMessage::Pong(_) => None,
-            };
-            if let Some(forward) = forward
-                && upstream_tx.send(forward).await.is_err()
-            {
-                break;
             }
-        }
-    };
-
-    let upstream_to_client = async {
-        while let Some(message) = upstream_rx.next().await {
-            let Ok(message) = message else {
-                break;
-            };
-            let forward = match message {
-                TsMessage::Text(text) => Some(AxumMessage::Text(text.to_string().into())),
-                TsMessage::Binary(bytes) => Some(AxumMessage::Binary(bytes)),
-                TsMessage::Close(frame) => {
-                    let frame = frame.map(|frame| AxumCloseFrame {
-                        code: u16::from(frame.code),
-                        reason: frame.reason.to_string().into(),
-                    });
-                    let _ = client_tx.send(AxumMessage::Close(frame)).await;
+            Closing::Disconnected
+        } => result,
+        result = async {
+            while let Some(Ok(message)) = upstream_rx.next().await {
+                let forward = match message {
+                    TsMessage::Text(text) => Some(AxumMessage::Text(text.to_string().into())),
+                    TsMessage::Binary(bytes) => Some(AxumMessage::Binary(bytes)),
+                    TsMessage::Close(frame) => return Closing::Upstream(frame),
+                    TsMessage::Ping(_) | TsMessage::Pong(_) | TsMessage::Frame(_) => None,
+                };
+                if let Some(forward) = forward
+                    && client_tx.send(forward).await.is_err()
+                {
                     break;
                 }
-                TsMessage::Ping(_) | TsMessage::Pong(_) | TsMessage::Frame(_) => None,
-            };
-            if let Some(forward) = forward
-                && client_tx.send(forward).await.is_err()
-            {
-                break;
             }
-        }
+            Closing::Disconnected
+        } => result,
     };
 
-    tokio::select! {
-        _ = client_to_upstream => {}
-        _ = upstream_to_client => {}
-    }
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+        match closing {
+            Closing::Client(frame) => {
+                let frame = frame.map(|frame| TsCloseFrame {
+                    code: CloseCode::from(frame.code),
+                    reason: frame.reason.to_string().into(),
+                });
+                tokio::join!(
+                    async {
+                        let _ = client_tx.flush().await;
+                        while let Some(Ok(_)) = client_rx.next().await {}
+                    },
+                    async {
+                        if upstream_tx.send(TsMessage::Close(frame)).await.is_ok() {
+                            while let Some(Ok(_)) = upstream_rx.next().await {}
+                        }
+                    },
+                );
+            }
+            Closing::Upstream(frame) => {
+                let frame = frame.map(|frame| AxumCloseFrame {
+                    code: u16::from(frame.code),
+                    reason: frame.reason.to_string().into(),
+                });
+                tokio::join!(
+                    async {
+                        let _ = upstream_tx.flush().await;
+                        while let Some(Ok(_)) = upstream_rx.next().await {}
+                    },
+                    async {
+                        if client_tx.send(AxumMessage::Close(frame)).await.is_ok() {
+                            while let Some(Ok(_)) = client_rx.next().await {}
+                        }
+                    },
+                );
+            }
+            Closing::Disconnected => {}
+        }
+    })
+    .await;
 }
 
 impl Service<Request<Body>> for OpenCodeProxy {
