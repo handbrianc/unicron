@@ -61,12 +61,32 @@ CLI), and reuses an already-running one otherwise.
 
 2. Open the board at <http://localhost:8080>.
 
+### Container images
+
+`Dockerfile` is a multi-stage build whose runtime stages are `FROM scratch`.
+The Rust binaries are compiled statically against musl and the board WASM
+assets are built with trunk; each runtime stage copies only the files it
+needs. The default target (`docker build .`) is the minimal `unicron` runtime
+(the static server binary, board assets, baked config, demo fixture, CA
+certificates, and git for the sidecar loader). Compose selects the other
+named targets per service:
+
+- `app` — adds the OpenCode v2 CLI, Node/npm with pinned OpenSpec and
+  CodeGraph CLIs, git, SSH, and basic shell utilities for project bootstrap.
+- `verifier` — adds the pruned Lean 4.37.0 runtime and `setpriv` for isolated
+  intent-proof checking.
+- `stub` — the stub OpenCode server binary alone.
+- `e2e` — the combined full-flow E2E image.
+
+Build a target directly with `docker build --target <name> .`.
+
 ### Project toolchains
 
 The `app` image is deliberately stack-agnostic: it carries Unicron itself,
-the OpenCode CLI, and Unicron's own bootstrap and verification tooling
-(`git`, `openspec`, `codegraph`, Lean). It does not bake application-project
-SDKs or build tools (JDK, Maven, Node, Python, Go, ...). Agent shell commands
+the OpenCode CLI, and Unicron's own bootstrap tooling (`git`, `openspec`,
+`codegraph`); the Compose `verifier` image carries Lean for isolated intent
+proofs. It does not bake application-project SDKs or build tools (JDK, Maven,
+Node, Python, Go, ...). Agent shell commands
 run inside whichever OpenCode server executes the session, so the project's
 stack belongs to that execution environment:
 

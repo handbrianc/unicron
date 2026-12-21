@@ -30,7 +30,9 @@ services:
       retries: 10
 
   app:
-    build: .
+    build:
+      context: .
+      target: app
     environment:
       UNICRON_BIND: 0.0.0.0:8080
       # Projects are created by unicron (from the dashboard, by name) under
@@ -97,7 +99,9 @@ services:
   # Lean runs in a separate container with no network. The worker has
   # read-only access to project files and communicates only over this socket.
   lean-verifier:
-    build: .
+    build:
+      context: .
+      target: verifier
     command: ["intent-proof-verifier"]
     user: "0:0"
     environment:
@@ -133,7 +137,9 @@ services:
   # database `unicron_e2e` (never the `unicron` database) with the stub
   # OpenCode.
   stub-opencode:
-    build: .
+    build:
+      context: .
+      target: e2e
     image: unicron-e2e:local
     command: ["stub_opencode"]
     environment:
@@ -155,7 +161,9 @@ services:
     profiles: ["e2e"]
 
   e2e-app:
-    build: .
+    build:
+      context: .
+      target: e2e
     image: unicron-e2e:local
     environment:
       UNICRON_BIND: 0.0.0.0:8080
@@ -197,7 +205,9 @@ services:
 
   e2e-lean-verifier:
     profiles: ["e2e"]
-    build: .
+    build:
+      context: .
+      target: e2e
     image: unicron-e2e:local
     command: ["intent-proof-verifier"]
     user: "0:0"

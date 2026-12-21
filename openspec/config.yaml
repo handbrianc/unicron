@@ -157,6 +157,11 @@ context: |
     `UNICRON_PROJECTS_ROOT` sets the container root (default `/projects`),
     shared by the app and the read-only Lean verifier mount and allowlist, so
     host and containers can use one absolute project path.
+    `Dockerfile` is a multi-stage build with `FROM scratch` runtime targets:
+    static musl Rust binaries and trunk-built WASM assets copied into minimal
+    per-target rootfs stages. The default `unicron` target is minimal; Compose
+    selects `app` (OpenCode + bootstrap tooling), `verifier` (pruned Lean +
+    setpriv), `stub`, or `e2e` as needed.
   - Compose: `app` serves the real stack on :8080; the `e2e` profile adds
     `stub-opencode` (STUB_OK_DELAY_MS widens transient board columns) and
     `e2e-app` on :8081 against database `unicron_e2e`.
