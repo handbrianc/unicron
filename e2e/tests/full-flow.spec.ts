@@ -19,7 +19,8 @@
  * second (the pre-dispatch gate and the stub's failures are instant), so the
  * spec asserts them through their recorded evidence — the escalation's
  * prior_status and the session list — instead of catching the transient
- * column.
+ * column. The final `verifying` stage is widened by STUB_OK_DELAY_MS=1500 so
+ * the live board card and open drill-down can be asserted there directly.
  */
 
 import { expect, test } from "@playwright/test";
@@ -123,8 +124,14 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     expect(approvalRoles).not.toContain("implementer");
 
     // The board shows the blocked card with the escalation, and the
-    // drill-down carries the case, the reason, and the human actions.
+    // drill-down carries the case, the reason, and the human actions. Wait
+    // for hydration's SSE-open board refresh so the live stream is connected
+    // before the human actions drive the orchestrator.
+    const initialBoardRefresh = page.waitForResponse((response) =>
+      response.url().includes("/fn/board"),
+    );
     await page.goto(boardUrl());
+    await initialBoardRefresh;
     const blockedCard = cardInColumn(page, ticket.id, "blocked");
     await expect(blockedCard).toBeVisible();
     await expect(blockedCard).toHaveClass(/card-blocked/);
@@ -153,12 +160,15 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     const blocked = await waitForStatus(ticket.id, "blocked", 60_000);
     expect(blocked.blocked?.case).toBe("repeatedly_failing_loop");
     expect(blocked.blocked?.prior_status).toBe("implementing");
-    // The open drill-down is a fixed drawer covering the board's right edge
-    // (the blocked column): close it, then re-open the ticket to see the
-    // runner-driven re-escalation.
-    await detailPane.locator("button.close").click();
-    await cardInColumn(page, ticket.id, "blocked").locator(".card-title").click({ timeout: 10_000 });
-    await expect(detailPane).toContainText("repeatedly failing loop");
+    // The already-open drill-down follows the runner-driven re-escalation in
+    // place, and the card moves to the blocked column — no closing, reopening,
+    // or page reload.
+    await expect(detailPane.locator(".detail-head .chip")).toHaveText("blocked", {
+      timeout: 20_000,
+    });
+    await expect(detailPane.locator(".escalation")).toBeVisible();
+    await expect(detailPane.locator(".escalation")).toContainText("repeatedly failing loop");
+    await expect(cardInColumn(page, ticket.id, "blocked")).toBeVisible();
 
     // Second human unblock: the approval is already recorded, so only the
     // resume is needed — the runner dispatches the implementer again (the
@@ -166,7 +176,18 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     // succeeds, and the step hands over to the verifier (implementing →
     // verifying).
     await detailPane.getByRole("button", { name: "Resume" }).click();
-    await waitForStatus(ticket.id, "verifying", 60_000);
+    // Live stage assertions while the original board page and open drill-down
+    // stay in place. STUB_OK_DELAY_MS=1500 holds `verifying` open long enough
+    // for the live card and drawer to show it before the ticket advances to
+    // done.
+    const sawVerifying = waitForStatus(ticket.id, "verifying", 60_000);
+    await expect(detailPane.locator(".detail-head .chip")).toHaveText("verifying", {
+      timeout: 60_000,
+    });
+    await expect(cardInColumn(page, ticket.id, "verifying")).toBeVisible({
+      timeout: 60_000,
+    });
+    await sawVerifying;
     // The delegated verifier trigger publishes after the step's persist, so
     // the verifier session lands a beat after the status flip — poll for it
     // instead of fetching once.
@@ -178,6 +199,13 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     // Three failed steps + the post-resume success (implementing →
     // verifying).
     expect(roles.filter((role) => role === "implementer").length).toBeGreaterThanOrEqual(4);
+
+    // The already-open drawer and board card follow the final transition to
+    // done live, with no navigation or reopening.
+    await expect(detailPane.locator(".detail-head .chip")).toHaveText("done", {
+      timeout: 60_000,
+    });
+    await expect(cardInColumn(page, ticket.id, "done")).toBeVisible({ timeout: 60_000 });
 
     // The stub verifier records the suites it ran into the change directory
     // (record-test-results D1); the runner attaches them before the advance
@@ -217,24 +245,20 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
       expect(artifact.sha256).toMatch(/^[0-9a-f]{64}$/);
     }
 
-    // The board agrees: the card sits in the Done column, and the drill-down
-    // renders the verified intent proof with its claims and artifact digests.
-    await page.goto(boardUrl());
-    const doneCard = cardInColumn(page, ticket.id, "done");
-    await expect(doneCard).toBeVisible();
-    await doneCard.locator(".card-title").click();
-    const doneDetailPane = page.locator(".detail");
-    await expect(doneDetailPane).toContainText("Intent proof");
-    await expect(doneDetailPane).toContainText("verified");
-    await expect(doneDetailPane).toContainText("demo-change");
-    await expect(doneDetailPane).toContainText(claim.theorem);
-    await expect(doneDetailPane).toContainText(claim.statement);
-    await expect(doneDetailPane).toContainText("outcome-1");
-    await expect(doneDetailPane).toContainText(
+    // The already-open board and drill-down agree live: the card sits in Done
+    // and the drawer renders the verified intent proof with its claims and
+    // artifact digests — still without navigating or reopening.
+    await expect(detailPane).toContainText("Intent proof");
+    await expect(detailPane).toContainText("verified");
+    await expect(detailPane).toContainText("demo-change");
+    await expect(detailPane).toContainText(claim.theorem);
+    await expect(detailPane).toContainText(claim.statement);
+    await expect(detailPane).toContainText("outcome-1");
+    await expect(detailPane).toContainText(
       "openspec/changes/demo-change/evidence/built_code.rs",
     );
-    await expect(doneDetailPane).toContainText(claim.artifacts[1].sha256);
-    await expect(doneDetailPane).toContainText("unit, integration");
+    await expect(detailPane).toContainText(claim.artifacts[1].sha256);
+    await expect(detailPane).toContainText("unit, integration");
   });
 
   test("a verifier ok without recorded results fails the step and blocks at the threshold", async ({

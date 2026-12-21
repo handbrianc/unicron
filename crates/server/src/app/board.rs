@@ -27,6 +27,8 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let transcript_ticket = RwSignal::new(None::<String>);
     let transcript = RwSignal::new(None::<TranscriptData>);
     let transcript_refresh = Arc::new(TranscriptRefreshState::default());
+    let board_refresh = Arc::new(BoardRefreshState::default());
+    let detail_refresh = Arc::new(DetailRefreshState::default());
     let message = RwSignal::new(None::<String>);
     let new_title = RwSignal::new(String::new());
     let new_change = RwSignal::new(String::new());
@@ -50,12 +52,21 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     // --- live updates (client only; a no-op while rendering on the server) ---
     connect_events(
         board,
+        board_refresh.clone(),
+        detail,
+        detail_refresh.clone(),
         transcript_session,
         transcript_ticket,
         transcript,
         transcript_refresh.clone(),
     );
-    let detail_refresh = transcript_refresh.clone();
+    let project_board_refresh = board_refresh.clone();
+    let create_board_refresh = board_refresh.clone();
+    let cards_board_refresh = board_refresh.clone();
+    let cards_detail_refresh = detail_refresh.clone();
+    let detail_board_refresh = board_refresh.clone();
+    let detail_action_refresh = detail_refresh.clone();
+    let detail_transcript_refresh = transcript_refresh.clone();
     let pane_refresh = transcript_refresh.clone();
 
     // --- layout -------------------------------------------------------------
@@ -151,6 +162,7 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                             project_error,
                             project_notice,
                             board,
+                            project_board_refresh.clone(),
                         )
                     >
                         "Create project"
@@ -292,6 +304,7 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                     new_constraints,
                     new_acceptance,
                     board,
+                    create_board_refresh.clone(),
                     message,
                 )>"Create ticket"</button>
             </div>
@@ -351,7 +364,14 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                                         {tickets
                                             .into_iter()
                                             .map(|ticket| {
-                                                card_view(ticket, board, detail, message)
+                                                card_view(
+                                                    ticket,
+                                                    board,
+                                                    cards_board_refresh.clone(),
+                                                    detail,
+                                                    cards_detail_refresh.clone(),
+                                                    message,
+                                                )
                                             })
                                             .collect::<Vec<_>>()}
                                         {empty.then(|| view! { <p class="empty-column">"—"</p> })}
@@ -379,12 +399,14 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                     detail_view(
                         data,
                         board,
+                        detail_board_refresh.clone(),
                         detail,
+                        detail_action_refresh.clone(),
                         message,
                         transcript_session,
                         transcript_ticket,
                         transcript,
-                        detail_refresh.clone(),
+                        detail_transcript_refresh.clone(),
                     )
                 })
             }}
@@ -447,24 +469,26 @@ fn project_creation_controls_locked(
 /// for `id`; on failure the error line shows the message. `fut` is built by
 /// the caller — each action keeps its own server-function call (design D6).
 fn run_action<T>(
-    id: String,
     fut: impl Future<Output = Result<T, crate::dto::MutationError>> + 'static,
     board: RwSignal<BoardData>,
+    board_refresh: Arc<BoardRefreshState>,
     detail: RwSignal<Option<TicketDetail>>,
+    detail_refresh: Arc<DetailRefreshState>,
     message: RwSignal<Option<String>>,
 ) {
     spawn_local(async move {
         match fut.await {
             Ok(_) => {
                 message.set(None);
-                refetch_board(board);
-                refresh_detail(detail, id).await;
+                refetch_board(board, board_refresh);
+                refresh_detail(detail, detail_refresh);
             }
             Err(error) => message.set(Some(error.to_string())),
         }
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_ticket_action(
     new_title: RwSignal<String>,
     new_change: RwSignal<String>,
@@ -472,6 +496,7 @@ fn create_ticket_action(
     new_constraints: RwSignal<String>,
     new_acceptance: RwSignal<String>,
     board: RwSignal<BoardData>,
+    board_refresh: Arc<BoardRefreshState>,
     message: RwSignal<Option<String>>,
 ) {
     spawn_local(async move {
@@ -503,7 +528,7 @@ fn create_ticket_action(
                 new_constraints.set(String::new());
                 new_acceptance.set(String::new());
                 message.set(None);
-                refetch_board(board);
+                refetch_board(board, board_refresh);
             }
             Err(error) => message.set(Some(error.to_string())),
         }
@@ -517,6 +542,7 @@ fn create_ticket_action(
 /// short success line; on failure the message shows near the form. The only
 /// client-side check is non-empty — the server owns the name rules and its
 /// messages are the truth.
+#[allow(clippy::too_many_arguments)]
 fn create_project_action(
     new_project_name: RwSignal<String>,
     project_pending: RwSignal<bool>,
@@ -525,6 +551,7 @@ fn create_project_action(
     project_error: RwSignal<Option<String>>,
     project_notice: RwSignal<Option<String>>,
     board: RwSignal<BoardData>,
+    board_refresh: Arc<BoardRefreshState>,
 ) {
     spawn_local(async move {
         // A create already running owns the form: the disabled button hides
@@ -551,13 +578,13 @@ fn create_project_action(
                 show_project_form.set(false);
                 project_error.set(None);
                 project_notice.set(Some(format!("Project created at {}", project.path)));
-                refetch_board(board);
+                refetch_board(board, board_refresh);
             }
             Err(error) => {
                 project_error.set(Some(error.to_string()));
                 // Refetch too: an attempt can leave progress the server has
                 // since cleared (or a paused pending folder to resume).
-                refetch_board(board);
+                refetch_board(board, board_refresh);
             }
         }
     });
@@ -579,12 +606,18 @@ fn toggle_project_form(
 fn open_detail_action(
     id: String,
     detail: RwSignal<Option<TicketDetail>>,
+    refresh: Arc<DetailRefreshState>,
     message: RwSignal<Option<String>>,
 ) {
+    let generation = refresh.next_open_generation();
     spawn_local(async move {
         match crate::app::fns::get_ticket_detail(id).await {
-            Ok(data) => detail.set(Some(data)),
-            Err(error) => message.set(Some(error.to_string())),
+            Ok(data) if refresh.is_open_current(generation) => detail.set(Some(data)),
+            Ok(_) => {}
+            Err(error) if refresh.is_open_current(generation) => {
+                message.set(Some(error.to_string()));
+            }
+            Err(_) => {}
         }
     });
 }
@@ -683,13 +716,140 @@ impl TranscriptRefreshState {
     }
 }
 
+/// Coalesces board refresh hints: at most one `get_board` request is in
+/// flight, and any hint arriving meanwhile folds into one follow-up request
+/// that fetches the latest state after the burst.
+#[derive(Default)]
+struct BoardRefreshState {
+    state: Mutex<BoardRefreshStatus>,
+}
+
+#[derive(Default)]
+struct BoardRefreshStatus {
+    in_flight: bool,
+    queued: bool,
+}
+
+impl BoardRefreshState {
+    fn lock(&self) -> MutexGuard<'_, BoardRefreshStatus> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Start a request if none is in flight, or queue one follow-up hint.
+    fn begin(&self) -> bool {
+        let mut state = self.lock();
+        if state.in_flight {
+            state.queued = true;
+            return false;
+        }
+        state.in_flight = true;
+        state.queued = false;
+        true
+    }
+
+    /// Finish this request and reserve one coalesced follow-up, if any.
+    fn finish(&self) -> bool {
+        let mut state = self.lock();
+        if !state.in_flight {
+            return false;
+        }
+        state.in_flight = false;
+        if state.queued {
+            state.queued = false;
+            state.in_flight = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Coalesces refreshes of the open drill-down, and tracks the latest open
+/// action so a slow open response cannot replace another ticket.
+#[derive(Default)]
+struct DetailRefreshState {
+    state: Mutex<DetailRefreshStatus>,
+}
+
+#[derive(Default)]
+struct DetailRefreshStatus {
+    in_flight: bool,
+    queued: bool,
+    open_generation: u64,
+}
+
+impl DetailRefreshState {
+    fn lock(&self) -> MutexGuard<'_, DetailRefreshStatus> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn begin(&self) -> bool {
+        let mut state = self.lock();
+        if state.in_flight {
+            state.queued = true;
+            return false;
+        }
+        state.in_flight = true;
+        state.queued = false;
+        true
+    }
+
+    /// Finish this request and reserve one coalesced follow-up, if any.
+    fn finish(&self) -> bool {
+        let mut state = self.lock();
+        if !state.in_flight {
+            return false;
+        }
+        state.in_flight = false;
+        if state.queued {
+            state.queued = false;
+            state.in_flight = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drop the in-flight/queued reservation when the drawer was closed before
+    /// the coalesced follow-up could start.
+    fn cancel(&self) {
+        let mut state = self.lock();
+        state.in_flight = false;
+        state.queued = false;
+    }
+
+    fn next_open_generation(&self) -> u64 {
+        let mut state = self.lock();
+        let next = state.open_generation.wrapping_add(1);
+        state.open_generation = next;
+        next
+    }
+
+    fn invalidate_open(&self) {
+        let mut state = self.lock();
+        state.open_generation = state.open_generation.wrapping_add(1);
+    }
+
+    fn is_open_current(&self, generation: u64) -> bool {
+        self.lock().open_generation == generation
+    }
+}
+
 /// Subscribe to the board's SSE stream. Client-only: the `hydrate` feature
 /// implies wasm; the SSR build compiles this to a no-op (Effect::new's body
 /// would never run on the server anyway, but the web-sys types do not exist
 /// there).
 #[cfg(feature = "hydrate")]
+#[allow(clippy::too_many_arguments)]
 fn connect_events(
     board: RwSignal<BoardData>,
+    board_refresh: Arc<BoardRefreshState>,
+    detail: RwSignal<Option<TicketDetail>>,
+    detail_refresh: Arc<DetailRefreshState>,
     transcript_session: RwSignal<Option<String>>,
     transcript_ticket: RwSignal<Option<String>>,
     transcript: RwSignal<Option<TranscriptData>>,
@@ -715,14 +875,21 @@ fn connect_events(
         // Events published before (or during) hydration are not replayed by
         // the stream, so every (re)connect starts with a board refetch — the
         // page then converges on the server's state whatever it missed.
+        let open_board_refresh = board_refresh.clone();
+        let open_detail_refresh = detail_refresh.clone();
         let on_open = Closure::<dyn FnMut()>::new(move || {
-            refetch_board(board);
+            refetch_board(board, open_board_refresh.clone());
+            // A reconnect can have missed state changes: bring an open
+            // drill-down up to date with the same refetch.
+            refresh_detail(detail, open_detail_refresh.clone());
         });
         source.set_onopen(Some(on_open.as_ref().unchecked_ref()));
         // Page-lifetime callback: the browser owns it, so the Rust side must
         // not drop it while it can still be invoked.
         on_open.forget();
         let event_refresh = refresh.clone();
+        let event_board_refresh = board_refresh.clone();
+        let event_detail_refresh = detail_refresh.clone();
         let handler = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
             move |event: web_sys::MessageEvent| {
                 let Some(data) = event.data().as_string() else {
@@ -749,8 +916,12 @@ fn connect_events(
                             );
                         }
                     }
-                    // Every other event (including Refresh) is a board refetch hint.
-                    _ => refetch_board(board),
+                    // Every other event (including Refresh) refreshes the board
+                    // and, when one is open, the drill-down.
+                    _ => {
+                        refetch_board(board, event_board_refresh.clone());
+                        refresh_detail(detail, event_detail_refresh.clone());
+                    }
                 }
             },
         );
@@ -790,12 +961,13 @@ fn connect_events(
         });
         poll.forget();
         let mut idle_ticks = 0;
+        let poll_board_refresh = board_refresh.clone();
         let board_poll = Closure::<dyn FnMut()>::new(move || {
             let progress = board.get_untracked().project_creation.is_some();
             idle_ticks += 1;
             if progress || idle_ticks >= PROJECT_IDLE_POLL_TICKS {
                 idle_ticks = 0;
-                refetch_board(board);
+                refetch_board(board, poll_board_refresh.clone());
             }
         });
         let project_interval_id = web_sys::window().and_then(|window| {
@@ -822,8 +994,12 @@ fn connect_events(
 }
 
 #[cfg(not(feature = "hydrate"))]
+#[allow(clippy::too_many_arguments)]
 fn connect_events(
     _board: RwSignal<BoardData>,
+    _board_refresh: Arc<BoardRefreshState>,
+    _detail: RwSignal<Option<TicketDetail>>,
+    _detail_refresh: Arc<DetailRefreshState>,
     _transcript_session: RwSignal<Option<String>>,
     _transcript_ticket: RwSignal<Option<String>>,
     _transcript: RwSignal<Option<TranscriptData>>,
@@ -831,11 +1007,19 @@ fn connect_events(
 ) {
 }
 
-fn refetch_board(board: RwSignal<BoardData>) {
+fn refetch_board(board: RwSignal<BoardData>, refresh: Arc<BoardRefreshState>) {
+    if !refresh.begin() {
+        return;
+    }
     spawn_local(async move {
-        match crate::app::fns::get_board().await {
-            Ok(data) => board.set(data),
-            Err(error) => tracing::warn!("board refetch failed: {error}"),
+        loop {
+            match crate::app::fns::get_board().await {
+                Ok(data) => board.set(data),
+                Err(error) => tracing::warn!("board refetch failed: {error}"),
+            }
+            if !refresh.finish() {
+                break;
+            }
         }
     });
 }
@@ -861,6 +1045,7 @@ fn refetch_transcript(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_transcript_refresh(
     ticket_id: &str,
     session_id: &str,
@@ -914,18 +1099,46 @@ fn request_transcript_refresh(
     });
 }
 
-async fn refresh_detail(detail: RwSignal<Option<TicketDetail>>, id: String) {
-    // Only refresh a pane the user actually has open: card-level actions
-    // (advance, resume, stop) must not pop the drill-down open over the
+fn refresh_detail(detail: RwSignal<Option<TicketDetail>>, refresh: Arc<DetailRefreshState>) {
+    // Only refresh a pane the user actually has open: live hints and card-level
+    // actions (advance, resume, stop) must not pop the drill-down open over the
     // board — the card itself already reflects the new state.
-    if detail.get_untracked().is_none() {
+    let Some(ticket_id) = detail.get_untracked().map(|data| data.id) else {
+        return;
+    };
+    if !refresh.begin() {
         return;
     }
-    match crate::app::fns::get_ticket_detail(id).await {
-        Ok(data) => detail.set(Some(data)),
-        // Gone (or anything else): close the panel; the board shows the state.
-        Err(_) => detail.set(None),
-    }
+    spawn_local(async move {
+        let mut ticket_id = ticket_id;
+        loop {
+            let requested = ticket_id;
+            let result = crate::app::fns::get_ticket_detail(requested.clone()).await;
+            // Apply only while the open drill-down still shows the requested
+            // ticket: a stale response must not replace another ticket.
+            let still_open = detail
+                .get_untracked()
+                .is_some_and(|data| data.id == requested);
+            if still_open {
+                match result {
+                    Ok(data) => detail.set(Some(data)),
+                    // Gone (or anything else): close the panel only when it
+                    // still shows the requested ticket; the board shows state.
+                    Err(_) => detail.set(None),
+                }
+            }
+            if !refresh.finish() {
+                break;
+            }
+            // A queued hint follows up against whatever drill-down is open now;
+            // if it closed meanwhile, stop and clear the gate.
+            let Some(next_id) = detail.get_untracked().map(|data| data.id) else {
+                refresh.cancel();
+                break;
+            };
+            ticket_id = next_id;
+        }
+    });
 }
 
 // --- view pieces ----------------------------------------------------------------
@@ -947,12 +1160,19 @@ fn next_column(status: &str) -> Option<&'static str> {
 fn card_view(
     ticket: TicketSummary,
     board: RwSignal<BoardData>,
+    board_refresh: Arc<BoardRefreshState>,
     detail: RwSignal<Option<TicketDetail>>,
+    detail_refresh: Arc<DetailRefreshState>,
     message: RwSignal<Option<String>>,
 ) -> impl IntoView {
     let tid = ticket.id.clone();
     let blocked = ticket.blocked.clone();
     let next = next_column(&ticket.status);
+    let blocked_board_refresh = board_refresh.clone();
+    let blocked_detail_refresh = detail_refresh.clone();
+    let next_board_refresh = board_refresh;
+    let next_detail_refresh = detail_refresh.clone();
+    let open_detail_refresh = detail_refresh;
 
     // Blocked cards carry resume/stop actions (the spec's human escape hatch).
     let blocked_view = blocked.map({
@@ -960,6 +1180,10 @@ fn card_view(
         move |blocked| {
             let resume_id = tid.clone();
             let stop_id = tid.clone();
+            let resume_board_refresh = blocked_board_refresh.clone();
+            let resume_detail_refresh = blocked_detail_refresh.clone();
+            let stop_board_refresh = blocked_board_refresh;
+            let stop_detail_refresh = blocked_detail_refresh;
             view! {
                 <div class="blocked-line">
                     <strong>{blocked.case_label.clone()}</strong>
@@ -971,10 +1195,11 @@ fn card_view(
                         on:click=move |event| {
                             event.stop_propagation();
                             run_action(
-                                resume_id.clone(),
                                 crate::app::fns::resume_ticket(resume_id.clone()),
                                 board,
+                                resume_board_refresh.clone(),
                                 detail,
+                                resume_detail_refresh.clone(),
                                 message,
                             );
                         }
@@ -986,10 +1211,11 @@ fn card_view(
                         on:click=move |event| {
                             event.stop_propagation();
                             run_action(
-                                stop_id.clone(),
                                 crate::app::fns::stop_sessions(stop_id.clone()),
                                 board,
+                                stop_board_refresh.clone(),
                                 detail,
+                                stop_detail_refresh.clone(),
                                 message,
                             );
                         }
@@ -1012,10 +1238,11 @@ fn card_view(
                     on:click=move |event| {
                         event.stop_propagation();
                         run_action(
-                            tid.clone(),
                             crate::app::fns::advance_ticket(tid.clone(), to.to_string()),
                             board,
+                            next_board_refresh.clone(),
                             detail,
+                            next_detail_refresh.clone(),
                             message,
                         );
                     }
@@ -1030,7 +1257,9 @@ fn card_view(
         <div
             class=format!("card {}", if ticket.status == "blocked" { "card-blocked" } else { "" })
             data-ticket-id=ticket.id.clone()
-            on:click=move |_| open_detail_action(tid.clone(), detail, message)
+            on:click=move |_| {
+                open_detail_action(tid.clone(), detail, open_detail_refresh.clone(), message)
+            }
         >
             <div class="card-title">{ticket.title.clone()}</div>
             <div class="card-meta">
@@ -1200,10 +1429,13 @@ fn intent_proof_view(proof: IntentProofDto) -> impl IntoView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detail_view(
     data: TicketDetail,
     board: RwSignal<BoardData>,
+    board_refresh: Arc<BoardRefreshState>,
     detail: RwSignal<Option<TicketDetail>>,
+    detail_refresh: Arc<DetailRefreshState>,
     message: RwSignal<Option<String>>,
     transcript_session: RwSignal<Option<String>>,
     transcript_ticket: RwSignal<Option<String>>,
@@ -1216,6 +1448,15 @@ fn detail_view(
     // The detail's id is the ticket's — the session-open action targets the
     // ticket (the server picks the role).
     let ticket_id = data.id.clone();
+    let close_detail_refresh = detail_refresh.clone();
+    let resume_board_refresh = board_refresh.clone();
+    let resume_detail_refresh = detail_refresh.clone();
+    let stop_board_refresh = board_refresh.clone();
+    let stop_detail_refresh = detail_refresh.clone();
+    let approve_board_refresh = board_refresh.clone();
+    let approve_detail_refresh = detail_refresh.clone();
+    let session_board_refresh = board_refresh;
+    let session_detail_refresh = detail_refresh;
     // Same-origin deep links: the OpenCode session page is reached through
     // this dashboard's own reverse proxy under `/opencode/?session={id}`, from
     // any browser that can reach the board, with no published OpenCode port
@@ -1232,6 +1473,7 @@ fn detail_view(
                     class="button close"
                     title="Close"
                     on:click=move |_| {
+                        close_detail_refresh.invalidate_open();
                         detail.set(None);
                         transcript_session.set(None);
                         transcript_ticket.set(None);
@@ -1249,6 +1491,10 @@ fn detail_view(
             {data.blocked.clone().map(|blocked| {
                 let resume_id = resume_id.clone();
                 let stop_id = stop_id.clone();
+                let resume_board_refresh = resume_board_refresh.clone();
+                let resume_detail_refresh = resume_detail_refresh.clone();
+                let stop_board_refresh = stop_board_refresh.clone();
+                let stop_detail_refresh = stop_detail_refresh.clone();
                 view! {
                     <div class="escalation">
                         <p>
@@ -1267,10 +1513,11 @@ fn detail_view(
                                 class="button"
                                 on:click=move |_| {
                                     run_action(
-                                        resume_id.clone(),
                                         crate::app::fns::resume_ticket(resume_id.clone()),
                                         board,
+                                        resume_board_refresh.clone(),
                                         detail,
+                                        resume_detail_refresh.clone(),
                                         message,
                                     );
                                 }
@@ -1281,10 +1528,11 @@ fn detail_view(
                                 class="button"
                                 on:click=move |_| {
                                     run_action(
-                                        stop_id.clone(),
                                         crate::app::fns::stop_sessions(stop_id.clone()),
                                         board,
+                                        stop_board_refresh.clone(),
                                         detail,
+                                        stop_detail_refresh.clone(),
                                         message,
                                     );
                                 }
@@ -1346,10 +1594,11 @@ fn detail_view(
                                 title="Record the human approval (Definition of Ready input)"
                                 on:click=move |_| {
                                     run_action(
-                                        approve_id.clone(),
                                         crate::app::fns::approve_ticket(approve_id.clone()),
                                         board,
+                                        approve_board_refresh.clone(),
                                         detail,
+                                        approve_detail_refresh.clone(),
                                         message,
                                     );
                                 }
@@ -1476,10 +1725,11 @@ fn detail_view(
                     class="button"
                     on:click=move |_| {
                         run_action(
-                            ticket_id.clone(),
                             crate::app::fns::open_session(ticket_id.clone(), None, None),
                             board,
+                            session_board_refresh.clone(),
                             detail,
+                            session_detail_refresh.clone(),
                             message,
                         );
                     }
@@ -1701,7 +1951,10 @@ fn opencode_session_link(session_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{TranscriptRefreshState, creation_step_label, opencode_session_link};
+    use super::{
+        BoardRefreshState, DetailRefreshState, TranscriptRefreshState, creation_step_label,
+        opencode_session_link,
+    };
 
     #[test]
     fn session_link_targets_the_proxied_opencode_ui_mount() {
@@ -1760,5 +2013,62 @@ mod tests {
         assert!(!refresh.finish(previous));
         assert!(refresh.is_current(current));
         assert!(!refresh.finish(current));
+    }
+
+    #[test]
+    fn board_refresh_hints_coalesce_while_a_request_is_pending() {
+        let refresh = BoardRefreshState::default();
+
+        assert!(refresh.begin());
+        for _ in 0..5 {
+            assert!(!refresh.begin());
+        }
+
+        assert!(refresh.finish());
+        assert!(!refresh.finish());
+    }
+
+    #[test]
+    fn board_refresh_loops_until_idle_across_a_burst() {
+        let refresh = BoardRefreshState::default();
+
+        assert!(!refresh.finish());
+        assert!(refresh.begin());
+        // A burst while in flight only queues one follow-up.
+        assert!(!refresh.begin());
+        assert!(!refresh.begin());
+        assert!(refresh.finish());
+        // A hint during the follow-up queues one more follow-up.
+        assert!(!refresh.begin());
+        assert!(refresh.finish());
+        // No hints left: the loop ends and the next begin starts fresh.
+        assert!(!refresh.finish());
+        assert!(refresh.begin());
+        assert!(!refresh.finish());
+    }
+
+    #[test]
+    fn detail_refresh_open_generation_rejects_stale_open_and_close() {
+        let refresh = DetailRefreshState::default();
+        let first = refresh.next_open_generation();
+        assert!(refresh.is_open_current(first));
+
+        let second = refresh.next_open_generation();
+        assert!(!refresh.is_open_current(first));
+        assert!(refresh.is_open_current(second));
+
+        refresh.invalidate_open();
+        assert!(!refresh.is_open_current(second));
+    }
+
+    #[test]
+    fn detail_refresh_cancel_clears_in_flight_and_queued_work() {
+        let refresh = DetailRefreshState::default();
+        assert!(refresh.begin());
+        assert!(!refresh.begin());
+
+        refresh.cancel();
+        assert!(refresh.begin());
+        assert!(!refresh.finish());
     }
 }
