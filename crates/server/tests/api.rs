@@ -1873,6 +1873,51 @@ async fn board_reports_pending_project_creation_progress() {
     assert!(board["project_creation"].is_null(), "{board}");
 }
 
+#[tokio::test]
+async fn resumed_creation_refreshes_its_pending_marker() {
+    struct PausedBootstrap(tokio::sync::Notify);
+    impl ProjectBootstrapper for PausedBootstrap {
+        fn ensure<'a>(
+            &'a self,
+            _project: &'a Path,
+        ) -> BoxFuture<'a, Result<BootstrapReport, BootstrapError>> {
+            Box::pin(async move {
+                self.0.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    for name in ["alpha", "beta"] {
+        std::fs::create_dir(root.path().join(name)).unwrap();
+        std::fs::write(
+            root.path()
+                .join(format!(".unicron-creation-pending-{name}")),
+            "",
+        )
+        .unwrap();
+    }
+    let alpha = root.path().join(".unicron-creation-pending-alpha");
+    std::fs::File::open(&alpha)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let (mut app, _) = project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let bootstrap = Arc::new(PausedBootstrap(tokio::sync::Notify::new()));
+    app.services.project_bootstrapper = bootstrap.clone();
+    let services = app.services.clone();
+    let task = tokio::spawn(async move { services.create_project("alpha").await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), bootstrap.0.notified())
+        .await
+        .unwrap();
+    let board = app.services.board().await.unwrap();
+    let progress = board.project_creation.unwrap();
+    assert_eq!(progress.name, "alpha");
+    assert!(progress.active);
+    task.abort();
+}
+
 /// A bootstrap failure during project creation rolls the new folder back:
 /// nothing is bound, nothing is persisted, and no partial project remains.
 #[tokio::test]

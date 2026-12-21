@@ -924,8 +924,20 @@ impl AppServices {
             }
             Err(error) => return Err(MutationError::new("storage", error.to_string())),
         };
-        if created && let Err(error) = tokio::fs::write(&marker, "").await {
-            if let Err(rollback) = tokio::fs::remove_dir_all(&target).await {
+        let marker_result = if created {
+            tokio::fs::write(&marker, "").await
+        } else {
+            match tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&marker)
+                .await
+            {
+                Ok(file) => file.set_modified(std::time::SystemTime::now()).await,
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = marker_result {
+            if created && let Err(rollback) = tokio::fs::remove_dir_all(&target).await {
                 tracing::warn!(
                     project = %target.display(),
                     "rolling back the failed project creation failed: {rollback}"

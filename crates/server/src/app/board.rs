@@ -54,7 +54,6 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
         transcript_ticket,
         transcript,
         transcript_refresh.clone(),
-        project_pending,
     );
     let detail_refresh = transcript_refresh.clone();
     let pane_refresh = transcript_refresh.clone();
@@ -695,7 +694,6 @@ fn connect_events(
     transcript_ticket: RwSignal<Option<String>>,
     transcript: RwSignal<Option<TranscriptData>>,
     refresh: Arc<TranscriptRefreshState>,
-    project_pending: RwSignal<bool>,
 ) {
     use wasm_bindgen::prelude::*;
 
@@ -705,9 +703,7 @@ fn connect_events(
     // shell output has no per-line SSE event, so only a periodic read picks
     // it up; the read is the same passive transcript GET as the SSE refresh.
     const TRANSCRIPT_POLL_MS: i32 = 750;
-    // Project creation progress is derived from markers on disk, with no SSE
-    // event per step: poll the board while creation is pending or the server
-    // reports a pending project, and stop otherwise.
+    // Poll even while idle to discover creation started outside this tab.
     const PROJECT_PROGRESS_POLL_MS: i32 = 1000;
 
     Effect::new(move |_| {
@@ -792,11 +788,7 @@ fn connect_events(
         });
         poll.forget();
         let board_poll = Closure::<dyn FnMut()>::new(move || {
-            let pending = project_pending.get_untracked();
-            let progress = board.get_untracked().project_creation.is_some();
-            if pending || progress {
-                refetch_board(board);
-            }
+            refetch_board(board);
         });
         let project_interval_id = web_sys::window().and_then(|window| {
             window
@@ -828,7 +820,6 @@ fn connect_events(
     _transcript_ticket: RwSignal<Option<String>>,
     _transcript: RwSignal<Option<TranscriptData>>,
     _refresh: Arc<TranscriptRefreshState>,
-    _project_pending: RwSignal<bool>,
 ) {
 }
 
