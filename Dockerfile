@@ -196,6 +196,7 @@ RUN apt-get update \
     && tar --zstd -xf /tmp/lean.tar.zst -C /tmp/lean-src --strip-components=1 \
     && /tmp/lean-src/bin/lean --version \
     && cp /tmp/lean-src/bin/lean /out/lean/bin/lean \
+    && cp -a /tmp/lean-src/lib/libatomic.so* /tmp/lean-src/lib/libgcc_s.so* /out/lean/lib/ \
     && cp /tmp/lean-src/lib/lean/libleanshared*.so /tmp/lean-src/lib/lean/libInit_shared.so /out/lean/lib/lean/ \
     && for module in Init Std Lean; do \
         cp -a "/tmp/lean-src/lib/lean/$module" "/out/lean/lib/lean/$module"; \
@@ -239,6 +240,7 @@ COPY --from=lean-toolchain /lib/x86_64-linux-gnu/libm.so.6 /lib/x86_64-linux-gnu
 COPY --from=lean-toolchain /lib/x86_64-linux-gnu/librt.so.1 /lib/x86_64-linux-gnu/
 ENV PATH=/opt/lean/bin:/usr/local/bin:/usr/bin:/bin
 ENV UNICRON_LEAN_BIN=/opt/lean/bin/lean
+RUN ["/bin/busybox", "sh", "-ec", "lean --version; printf 'import Lean\\nexample : True := by trivial\\n' > /tmp/smoke.lean; lean /tmp/smoke.lean; /bin/busybox rm /tmp/smoke.lean"]
 CMD ["intent-proof-verifier"]
 
 # Full compose `app` runtime: the same scratch layout plus the bootstrap and
