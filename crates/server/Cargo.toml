@@ -44,9 +44,15 @@ unicron-orchestrator = { path = "../orchestrator", optional = true }
 web-sys = { version = "0.3", optional = true, features = [
     "EventSource",
     "MessageEvent",
-    # The session deep link reads the page's own origin (`window.location`).
+    # The theme toggle reads/writes the root attribute and localStorage and
+    # follows the system color-scheme preference while no explicit choice is
+    # stored (`window.location` is used by the session deep link).
     "Window",
     "Location",
+    "Document",
+    "Element",
+    "Storage",
+    "MediaQueryList",
 ] }
 wasm-bindgen = { version = "0.2", optional = true }
 
