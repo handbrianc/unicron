@@ -26,7 +26,12 @@ CLI), and reuses an already-running one otherwise.
 
    The app mounts a dedicated projects volume at `/projects`
    (`UNICRON_PROJECTS_ROOT`); the unicron checkout itself is not mounted, so
-   nothing unicron-specific leaks into the projects the factory builds. Open
+   nothing unicron-specific leaks into the projects the factory builds.
+   By default that volume is Docker-managed (`projects`). To expose the
+   projects directory on the host instead, set `UNICRON_PROJECTS_HOST_PATH`
+   in `.env` to a host directory (absolute, or `./` relative): Compose then
+   bind-mounts that directory into the app and the read-only `lean-verifier`
+   container at `UNICRON_PROJECTS_ROOT` (see "Project toolchains" below). Open
    the board at <http://localhost:8080> and create the first project from the
    create-project form: the name you type becomes the top-level folder
    (`/projects/<name>`) that unicron works on. Before any ticket work, unicron
@@ -83,26 +88,28 @@ stack belongs to that execution environment:
 
 For either route, mount the same project root at the same absolute path in
 OpenCode, `app`, and `lean-verifier`: sessions and proof requests use absolute
-paths. For example, for `/home/user/projects`, replace the existing project
-volume entries in `docker-compose.yml` and update both root settings:
+paths. The Compose stack takes both the host bind source and the container
+root from the environment, so no `docker-compose.yml` edits are needed. For
+example, to keep projects in `/home/user/projects` on the host and address the
+same absolute path in every container, set in `.env`:
 
-```yaml
-# app
-environment:
-  UNICRON_PROJECTS_ROOT: /home/user/projects
-volumes:
-  - /home/user/projects:/home/user/projects
-
-# lean-verifier
-environment:
-  UNICRON_LEAN_VERIFIER_ROOTS: /home/user/projects
-volumes:
-  - /home/user/projects:/home/user/projects:ro
+```dotenv
+UNICRON_PROJECTS_HOST_PATH=/home/user/projects
+UNICRON_PROJECTS_ROOT=/home/user/projects
 ```
 
-Keep the other environment settings and socket mounts in both services. The
-verifier mount must remain read-only, and its allowlist must include the
-project paths.
+`UNICRON_PROJECTS_HOST_PATH` is the host-side bind source; unset or empty
+keeps the Docker-managed named volume `projects`. Use an absolute path or a
+`./` relative path. `UNICRON_PROJECTS_ROOT` is the in-container projects root
+(default `/projects`) and the verifier's allowlisted root
+(`UNICRON_LEAN_VERIFIER_ROOTS`). The app mounts the projects source there
+writable and `lean-verifier` mounts the same source read-only there. Setting
+only `UNICRON_PROJECTS_HOST_PATH` exposes the projects on the host at that
+location while the containers keep using `/projects`; set
+`UNICRON_PROJECTS_ROOT` to the same host path when an external host OpenCode
+server must address projects by the same absolute path. Keep the other
+environment settings and socket mounts in both services; the verifier mount
+must remain read-only.
 
 `docker-compose.yml` interpolates `OPENCODE_BASE_URL` from the environment
 (default `http://0.0.0.0:4096`, its own spawned server) and maps
@@ -152,7 +159,11 @@ deadline. The verifier's task prompt names the exact project-relative paths
 for `test-results.json`, `intent-proof.json`, and `proofs/IntentProofs.lean`
 under `openspec/changes/<change-id>/`, and a retry after a refused Definition
 of Done carries the previous failure summary so the agent can fix the
-missing or misplaced artifact. The instance
+missing or misplaced artifact. The prompt also states that Lean verification
+is project-agnostic — Unicron supplies the Lean toolchain and embedded
+`Unicron.Intent` / generated `UnicronGenerated` modules for any project — so
+the agent writes the proof artifacts and does not search the project or
+toolchain for Lean or try to run it itself. The instance
 default model is a third: `UNICRON_DEFAULT_MODEL` overrides `[defaults]`
 `model` in `unicron.toml` (an empty value means unset); `unicron config
 check` reports which layer — environment, file, or built-in default —

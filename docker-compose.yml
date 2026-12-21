@@ -34,12 +34,14 @@ services:
     environment:
       UNICRON_BIND: 0.0.0.0:8080
       # Projects are created by unicron (from the dashboard, by name) under
-      # this root, which the named volume below mounts into the container.
+      # this root, which the projects volume below mounts into the container.
+      # Defaults to /projects; set UNICRON_PROJECTS_ROOT in .env to use a
+      # different absolute path (the lean verifier follows the same value).
       # The unicron checkout itself is NOT mounted: nothing unicron-specific
       # leaks into the projects the factory builds. To pin one existing
       # directory as the factory project instead, set UNICRON_PROJECT_PATH
       # and mount it (the e2e services below do exactly that).
-      UNICRON_PROJECTS_ROOT: /projects
+      UNICRON_PROJECTS_ROOT: ${UNICRON_PROJECTS_ROOT:-/projects}
       UNICRON_LEAN_VERIFIER_SOCKET: /run/lean-verifier/verify.sock
       DATABASE_URL: postgres://unicron:unicron@postgres:5432/unicron
       NATS_URL: nats://nats:4222
@@ -71,9 +73,11 @@ services:
     volumes:
       # The projects root (UNICRON_PROJECTS_ROOT): dashboard-created projects
       # live here as <root>/<name>, one folder per project, durable across
-      # restarts. To inspect the built projects on the host instead, replace
-      # this with a bind mount such as `./projects:/projects`.
-      - projects:/projects
+      # restarts. UNICRON_PROJECTS_HOST_PATH selects the host bind source:
+      # unset or empty keeps the Docker-managed named volume `projects`; an
+      # absolute path (or a ./ relative path) bind-mounts that host directory
+      # at UNICRON_PROJECTS_ROOT instead.
+      - ${UNICRON_PROJECTS_HOST_PATH:-projects}:${UNICRON_PROJECTS_ROOT:-/projects}
       - lean-verifier-socket:/run/lean-verifier
     ports:
       # The board's OpenCode deep links are same-origin: the dashboard
@@ -98,11 +102,13 @@ services:
     user: "0:0"
     environment:
       UNICRON_LEAN_VERIFIER_SOCKET: /run/lean-verifier/verify.sock
-      UNICRON_LEAN_VERIFIER_ROOTS: /projects
+      UNICRON_LEAN_VERIFIER_ROOTS: ${UNICRON_PROJECTS_ROOT:-/projects}
       UNICRON_LEAN_VERIFIER_WORKER: "1"
       UNICRON_LEAN_BIN: /opt/lean/bin/lean
     volumes:
-      - projects:/projects:ro
+      # Same projects source as the app, mounted read-only at the same root
+      # the worker allowlists (UNICRON_LEAN_VERIFIER_ROOTS).
+      - ${UNICRON_PROJECTS_HOST_PATH:-projects}:${UNICRON_PROJECTS_ROOT:-/projects}:ro
       - lean-verifier-socket:/run/lean-verifier
     network_mode: none
     read_only: true
