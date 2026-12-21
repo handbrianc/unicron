@@ -267,8 +267,9 @@ the `oh-my-opencode-slim` plugin registration, and OpenCode `/init` for
 (`git`, `openspec`, `codegraph` on `PATH`) and a reachable OpenCode server
 for the project-facing parts. The Compose image ships Node/npm with pinned
 `@fission-ai/openspec` and `@colbymchenry/codegraph` so project creation works
-out of the box. With a server running, the CLI drives the same factory the
-board shows:
+out of the box, and OpenJDK 21 plus Maven 3.9 so Java factory projects can
+build and test inside the app container. With a server running, the CLI drives
+the same factory the board shows:
 
 ```bash
 cargo run -- project create my-app   # create a project on the projects root

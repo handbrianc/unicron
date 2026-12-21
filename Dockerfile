@@ -45,7 +45,8 @@ FROM debian:trixie-slim
 # baked here: project commands run in the host or project-image OpenCode
 # environment (see README "Project toolchains").
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git nodejs npm openssh-client util-linux zstd \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl git nodejs npm openssh-client util-linux zstd \
     && npm install -g @fission-ai/openspec@1.13.2 @colbymchenry/codegraph@1.6.0 \
     && openspec --version \
     && codegraph --version \

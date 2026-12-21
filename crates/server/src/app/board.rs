@@ -54,7 +54,6 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
         transcript_ticket,
         transcript,
         transcript_refresh.clone(),
-        project_pending,
     );
     let detail_refresh = transcript_refresh.clone();
     let pane_refresh = transcript_refresh.clone();
@@ -695,7 +694,6 @@ fn connect_events(
     transcript_ticket: RwSignal<Option<String>>,
     transcript: RwSignal<Option<TranscriptData>>,
     refresh: Arc<TranscriptRefreshState>,
-    project_pending: RwSignal<bool>,
 ) {
     use wasm_bindgen::prelude::*;
 
@@ -793,10 +791,9 @@ fn connect_events(
         poll.forget();
         let mut idle_ticks = 0;
         let board_poll = Closure::<dyn FnMut()>::new(move || {
-            let pending = project_pending.get_untracked();
             let progress = board.get_untracked().project_creation.is_some();
             idle_ticks += 1;
-            if pending || progress || idle_ticks >= PROJECT_IDLE_POLL_TICKS {
+            if progress || idle_ticks >= PROJECT_IDLE_POLL_TICKS {
                 idle_ticks = 0;
                 refetch_board(board);
             }
@@ -831,7 +828,6 @@ fn connect_events(
     _transcript_ticket: RwSignal<Option<String>>,
     _transcript: RwSignal<Option<TranscriptData>>,
     _refresh: Arc<TranscriptRefreshState>,
-    _project_pending: RwSignal<bool>,
 ) {
 }
 
