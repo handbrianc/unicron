@@ -202,7 +202,7 @@ pub async fn start(
         // for legacy rows — the same value the runner and the gateway hold,
         // so every fallback agrees across a switch.
         boot_binding: binding.clone(),
-        binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+        binding_lock: Default::default(),
         projects_root: config.projects_root(),
         triggers: Some(Arc::new(NatsTriggerSink::new(nats.clone()))),
         project_bootstrapper,

@@ -114,7 +114,7 @@ fn project_app(
         // The boot binding is the same resolved value: the harness boots
         // bound exactly as `real::start` would (design D4).
         boot_binding: binding.clone(),
-        binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+        binding_lock: Default::default(),
         projects_root,
         triggers: None,
         project_bootstrapper,
@@ -1698,7 +1698,7 @@ async fn a_storage_failure_between_read_and_publish_emits_no_trigger() {
         registry: SessionRegistry::new(),
         project: ProjectHandle::new(Some(project.clone())),
         boot_binding: Some(project.clone()),
-        binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+        binding_lock: Default::default(),
         projects_root: None,
         triggers: Some(sink.clone()),
         project_bootstrapper: Arc::new(TestBootstrap::default()),
@@ -1813,8 +1813,8 @@ async fn create_project_creates_the_folder_binds_and_persists() {
 
 /// The board reports in-flight or paused project-creation progress derived
 /// from the sibling pending marker, the project folder's bootstrap markers,
-/// and the creation lock. Holding `binding_lock` marks it active; an
-/// interrupted creation (lock free) is paused; removing the marker clears it.
+/// and whether creation is active. An interrupted creation is paused;
+/// removing the marker clears it.
 #[tokio::test]
 async fn board_reports_pending_project_creation_progress() {
     let root = tempfile::tempdir().unwrap();
@@ -1849,23 +1849,6 @@ async fn board_reports_pending_project_creation_progress() {
         "{board}"
     );
 
-    // A held creation lock marks the pending creation active; dropping the
-    // guard returns it to paused at the current step.
-    let guard = app.services.binding_lock.lock().await;
-    let (_, board) = get(&app, "/api/board").await;
-    assert_eq!(
-        board["project_creation"],
-        json!({"name": "demo", "step": "openspec_init", "active": true}),
-        "{board}"
-    );
-    drop(guard);
-    let (_, board) = get(&app, "/api/board").await;
-    assert_eq!(
-        board["project_creation"],
-        json!({"name": "demo", "step": "openspec_init", "active": false}),
-        "{board}"
-    );
-
     // Removing the pending marker clears the progress payload.
     std::fs::remove_file(&marker).unwrap();
     let (status, board) = get(&app, "/api/board").await;
@@ -1874,48 +1857,142 @@ async fn board_reports_pending_project_creation_progress() {
 }
 
 #[tokio::test]
-async fn resumed_creation_refreshes_its_pending_marker() {
-    struct PausedBootstrap(tokio::sync::Notify);
-    impl ProjectBootstrapper for PausedBootstrap {
+async fn resuming_an_older_pending_project_shows_its_own_progress() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _) = project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for (name, offset) in [("alpha", 0), ("zeta", 60)] {
+        std::fs::create_dir(root.path().join(name)).unwrap();
+        let marker = root
+            .path()
+            .join(format!(".unicron-creation-pending-{name}"));
+        std::fs::write(&marker, "").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(marker)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(offset))
+            .unwrap();
+    }
+
+    let (_, board) = get(&app, "/api/board").await;
+    assert_eq!(board["project_creation"]["name"], "zeta");
+
+    let bootstrap_guard = app.services.bootstrap_lock.lock().await;
+    let services = app.services.clone();
+    let create = tokio::spawn(async move { services.create_project("alpha").await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (_, board) = get(&app, "/api/board").await;
+            if board["project_creation"]["name"] == "alpha" {
+                assert_eq!(board["project_creation"]["active"], true);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("resumed project should become active");
+    drop(bootstrap_guard);
+    create.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn creation_announces_start_and_tracks_the_actual_project() {
+    struct BlockingBootstrap {
+        started: tokio::sync::Semaphore,
+        release: tokio::sync::Semaphore,
+    }
+
+    impl ProjectBootstrapper for BlockingBootstrap {
         fn ensure<'a>(
             &'a self,
             _project: &'a Path,
         ) -> BoxFuture<'a, Result<BootstrapReport, BootstrapError>> {
             Box::pin(async move {
-                self.0.notify_one();
-                std::future::pending().await
+                self.started.add_permits(1);
+                self.release.acquire().await.unwrap().forget();
+                Ok(BootstrapReport::default())
             })
         }
     }
 
-    let root = tempfile::tempdir().unwrap();
-    for name in ["alpha", "beta"] {
-        std::fs::create_dir(root.path().join(name)).unwrap();
-        std::fs::write(
-            root.path()
-                .join(format!(".unicron-creation-pending-{name}")),
-            "",
-        )
-        .unwrap();
+    for (resume, other_pending, cancel) in [
+        (false, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+        if other_pending {
+            let other_marker = root.path().join(".unicron-creation-pending-zeta");
+            std::fs::create_dir(root.path().join("zeta")).unwrap();
+            std::fs::write(&other_marker, "").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&other_marker)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+                .unwrap();
+        } else {
+            let (_, board) = get(&app, "/api/board").await;
+            assert!(board["project_creation"].is_null(), "{board}");
+        }
+        if resume {
+            std::fs::create_dir(root.path().join("alpha")).unwrap();
+            std::fs::write(root.path().join(".unicron-creation-pending-alpha"), "").unwrap();
+        }
+        let bootstrap = Arc::new(BlockingBootstrap {
+            started: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        app.services.project_bootstrapper = bootstrap.clone();
+        app.router = build_router(app.services.clone());
+        let mut events = app.services.fanout.subscribe();
+        let services = app.services.clone();
+        let create = tokio::spawn(async move { services.create_project("alpha").await });
+        bootstrap.started.acquire().await.unwrap().forget();
+
+        assert!(matches!(
+            events.try_recv(),
+            Ok(unicron_server::dto::BoardEvent::Refresh)
+        ));
+        let (_, board) = get(&app, "/api/board").await;
+        assert_eq!(
+            board["project_creation"],
+            json!({"name": "alpha", "step": "preparing", "active": true}),
+            "{board}"
+        );
+
+        if cancel {
+            create.abort();
+            assert!(create.await.unwrap_err().is_cancelled());
+        } else {
+            bootstrap.release.add_permits(1);
+            create.await.unwrap().unwrap();
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Ok(unicron_server::dto::BoardEvent::Refresh)
+        ));
+        let (_, board) = get(&app, "/api/board").await;
+        if cancel {
+            assert_eq!(
+                board["project_creation"],
+                json!({"name": "alpha", "step": "preparing", "active": false}),
+                "{board}"
+            );
+        } else if other_pending {
+            assert_eq!(
+                board["project_creation"],
+                json!({"name": "zeta", "step": "preparing", "active": false}),
+                "{board}"
+            );
+        } else {
+            assert!(board["project_creation"].is_null(), "{board}");
+        }
     }
-    let alpha = root.path().join(".unicron-creation-pending-alpha");
-    std::fs::File::open(&alpha)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH)
-        .unwrap();
-    let (mut app, _) = project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
-    let bootstrap = Arc::new(PausedBootstrap(tokio::sync::Notify::new()));
-    app.services.project_bootstrapper = bootstrap.clone();
-    let services = app.services.clone();
-    let task = tokio::spawn(async move { services.create_project("alpha").await });
-    tokio::time::timeout(std::time::Duration::from_secs(5), bootstrap.0.notified())
-        .await
-        .unwrap();
-    let board = app.services.board().await.unwrap();
-    let progress = board.project_creation.unwrap();
-    assert_eq!(progress.name, "alpha");
-    assert!(progress.active);
-    task.abort();
 }
 
 /// A bootstrap failure during project creation rolls the new folder back:
@@ -2389,7 +2466,7 @@ async fn a_failed_persistence_can_be_retried_even_if_it_committed() {
             registry: SessionRegistry::new(),
             project: ProjectHandle::new(None),
             boot_binding: None,
-            binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+            binding_lock: Default::default(),
             projects_root: Some(root.path().to_path_buf()),
             triggers: None,
             project_bootstrapper: Arc::new(TestBootstrap::default()),
@@ -2403,9 +2480,23 @@ async fn a_failed_persistence_can_be_retried_even_if_it_committed() {
         };
 
         // The create fails at the persisted-binding write.
+        let mut events = app.services.fanout.subscribe();
         let (status, refusal) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refusal}");
         assert_eq!(refusal["code"], "storage", "{refusal}");
+        assert!(matches!(
+            events.try_recv(),
+            Ok(unicron_server::dto::BoardEvent::Refresh)
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(unicron_server::dto::BoardEvent::Refresh)
+        ));
+        let (_, board) = get(&app, "/api/board").await;
+        assert_eq!(
+            board["project_creation"],
+            json!({"name": "alpha", "step": "preparing", "active": false})
+        );
 
         let project_dir = root.path().join("alpha");
         assert!(project_dir.join("openspec").is_dir());
@@ -2455,7 +2546,7 @@ async fn a_resumed_create_preserves_the_folder_when_bootstrap_fails() {
             registry: SessionRegistry::new(),
             project: ProjectHandle::new(None),
             boot_binding: None,
-            binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+            binding_lock: Default::default(),
             projects_root: Some(root.path().to_path_buf()),
             triggers: None,
             project_bootstrapper: bootstrap.clone(),
@@ -2479,9 +2570,23 @@ async fn a_resumed_create_preserves_the_folder_when_bootstrap_fails() {
 
         app.bootstrap
             .fail(BootstrapStep::OpencodeInit, "resumed bootstrap failed");
+        let mut events = app.services.fanout.subscribe();
         let (status, refusal) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refusal}");
         assert_eq!(refusal["code"], "project_bootstrap", "{refusal}");
+        assert!(matches!(
+            events.try_recv(),
+            Ok(unicron_server::dto::BoardEvent::Refresh)
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(unicron_server::dto::BoardEvent::Refresh)
+        ));
+        let (_, board) = get(&app, "/api/board").await;
+        assert_eq!(
+            board["project_creation"],
+            json!({"name": "alpha", "step": "preparing", "active": false})
+        );
         assert!(project_dir.join("openspec").is_dir());
         assert!(
             marker.is_file(),

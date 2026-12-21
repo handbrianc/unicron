@@ -571,8 +571,7 @@ pub fn pending_project_marker_name(name: &str) -> String {
 /// name with its current bootstrap step code. Only a regular marker file
 /// (via `symlink_metadata`, not a directory or symlink) counts. When more than
 /// one interrupted marker is left behind, the most recently written one is
-/// reported (tie-broken by name) so an active create is not masked by an older
-/// pending folder.
+/// reported (tie-broken by name).
 pub fn pending_project_creation(projects_root: &Path) -> Option<(String, &'static str)> {
     let entries = std::fs::read_dir(projects_root).ok()?;
     let mut candidates: Vec<(std::time::SystemTime, String)> = entries
@@ -594,15 +593,12 @@ pub fn pending_project_creation(projects_root: &Path) -> Option<(String, &'stati
         .collect();
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let name = candidates.into_iter().next()?.1;
-    let step = project_creation_step(
-        &projects_root.join(&name),
-        &projects_root.join(pending_project_marker_name(&name)),
-    );
+    let step = project_creation_step(&projects_root.join(&name));
     Some((name, step))
 }
 
 /// Current bootstrap step code for a project folder, in dependency order.
-fn project_creation_step(project: &Path, pending_marker: &Path) -> &'static str {
+pub(crate) fn project_creation_step(project: &Path) -> &'static str {
     if !has_git_marker(project) {
         return "preparing";
     }
@@ -612,7 +608,9 @@ fn project_creation_step(project: &Path, pending_marker: &Path) -> &'static str 
     if !has_agents_marker(project) {
         return "opencode_init";
     }
-    if !has_codegraph_index_marker(project) || !pending_index_complete(pending_marker) {
+    let index_complete =
+        project_pending_marker(project).is_none_or(|marker| pending_index_complete(&marker));
+    if !has_codegraph_index_marker(project) || !index_complete {
         return "codegraph_index";
     }
     if !has_codegraph_mcp_marker(project) || !has_codegraph_agents_block(project) {

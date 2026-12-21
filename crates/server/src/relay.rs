@@ -230,7 +230,7 @@ mod tests {
             registry: SessionRegistry::new(),
             project: ProjectHandle::new(None),
             boot_binding: None,
-            binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+            binding_lock: Default::default(),
             projects_root: None,
             triggers: None,
             project_bootstrapper: Arc::new(ReadyBootstrapper),
