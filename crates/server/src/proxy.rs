@@ -4,8 +4,10 @@
 //! `/api/…` routes, its static assets) is forwarded to the OpenCode server
 //! with method, path, query, and end-to-end headers preserved, and the
 //! upstream response streams back — OpenCode's SSE event feed therefore
-//! works through the proxy. The dashboard authenticates proxied requests
-//! with the OpenCode credentials it holds (a server it spawned, or
+//! works through the proxy. WebSocket upgrades are tunnelled end-to-end (the
+//! upstream handshake completes before the browser's), which carries
+//! OpenCode's terminal (pty) traffic. The dashboard authenticates proxied
+//! requests with the OpenCode credentials it holds (a server it spawned, or
 //! `OPENCODE_PASSWORD` for a reused one), so board deep links work from any
 //! browser without the browser knowing the password.
 //!
@@ -21,8 +23,18 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{HeaderMap, Request, Response, StatusCode, header};
+use axum::extract::FromRequestParts;
+use axum::extract::ws::{
+    CloseFrame as AxumCloseFrame, Message as AxumMessage, WebSocket, WebSocketUpgrade,
+};
+use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
 use axum::response::IntoResponse;
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame as TsCloseFrame, Message as TsMessage};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tower::Service;
 
 use crate::state::AppServices;
@@ -70,6 +82,37 @@ fn remove_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
+fn header_contains_token(headers: &HeaderMap, name: &str, token: &str) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|value| value.trim().eq_ignore_ascii_case(token))
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    header_contains_token(headers, "connection", "upgrade")
+        && header_contains_token(headers, "upgrade", "websocket")
+}
+
+/// Converts the upstream's HTTP base URL to the matching WebSocket scheme.
+fn websocket_base(base: &str) -> String {
+    if base
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        format!("wss://{}", &base[8..])
+    } else if base
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        format!("ws://{}", &base[7..])
+    } else {
+        base.to_string()
+    }
+}
+
 /// The OpenCode reverse proxy as a tower service — the router's fallback
 /// behind the static-file service.
 #[derive(Clone)]
@@ -100,12 +143,15 @@ impl OpenCodeProxy {
     }
 
     async fn proxy(self, request: Request<Body>) -> Response<Body> {
-        // WebSocket upgrades cannot be tunneled: refuse explicitly instead
-        // of forwarding an upgrade that would hang mid-handshake. The
-        // dashboard itself serves no WebSocket routes, so an upgrade request
-        // reaching the fallback is always a proxied one.
+        // The dashboard itself serves no WebSocket routes, so an upgrade
+        // request reaching the fallback is always a proxied one. Tunnel
+        // WebSocket upgrades; refuse any other upgrade explicitly instead of
+        // forwarding a handshake the proxy cannot carry.
         if request.headers().contains_key(header::UPGRADE) {
-            return websocket_refused();
+            if is_websocket_upgrade(request.headers()) {
+                return self.proxy_websocket(request).await;
+            }
+            return non_websocket_upgrade_refused();
         }
 
         // The `/opencode` UI mount is the one prefix the proxy strips: the
@@ -162,6 +208,164 @@ impl OpenCodeProxy {
             Err(_) => bad_gateway(&self.base, "the upstream response could not be forwarded"),
         }
     }
+
+    async fn proxy_websocket(self, request: Request<Body>) -> Response<Body> {
+        let (mut parts, _body) = request.into_parts();
+        let upstream_path = strip_opencode_mount(parts.uri.path());
+        let base = websocket_base(&self.base);
+        let url = match parts.uri.query() {
+            Some(query) => format!("{}{}?{}", base, upstream_path, query),
+            None => format!("{}{}", base, upstream_path),
+        };
+        let mut upstream_request = match url.as_str().into_client_request() {
+            Ok(request) => request,
+            Err(error) => return bad_gateway(&self.base, error),
+        };
+
+        let mut headers = parts.headers.clone();
+        let requested_protocols: Vec<HeaderValue> = headers
+            .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+            .iter()
+            .cloned()
+            .collect();
+
+        remove_hop_by_hop(&mut headers);
+        // The upstream authority is tungstenite's to set; the browser's Host
+        // is forwarded as the standard proxy hint instead.
+        let forwarded_host = headers.remove(header::HOST);
+        headers.remove(header::CONTENT_LENGTH);
+        // Tungstenite generates its own handshake headers; strip the
+        // browser's copies so they are never replayed on the upstream leg.
+        for name in [
+            header::SEC_WEBSOCKET_KEY,
+            header::SEC_WEBSOCKET_VERSION,
+            header::SEC_WEBSOCKET_EXTENSIONS,
+            header::SEC_WEBSOCKET_ACCEPT,
+            header::SEC_WEBSOCKET_PROTOCOL,
+        ] {
+            headers.remove(name);
+        }
+        if let Some(host) = forwarded_host {
+            headers.insert(header::HeaderName::from_static("x-forwarded-host"), host);
+        }
+        // The browser's own credentials win; otherwise authenticate with the
+        // credentials the dashboard holds.
+        if !headers.contains_key(header::AUTHORIZATION)
+            && let Some((user, password)) = self.services.client.credentials()
+        {
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+            if let Ok(value) = HeaderValue::from_str(&format!("Basic {encoded}")) {
+                headers.insert(header::AUTHORIZATION, value);
+            }
+        }
+
+        let upstream_headers = upstream_request.headers_mut();
+        for (name, value) in &headers {
+            upstream_headers.append(name.clone(), value.clone());
+        }
+        for protocol in &requested_protocols {
+            upstream_headers.append(header::SEC_WEBSOCKET_PROTOCOL, protocol.clone());
+        }
+
+        let upstream = match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async(upstream_request),
+        )
+        .await
+        {
+            Ok(Ok(upstream)) => upstream,
+            Ok(Err(error)) => return bad_gateway(&self.base, error),
+            Err(_) => {
+                return bad_gateway(
+                    &self.base,
+                    format!("WebSocket handshake timed out after {CONNECT_TIMEOUT:?}"),
+                );
+            }
+        };
+        let (upstream_socket, upstream_response) = upstream;
+
+        let mut upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+            Ok(upgrade) => upgrade,
+            Err(rejection) => return rejection.into_response(),
+        };
+        if let Some(protocol) = upstream_response
+            .headers()
+            .get(header::SEC_WEBSOCKET_PROTOCOL)
+        {
+            upgrade.set_selected_protocol(protocol.clone());
+        }
+
+        upgrade.on_upgrade(move |client_socket| async move {
+            relay(client_socket, upstream_socket).await;
+        })
+    }
+}
+
+async fn relay(
+    client: WebSocket,
+    upstream: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+) {
+    let (mut client_tx, mut client_rx) = client.split();
+    let (mut upstream_tx, mut upstream_rx) = upstream.split();
+
+    let client_to_upstream = async {
+        while let Some(message) = client_rx.next().await {
+            let Ok(message) = message else {
+                break;
+            };
+            let forward = match message {
+                AxumMessage::Text(text) => Some(TsMessage::Text(text.to_string().into())),
+                AxumMessage::Binary(bytes) => Some(TsMessage::Binary(bytes)),
+                AxumMessage::Close(frame) => {
+                    let frame = frame.map(|frame| TsCloseFrame {
+                        code: CloseCode::from(frame.code),
+                        reason: frame.reason.to_string().into(),
+                    });
+                    let _ = upstream_tx.send(TsMessage::Close(frame)).await;
+                    break;
+                }
+                // Each endpoint answers pings automatically.
+                AxumMessage::Ping(_) | AxumMessage::Pong(_) => None,
+            };
+            if let Some(forward) = forward
+                && upstream_tx.send(forward).await.is_err()
+            {
+                break;
+            }
+        }
+    };
+
+    let upstream_to_client = async {
+        while let Some(message) = upstream_rx.next().await {
+            let Ok(message) = message else {
+                break;
+            };
+            let forward = match message {
+                TsMessage::Text(text) => Some(AxumMessage::Text(text.to_string().into())),
+                TsMessage::Binary(bytes) => Some(AxumMessage::Binary(bytes)),
+                TsMessage::Close(frame) => {
+                    let frame = frame.map(|frame| AxumCloseFrame {
+                        code: u16::from(frame.code),
+                        reason: frame.reason.to_string().into(),
+                    });
+                    let _ = client_tx.send(AxumMessage::Close(frame)).await;
+                    break;
+                }
+                TsMessage::Ping(_) | TsMessage::Pong(_) | TsMessage::Frame(_) => None,
+            };
+            if let Some(forward) = forward
+                && client_tx.send(forward).await.is_err()
+            {
+                break;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = client_to_upstream => {}
+        _ = upstream_to_client => {}
+    }
 }
 
 impl Service<Request<Body>> for OpenCodeProxy {
@@ -194,12 +398,11 @@ fn strip_opencode_mount(path: &str) -> String {
     }
 }
 
-fn websocket_refused() -> Response<Body> {
+fn non_websocket_upgrade_refused() -> Response<Body> {
     (
         StatusCode::NOT_IMPLEMENTED,
-        "opencode proxy: WebSocket tunneling is not supported — OpenCode's \
-         interactive terminal (pty) does not work through the dashboard; use \
-         the OpenCode server directly for terminal access",
+        "opencode proxy: only WebSocket upgrades are supported — this upgrade \
+         cannot be tunneled through the dashboard",
     )
         .into_response()
 }
