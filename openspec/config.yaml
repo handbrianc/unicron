@@ -130,7 +130,12 @@ context: |
     `test-results.json`, `intent-proof.json`, and `proofs/IntentProofs.lean`
     and warns that a missing or misplaced file fails verification; a verifier
     retry in `verifying` carries the latest recorded failure summary so the
-    agent can correct the missing or invalid artifact.
+    agent can correct the missing or invalid artifact. The prompt also states
+    that Lean verification is project-agnostic: Unicron's dedicated verifier
+    service supplies Lean and the embedded `Unicron.Intent` / generated
+    `UnicronGenerated` modules for any project regardless of language or
+    toolchain, so the agent must not search the project or host toolchain for
+    Lean or its modules and must not try to run Lean itself.
   - Lean proof verification runs in a dedicated container with no network,
     a read-only project mount and bounded resources; authored Lean runs under
     a separate unprivileged UID and cannot modify root-owned checker inputs.
@@ -147,14 +152,24 @@ context: |
     `host.docker.internal` to the host so the app can target a host or
     project-image OpenCode server; project paths must match the app's
     absolute project root because sessions address projects by path.
+    `UNICRON_PROJECTS_HOST_PATH` selects the projects volume host bind source
+    (unset or empty keeps the named volume `projects`) and
+    `UNICRON_PROJECTS_ROOT` sets the container root (default `/projects`),
+    shared by the app and the read-only Lean verifier mount and allowlist, so
+    host and containers can use one absolute project path.
   - Compose: `app` serves the real stack on :8080; the `e2e` profile adds
     `stub-opencode` (STUB_OK_DELAY_MS widens transient board columns) and
     `e2e-app` on :8081 against database `unicron_e2e`.
   - Projects on a mounted volume (create-projects-on-volume): a projects
     root (`[projects] root`, overridden by `UNICRON_PROJECTS_ROOT`) is where
-    dashboard-created projects live; the Compose `app` mounts a named volume
-    at `/projects` and no longer mounts the unicron checkout, so nothing
-    unicron-specific (markdown, specs, repo files) can reach a project.
+    dashboard-created projects live; the Compose `app` mounts the projects
+    volume at `UNICRON_PROJECTS_ROOT` (default `/projects`; the named volume
+    `projects` by default, or a host directory bind-mounted from
+    `UNICRON_PROJECTS_HOST_PATH` when set) and no longer mounts the unicron
+    checkout, so nothing unicron-specific (markdown, specs, repo files) can
+    reach a project. `UNICRON_PROJECTS_ROOT` also sets the Lean verifier's
+    mount target and allowlisted root (`UNICRON_LEAN_VERIFIER_ROOTS`), so an
+    arbitrary absolute project path works for both services.
     Projects are created by name from the board's create-project form (or
     `unicron project create <name>`): the name is validated
     (`A-Za-z0-9._-`, no leading separator/dot) and becomes the top-level

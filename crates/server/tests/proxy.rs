@@ -15,11 +15,16 @@ use std::time::Duration;
 use axum::Json;
 use axum::Router;
 use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
 use axum::response::Response;
+use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_tungstenite::tungstenite::Message as TsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::ServiceExt;
 use unicron_core::memory::{
     InMemoryEscalationStore, InMemoryFactoryStateStore, InMemorySessionGateway,
@@ -129,6 +134,7 @@ async fn spawn_upstream() -> (SocketAddr, SeenLog) {
                     .unwrap()
             }),
         )
+        .route("/pty/echo", axum::routing::get(pty_echo))
         .fallback(record)
         .with_state(log.clone())
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024));
@@ -136,6 +142,56 @@ async fn spawn_upstream() -> (SocketAddr, SeenLog) {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (addr, log)
+}
+
+/// The stub terminal endpoint: records the upgrade request before completing
+/// the handshake, greets with an upstream-initiated message, then echoes
+/// received text and binary messages.
+async fn pty_echo(
+    ws: WebSocketUpgrade,
+    uri: Uri,
+    headers: HeaderMap,
+    State(log): State<SeenLog>,
+) -> Response {
+    let seen = Seen {
+        method: "GET".into(),
+        path: uri.path().to_string(),
+        query: uri.query().unwrap_or_default().to_string(),
+        authorization: headers
+            .get("authorization")
+            .map(|v| v.to_str().unwrap().to_string()),
+        content_type: headers
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_string()),
+        body: String::new(),
+    };
+    log.lock().unwrap().push(seen);
+    ws.on_upgrade(echo_socket)
+}
+
+async fn echo_socket(mut socket: WebSocket) {
+    if socket.send(WsMessage::Text("ready".into())).await.is_err() {
+        return;
+    }
+    while let Some(message) = socket.recv().await {
+        let Ok(message) = message else {
+            break;
+        };
+        match message {
+            WsMessage::Text(text) => {
+                if socket.send(WsMessage::Text(text)).await.is_err() {
+                    break;
+                }
+            }
+            WsMessage::Binary(bytes) => {
+                if socket.send(WsMessage::Binary(bytes)).await.is_err() {
+                    break;
+                }
+            }
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
 }
 
 /// The body the streaming assertion reads chunk-by-chunk: chunk "one"
@@ -209,6 +265,62 @@ fn app_with_client(base_url: &str, password: Option<&str>) -> axum::Router {
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     build_router(services)
+}
+
+/// Serves the dashboard router on an ephemeral loopback listener so a real
+/// WebSocket client can dial through the proxy's fallback.
+async fn spawn_dashboard(router: axum::Router) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    addr
+}
+
+/// Sends a raw HTTP/1.1 WebSocket upgrade request and reads the full
+/// response, so a non-101 error response (like the proxy's 502) can be
+/// inspected without a WebSocket client hiding its body.
+async fn raw_websocket_upgrade(addr: SocketAddr, target: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "GET {target} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         \r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
+            .await
+            .expect("the upgrade response arrives")
+            .unwrap();
+        if read == 0 {
+            break;
+        }
+        response.extend_from_slice(&chunk[..read]);
+        let text = String::from_utf8_lossy(&response);
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let content_length = head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            });
+            if content_length.is_some_and(|length| body.len() >= length) {
+                break;
+            }
+        }
+    }
+    String::from_utf8(response).unwrap()
 }
 
 async fn send(router: &axum::Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
@@ -485,7 +597,176 @@ async fn unreachable_upstream_is_a_502_naming_the_endpoint() {
 }
 
 #[tokio::test]
-async fn websocket_upgrades_are_refused_not_forwarded() {
+async fn websocket_terminal_tunnels_through_proxy() {
+    let (addr, seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), Some("pw"));
+    let dashboard = spawn_dashboard(router).await;
+
+    let (mut socket, _response) =
+        tokio_tungstenite::connect_async(format!("ws://{dashboard}/opencode/pty/echo?session=abc"))
+            .await
+            .expect("the proxy tunnels the WebSocket upgrade");
+
+    {
+        let log = seen.lock().unwrap();
+        let entry = log
+            .last()
+            .expect("the WebSocket upgrade reached the upstream");
+        assert_eq!(entry.path, "/pty/echo");
+        assert_eq!(entry.query, "session=abc");
+        assert_eq!(
+            entry.authorization.as_deref(),
+            Some("Basic b3BlbmNvZGU6cHc="),
+            "the proxy authenticates the WebSocket upgrade with held credentials"
+        );
+    }
+
+    // The upstream's greeting proves the upstream-to-browser direction.
+    let ready = tokio::time::timeout(Duration::from_secs(2), socket.next())
+        .await
+        .expect("the upstream greeting arrives")
+        .expect("the stream is still open")
+        .expect("no WebSocket error");
+    assert_eq!(ready, TsMessage::Text("ready".into()));
+
+    socket
+        .send(TsMessage::Text("hello terminal".into()))
+        .await
+        .unwrap();
+    let echoed_text = socket.next().await.unwrap().unwrap();
+    assert_eq!(echoed_text, TsMessage::Text("hello terminal".into()));
+
+    socket
+        .send(TsMessage::Binary(vec![1u8, 2, 3].into()))
+        .await
+        .unwrap();
+    let echoed_binary = socket.next().await.unwrap().unwrap();
+    assert_eq!(echoed_binary, TsMessage::Binary(vec![1u8, 2, 3].into()));
+
+    socket.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_browser_credentials_win_over_held_credentials() {
+    let (addr, seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), Some("pw"));
+    let dashboard = spawn_dashboard(router).await;
+
+    let mut request = format!("ws://{dashboard}/opencode/pty/echo")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", "Basic dXNlcjpwYXNz".parse().unwrap());
+    let (mut socket, _response) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("the proxy tunnels the WebSocket upgrade");
+
+    {
+        let log = seen.lock().unwrap();
+        let entry = log
+            .last()
+            .expect("the WebSocket upgrade reached the upstream");
+        assert_eq!(
+            entry.authorization.as_deref(),
+            Some("Basic dXNlcjpwYXNz"),
+            "the browser's own credentials win over the dashboard's"
+        );
+    }
+
+    let _ = socket.next().await;
+    socket.close(None).await.unwrap();
+}
+
+async fn assert_close_handshake<S>(
+    mut socket: tokio_tungstenite::WebSocketStream<S>,
+    initiate: bool,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let frame = Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "finished".into(),
+    });
+    if initiate {
+        socket.send(TsMessage::Close(frame.clone())).await.unwrap();
+    }
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        TsMessage::Close(frame)
+    );
+    if !initiate {
+        let _ = socket.flush().await;
+    }
+    assert!(socket.next().await.is_none(), "close must complete cleanly");
+}
+
+async fn websocket_close_handshake(upstream_initiates: bool) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        assert_close_handshake(socket, upstream_initiates).await;
+    });
+    let dashboard = spawn_dashboard(app_with_client(&format!("http://{addr}"), None)).await;
+    let (client, _) = tokio_tungstenite::connect_async(format!("ws://{dashboard}/pty/close"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(assert_close_handshake(client, !upstream_initiates), async {
+            upstream.await.unwrap()
+        },);
+    })
+    .await
+    .expect("both close handshakes complete");
+}
+
+#[tokio::test]
+async fn websocket_client_initiated_close_completes_both_handshakes() {
+    websocket_close_handshake(false).await;
+}
+
+#[tokio::test]
+async fn websocket_upstream_initiated_close_completes_both_handshakes() {
+    websocket_close_handshake(true).await;
+}
+
+#[tokio::test]
+async fn websocket_close_is_bounded_when_upstream_does_not_reply() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (close_seen, wait_for_close) = tokio::sync::oneshot::channel();
+    let upstream = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(TsMessage::Close(_)))));
+        close_seen.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    let dashboard = spawn_dashboard(app_with_client(&format!("http://{addr}"), None)).await;
+    let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{dashboard}/pty/close"))
+        .await
+        .unwrap();
+    client.send(TsMessage::Close(None)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), wait_for_close)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(client.next().await, Some(Ok(TsMessage::Close(_)))));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(7), client.next())
+            .await
+            .expect("the proxy releases the connection after the close timeout")
+            .is_none()
+    );
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn non_websocket_upgrades_are_refused_not_forwarded() {
     let (addr, seen) = spawn_upstream().await;
     let router = app_with_client(&format!("http://{addr}"), None);
 
@@ -494,7 +775,7 @@ async fn websocket_upgrades_are_refused_not_forwarded() {
         Request::builder()
             .uri("/pty/abc")
             .header("connection", "Upgrade")
-            .header("upgrade", "websocket")
+            .header("upgrade", "h2c")
             .body(Body::empty())
             .unwrap(),
     )
@@ -503,10 +784,54 @@ async fn websocket_upgrades_are_refused_not_forwarded() {
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
     let message = String::from_utf8_lossy(&body).into_owned();
     assert!(message.contains("WebSocket"), "{message}");
+    assert!(message.to_lowercase().contains("upgrade"), "{message}");
     assert!(
         seen.lock().unwrap().is_empty(),
-        "an upgrade the proxy cannot carry must not reach the upstream"
+        "a non-WebSocket upgrade must not reach the upstream"
     );
+}
+
+#[tokio::test]
+async fn malformed_websocket_upgrade_does_not_reach_upstream() {
+    let (addr, seen) = spawn_upstream().await;
+    let dashboard = spawn_dashboard(app_with_client(&format!("http://{addr}"), Some("pw"))).await;
+    let mut stream = tokio::net::TcpStream::connect(dashboard).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /opencode/pty/echo HTTP/1.1\r\n\
+                 Host: {dashboard}\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = [0; 1024];
+    let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut response))
+        .await
+        .expect("the rejection arrives")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&response[..n]).starts_with("HTTP/1.1 400"));
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unreachable_websocket_upstream_is_502_naming_endpoint() {
+    // Port 1 on loopback: nothing listens there.
+    let router = app_with_client("http://127.0.0.1:1", None);
+    let dashboard = spawn_dashboard(router).await;
+
+    let response = raw_websocket_upgrade(dashboard, "/opencode/pty/echo").await;
+
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(
+        response.contains("http://127.0.0.1:1"),
+        "names the upstream: {response}"
+    );
+    assert!(response.contains("unreachable"), "{response}");
 }
 
 #[tokio::test]
