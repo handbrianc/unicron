@@ -611,14 +611,15 @@ fn open_detail_action(
 ) {
     let generation = refresh.next_open_generation();
     spawn_local(async move {
-        match crate::app::fns::get_ticket_detail(id).await {
-            Ok(data) if refresh.is_open_current(generation) => detail.set(Some(data)),
-            Ok(_) => {}
-            Err(error) if refresh.is_open_current(generation) => {
-                message.set(Some(error.to_string()));
-            }
-            Err(_) => {}
+        let result = crate::app::fns::get_ticket_detail(id).await;
+        if !refresh.finish_open(generation) {
+            return;
         }
+        match result {
+            Ok(data) => detail.set(Some(data)),
+            Err(error) => message.set(Some(error.to_string())),
+        };
+        refresh_detail(detail, refresh);
     });
 }
 
@@ -778,6 +779,7 @@ struct DetailRefreshStatus {
     in_flight: bool,
     queued: bool,
     open_generation: u64,
+    opening: bool,
 }
 
 impl DetailRefreshState {
@@ -826,12 +828,28 @@ impl DetailRefreshState {
         let mut state = self.lock();
         let next = state.open_generation.wrapping_add(1);
         state.open_generation = next;
+        state.opening = true;
         next
     }
 
     fn invalidate_open(&self) {
         let mut state = self.lock();
         state.open_generation = state.open_generation.wrapping_add(1);
+        state.opening = false;
+    }
+
+    fn finish_open(&self, generation: u64) -> bool {
+        let mut state = self.lock();
+        if state.open_generation != generation {
+            return false;
+        }
+        state.opening = false;
+        true
+    }
+
+    fn refresh_generation(&self) -> Option<u64> {
+        let state = self.lock();
+        (!state.opening).then_some(state.open_generation)
     }
 
     fn is_open_current(&self, generation: u64) -> bool {
@@ -1106,19 +1124,26 @@ fn refresh_detail(detail: RwSignal<Option<TicketDetail>>, refresh: Arc<DetailRef
     let Some(ticket_id) = detail.get_untracked().map(|data| data.id) else {
         return;
     };
+    if refresh.refresh_generation().is_none() {
+        return;
+    }
     if !refresh.begin() {
         return;
     }
     spawn_local(async move {
         let mut ticket_id = ticket_id;
         loop {
+            let Some(generation) = refresh.refresh_generation() else {
+                refresh.cancel();
+                break;
+            };
             let requested = ticket_id;
             let result = crate::app::fns::get_ticket_detail(requested.clone()).await;
-            // Apply only while the open drill-down still shows the requested
-            // ticket: a stale response must not replace another ticket.
-            let still_open = detail
-                .get_untracked()
-                .is_some_and(|data| data.id == requested);
+            // A response belongs to both the ticket and the open generation.
+            let still_open = refresh.is_open_current(generation)
+                && detail
+                    .get_untracked()
+                    .is_some_and(|data| data.id == requested);
             if still_open {
                 match result {
                     Ok(data) => detail.set(Some(data)),
@@ -2052,10 +2077,15 @@ mod tests {
         let refresh = DetailRefreshState::default();
         let first = refresh.next_open_generation();
         assert!(refresh.is_open_current(first));
+        assert_eq!(refresh.refresh_generation(), None);
 
         let second = refresh.next_open_generation();
         assert!(!refresh.is_open_current(first));
         assert!(refresh.is_open_current(second));
+        assert!(!refresh.finish_open(first));
+        assert_eq!(refresh.refresh_generation(), None);
+        assert!(refresh.finish_open(second));
+        assert_eq!(refresh.refresh_generation(), Some(second));
 
         refresh.invalidate_open();
         assert!(!refresh.is_open_current(second));

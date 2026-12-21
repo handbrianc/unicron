@@ -159,6 +159,119 @@ test.describe("7.3 — live updates over SSE", () => {
     await expect(card(page, id)).not.toHaveClass(/card-blocked/);
   });
 
+  test("a state change during the initial open is revalidated", async ({ page }) => {
+    const created = await api("POST", "/api/tickets", { title: "pending open work" });
+    const { id } = (await created.json()) as { id: string };
+    await gotoHydratedBoard(page);
+    await expect(cardInColumn(page, id, "idea")).toBeVisible();
+
+    let release!: () => void;
+    let captured!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const responseCaptured = new Promise<void>((resolve) => { captured = resolve; });
+    let first = true;
+    await page.route("**/fn/ticket_detail", async (route) => {
+      if (!first) {
+        await route.continue();
+        return;
+      }
+      first = false;
+      const response = await route.fetch();
+      captured();
+      await held;
+      await route.fulfill({ response });
+    });
+
+    try {
+      await card(page, id).locator(".card-title").click();
+      await responseCaptured;
+      const escalated = await api("POST", `/api/tickets/${id}/escalate`, {
+        case: "failing_tests",
+        reason: "changed during open",
+      });
+      expect(escalated.status).toBe(200);
+      await expect(cardInColumn(page, id, "blocked")).toBeVisible();
+      release();
+      await expect(page.locator(".detail .detail-head .chip")).toHaveText("blocked");
+      await expect(page.locator(".detail .escalation")).toContainText("changed during open");
+    } finally {
+      release();
+    }
+  });
+
+  for (const staleError of [false, true]) {
+    test(`a stale refresh ${staleError ? "error" : "response"} cannot affect a reopened drawer`, async ({ page }) => {
+      const created = await api("POST", "/api/tickets", { title: `reopened drawer ${staleError}` });
+      const { id } = (await created.json()) as { id: string };
+      await gotoHydratedBoard(page);
+      await expect(cardInColumn(page, id, "idea")).toBeVisible();
+
+      let completed = 0;
+      let holdNext = false;
+      let holdFollowup = false;
+      let release!: () => void;
+      let captured!: () => void;
+      let releaseFollowup!: () => void;
+      let capturedFollowup!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const responseCaptured = new Promise<void>((resolve) => { captured = resolve; });
+      const followupHeld = new Promise<void>((resolve) => { releaseFollowup = resolve; });
+      const followupCaptured = new Promise<void>((resolve) => { capturedFollowup = resolve; });
+      await page.route("**/fn/ticket_detail", async (route) => {
+        if (holdNext) {
+          holdNext = false;
+          const response = await route.fetch();
+          captured();
+          await held;
+          if (staleError) {
+            await route.fulfill({ status: 500, body: "stale error" });
+          } else {
+            await route.fulfill({ response });
+          }
+        } else if (holdFollowup) {
+          holdFollowup = false;
+          const response = await route.fetch();
+          capturedFollowup();
+          await followupHeld;
+          await route.fulfill({ response });
+        } else {
+          await route.continue();
+          completed++;
+        }
+      });
+
+      try {
+        await card(page, id).locator(".card-title").click();
+        await expect(page.locator(".detail .detail-head .chip")).toHaveText("idea");
+        await expect.poll(() => completed).toBeGreaterThanOrEqual(2);
+
+        holdNext = true;
+        const escalated = await api("POST", `/api/tickets/${id}/escalate`, {
+          case: "failing_tests",
+          reason: "stale refresh",
+        });
+        expect(escalated.status).toBe(200);
+        await responseCaptured;
+        await page.locator(".detail button.close").click();
+        const resumed = await api("POST", `/api/tickets/${id}/resume`, {});
+        expect(resumed.status).toBe(200);
+        await expect(cardInColumn(page, id, "idea")).toBeVisible();
+        await card(page, id).locator(".card-title").click();
+        await expect(page.locator(".detail .detail-head .chip")).toHaveText("idea");
+        await expect.poll(() => completed).toBeGreaterThanOrEqual(3);
+
+        holdFollowup = true;
+        release();
+        await followupCaptured;
+        await expect(page.locator(".detail .detail-head .chip")).toHaveText("idea");
+        await expect(page.locator(".detail .escalation")).toHaveCount(0);
+      } finally {
+        release();
+        releaseFollowup();
+      }
+    });
+  }
+
   test("a state change with no drill-down open updates the card without opening the pane", async ({
     page,
   }) => {
