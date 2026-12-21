@@ -678,6 +678,93 @@ async fn websocket_browser_credentials_win_over_held_credentials() {
     socket.close(None).await.unwrap();
 }
 
+async fn assert_close_handshake<S>(
+    mut socket: tokio_tungstenite::WebSocketStream<S>,
+    initiate: bool,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let frame = Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "finished".into(),
+    });
+    if initiate {
+        socket.send(TsMessage::Close(frame.clone())).await.unwrap();
+    }
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        TsMessage::Close(frame)
+    );
+    if !initiate {
+        let _ = socket.flush().await;
+    }
+    assert!(socket.next().await.is_none(), "close must complete cleanly");
+}
+
+async fn websocket_close_handshake(upstream_initiates: bool) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        assert_close_handshake(socket, upstream_initiates).await;
+    });
+    let dashboard = spawn_dashboard(app_with_client(&format!("http://{addr}"), None)).await;
+    let (client, _) = tokio_tungstenite::connect_async(format!("ws://{dashboard}/pty/close"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(assert_close_handshake(client, !upstream_initiates), async {
+            upstream.await.unwrap()
+        },);
+    })
+    .await
+    .expect("both close handshakes complete");
+}
+
+#[tokio::test]
+async fn websocket_client_initiated_close_completes_both_handshakes() {
+    websocket_close_handshake(false).await;
+}
+
+#[tokio::test]
+async fn websocket_upstream_initiated_close_completes_both_handshakes() {
+    websocket_close_handshake(true).await;
+}
+
+#[tokio::test]
+async fn websocket_close_is_bounded_when_upstream_does_not_reply() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (close_seen, wait_for_close) = tokio::sync::oneshot::channel();
+    let upstream = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(TsMessage::Close(_)))));
+        close_seen.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    let dashboard = spawn_dashboard(app_with_client(&format!("http://{addr}"), None)).await;
+    let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{dashboard}/pty/close"))
+        .await
+        .unwrap();
+    client.send(TsMessage::Close(None)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), wait_for_close)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(client.next().await, Some(Ok(TsMessage::Close(_)))));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(7), client.next())
+            .await
+            .expect("the proxy releases the connection after the close timeout")
+            .is_none()
+    );
+    upstream.abort();
+}
+
 #[tokio::test]
 async fn non_websocket_upgrades_are_refused_not_forwarded() {
     let (addr, seen) = spawn_upstream().await;
@@ -702,6 +789,33 @@ async fn non_websocket_upgrades_are_refused_not_forwarded() {
         seen.lock().unwrap().is_empty(),
         "a non-WebSocket upgrade must not reach the upstream"
     );
+}
+
+#[tokio::test]
+async fn malformed_websocket_upgrade_does_not_reach_upstream() {
+    let (addr, seen) = spawn_upstream().await;
+    let dashboard = spawn_dashboard(app_with_client(&format!("http://{addr}"), Some("pw"))).await;
+    let mut stream = tokio::net::TcpStream::connect(dashboard).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /opencode/pty/echo HTTP/1.1\r\n\
+                 Host: {dashboard}\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = [0; 1024];
+    let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut response))
+        .await
+        .expect("the rejection arrives")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&response[..n]).starts_with("HTTP/1.1 400"));
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
