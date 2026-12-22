@@ -62,9 +62,9 @@ function seedBootstrapMarkers(project: string) {
  */
 const runtimeIdentity = {
   UNICRON_UID:
-    process.env.UNICRON_UID ?? String(process.getuid?.() ?? 1000),
+    process.env.UNICRON_UID || String(process.getuid?.() ?? 1000),
   UNICRON_GID:
-    process.env.UNICRON_GID ?? String(process.getgid?.() ?? 1000),
+    process.env.UNICRON_GID || String(process.getgid?.() ?? 1000),
 };
 
 /** Run a docker compose command against the repo's stack. */
