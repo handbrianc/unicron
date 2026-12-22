@@ -10,6 +10,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+/// Maximum characters of a document summary rendered in selection catalogs.
+/// Longer summaries are cut at a word boundary and end with an ellipsis.
+pub const DOCUMENT_CATALOG_SUMMARY_MAX_CHARS: usize = 160;
+
 /// One bestpractices document: a sidecar Markdown file with stable identity
 /// metadata for document-first selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +116,8 @@ impl SidecarLibrary {
     }
 
     /// Renders the deterministic document catalog shown to a role agent for
-    /// document selection: document id, title, path, and summary.
+    /// document selection: document id, title, path, and a bounded summary
+    /// excerpt (see [`compact_summary`]).
     pub fn document_catalog(&self) -> String {
         let mut out = String::new();
         for document in &self.documents {
@@ -123,9 +128,10 @@ impl SidecarLibrary {
                 "### [{}] {} ({})",
                 document.id, document.title, document.path
             ));
-            if !document.summary.is_empty() {
+            let summary = compact_summary(&document.summary, DOCUMENT_CATALOG_SUMMARY_MAX_CHARS);
+            if !summary.is_empty() {
                 out.push('\n');
-                out.push_str(&document.summary);
+                out.push_str(&summary);
             }
         }
         out.trim_end().to_string()
@@ -166,8 +172,9 @@ impl SidecarLibrary {
                 out.push('\n');
             }
             out.push_str(&format!("### {} ({})\n", document.title, document.path));
-            if !document.summary.is_empty() {
-                out.push_str(&format!("{}\n", document.summary));
+            let summary = compact_summary(&document.summary, DOCUMENT_CATALOG_SUMMARY_MAX_CHARS);
+            if !summary.is_empty() {
+                out.push_str(&format!("{}\n", summary));
             }
             for piece in pieces {
                 let indent = "  ".repeat(piece.level.saturating_sub(1) as usize);
@@ -406,6 +413,39 @@ fn document_summary(lines: &[&str], title_line: Option<usize>) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Bounds a document summary for catalog rendering: summaries within
+/// `max_chars` are returned trimmed unchanged; longer summaries are cut to at
+/// most `max_chars` characters at the last whitespace boundary inside the
+/// reserved prefix and end with a single-character ellipsis. The result never
+/// exceeds `max_chars` Unicode scalar values.
+fn compact_summary(summary: &str, max_chars: usize) -> String {
+    let summary = summary.trim();
+    if summary.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    if summary.chars().count() <= max_chars {
+        return summary.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let prefix_chars = max_chars - 1;
+    let end = summary
+        .char_indices()
+        .nth(prefix_chars)
+        .map(|(index, _)| index)
+        .unwrap_or(summary.len());
+    let prefix = &summary[..end];
+    let head = prefix
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(index, _)| prefix[..index].trim_end())
+        .filter(|candidate| !candidate.is_empty())
+        .unwrap_or_else(|| prefix.trim_end());
+    format!("{head}…")
 }
 
 fn collect_headings(lines: &[&str]) -> Vec<Heading> {
@@ -802,6 +842,65 @@ mod tests {
             catalog,
             "### [vol-01-code] 1. Scope (src/vol-01-code.md)\nCode summary.\n\n### [vol-02-deps] 1. Scope (src/vol-02-deps.md)\nDependency summary."
         );
+    }
+
+    #[test]
+    fn compact_summary_bounds_long_summaries_at_word_boundaries() {
+        assert_eq!(compact_summary("short summary", 160), "short summary");
+        assert_eq!(
+            compact_summary("exactly twenty chars", 20),
+            "exactly twenty chars"
+        );
+        assert_eq!(
+            compact_summary("one two three four five six", 20),
+            "one two three four…"
+        );
+        let compact = compact_summary("word ".repeat(100).trim(), 160);
+        assert!(compact.ends_with('…'), "{compact}");
+        assert!(compact.chars().count() <= 160, "{compact}");
+        assert!(
+            !compact.contains("wor…"),
+            "cuts only at a word boundary: {compact}"
+        );
+    }
+
+    #[test]
+    fn compact_summary_counts_unicode_scalars_and_handles_tiny_caps() {
+        let summary = "Café naïve résumé ".repeat(20);
+        let compact = compact_summary(&summary, 30);
+        assert!(compact.ends_with('…'), "{compact}");
+        assert!(compact.chars().count() <= 30, "{compact}");
+        assert!(compact.starts_with("Café "), "{compact}");
+        assert_eq!(compact_summary("anything", 0), "");
+        assert_eq!(compact_summary("anything", 1), "…");
+        assert_eq!(compact_summary("", 10), "");
+    }
+
+    #[test]
+    fn catalogs_render_compact_summary_excerpts_without_mutating_full_summary() {
+        let summary = "One two three four five six seven eight nine ten eleven twelve \
+            thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty \
+            twenty-one twenty-two twenty-three twenty-four twenty-five";
+        let content = format!("# 1. Scope\n\n{summary}\n");
+        let library = SidecarLibrary::from_documents([document("src/long.md", &content)]);
+        assert_eq!(
+            library.documents()[0].summary,
+            summary.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+        assert!(
+            library.documents()[0].summary.chars().count() > DOCUMENT_CATALOG_SUMMARY_MAX_CHARS
+        );
+        let catalog = library.document_catalog();
+        let rendered_summary = catalog.lines().nth(1).expect("summary line");
+        assert!(rendered_summary.ends_with('…'), "{catalog}");
+        assert!(!rendered_summary.contains("twenty-four"), "{catalog}");
+        assert!(
+            rendered_summary.chars().count() <= DOCUMENT_CATALOG_SUMMARY_MAX_CHARS,
+            "{rendered_summary}"
+        );
+        let piece_catalog = library.catalog_for_documents(&["long".to_string()]);
+        let rendered_header_summary = piece_catalog.lines().nth(1).expect("header summary");
+        assert_eq!(rendered_header_summary, rendered_summary);
     }
 
     #[test]

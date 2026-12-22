@@ -15,10 +15,12 @@
 //! The piece catalog carries each piece's character length and the catalog
 //! total, and the piece prompt states the configured character budget
 //! ([`DEFAULT_PIECE_BUDGET_CHARS`] unless the server wiring overrides it) and
-//! asks for ids ordered by necessity. Resolved pieces are applied in selection
-//! order until the next piece would exceed the remaining budget; that piece
-//! and every later selection are omitted with a warning while the step
-//! proceeds with the kept pieces (design D1).
+//! asks for ids ordered by necessity, explaining that the runner applies the
+//! ordered selection as a budget prefix and that fewer genuinely necessary
+//! pieces are preferred to filling the budget. Resolved pieces are applied in
+//! selection order until the next piece would exceed the remaining budget;
+//! that piece and every later selection are omitted with a warning while the
+//! step proceeds with the kept pieces (design D1).
 //!
 //! When the configuration resolves an explicit selection model for the role
 //! (role override or instance default; see [`RoleModels::selection_model_for`])
@@ -40,7 +42,8 @@
 //! context. Ticket details are deduplicated so a current-state document that
 //! also appears among supplemental docs is rendered once (design D3). Task
 //! prompts carry concise operating rules (pinned versions, single-default
-//! decisions, no re-deriving context, bounded environment probes, CodeGraph
+//! decisions, no re-deriving context, bounded environment probes, avoiding
+//! redundant workflow-guide reads and duplicate build/test runs, CodeGraph
 //! scope with direct-read fallback, byte-check tools), with planner prompts
 //! pinning exact versions in `design.md` for downstream roles.
 //!
@@ -54,9 +57,11 @@
 //! message without a verdict line are all failed steps (honest-step-
 //! completion D1/D2) — they feed the [`EscalationEngine`] like any failure.
 //! The runner parses the last such line of the last assistant message and
-//! passes the verdict to the engine; the planner's `ok` may name the change
-//! it drafted (`unicron-verdict: ok: <change-id>`), which the runner attaches
-//! to the ticket before the advance attempt (D3–D5).
+//! passes the verdict to the engine; a verdict line wrapped in one matching
+//! pair of inline-code backticks is normalized before parsing. The planner's
+//! `ok` may name the change it drafted (`unicron-verdict: ok: <change-id>`),
+//! which the runner attaches to the ticket before the advance attempt
+//! (D3–D5).
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -214,7 +219,7 @@ pub fn parse_verdict(transcript: &[TranscriptEntry]) -> Verdict {
         .content
         .lines()
         .rev()
-        .find(|line| line.trim().starts_with(VERDICT_PREFIX))
+        .find(|line| normalize_verdict_line(line).starts_with(VERDICT_PREFIX))
     else {
         return Verdict::Failed {
             summary: "the final assistant message has no verdict line".to_string(),
@@ -228,8 +233,23 @@ pub fn parse_verdict(transcript: &[TranscriptEntry]) -> Verdict {
     })
 }
 
+/// Normalizes a verdict line for parsing: trims surrounding whitespace and
+/// strips one matching pair of inline-code backticks (and any whitespace just
+/// inside them). Anything else is left intact, so unrecognized markers and
+/// non-verdict lines still fail parsing.
+fn normalize_verdict_line(line: &str) -> &str {
+    let trimmed = line.trim();
+    trimmed
+        .strip_prefix('`')
+        .and_then(|rest| rest.strip_suffix('`'))
+        .map(str::trim)
+        .unwrap_or(trimmed)
+}
+
 fn parse_verdict_line(line: &str) -> Option<Verdict> {
-    let rest = line.trim().strip_prefix(VERDICT_PREFIX)?.trim();
+    let rest = normalize_verdict_line(line)
+        .strip_prefix(VERDICT_PREFIX)?
+        .trim();
     let (head, detail) = match rest.split_once(':') {
         Some((head, detail)) => (head.trim(), detail.trim()),
         None => (rest, ""),
@@ -587,9 +607,11 @@ fn build_document_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &s
 /// The piece-pruning prompt delivered after document selection: the ticket's
 /// task context and the piece catalog restricted to the selected documents,
 /// asking the role agent to prune to only the pieces needed for its context.
-/// The prompt states the applicable character budget and asks for piece ids
-/// ordered by necessity (most necessary first) so the most necessary pieces
-/// fit within the budget.
+/// The prompt states the applicable character budget, asks for piece ids
+/// ordered by necessity (most necessary first), and explains that the runner
+/// applies the ordered selection as a budget prefix without requiring exact
+/// sum arithmetic; fewer genuinely necessary pieces are preferred over filling
+/// the budget.
 fn build_piece_selection_prompt(
     ticket: &Ticket,
     role: ActorRole,
@@ -613,9 +635,10 @@ fn build_piece_selection_prompt(
          message.\n\n\
          The piece catalog shows each piece's character length and the total character length. \
          The applicable character budget is {budget_chars} characters. Order the selected piece \
-         ids by necessity, most necessary first, so the pieces most necessary to this task fit \
-         within the character budget, and keep the combined selection within the {budget_chars} \
-         character budget.\n\n\
+         ids by necessity, most necessary first; the runner applies your ordered selection as a \
+         prefix that fits the budget, so you do not need to compute exact sums. Select only \
+         pieces genuinely necessary for this role and ticket, and prefer fewer pieces over \
+         filling the budget.\n\n\
          ## Selected documents and pieces\n{}\n\n\
          Reply with ONLY the marker line in exactly this format — no prose, no explanations, \
          no extra lines:\n\
@@ -739,7 +762,9 @@ fn build_task_prompt(
         "\nEnd your final message with a machine-readable verdict line \
          (`{VERDICT_PREFIX} ok`, `{VERDICT_PREFIX} failed: <summary>`, \
          `{VERDICT_PREFIX} failing-tests: <summary>`, or \
-         `{VERDICT_PREFIX} contradictory-requirements: <reason>`).\n"
+         `{VERDICT_PREFIX} contradictory-requirements: <reason>`). \
+         Write the verdict on its own final plain line with no backticks, code \
+         fences, or surrounding markup.\n"
     ));
     if role == ActorRole::Planner {
         prompt.push_str(&format!(
@@ -784,13 +809,20 @@ fn build_task_prompt(
              applicable suites. Also formalize the proposal's outcomes for Lean intent \
              proof verification: write {manifest_target} declaring `change_id` and a \
              non-empty `claims` list, where each claim has a unique `id`, non-empty \
-             `outcome_id`, `statement`, and Lean `theorem` name, `artifacts` entries with \
-             relative `path` and `kind` of `proposal`, `built_code`, or `test_code` (at \
-             least one of each, pointing at the actual proposal and built/test code files), \
-             and non-empty `required_suites` drawn from `unit`, `integration`, `e2e`. Write \
-             {proof_target} importing `Unicron.Intent` and `UnicronGenerated`, opening \
-             `Unicron.Intent` in namespace `UnicronProofs`; for each claim define its \
-             `theorem` with the conjunction of \
+             `outcome_id`, `statement`, `artifacts` entries with relative `path` and \
+             `kind` of `proposal`, `built_code`, or `test_code` (at least one of each, \
+             pointing at the actual proposal and built/test code files), non-empty \
+             `required_suites` drawn from `unit`, `integration`, `e2e`, and a `theorem` \
+             field holding only the bare Lean identifier declared inside \
+             `namespace UnicronProofs` (for example `claim_demo_outcome`, never \
+             `UnicronProofs.claim_demo_outcome`; use only ASCII letters, digits, `_`, or \
+             `'`, starting with a letter or `_`). Write {proof_target} importing \
+             `Unicron.Intent` and `UnicronGenerated`; after the imports and before \
+             `namespace UnicronProofs`, set `set_option maxRecDepth 100000` because \
+             `by decide` over long statements/evidence can exceed Lean's default \
+             recursion depth; inside the namespace open `Unicron.Intent` and, for each \
+             claim, define its `theorem` matching the manifest field with the conjunction \
+             of \
              `(UnicronGenerated.claim_<safe>).id = \"<id>\"`, \
              `(UnicronGenerated.claim_<safe>).outcomeId = \"<outcome_id>\"`, \
              `(UnicronGenerated.claim_<safe>).statement = \"<statement>\"`, and \
@@ -826,6 +858,12 @@ fn build_task_prompt(
          - Do not re-derive facts already present in the ticket context.\n\
          - Do not probe speculatively for environment tools; after a missing utility, fall \
          back once to a simpler available approach.\n\
+         - Avoid redundant reading: rely on the ticket context and change artifacts already in \
+         this session; do not open OpenSpec workflow-guide skills or CLI help unless a required \
+         step is otherwise unclear, prefer `openspec instructions` when CLI guidance is needed, \
+         and bound long file or shell output.\n\
+         - Avoid duplicate work: do not re-run the same build or test suite within a role \
+         unless inputs changed.\n\
          - Use CodeGraph for symbol lookup in non-trivial indexed codebases; read known paths \
          directly for tiny or new workspaces, or when CodeGraph output omits the source.\n\
          - Prefer `cmp`/`sha256sum`-style byte checks over shell-capture tricks.\n",
@@ -4651,6 +4689,36 @@ mod tests {
                 summary: "the verdict line was not recognized".to_string()
             }
         );
+
+        // A recognized verdict line wrapped in one matching pair of inline-code
+        // backticks is normalized before parsing; unmatched or mismatched
+        // backticks still fail.
+        assert_eq!(
+            parse_verdict(&[assistant_entry(
+                "implemented and verified\n`unicron-verdict: ok`"
+            )]),
+            Verdict::Completed { change_id: None }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry(
+                "implemented and verified\n`unicron-verdict: failed: tests broke`"
+            )]),
+            Verdict::Failed {
+                summary: "tests broke".to_string()
+            }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry("`unicron-verdict: ok")]),
+            Verdict::Failed {
+                summary: "the final assistant message has no verdict line".to_string()
+            }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry("``unicron-verdict: ok``")]),
+            Verdict::Failed {
+                summary: "the final assistant message has no verdict line".to_string()
+            }
+        );
     }
 
     #[test]
@@ -4814,6 +4882,44 @@ mod tests {
             assert_eq!(
                 prompt.contains("(this ticket is dashboard-facing)"),
                 dashboard_facing
+            );
+        }
+    }
+
+    #[test]
+    fn verifier_prompt_guides_intent_proof_manifest_and_lean_shape() {
+        let ticket = ticket_in(Status::Verifying);
+        let prompt = build_prompt(&ticket, ActorRole::Verifier);
+        assert!(prompt.contains("bare Lean identifier"), "{prompt}");
+        assert!(prompt.contains("claim_demo_outcome"), "{prompt}");
+        assert!(
+            prompt.contains("never `UnicronProofs.claim_demo_outcome`"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("set_option maxRecDepth 100000"), "{prompt}");
+        assert!(
+            prompt.contains(
+                "after the imports and before `namespace UnicronProofs`, set \
+                 `set_option maxRecDepth 100000`"
+            ),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("can exceed Lean's default recursion depth"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("matching the manifest field"), "{prompt}");
+
+        for role in [
+            ActorRole::Planner,
+            ActorRole::Implementer,
+            ActorRole::Gatekeeper,
+        ] {
+            let other = build_prompt(&ticket, role);
+            assert!(!other.contains("bare Lean identifier"), "{role}: {other}");
+            assert!(
+                !other.contains("set_option maxRecDepth 100000"),
+                "{role}: {other}"
             );
         }
     }
@@ -5216,8 +5322,20 @@ mod tests {
             "piece prompt asks for necessity-ordered ids: {prompt}"
         );
         assert!(
-            prompt.contains("fit within the character budget"),
-            "piece prompt asks for budget adherence: {prompt}"
+            prompt.contains("applies your ordered selection as a"),
+            "piece prompt explains runner-applied prefix budget: {prompt}"
+        );
+        assert!(
+            prompt.contains("prefix that fits the budget"),
+            "piece prompt explains runner-applied prefix budget: {prompt}"
+        );
+        assert!(
+            prompt.contains("do not need to compute exact sums"),
+            "piece prompt relieves exact-sum arithmetic: {prompt}"
+        );
+        assert!(
+            prompt.contains("prefer fewer pieces over filling the budget"),
+            "piece prompt prefers fewer necessary pieces: {prompt}"
         );
         assert!(prompt.contains("Do not perform the step yet"), "{prompt}");
         assert!(!prompt.contains("unicron-verdict:"), "{prompt}");
@@ -5328,6 +5446,10 @@ mod tests {
         assert!(reused.contains("## Your step"), "{reused}");
         assert!(
             reused.contains("End your final message with a machine-readable verdict line"),
+            "{reused}"
+        );
+        assert!(
+            reused.contains("Write the verdict on its own final plain line"),
             "{reused}"
         );
         assert!(reused.contains("## Operating rules"), "{reused}");
@@ -5448,6 +5570,15 @@ mod tests {
                     "Do not re-derive facts already present in the ticket context",
                     "Do not probe speculatively for environment tools",
                     "fall back once to a simpler available approach",
+                    "Avoid redundant reading",
+                    "rely on the ticket context and change artifacts already in this session",
+                    "do not open OpenSpec workflow-guide skills or CLI help",
+                    "unless a required step is otherwise unclear",
+                    "prefer `openspec instructions` when CLI guidance is needed",
+                    "bound long file or shell output",
+                    "Avoid duplicate work",
+                    "do not re-run the same build or test suite within a role",
+                    "unless inputs changed",
                     "Use CodeGraph for symbol lookup in non-trivial indexed codebases",
                     "read known paths directly for tiny or new workspaces",
                     "when CodeGraph output omits the source",

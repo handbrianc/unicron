@@ -106,7 +106,12 @@ explicit verdict line. A run that ended in error (the session's terminal
 outcome carries an error), a transcript with no assistant message, and an
 assistant message without a verdict line SHALL all be recorded as a
 failed step — never as completed — with the failure surfaced on the
-ticket and counted toward the consecutive-failure threshold.
+ticket and counted toward the consecutive-failure threshold. The task prompt
+SHALL direct the agent to write the verdict as a plain final line without
+backticks, code fences, or surrounding markup. The runner SHALL parse the
+last verdict line of the last assistant message, accepting a verdict line
+wrapped in one matching pair of inline-code backticks as that line while
+still treating missing or unrecognized verdict lines as failures.
 
 #### Scenario: Provider error ends the run
 
@@ -121,6 +126,12 @@ ticket and counted toward the consecutive-failure threshold.
   assistant messages contain no verdict line (or there is no assistant
   message at all)
 - **THEN** the step is recorded as failed rather than completed
+
+#### Scenario: Backtick-wrapped verdict line is still recognized
+
+- **WHEN** the last assistant message ends with a recognized verdict line
+  wrapped in one matching pair of inline-code backticks
+- **THEN** the runner parses that line as the step's verdict
 
 ### Requirement: The planner's draft links to its ticket
 
@@ -300,27 +311,31 @@ piece-pruning turn offering the piece catalog only for those selected
 documents. The piece catalog SHALL include each piece's character length and
 the total character length of the listed pieces, and the piece-pruning prompt
 SHALL state the applicable character budget and direct the agent to order
-selected piece ids by necessity. It SHALL parse the agent's
-`unicron-pieces:` line, apply selected pieces in selection order while the
-accumulated verbatim piece text fits the budget, omit any over-budget pieces
-with a warning, read only the applied pieces' full text into the task prompt,
-and only then deliver the task prompt in the same session. The selection turns
-SHALL run with tools disabled and SHALL NOT perform the step or write files.
-When a selection model is configured, the runner SHALL switch the session to
-that model before the first selection prompt and restore the role's task model
-before delivering the task prompt; a failure to switch or restore SHALL fail
-the step and no later prompt SHALL be delivered. The runner SHALL NOT inject
-the sidecar's repository guidance (`AGENTS.md`) or any fixed baseline sidecar
-text outside the agent-selected pieces; the task prompt SHALL carry
-bestpractices text only from pieces selected for the current role and ticket.
+selected piece ids by necessity. The piece-pruning prompt SHALL tell the
+agent that the runner applies its ordered selection as a budget prefix, so it
+need not compute exact cumulative sums, and SHALL direct it to prefer fewer
+genuinely necessary pieces over filling the budget. It SHALL parse the
+agent's `unicron-pieces:` line, apply selected pieces in selection order
+while the accumulated verbatim piece text fits the budget, omit any
+over-budget pieces with a warning, read only the applied pieces' full text
+into the task prompt, and only then deliver the task prompt in the same
+session. The selection turns SHALL run with tools disabled and SHALL NOT
+perform the step or write files. When a selection model is configured, the
+runner SHALL switch the session to that model before the first selection
+prompt and restore the role's task model before delivering the task prompt; a
+failure to switch or restore SHALL fail the step and no later prompt SHALL be
+delivered. The runner SHALL NOT inject the sidecar's repository guidance
+(`AGENTS.md`) or any fixed baseline sidecar text outside the agent-selected
+pieces; the task prompt SHALL carry bestpractices text only from pieces
+selected for the current role and ticket.
 
 #### Scenario: Agent selects sections for the ticket task
 
 - **WHEN** a role step runs for a ticket and the sidecar library has documents
 - **THEN** the role agent receives a document-selection prompt containing the
-  ticket's task context and the document catalog (ids, titles, and summaries),
-  directed to evaluate relevance to its role and ticket, and answers with a
-  `unicron-documents:` line naming the documents it needs
+  ticket's task context and the document catalog (ids, titles, and compact
+  summaries), directed to evaluate relevance to its role and ticket, and
+  answers with a `unicron-documents:` line naming the documents it needs
 
 #### Scenario: Selected documents are pruned to needed pieces
 
@@ -334,8 +349,11 @@ bestpractices text only from pieces selected for the current role and ticket.
 
 - **WHEN** a piece-pruning prompt is built for selected documents
 - **THEN** the catalog shows each piece's character length and the total
-  character length, and the prompt states the configured character budget and
-  asks for piece ids ordered by necessity
+  character length, and the prompt states the configured character budget,
+  asks for piece ids ordered by necessity, explains that the runner applies
+  the ordered selection as a budget prefix without requiring exact sum
+  arithmetic, and directs the agent to prefer fewer genuinely necessary pieces
+  over filling the budget
 
 #### Scenario: Selected sections are read into the task prompt
 
@@ -523,19 +541,26 @@ versions pinned in the proposal/design instead of researching latest; choose a
 single default when requirements already determine the choice rather than
 enumerating alternatives; do not re-derive facts already present in the ticket
 context; do not probe speculatively for environment tools and after a missing
-tool fall back once to a simpler available approach; use CodeGraph for symbol
-lookup in non-trivial indexed codebases and read known paths directly for tiny
-or new workspaces or when CodeGraph output omits the source; and prefer
-`cmp`/`sha256sum`-style byte checks over shell-capture tricks. The planner task
-prompt SHALL additionally direct the planner to record exact pinned versions
-of direct dependencies, build/test plugins, and named toolchain commands in
-`design.md`, or the project-provided exact version-resolution rule.
+tool fall back once to a simpler available approach; avoid redundant reading
+by relying on the ticket context and change artifacts already in the session,
+not opening OpenSpec workflow-guide skills or CLI help unless a required step
+is otherwise unclear, preferring `openspec instructions` when CLI guidance is
+needed, and bounding long file or shell output; avoid duplicate work by not
+re-running the same build/test command within a role unless inputs changed;
+use CodeGraph for symbol lookup in non-trivial indexed codebases and read
+known paths directly for tiny or new workspaces or when CodeGraph output omits
+the source; and prefer `cmp`/`sha256sum`-style byte checks over shell-capture
+tricks. The planner task prompt SHALL additionally direct the planner to
+record exact pinned versions of direct dependencies, build/test plugins, and
+named toolchain commands in `design.md`, or the project-provided exact
+version-resolution rule.
 
 #### Scenario: Task prompt includes operating rules
 
 - **WHEN** a role task prompt is built for any role
 - **THEN** it includes concise operating rules for pinned versions, prompt
-  decisions, environment probes, CodeGraph scope, and byte checks
+  decisions, environment probes, redundant workflow-document reading,
+  duplicate build/test runs, CodeGraph scope, and byte checks
 
 #### Scenario: Planner pins versions for downstream roles
 
@@ -573,3 +598,36 @@ the updated permissions.
 - **WHEN** a project already has role agent definitions and bootstrap backfill
   runs without force
 - **THEN** existing definitions are preserved unchanged
+
+### Requirement: Verifier prompt guides intent-proof manifest and Lean proof shape
+
+Every verifier task prompt in `verifying` SHALL direct the agent to store only
+each claim's bare Lean theorem identifier in `intent-proof.json` (the name
+declared inside namespace `UnicronProofs`, without a `UnicronProofs.` prefix
+or dotted qualification) and to include `set_option maxRecDepth 100000` in
+`proofs/IntentProofs.lean` after the imports and before
+`namespace UnicronProofs`, because `by decide` over long statements and
+generated evidence can exceed Lean's default recursion depth. The prompt
+SHALL state that the manifest `theorem` field and the authored Lean theorem
+name must match.
+
+#### Scenario: Verifier prompt specifies bare theorem names
+
+- **WHEN** the verifier task prompt is built for a ticket in `verifying`
+- **THEN** it states that the manifest theorem field is a bare Lean identifier
+  declared inside namespace `UnicronProofs`, gives a concrete bare example,
+  and says not to qualify it with `UnicronProofs.`
+
+#### Scenario: Verifier prompt directs maxRecDepth option
+
+- **WHEN** the verifier task prompt is built for a ticket in `verifying`
+- **THEN** it directs the agent to set `set_option maxRecDepth 100000` in
+  `proofs/IntentProofs.lean` after the imports and before the namespace and
+  explains that `by decide` can otherwise exceed Lean's default recursion
+  depth
+
+#### Scenario: Other roles do not receive intent-proof shape guidance
+
+- **WHEN** a planner, implementer, or gatekeeper task prompt is built
+- **THEN** it does not include the verifier's bare-theorem or maxRecDepth
+  artifact-shape guidance
