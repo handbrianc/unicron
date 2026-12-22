@@ -207,7 +207,10 @@ fn validate_manifest(
         }
         if !valid_lean_identifier(&claim.theorem) {
             return Err(format!(
-                "claim `{label}` theorem `{}` is not a valid Lean identifier",
+                "claim `{label}` theorem `{}` is not a bare Lean identifier \
+                 (declare the theorem inside namespace `UnicronProofs` and store \
+                 only its bare name, for example `claim_demo_outcome`, not \
+                 `UnicronProofs.claim_demo_outcome`)",
                 claim.theorem
             ));
         }
@@ -1174,6 +1177,7 @@ mod tests {
         format!(
             r#"import Unicron.Intent
 import UnicronGenerated
+set_option maxRecDepth 100000
 namespace UnicronProofs
 open Unicron.Intent
 theorem demo_outcome :
@@ -1323,6 +1327,21 @@ end UnicronProofs
             validate_manifest(&bad_theorem, "demo-change")
                 .unwrap_err()
                 .contains("Lean identifier")
+        );
+
+        let qualified_theorem = IntentProofManifest {
+            claims: vec![IntentClaim {
+                theorem: "UnicronProofs.demo_outcome".to_string(),
+                ..manifest.claims[0].clone()
+            }],
+            ..manifest.clone()
+        };
+        let error = validate_manifest(&qualified_theorem, "demo-change").unwrap_err();
+        assert!(error.contains("bare Lean identifier"), "{error}");
+        assert!(error.contains("claim_demo_outcome"), "{error}");
+        assert!(
+            error.contains("UnicronProofs.claim_demo_outcome"),
+            "{error}"
         );
     }
 
