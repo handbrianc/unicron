@@ -118,6 +118,7 @@ pub const NO_SESSION_ACTOR: &str = "no-session";
 const MAX_VERIFIER_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_VERIFIER_RESPONSE_BYTES: usize = 1024 * 1024;
 const VERIFIER_SOCKET_TIMEOUT: Duration = Duration::from_secs(125);
+const PRE_SAVE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn verify_intent_proof_over_socket(
     socket_path: &Path,
@@ -423,7 +424,11 @@ pub fn parse_practice_attestation_line(line: &str) -> Option<(String, PracticeAt
         (PracticeAttestationStatus::NotApplicable, remainder)
     };
     let detail = strip_status_separator(remainder);
-    let evidence = (!detail.is_empty()).then(|| detail.to_string());
+    let evidence = if detail.is_empty() {
+        return None;
+    } else {
+        Some(detail.to_string())
+    };
     Some((id.to_string(), PracticeAttestation { status, evidence }))
 }
 
@@ -1136,6 +1141,11 @@ pub struct RunnerOptions {
     /// [`DEFAULT_PIECE_BUDGET_CHARS`]. The server wiring resolves
     /// `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` and overrides it.
     pub piece_budget_chars: usize,
+    /// Maximum time allowed for the pre-save transcript snapshot. A 30-second
+    /// default leaves room for a paginated message-list read while bounding
+    /// persistence behind the runner. Tests may shorten it to keep deadlines
+    /// deterministic.
+    pub pre_save_snapshot_timeout: Duration,
     /// How long to wait between polls when the queue is empty.
     pub poll_interval: Duration,
     /// Consecutive-failure threshold for the repeatedly-failing-loop case
@@ -1179,6 +1189,7 @@ impl std::fmt::Debug for RunnerOptions {
         f.debug_struct("RunnerOptions")
             .field("library", &self.library)
             .field("piece_budget_chars", &self.piece_budget_chars)
+            .field("pre_save_snapshot_timeout", &self.pre_save_snapshot_timeout)
             .field("poll_interval", &self.poll_interval)
             .field("failure_threshold", &self.failure_threshold)
             .field("work_gate", &self.work_gate)
@@ -1199,6 +1210,7 @@ impl Default for RunnerOptions {
         Self {
             library: None,
             piece_budget_chars: DEFAULT_PIECE_BUDGET_CHARS,
+            pre_save_snapshot_timeout: PRE_SAVE_SNAPSHOT_TIMEOUT,
             work_gate: None,
             poll_interval: DEFAULT_RUNNER_POLL_MS,
             failure_threshold: DEFAULT_FAILURE_THRESHOLD,
@@ -1227,6 +1239,7 @@ pub struct RoleRunner<Q, G, R, F> {
     engine: EscalationEngine,
     library: Option<Arc<SidecarLibrary>>,
     piece_budget_chars: usize,
+    pre_save_snapshot_timeout: Duration,
     work_gate: Option<SharedWorkGate>,
     poll_interval: Duration,
     factory_root: Option<PathBuf>,
@@ -1261,6 +1274,7 @@ where
             engine,
             library: options.library,
             piece_budget_chars: options.piece_budget_chars,
+            pre_save_snapshot_timeout: options.pre_save_snapshot_timeout,
             work_gate: options.work_gate,
             poll_interval: options.poll_interval,
             factory_root: options.factory_root,
@@ -1949,12 +1963,24 @@ where
         else {
             return;
         };
-        if let Err(error) = finalizer.snapshot(session_id).await {
-            warn!(
+        match tokio::time::timeout(
+            self.pre_save_snapshot_timeout,
+            finalizer.snapshot(session_id),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(
                 ticket = %ticket.id,
                 session = %session_id,
                 "snapshotting the transcript after the role step failed: {error}"
-            );
+            ),
+            Err(_) => warn!(
+                ticket = %ticket.id,
+                session = %session_id,
+                timeout_seconds = self.pre_save_snapshot_timeout.as_secs(),
+                "snapshotting the transcript after the role step timed out"
+            ),
         }
     }
 
@@ -2064,12 +2090,20 @@ where
         // Selection turns use the configured selection model only when they
         // actually run; absent a selection model (or library) no switch calls
         // occur (design D2).
-        let selection_model = selection_library
+        let configured_selection_model = selection_library
             .and_then(|_| self.models.selection_model_for(config_role))
             .map(str::to_string);
-        audit.selection_model = selection_model.clone();
-        audit.selection_effort = selection_model.as_deref().map(model_effort);
-        if let Some(selection_model) = selection_model.as_deref()
+        let selection_model_for_switch = configured_selection_model.clone();
+        let effective_selection_model = selection_library
+            .map(|_| {
+                configured_selection_model
+                    .as_deref()
+                    .unwrap_or(model.as_str())
+            })
+            .map(str::to_string);
+        audit.selection_model = effective_selection_model.clone();
+        audit.selection_effort = effective_selection_model.as_deref().map(model_effort);
+        if let Some(selection_model) = selection_model_for_switch.as_deref()
             && let Err(error) = self
                 .gateway
                 .switch_model(&handle.session_id, selection_model)
@@ -2313,7 +2347,7 @@ where
         // selection flow ran under a configured selection model (including
         // document `none` and piece `none` paths). A restore failure fails the
         // step and delivers no task prompt (design D2).
-        if selection_model.is_some()
+        if selection_model_for_switch.is_some()
             && let Err(error) = self.gateway.switch_model(&handle.session_id, &model).await
         {
             audit.failure_stage = Some("task_model_restore".to_string());
@@ -6739,6 +6773,13 @@ mod tests {
             .await;
         assert_eq!(outcome.kind, OutcomeKind::Completed);
         assert!(runner.gateway().inner.model_switches().is_empty());
+        let audit = outcome.audit.as_ref().expect("selection audit");
+        assert_eq!(
+            audit.selection_model.as_deref(),
+            Some("other/verifier-model"),
+            "selection falls back to the role task model"
+        );
+        assert_eq!(audit.selection_effort.as_deref(), Some("default"));
         let session_id = runner.gateway().prompts()[0].0.clone();
         assert_eq!(
             runner.gateway().inner.active_model(&session_id).as_deref(),
@@ -6789,6 +6830,38 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(empty_library_runner.gateway().prompts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn explicitly_configured_selection_model_equal_to_task_model_keeps_switches() {
+        let runner = turn_scripted_runner_with_config(
+            section_library(),
+            "unicron-documents: vol-01-code\n\
+             unicron-pieces: vol-01-code#1-1-clarity\n\
+             unicron-verdict: ok",
+            Some("unicron-verdict: ok"),
+            config_with_selection_model(Some("other/verifier-model")),
+            DEFAULT_PIECE_BUDGET_CHARS,
+        );
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+        let session_id = runner.gateway().prompts()[0].0.clone();
+        assert_eq!(
+            runner.gateway().inner.model_switches(),
+            vec![
+                (session_id.clone(), "other/verifier-model".to_string()),
+                (session_id.clone(), "other/verifier-model".to_string()),
+            ],
+            "an explicit selection model remains explicit even when equal to the task model"
+        );
+        assert_eq!(
+            runner.gateway().inner.active_model(&session_id).as_deref(),
+            Some("other/verifier-model")
+        );
     }
 
     #[tokio::test]
@@ -6996,6 +7069,16 @@ mod tests {
         assert_eq!(parsed.qa, Some(QaAdherence::failed("violated guardrail 2")));
         assert!(parse_practice_attestation_line("unicron-practice: id").is_none());
         assert!(parse_practice_attestation_line("unicron-practice: id rejected — no").is_none());
+        assert!(
+            parse_practice_attestation_line("unicron-practice: vol-01-code#1-1-clarity applied")
+                .is_none(),
+            "applied attestations require evidence"
+        );
+        assert!(
+            parse_practice_attestation_line("unicron-practice: vol-01-code#1-1-clarity n/a —")
+                .is_none(),
+            "not-applicable attestations require a reason"
+        );
         assert!(parse_qa_adherence(&[assistant_entry("unicron-verdict: ok")]).is_none());
     }
 
@@ -7071,8 +7154,12 @@ mod tests {
         assert_eq!(audit.outcome, StepOutcome::Completed);
         assert_eq!(audit.task_model.as_deref(), Some("other/verifier-model"));
         assert_eq!(audit.task_effort.as_deref(), Some("default"));
-        assert_eq!(audit.selection_model, None);
-        assert_eq!(audit.selection_effort, None);
+        assert_eq!(
+            audit.selection_model.as_deref(),
+            Some("other/verifier-model"),
+            "selection falls back to the role task model"
+        );
+        assert_eq!(audit.selection_effort.as_deref(), Some("default"));
         assert!(audit.selection_ran);
         assert_eq!(audit.selection_skipped_reason, None);
         assert_eq!(audit.selected_documents, vec!["a", "b", "c"]);
@@ -7272,6 +7359,7 @@ mod tests {
         log: Arc<Mutex<Vec<String>>>,
         snapshot_error: Option<String>,
         finalize_error: Option<String>,
+        snapshot_pending: bool,
     }
 
     impl MockFinalizer {
@@ -7290,6 +7378,9 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(format!("snapshot:{session_id}"));
+                if self.snapshot_pending {
+                    let _ = std::future::pending::<Result<(), String>>().await;
+                }
                 match &self.snapshot_error {
                     Some(error) => Err(error.clone()),
                     None => Ok(()),
@@ -7397,6 +7488,46 @@ mod tests {
         assert!(
             entries.iter().all(|entry| !entry.starts_with("finalize:")),
             "a non-terminal ticket does not finalize: {entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_save_snapshot_is_bounded_and_does_not_block_persistence() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut finalizer_impl = MockFinalizer::new(log.clone());
+        finalizer_impl.snapshot_pending = true;
+        let finalizer = Arc::new(finalizer_impl);
+        let runner = finalizer_runner(
+            StubSessionGateway::new(),
+            log.clone(),
+            finalizer,
+            |options| {
+                options.pre_save_snapshot_timeout = Duration::from_millis(20);
+            },
+        );
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        log.lock().unwrap().clear();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(4), runner.run_once())
+            .await
+            .expect("bounded snapshot does not block outcome persistence")
+            .unwrap();
+
+        let entries = log.lock().unwrap().clone();
+        assert!(
+            entries.iter().any(|entry| entry.starts_with("snapshot:")),
+            "snapshot was attempted: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|entry| entry == "save"),
+            "outcome was still saved after snapshot timeout: {entries:?}"
         );
     }
 
