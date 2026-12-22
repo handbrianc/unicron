@@ -18,11 +18,21 @@ server is not one: `unicron serve` brings up OpenCode itself when nothing is
 reachable at the configured endpoint (the Compose image ships the OpenCode v2
 CLI), and reuses an already-running one otherwise.
 
-1. Start the stack (Postgres + NATS + the unicron app):
+1. Create the host projects directory as yourself, record your host UID/GID
+   in `.env` (Compose reads it automatically; unset defaults to `1000:1000`),
+   and start the stack (Postgres + NATS + the unicron app):
 
    ```bash
+   mkdir -p ~/project
+   printf 'UNICRON_UID=%s\nUNICRON_GID=%s\n' "$(id -u)" "$(id -g)" >> .env
    docker compose up -d
    ```
+
+   The app and e2e containers run as that host user (`UNICRON_UID` /
+   `UNICRON_GID`), never root, so the project files they create under the
+   projects mount are owned by you on the host. If an older root-running
+   container already created root-owned files in `~/project`, chown the tree
+   once before starting (`sudo chown -R "$(id -u):$(id -g)" ~/project`).
 
    The app mounts a dedicated projects directory at `/projects`
    (`UNICRON_PROJECTS_ROOT`); the unicron checkout itself is not mounted, so
@@ -76,11 +86,15 @@ named targets per service:
   CodeGraph CLIs, git, SSH, and basic shell/verification utilities (`uname`,
   `cmp`, `od`, `base64`) for project bootstrap and inspection.
 - `verifier` — adds the pruned Lean 4.37.0 runtime and `setpriv` for isolated
-  intent-proof checking.
+  intent-proof checking (root-starting by design for Lean privilege drop).
 - `stub` — the stub OpenCode server binary alone.
 - `e2e` — the combined full-flow E2E image.
 
-Build a target directly with `docker build --target <name> .`.
+The non-verifier runtime targets default to non-root UID/GID `1000:1000`,
+with a writable `/home/unicron` home (`HOME=/home/unicron`) and a matching
+`unicron` passwd entry; Compose overrides the identity with the host user's
+`UNICRON_UID`/`UNICRON_GID`. Build a target directly with
+`docker build --target <name> .`.
 
 ### Project toolchains
 
@@ -124,6 +138,14 @@ same absolute path in every container, set in `.env`:
 UNICRON_PROJECTS_HOST_PATH=/home/user/projects
 UNICRON_PROJECTS_ROOT=/home/user/projects
 ```
+
+The Compose app, e2e app, and stub services run as the host UID/GID from
+`UNICRON_UID` and `UNICRON_GID` (default `1000:1000`); set them in `.env` to
+`$(id -u)`/`$(id -g)` when your host user is not 1000 so the non-root
+container can write the projects mount and created files stay host-owned.
+Create the host projects directory yourself before the first start (Docker
+creates a missing bind source root-owned), and `chown` existing project trees
+created by an older root-running container.
 
 `UNICRON_PROJECTS_HOST_PATH` is the host-side bind source; unset or empty
 defaults to `~/project` on the host running Compose (Compose expands `~` to
@@ -186,8 +208,12 @@ under `/opt/lean`). Proofs run in the dedicated
 `lean-verifier` container, which has no network, a read-only project mount,
 and bounded CPU, memory, process, and scratch resources. Authored Lean runs
 as a separate unprivileged user and cannot modify the root-owned checker
-inputs. The verifier service communicates with the app over a private Unix
-socket; a missing service fails closed. Each verification has a 120-second
+inputs. The verifier keeps its root start (needed to drop authored Lean
+privileges) and read-only project mount, so it never writes into the project;
+its private Unix socket is owned by the app runtime UID/GID
+(`UNICRON_UID`/`UNICRON_GID`, default `1000:1000`) so the non-root app can
+connect. The verifier service communicates with the app over that socket; a
+missing service fails closed. Each verification has a 120-second
 deadline. The verifier's task prompt names the exact project-relative paths
 for `test-results.json`, `intent-proof.json`, and `proofs/IntentProofs.lean`
 under `openspec/changes/<change-id>/`, and a retry after a refused Definition
@@ -230,15 +256,16 @@ container ships none and factory projects carry none, so its sessions fail on
 every attempt with `run errored: Model unavailable: <provider>/<model>` (three
 failures trip the escalation and block the ticket) until the container's
 OpenCode learns the provider. Write a provider-only config outside the repo
-and bind-mount it read-only at OpenCode's global path — the container runs as
-root:
+and bind-mount it read-only at the non-root container user's global path,
+`/home/unicron/.config/opencode/opencode.json` (the app runs as the host
+UID/GID with `HOME=/home/unicron`):
 
 ```yaml
 # docker-compose.override.yml — compose reads it automatically (gitignored)
 services:
   app:
     volumes:
-      - /home/you/.config/unicron/opencode.json:/root/.config/opencode/opencode.json:ro
+      - /home/you/.config/unicron/opencode.json:/home/unicron/.config/opencode/opencode.json:ro
 ```
 
 ```jsonc
@@ -266,9 +293,10 @@ services:
 
 `docker compose up -d` applies the mount without a rebuild (the bind mount
 lands on container recreate). If sessions still fail, check that the mount
-landed (`docker compose exec app cat /root/.config/opencode/opencode.json`)
-and that the gateway hostname resolves inside the container (`docker compose
-exec app getent hosts <gateway-host>`).
+landed (`docker compose exec app cat
+/home/unicron/.config/opencode/opencode.json`) and that the gateway hostname
+resolves inside the container (`docker compose exec app getent hosts
+<gateway-host>`).
 
 The factory project binding resolves at startup in this order: an explicit
 `UNICRON_PROJECT_PATH` (pin), the persisted active project (a project created

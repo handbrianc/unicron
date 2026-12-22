@@ -1,6 +1,7 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -8,6 +9,10 @@ use tokio::sync::Semaphore;
 use unicron_core::{IntentProofResult, verify_intent_proof};
 
 const DEFAULT_SOCKET: &str = "/run/lean-verifier/verify.sock";
+const ENV_SOCKET_UID: &str = "UNICRON_LEAN_VERIFIER_SOCKET_UID";
+const ENV_SOCKET_GID: &str = "UNICRON_LEAN_VERIFIER_SOCKET_GID";
+const DEFAULT_SOCKET_UID: u32 = 1000;
+const DEFAULT_SOCKET_GID: u32 = 1000;
 const MAX_REQUEST_SIZE: usize = 64 * 1024;
 const MAX_RESPONSE_SIZE: usize = 1024 * 1024;
 
@@ -40,6 +45,7 @@ async fn main() -> anyhow::Result<()> {
         bail!("UNICRON_LEAN_VERIFIER_ROOTS must not be empty");
     }
 
+    let (socket_uid, socket_gid) = socket_owner_from_env()?;
     let parent = socket_path
         .parent()
         .context("verifier socket path has no parent directory")?;
@@ -47,7 +53,9 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        // Root-owned and traversable (not listable) by the app runtime user;
+        // root keeps manage/rebind access across restarts.
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o711))?;
     }
     if socket_path.exists() {
         std::fs::remove_file(&socket_path)
@@ -59,6 +67,14 @@ async fn main() -> anyhow::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+        std::os::unix::fs::chown(&socket_path, Some(socket_uid), Some(socket_gid)).with_context(
+            || {
+                format!(
+                    "assigning verifier socket {} to {socket_uid}:{socket_gid}",
+                    socket_path.display()
+                )
+            },
+        )?;
     }
 
     let lean_bin = std::env::var_os("UNICRON_LEAN_BIN")
@@ -129,6 +145,40 @@ async fn handle_connection(
     Ok(())
 }
 
+fn socket_owner_from_env() -> anyhow::Result<(u32, u32)> {
+    socket_owner_from(|name| std::env::var_os(name))
+}
+
+fn socket_owner_from<F>(get: F) -> anyhow::Result<(u32, u32)>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let uid = parse_id_env(&get, ENV_SOCKET_UID, DEFAULT_SOCKET_UID)?;
+    let gid = parse_id_env(&get, ENV_SOCKET_GID, DEFAULT_SOCKET_GID)?;
+    Ok((uid, gid))
+}
+
+fn parse_id_env<F>(get: &F, name: &str, default: u32) -> anyhow::Result<u32>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    match get(name) {
+        None => Ok(default),
+        Some(value) if value.is_empty() => Ok(default),
+        Some(value) => {
+            let text = value
+                .to_str()
+                .ok_or_else(|| anyhow!("{name} must be a non-negative integer"))?;
+            let text = text.trim();
+            if text.is_empty() {
+                return Ok(default);
+            }
+            text.parse::<u32>()
+                .map_err(|_| anyhow!("{name} must be a non-negative integer, got `{text}`"))
+        }
+    }
+}
+
 fn allowed_project_root(root: &Path, allowed_roots: &[PathBuf]) -> anyhow::Result<PathBuf> {
     let root = std::fs::canonicalize(root)
         .with_context(|| format!("canonicalizing requested project root `{}`", root.display()))?;
@@ -160,5 +210,35 @@ mod tests {
             project.canonicalize().unwrap()
         );
         assert!(allowed_project_root(outside.path(), &[allowed.path().to_path_buf()]).is_err());
+    }
+
+    #[test]
+    fn socket_owner_defaults_to_1000() {
+        let owner = socket_owner_from(|_| None).unwrap();
+        assert_eq!(owner, (DEFAULT_SOCKET_UID, DEFAULT_SOCKET_GID));
+    }
+
+    #[test]
+    fn socket_owner_reads_configured_uid_and_gid() {
+        let owner = socket_owner_from(|name| match name {
+            ENV_SOCKET_UID => Some(OsString::from("4242")),
+            ENV_SOCKET_GID => Some(OsString::from("4343")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(owner, (4242, 4343));
+    }
+
+    #[test]
+    fn socket_owner_rejects_invalid_ids() {
+        let error = socket_owner_from(|name| match name {
+            ENV_SOCKET_UID => Some(OsString::from("not-a-uid")),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(ENV_SOCKET_UID),
+            "error names the invalid variable: {error}"
+        );
     }
 }

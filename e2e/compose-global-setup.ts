@@ -21,8 +21,8 @@ const e2eDatabase = "unicron_e2e";
 /**
  * Seed the bootstrap markers for the compose fixture project: the full-flow
  * e2e runs with the app image's toolchain, but the fixture starts pre-
- * bootstrapped so the shared host directory stays writable and free of
- * root-owned `.git` directories.
+ * bootstrapped so the shared host directory stays writable by the test
+ * runner (the e2e containers run as that same UID/GID, never root).
  */
 function seedBootstrapMarkers(project: string) {
   fs.mkdirSync(path.join(project, ".git"), { recursive: true });
@@ -55,11 +55,24 @@ function seedBootstrapMarkers(project: string) {
   );
 }
 
+/**
+ * The host identity the e2e containers run as: the test runner's UID/GID,
+ * unless UNICRON_UID/UNICRON_GID already choose an explicit mapping. This
+ * keeps files written into the shared fixture mount host-owned.
+ */
+const runtimeIdentity = {
+  UNICRON_UID:
+    process.env.UNICRON_UID ?? String(process.getuid?.() ?? 1000),
+  UNICRON_GID:
+    process.env.UNICRON_GID ?? String(process.getgid?.() ?? 1000),
+};
+
 /** Run a docker compose command against the repo's stack. */
 function compose(args: string[]): void {
   execFileSync("docker", ["compose", ...args], {
     cwd: repoRoot,
     stdio: "inherit",
+    env: { ...process.env, ...runtimeIdentity },
   });
 }
 
