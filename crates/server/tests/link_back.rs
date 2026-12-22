@@ -190,6 +190,8 @@ fn planner_transcript() -> Vec<TranscriptEntry> {
         speaker: "assistant".to_string(),
         content: "Drafted the proposal.\n\nunicron-verdict: ok".to_string(),
         at: unicron_core::time::now(),
+        model: None,
+        previous_model: None,
     }]
 }
 

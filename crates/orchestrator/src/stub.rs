@@ -58,6 +58,8 @@ impl StubSessionGateway {
                     speaker: "assistant".to_string(),
                     content: format!("{VERDICT_PREFIX} ok"),
                     at: unicron_core::time::now(),
+                    model: None,
+                    previous_model: None,
                 }],
                 ..Inner::default()
             }),

@@ -196,6 +196,8 @@ impl crate::ports::SessionGateway for InMemorySessionGateway {
             speaker: USER_SPEAKER.to_string(),
             content: prompt,
             at: crate::time::now(),
+            model: None,
+            previous_model: None,
         });
         Ok(())
     }
@@ -1027,6 +1029,8 @@ mod tests {
             speaker: speaker.to_string(),
             content: content.to_string(),
             at: crate::time::now(),
+            model: None,
+            previous_model: None,
         };
         store.append("s-1", &entry("user", "first")).await.unwrap();
         store

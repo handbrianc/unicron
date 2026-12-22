@@ -70,7 +70,7 @@ pub use openspec_fs::{
 pub use ports::{
     EscalationRecord, EscalationStore, FactoryStateStore, GatewayError, QueueError, SessionGateway,
     SessionHandle, SessionRequest, SessionStore, StorageError, TicketRepository, TranscriptEntry,
-    TranscriptStore, USER_SPEAKER, WorkQueue, WorkTrigger,
+    TranscriptModel, TranscriptStore, USER_SPEAKER, WorkQueue, WorkTrigger,
 };
 pub use status::Status;
 pub use ticket::{

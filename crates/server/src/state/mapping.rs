@@ -8,18 +8,18 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use unicron_core::{
     ActorRole, BlockInfo, EscalationCase, GateKind, Intake, IntentProofResult, Status, SuiteResult,
-    TranscriptEntry, USER_SPEAKER, VerifiedClaim,
+    TranscriptEntry, TranscriptModel as CoreTranscriptModel, USER_SPEAKER, VerifiedClaim,
 };
 use unicron_opencode_client::types::message::{
     AssistantContent, AssistantMessage, KnownContent, KnownMessage, MessageOutcome, SessionMessage,
     StructuredError, ToolPart, ToolState,
 };
-use unicron_opencode_client::types::session::{ListOrder, MessageListQuery};
+use unicron_opencode_client::types::session::{ListOrder, MessageListQuery, ModelRef};
 use unicron_opencode_client::{ActiveSessions, OpenCodeClient};
 
 use crate::dto::{
     BlockedInfo, IntakeInfo, IntentClaimDto, IntentProofDto, MutationError, ProofArtifactDto,
-    SuiteResultDto, TranscriptMessage, TranscriptPart,
+    SuiteResultDto, TranscriptMessage, TranscriptModel, TranscriptPart,
 };
 
 pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
@@ -278,9 +278,24 @@ fn transcript_message_with_enrichment<'a>(
                 text: user.text.clone(),
                 at: Some(epoch_to_rfc3339(user.time.created)),
                 parts: Vec::new(),
+                model: None,
+                previous_model: None,
             },
             SessionMessage::Known(KnownMessage::Assistant(assistant)) => {
                 assistant_transcript(client, location, active, assistant, depth, enrich).await
+            }
+            SessionMessage::Known(KnownMessage::ModelSwitched(switched)) => {
+                let current = transcript_model(&switched.model);
+                let previous = switched.previous.as_ref().map(transcript_model);
+                TranscriptMessage {
+                    id: Some(switched.id.clone()),
+                    role: "model-switched".to_string(),
+                    text: model_switch_text(previous.as_ref(), &current),
+                    at: Some(epoch_to_rfc3339(switched.time.created)),
+                    parts: Vec::new(),
+                    model: Some(current),
+                    previous_model: previous,
+                }
             }
             SessionMessage::Known(KnownMessage::Idle(idle)) => TranscriptMessage {
                 id: Some(idle.id.clone()),
@@ -288,6 +303,8 @@ fn transcript_message_with_enrichment<'a>(
                 text: idle_message_text(idle),
                 at: Some(epoch_to_rfc3339(idle.time.created)),
                 parts: Vec::new(),
+                model: None,
+                previous_model: None,
             },
             other => TranscriptMessage {
                 id: other.id().map(str::to_string),
@@ -295,6 +312,8 @@ fn transcript_message_with_enrichment<'a>(
                 text: String::new(),
                 at: None,
                 parts: Vec::new(),
+                model: None,
+                previous_model: None,
             },
         }
     })
@@ -365,6 +384,57 @@ async fn assistant_transcript(
         text,
         at: Some(epoch_to_rfc3339(assistant.time.created)),
         parts,
+        model: Some(transcript_model(&assistant.model)),
+        previous_model: None,
+    }
+}
+
+fn transcript_model(model: &ModelRef) -> TranscriptModel {
+    TranscriptModel {
+        provider: model.provider_id.clone(),
+        id: model.id.clone(),
+        variant: model.variant.clone(),
+    }
+}
+
+fn core_transcript_model(model: &ModelRef) -> CoreTranscriptModel {
+    CoreTranscriptModel {
+        provider: model.provider_id.clone(),
+        id: model.id.clone(),
+        variant: model.variant.clone(),
+    }
+}
+
+fn model_from_core(model: &CoreTranscriptModel) -> TranscriptModel {
+    TranscriptModel {
+        provider: model.provider.clone(),
+        id: model.id.clone(),
+        variant: model.variant.clone(),
+    }
+}
+
+fn model_switch_text(previous: Option<&TranscriptModel>, current: &TranscriptModel) -> String {
+    match previous {
+        Some(previous) => format!(
+            "Model changed from {} to {}",
+            previous.describe(),
+            current.describe()
+        ),
+        None => format!("Model set to {}", current.describe()),
+    }
+}
+
+/// Map one persisted transcript entry into the fallback transcript DTO,
+/// carrying model and model-switch metadata when the snapshot captured it.
+pub(super) fn stored_transcript_message(entry: &TranscriptEntry) -> TranscriptMessage {
+    TranscriptMessage {
+        id: None,
+        role: entry.speaker.clone(),
+        text: entry.content.clone(),
+        at: Some(entry.at.to_rfc3339()),
+        parts: Vec::new(),
+        model: entry.model.as_ref().map(model_from_core),
+        previous_model: entry.previous_model.as_ref().map(model_from_core),
     }
 }
 
@@ -742,8 +812,10 @@ fn epoch_to_rfc3339(epoch_ms: f64) -> String {
 /// the entry is keyed under — a message's own id is a message id, not a
 /// session id.
 pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
-    let (speaker, content) = match message {
-        SessionMessage::Known(KnownMessage::User(user)) => (USER_SPEAKER, user.text.clone()),
+    let (speaker, content, model, previous_model) = match message {
+        SessionMessage::Known(KnownMessage::User(user)) => {
+            (USER_SPEAKER, user.text.clone(), None, None)
+        }
         SessionMessage::Known(KnownMessage::Assistant(assistant)) => {
             let text = assistant
                 .content
@@ -759,7 +831,22 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
             if text.is_empty() {
                 return None;
             }
-            ("assistant", text)
+            (
+                "assistant",
+                text,
+                Some(core_transcript_model(&assistant.model)),
+                None,
+            )
+        }
+        SessionMessage::Known(KnownMessage::ModelSwitched(switched)) => {
+            let current = transcript_model(&switched.model);
+            let previous = switched.previous.as_ref().map(transcript_model);
+            (
+                "model-switched",
+                model_switch_text(previous.as_ref(), &current),
+                Some(core_transcript_model(&switched.model)),
+                switched.previous.as_ref().map(core_transcript_model),
+            )
         }
         _ => return None,
     };
@@ -767,12 +854,107 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
         speaker: speaker.to_string(),
         content,
         at: unicron_core::time::now(),
+        model,
+        previous_model,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn transcript_model_describes_effort_with_default_fallback() {
+        let model = TranscriptModel {
+            provider: "litellm".to_string(),
+            id: "deepseek-ai/DeepSeek-V4-Flash".to_string(),
+            variant: None,
+        };
+        assert_eq!(model.model_ref(), "litellm/deepseek-ai/DeepSeek-V4-Flash");
+        assert_eq!(model.effort(), "default");
+        assert_eq!(
+            model.describe(),
+            "litellm/deepseek-ai/DeepSeek-V4-Flash (effort default)"
+        );
+
+        let low = TranscriptModel {
+            variant: Some("low".to_string()),
+            ..model
+        };
+        assert_eq!(low.effort(), "low");
+        assert_eq!(
+            low.describe(),
+            "litellm/deepseek-ai/DeepSeek-V4-Flash (effort low)"
+        );
+    }
+
+    #[test]
+    fn store_entry_captures_assistant_model_and_model_switches() {
+        let assistant: SessionMessage = serde_json::from_value(json!({
+            "id": "msg_a_1",
+            "type": "assistant",
+            "time": {"created": 1700000001000i64},
+            "agent": "stub",
+            "model": {"providerID": "litellm", "id": "deepseek-ai/DeepSeek-V4-Flash"},
+            "content": [{"type": "text", "text": "answered"}]
+        }))
+        .expect("assistant message");
+        let stored = store_entry(&assistant).expect("assistant entry");
+        assert_eq!(stored.speaker, "assistant");
+        let model = stored.model.as_ref().expect("assistant model captured");
+        assert_eq!(model.provider, "litellm");
+        assert_eq!(model.id, "deepseek-ai/DeepSeek-V4-Flash");
+        assert_eq!(model.variant, None, "missing variant stays absent");
+        let dto = stored_transcript_message(&stored);
+        assert_eq!(dto.role, "assistant");
+        assert_eq!(dto.model.expect("fallback model").effort(), "default");
+
+        let switched: SessionMessage = serde_json::from_value(json!({
+            "id": "msg_switch_1",
+            "type": "model-switched",
+            "time": {"created": 1700000002000i64},
+            "model": {"providerID": "litellm", "id": "deepseek-ai/DeepSeek-V4-Flash", "variant": "low"},
+            "previous": {"providerID": "litellm", "id": "deepseek-ai/DeepSeek-V4-Flash", "variant": "default"}
+        }))
+        .expect("model switch message");
+        let stored = store_entry(&switched).expect("model-switch entry");
+        assert_eq!(stored.speaker, "model-switched");
+        assert_eq!(
+            stored.content,
+            "Model changed from litellm/deepseek-ai/DeepSeek-V4-Flash (effort default) \
+             to litellm/deepseek-ai/DeepSeek-V4-Flash (effort low)"
+        );
+        assert_eq!(
+            stored.model.as_ref().and_then(|m| m.variant.as_deref()),
+            Some("low")
+        );
+        assert_eq!(
+            stored
+                .previous_model
+                .as_ref()
+                .and_then(|m| m.variant.as_deref()),
+            Some("default")
+        );
+        let dto = stored_transcript_message(&stored);
+        assert_eq!(dto.role, "model-switched");
+        assert_eq!(dto.model.expect("current").effort(), "low");
+        assert_eq!(dto.previous_model.expect("previous").effort(), "default");
+
+        let switched_without_previous: SessionMessage = serde_json::from_value(json!({
+            "id": "msg_switch_2",
+            "type": "model-switched",
+            "time": {"created": 1700000003000i64},
+            "model": {"providerID": "anthropic", "id": "claude-sonnet-4", "variant": "high"}
+        }))
+        .expect("model switch without previous");
+        let stored = store_entry(&switched_without_previous).expect("model-switch entry");
+        assert_eq!(
+            stored.content,
+            "Model set to anthropic/claude-sonnet-4 (effort high)"
+        );
+        assert!(stored.previous_model.is_none());
+    }
 
     #[test]
     fn slugify_lowercases_and_collapses_separator_runs() {

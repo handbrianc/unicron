@@ -556,6 +556,8 @@ fn transcript_entry(event: &KnownEvent) -> Option<TranscriptEntry> {
         speaker: speaker.to_string(),
         content,
         at: epoch_millis_to_utc(created),
+        model: None,
+        previous_model: None,
     })
 }
 

@@ -756,6 +756,8 @@ async fn session_lifecycle_and_transcript_link_check() {
                     speaker: speaker.to_string(),
                     content: content.to_string(),
                     at: unicron_core::time::now(),
+                    model: None,
+                    previous_model: None,
                 },
             )
             .await
@@ -1038,6 +1040,8 @@ async fn stop_snapshots_the_transcript_for_the_fallback_reader() {
                 speaker: "assistant".to_string(),
                 content: "step done".to_string(),
                 at: chrono::Utc::now(),
+                model: None,
+                previous_model: None,
             },
         )
         .await
@@ -1070,6 +1074,149 @@ async fn stop_snapshots_the_transcript_for_the_fallback_reader() {
     assert_eq!(messages[0]["text"], "do the step");
     assert_eq!(messages[1]["role"], "assistant");
     assert_eq!(messages[1]["text"], "step done");
+
+    server.abort();
+}
+
+/// Model and effort metadata flows from OpenCode messages into the live
+/// transcript, and the stop snapshot preserves it for the closed-session
+/// fallback.
+#[tokio::test]
+async fn transcript_shows_model_effort_and_model_switches_live_and_after_close() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let down = Arc::new(AtomicBool::new(false));
+    let kill = down.clone();
+    let messages = json!({
+        "data": [
+            {"type": "user", "id": "msg_user_1", "time": {"created": 1700000000000i64}, "text": "hello"},
+            {"type": "model-switched", "id": "msg_switch_1", "time": {"created": 1700000000500i64},
+             "model": {"providerID": "litellm", "id": "deepseek-ai/DeepSeek-V4-Flash", "variant": "low"},
+             "previous": {"providerID": "litellm", "id": "deepseek-ai/DeepSeek-V4-Flash", "variant": "default"}},
+            {"type": "assistant", "id": "msg_asst_1", "time": {"created": 1700000001000i64},
+             "agent": "stub",
+             "model": {"providerID": "litellm", "id": "deepseek-ai/DeepSeek-V4-Flash", "variant": "low"},
+             "content": [{"type": "text", "text": "first answer"}]},
+            {"type": "model-switched", "id": "msg_switch_2", "time": {"created": 1700000001500i64},
+             "model": {"providerID": "anthropic", "id": "claude-sonnet-4", "variant": "high"},
+             "previous": {"providerID": "litellm", "id": "deepseek-ai/DeepSeek-V4-Flash", "variant": "low"}},
+            {"type": "assistant", "id": "msg_asst_2", "time": {"created": 1700000002000i64},
+             "agent": "stub",
+             "model": {"providerID": "anthropic", "id": "claude-sonnet-4"},
+             "content": [{"type": "text", "text": "second answer"}]}
+        ]
+    });
+    let app = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get(move |axum::extract::Path(_): axum::extract::Path<String>| {
+            let down = kill.clone();
+            let messages = messages.clone();
+            async move {
+                if down.load(Ordering::SeqCst) {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(Value::Null));
+                }
+                (StatusCode::OK, axum::Json(messages))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let test_app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(
+        &test_app,
+        "/api/tickets",
+        json!({"title": "model metadata"}),
+    )
+    .await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let (_, session) = post(&test_app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+
+    let (status, transcript) = get(
+        &test_app,
+        &format!("/api/tickets/{id}/sessions/{session_id}/transcript"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{transcript}");
+    assert!(transcript["error"].is_null(), "{transcript}");
+    let messages = transcript["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 5, "{transcript}");
+    assert_eq!(messages[0]["role"], "user");
+    assert!(messages[0]["model"].is_null(), "{transcript}");
+
+    // The initial switch records the previous and current model plus effort.
+    assert_eq!(messages[1]["role"], "model-switched");
+    assert_eq!(
+        messages[1]["text"],
+        "Model changed from litellm/deepseek-ai/DeepSeek-V4-Flash (effort default) \
+         to litellm/deepseek-ai/DeepSeek-V4-Flash (effort low)"
+    );
+    assert_eq!(messages[1]["model"]["provider"], "litellm");
+    assert_eq!(messages[1]["model"]["id"], "deepseek-ai/DeepSeek-V4-Flash");
+    assert_eq!(messages[1]["model"]["variant"], "low");
+    assert_eq!(
+        messages[1]["previous_model"]["variant"], "default",
+        "{transcript}"
+    );
+
+    // Assistant turns carry their model and effort level.
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["text"], "first answer");
+    assert_eq!(messages[2]["model"]["provider"], "litellm");
+    assert_eq!(messages[2]["model"]["variant"], "low");
+
+    assert_eq!(messages[3]["role"], "model-switched");
+    assert_eq!(
+        messages[3]["text"],
+        "Model changed from litellm/deepseek-ai/DeepSeek-V4-Flash (effort low) \
+         to anthropic/claude-sonnet-4 (effort high)"
+    );
+    assert_eq!(messages[3]["model"]["id"], "claude-sonnet-4");
+    assert_eq!(messages[3]["model"]["variant"], "high");
+    assert_eq!(messages[3]["previous_model"]["variant"], "low");
+
+    // A missing variant stays absent in the wire data; the UI renders it as
+    // the default effort.
+    assert_eq!(messages[4]["role"], "assistant");
+    assert_eq!(messages[4]["text"], "second answer");
+    assert_eq!(messages[4]["model"]["provider"], "anthropic");
+    assert_eq!(messages[4]["model"]["id"], "claude-sonnet-4");
+    assert!(messages[4]["model"]["variant"].is_null(), "{transcript}");
+
+    // Stopping snapshots the live transcript (including model metadata) into
+    // the mirrored store; once OpenCode is gone the fallback still shows it.
+    let (status, stopped) = post(&test_app, &format!("/api/tickets/{id}/stop"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert_eq!(stopped["closed"], 1);
+    down.store(true, Ordering::SeqCst);
+
+    let (status, transcript) = get(
+        &test_app,
+        &format!("/api/tickets/{id}/sessions/{session_id}/transcript"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{transcript}");
+    assert!(transcript["error"].is_null(), "{transcript}");
+    let messages = transcript["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 5, "{transcript}");
+    assert_eq!(messages[1]["role"], "model-switched");
+    assert_eq!(
+        messages[1]["text"],
+        "Model changed from litellm/deepseek-ai/DeepSeek-V4-Flash (effort default) \
+         to litellm/deepseek-ai/DeepSeek-V4-Flash (effort low)"
+    );
+    assert_eq!(messages[1]["model"]["variant"], "low");
+    assert_eq!(messages[1]["previous_model"]["variant"], "default");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["text"], "first answer");
+    assert_eq!(messages[2]["model"]["provider"], "litellm");
+    assert_eq!(messages[2]["model"]["variant"], "low");
+    assert_eq!(messages[3]["model"]["id"], "claude-sonnet-4");
+    assert_eq!(messages[3]["previous_model"]["variant"], "low");
+    assert_eq!(messages[4]["model"]["id"], "claude-sonnet-4");
+    assert!(messages[4]["model"]["variant"].is_null(), "{transcript}");
 
     server.abort();
 }
@@ -1575,6 +1722,8 @@ async fn stop_replaces_only_after_fetching_every_snapshot_page() {
             speaker: "assistant".to_string(),
             content: "reply".to_string(),
             at: chrono::Utc::now(),
+            model: None,
+            previous_model: None,
         };
         app.transcripts.append(session_id, &mirrored).await.unwrap();
         let (status, _) = post(&app, &format!("/api/tickets/{id}/stop"), json!({})).await;
@@ -1645,6 +1794,8 @@ async fn stop_retries_when_mirror_writes_during_snapshot() {
                 speaker: "assistant".to_string(),
                 content: "reply".to_string(),
                 at: chrono::Utc::now(),
+                model: None,
+                previous_model: None,
             },
         )
         .await

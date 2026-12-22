@@ -123,12 +123,50 @@ pub struct SessionHandle {
     pub opened_at: DateTime<Utc>,
 }
 
+/// Model identity and effort level recorded for a transcript entry.
+///
+/// `provider` and `id` name the OpenCode model; `variant` is the OpenCode
+/// model variant selecting the effort level (for example `low`, `high`, or
+/// `default`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TranscriptModel {
+    pub provider: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
+impl TranscriptModel {
+    /// `provider/id` — the model reference without its effort suffix.
+    pub fn model_ref(&self) -> String {
+        format!("{}/{}", self.provider, self.id)
+    }
+
+    /// Effective effort level: OpenCode's variant, or `default` when absent.
+    pub fn effort(&self) -> &str {
+        self.variant.as_deref().unwrap_or("default")
+    }
+
+    /// One-line model and effort description used by text renderings.
+    pub fn describe(&self) -> String {
+        format!("{} (effort {})", self.model_ref(), self.effort())
+    }
+}
+
 /// One transcript entry, mirroring the OpenCode message stream.
+///
+/// Model metadata is optional and defaults for pre-existing persisted rows:
+/// assistant entries carry the model they ran under, and `model-switched`
+/// entries carry the new model plus the previous one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptEntry {
     pub speaker: String,
     pub content: String,
     pub at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<TranscriptModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_model: Option<TranscriptModel>,
 }
 
 /// The speaker name of the entries the factory itself produces when it sends

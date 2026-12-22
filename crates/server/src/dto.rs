@@ -215,6 +215,41 @@ pub struct TranscriptMessage {
     /// Empty for user/system/other messages, which render from `text`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<TranscriptPart>,
+    /// For assistant messages, the model and effort level the turn ran under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<TranscriptModel>,
+    /// For `model-switched` messages, the model and effort switched from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_model: Option<TranscriptModel>,
+}
+
+/// Model identity and effort level shown in the transcript.
+///
+/// `provider` and `id` name the OpenCode model; `variant` is the OpenCode
+/// model variant selecting the effort level (`low`, `high`, `default`, …).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TranscriptModel {
+    pub provider: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
+impl TranscriptModel {
+    /// `provider/id` — the model reference without its effort suffix.
+    pub fn model_ref(&self) -> String {
+        format!("{}/{}", self.provider, self.id)
+    }
+
+    /// Effective effort level: OpenCode's variant, or `default` when absent.
+    pub fn effort(&self) -> &str {
+        self.variant.as_deref().unwrap_or("default")
+    }
+
+    /// One-line model and effort description used for fallback text and titles.
+    pub fn describe(&self) -> String {
+        format!("{} (effort {})", self.model_ref(), self.effort())
+    }
 }
 
 /// One structured part of an assistant message.

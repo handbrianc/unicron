@@ -69,6 +69,8 @@ fn assistant_verdict(verdict: &str) -> unicron_core::TranscriptEntry {
         speaker: "assistant".to_string(),
         content: format!("{VERDICT_PREFIX} {verdict}"),
         at: unicron_core::time::now(),
+        model: None,
+        previous_model: None,
     }
 }
 

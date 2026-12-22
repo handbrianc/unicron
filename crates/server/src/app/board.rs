@@ -15,7 +15,7 @@ use std::{
 use crate::dto::{
     BoardData, COLUMNS, IntakeInfo, IntentClaimDto, IntentProofDto, ProofArtifactDto,
     SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary, TranscriptData, TranscriptMessage,
-    TranscriptPart,
+    TranscriptModel, TranscriptPart,
 };
 
 /// Accessible theme toggle in the topbar. Its first render is deterministic on
@@ -1943,12 +1943,16 @@ fn transcript_view(
 
 /// One transcript message: user/plain messages keep the legacy `.msg-*` and
 /// `.msg-text` markup; assistant messages with structured parts render their
-/// parts (text, reasoning, tool, subagent).
+/// parts (text, reasoning, tool, subagent). Assistant headers show the model
+/// and effort level; `model-switched` entries render a from → to notice.
 fn message_view(entry: &TranscriptMessage) -> AnyView {
+    if entry.role == "model-switched" && entry.model.is_some() {
+        return model_switch_view(entry);
+    }
     if entry.parts.is_empty() {
         return view! {
             <div class=format!("msg msg-{}", entry.role)>
-                <span class="msg-role">{entry.role.clone()}</span>
+                {message_head(entry)}
                 <pre class="msg-text">{entry.text.clone()}</pre>
             </div>
         }
@@ -1956,12 +1960,81 @@ fn message_view(entry: &TranscriptMessage) -> AnyView {
     }
     view! {
         <div class=format!("msg msg-{}", entry.role)>
-            <span class="msg-role">{entry.role.clone()}</span>
+            {message_head(entry)}
             {entry
                 .parts
                 .iter()
                 .map(part_view)
                 .collect::<Vec<_>>()}
+        </div>
+    }
+    .into_any()
+}
+
+fn message_head(entry: &TranscriptMessage) -> AnyView {
+    view! {
+        <div class="msg-head">
+            <span class="msg-role">{entry.role.clone()}</span>
+            {entry.model.as_ref().map(model_badge)}
+        </div>
+    }
+    .into_any()
+}
+
+fn model_badge(model: &TranscriptModel) -> AnyView {
+    let model_ref = model.model_ref();
+    let effort = model.effort().to_string();
+    let title = model.describe();
+    view! {
+        <span class="msg-model-info" title=title>
+            <span class="msg-model">{model_ref}</span>
+            <span class="msg-effort">{format!("effort: {effort}")}</span>
+        </span>
+    }
+    .into_any()
+}
+
+fn model_switch_view(entry: &TranscriptMessage) -> AnyView {
+    let mut sides: Vec<AnyView> = Vec::new();
+    if let Some(previous) = &entry.previous_model {
+        sides.push(
+            view! {
+                <span class="model-side">
+                    <span class="model-side-label">"from"</span>
+                    {model_badge(previous)}
+                </span>
+            }
+            .into_any(),
+        );
+        sides.push(view! { <span class="model-arrow" aria-hidden="true">"→"</span> }.into_any());
+    }
+    if let Some(current) = &entry.model {
+        let side_label = if entry.previous_model.is_some() {
+            "to"
+        } else {
+            "model"
+        };
+        sides.push(
+            view! {
+                <span class="model-side">
+                    <span class="model-side-label">{side_label}</span>
+                    {model_badge(current)}
+                </span>
+            }
+            .into_any(),
+        );
+    }
+    let label = if entry.previous_model.is_some() {
+        "model changed"
+    } else {
+        "model switch"
+    };
+    view! {
+        <div class="msg msg-model-switched">
+            <div class="msg-head">
+                <span class="msg-role">{label}</span>
+            </div>
+            <div class="msg-model-change">{sides}</div>
         </div>
     }
     .into_any()
