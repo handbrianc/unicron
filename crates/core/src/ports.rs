@@ -249,6 +249,13 @@ pub struct StoredSession {
     pub closed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<DateTime<Utc>>,
+    /// Snapshot is durable and remote-close completion is in progress.
+    #[serde(default)]
+    pub closing: bool,
+    /// Snapshot/remote-close phase.  `remote_closed` permits retry to write
+    /// closure state without deleting again.
+    #[serde(default)]
+    pub closing_phase: Option<String>,
 }
 
 /// Session persistence port (design D8 `sessions`): which agent session was
@@ -264,6 +271,18 @@ pub trait SessionStore: Send + Sync {
 
     /// Mark a session closed. Errors when the session was never recorded.
     fn record_closed(
+        &self,
+        session_id: &str,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
+
+    /// Persist the pre-delete phase marker.  The marker must be committed
+    /// before a remote session is deleted.
+    fn mark_closing(
+        &self,
+        session_id: &str,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
+
+    fn mark_remote_closed(
         &self,
         session_id: &str,
     ) -> impl Future<Output = Result<(), StorageError>> + Send;
@@ -292,6 +311,8 @@ pub trait SessionStore: Send + Sync {
                     handle,
                     closed: false,
                     closed_at: None,
+                    closing: false,
+                    closing_phase: None,
                 })
                 .collect())
         }

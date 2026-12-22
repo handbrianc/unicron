@@ -110,18 +110,55 @@ impl SessionStore for PgSessionStore {
     }
 
     async fn record_closed(&self, session_id: &str) -> Result<(), StorageError> {
-        let result = sqlx::query!(
-            "UPDATE sessions SET state = $1, closed_at = $2 WHERE id = $3",
-            SESSION_STATE_CLOSED,
-            now(),
-            session_id,
+        let result = sqlx::query(
+            "UPDATE sessions SET state = $1, closing = FALSE, closing_phase = NULL,
+             closed_at = COALESCE(closed_at, $2) WHERE id = $3",
         )
+        .bind(SESSION_STATE_CLOSED)
+        .bind(now())
+        .bind(session_id)
         .execute(&self.pool)
         .await
         .map_err(storage_error)?;
         if result.rows_affected() == 0 {
             return Err(StorageError::Backend(format!(
                 "session {session_id} not found"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn mark_closing(&self, session_id: &str) -> Result<(), StorageError> {
+        let result = sqlx::query(
+            "UPDATE sessions SET closing = TRUE, closing_phase = 'snapshot_saved'
+             WHERE id = $1 AND state = $2",
+        )
+        .bind(session_id)
+        .bind(SESSION_STATE_OPEN)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::Backend(format!(
+                "session {session_id} not found or already closed"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn mark_remote_closed(&self, session_id: &str) -> Result<(), StorageError> {
+        let result = sqlx::query(
+            "UPDATE sessions SET closing = TRUE, closing_phase = 'remote_closed'
+             WHERE id = $1 AND state = $2",
+        )
+        .bind(session_id)
+        .bind(SESSION_STATE_OPEN)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::Backend(format!(
+                "session {session_id} not found or already closed"
             )));
         }
         Ok(())
@@ -159,7 +196,7 @@ impl SessionStore for PgSessionStore {
         ticket_id: TicketId,
     ) -> Result<Vec<StoredSession>, StorageError> {
         let rows = sqlx::query(
-            "SELECT id, ticket_id, role, model, opened_at, state, closed_at
+            "SELECT id, ticket_id, role, model, opened_at, state, closed_at, closing, closing_phase
              FROM sessions WHERE ticket_id = $1 ORDER BY opened_at, id",
         )
         .bind(ticket_id)
@@ -182,6 +219,7 @@ impl SessionStore for PgSessionStore {
                 };
                 let closed_at: Option<DateTime<Utc>> =
                     row.try_get("closed_at").map_err(storage_error)?;
+                let closing: bool = row.try_get("closing").map_err(storage_error)?;
                 Ok(StoredSession {
                     handle: SessionHandle {
                         session_id: row.try_get("id").map_err(storage_error)?,
@@ -192,6 +230,8 @@ impl SessionStore for PgSessionStore {
                     },
                     closed,
                     closed_at,
+                    closing,
+                    closing_phase: row.try_get("closing_phase").map_err(storage_error)?,
                 })
             })
             .collect()

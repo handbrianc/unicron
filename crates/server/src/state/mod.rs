@@ -36,9 +36,9 @@ use unicron_core::memory::{
 };
 use unicron_core::ports::StoredSession;
 use unicron_core::{
-    Actor, ActorRole, Escalation, Intake, RuleBasedGateDecider, SessionHandle, SessionRequest,
-    Status, StorageError, Ticket, TicketId, TranscriptEntry, WorkTrigger, advance, escalate,
-    resume,
+    Actor, ActorRole, Escalation, GatewayError, Intake, RuleBasedGateDecider, SessionHandle,
+    SessionRequest, Status, StorageError, Ticket, TicketId, TranscriptEntry, WorkTrigger, advance,
+    escalate, resume,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
@@ -67,6 +67,11 @@ pub trait SessionLedger: Send + Sync {
         handle: &'a SessionHandle,
     ) -> BoxFuture<'a, Result<(), StorageError>>;
     fn record_closed<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), StorageError>>;
+    fn mark_closing<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), StorageError>>;
+    fn mark_remote_closed<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
     fn list_for_ticket(
         &self,
         ticket_id: TicketId,
@@ -87,6 +92,17 @@ impl<S: unicron_core::SessionStore> SessionLedger for S {
 
     fn record_closed<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(unicron_core::SessionStore::record_closed(self, session_id))
+    }
+    fn mark_closing<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(unicron_core::SessionStore::mark_closing(self, session_id))
+    }
+    fn mark_remote_closed<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(unicron_core::SessionStore::mark_remote_closed(
+            self, session_id,
+        ))
     }
 
     fn list_for_ticket(
@@ -125,6 +141,21 @@ const TRANSCRIPT_ENRICHMENT_BUDGET: Duration = Duration::from_secs(2);
 /// Pagination cap for reading an OpenCode session's message list, shared by
 /// the live transcript endpoint and the durable snapshot.
 const TRANSCRIPT_PAGINATION_CAP: usize = 50;
+
+#[derive(Debug)]
+enum TranscriptFetchError {
+    HttpStatus(u16),
+    Other(String),
+}
+
+impl std::fmt::Display for TranscriptFetchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpStatus(status) => write!(formatter, "OpenCode HTTP {status}"),
+            Self::Other(error) => formatter.write_str(error),
+        }
+    }
+}
 
 /// The live factory-project binding: `None` until a project is bound.
 /// Shared by every holder; reads snapshot, the swap is one assignment.
@@ -592,6 +623,16 @@ impl AppServices {
         &self,
         session_id: &str,
     ) -> Result<Vec<unicron_opencode_client::types::message::SessionMessage>, String> {
+        self.fetch_all_messages_typed(session_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn fetch_all_messages_typed(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<unicron_opencode_client::types::message::SessionMessage>, TranscriptFetchError>
+    {
         let mut query = MessageListQuery::default();
         let mut messages = Vec::new();
         for page in 0..TRANSCRIPT_PAGINATION_CAP {
@@ -599,14 +640,19 @@ impl AppServices {
                 .client
                 .list_messages(session_id, &query)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| match error.status() {
+                    Some(status) => TranscriptFetchError::HttpStatus(status),
+                    None => TranscriptFetchError::Other(error.to_string()),
+                })?;
             messages.extend(response.data);
             match response.cursor.next {
                 Some(cursor) if page + 1 < TRANSCRIPT_PAGINATION_CAP => {
                     query.cursor = Some(cursor);
                 }
                 Some(_) => {
-                    return Err("transcript truncated at the pagination cap".to_string());
+                    return Err(TranscriptFetchError::Other(
+                        "transcript truncated at the pagination cap".to_string(),
+                    ));
                 }
                 None => break,
             }
@@ -1232,29 +1278,46 @@ impl AppServices {
     /// factory-runs design D2/D3). Shared by the orchestrator's finalizer port
     /// and terminal-transition finalization.
     pub async fn snapshot_session_transcript(&self, session_id: &str) -> Result<(), String> {
+        let _guard = self.registry.finalization_lock.lock().await;
+        self.snapshot_session_transcript_locked(session_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn snapshot_session_transcript_locked(
+        &self,
+        session_id: &str,
+    ) -> Result<(), TranscriptFetchError> {
         for _ in 0..3 {
             let expected = self
                 .transcripts
                 .read(session_id)
                 .await
-                .map_err(|e| e.to_string())?;
-            let mut snapshot: Vec<TranscriptEntry> = self
-                .fetch_all_messages(session_id)
-                .await?
-                .iter()
-                .filter_map(store_entry)
-                .collect();
+                .map_err(|error| TranscriptFetchError::Other(error.to_string()))?;
+            let live_messages = self.fetch_all_messages_typed(session_id).await?;
+            let mut snapshot: Vec<TranscriptEntry> =
+                live_messages.iter().filter_map(store_entry).collect();
+            // Neither an empty live list nor a nonempty live list containing
+            // only unrenderable rows may erase a previously durable snapshot.
+            if snapshot.is_empty() && !expected.is_empty() {
+                return Err(TranscriptFetchError::Other(
+                    "live transcript has no renderable entries; refusing snapshot replacement"
+                        .to_string(),
+                ));
+            }
             snapshot.sort_by_key(|entry| entry.at);
             if self
                 .transcripts
                 .replace(session_id, &expected, &snapshot)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|error| TranscriptFetchError::Other(error.to_string()))?
             {
                 return Ok(());
             }
         }
-        Err("transcript changed during snapshot".to_string())
+        Err(TranscriptFetchError::Other(
+            "transcript changed during snapshot".to_string(),
+        ))
     }
 
     /// Finalize every open session linked to a ticket (audit-factory-runs
@@ -1264,6 +1327,7 @@ impl AppServices {
     /// entry closed. A snapshot failure logs a warning and leaves that session
     /// open for a later retry; repeated calls skip already-closed sessions.
     pub async fn finalize_ticket_sessions(&self, id: TicketId) -> Result<u32, String> {
+        let _guard = self.registry.finalization_lock.lock().await;
         let mut open_ids: Vec<String> = self
             .registry
             .open_for_ticket(&id)
@@ -1271,6 +1335,8 @@ impl AppServices {
             .map(|entry| entry.session_id)
             .collect();
         let mut seen: HashSet<String> = open_ids.iter().cloned().collect();
+        let mut closing_phases: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
         for record in self
             .session_store
             .list_session_records_for_ticket(id)
@@ -1278,29 +1344,104 @@ impl AppServices {
             .map_err(|e| e.to_string())?
         {
             if !record.closed && seen.insert(record.handle.session_id.clone()) {
-                open_ids.push(record.handle.session_id);
+                open_ids.push(record.handle.session_id.clone());
+            }
+            if record.closing {
+                closing_phases.insert(record.handle.session_id.clone(), record.closing_phase);
             }
         }
 
         let mut closed = 0u32;
         for session_id in open_ids {
-            // Snapshot first: closing a real OpenCode session discards it.
-            // A failed snapshot must not be followed by a close — the session
-            // stays open so a later retry can preserve its transcript.
-            if let Err(error) = self.snapshot_session_transcript(&session_id).await {
+            let phase = closing_phases
+                .get(&session_id)
+                .and_then(|phase| phase.as_deref());
+            let mut remote_confirmed =
+                phase == Some("remote_closed") || self.registry.remote_closed(&session_id);
+
+            if !remote_confirmed {
+                // snapshot_saved means the snapshot is durable but remote DELETE
+                // remains ambiguous.  Resnapshot on this retry so a failed DELETE
+                // cannot omit transcript growth after the first snapshot.
+                let snapshot_result = self.snapshot_session_transcript_locked(&session_id).await;
+                if let Err(error) = snapshot_result {
+                    let has_snapshot_marker = closing_phases
+                        .get(&session_id)
+                        .and_then(|phase| phase.as_deref())
+                        == Some("snapshot_saved");
+                    let remote_is_gone = if has_snapshot_marker {
+                        matches!(
+                            self.client.get_session(&session_id).await,
+                            Err(unicron_opencode_client::ClientError::Status { status: 404, .. })
+                        )
+                    } else {
+                        false
+                    };
+                    if remote_is_gone {
+                        self.registry.mark_remote_closed(&session_id);
+                        remote_confirmed = true;
+                        if let Err(error) = self.session_store.mark_remote_closed(&session_id).await
+                        {
+                            tracing::warn!(
+                                session = %session_id,
+                                "recording confirmed remote absence failed; in-process marker remains for closure retry: {error}"
+                            );
+                        }
+                    } else {
+                        tracing::warn!(
+                            session = %session_id,
+                            "saving transcript snapshot failed; leaving session open: {error}"
+                        );
+                        continue;
+                    }
+                } else if let Err(error) = self.session_store.mark_closing(&session_id).await {
+                    tracing::warn!(
+                        session = %session_id,
+                        "persisting pre-delete closure marker failed; leaving session open: {error}"
+                    );
+                    continue;
+                }
+
+                if !remote_confirmed {
+                    match self.sessions.close(&session_id).await {
+                        Ok(()) => {}
+                        Err(GatewayError::SessionNotFound(_))
+                        | Err(GatewayError::SessionClosed(_)) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                session = %session_id,
+                                "closing remote session failed; durable closing marker remains for retry: {error}"
+                            );
+                            continue;
+                        }
+                    }
+
+                    // Set the in-process marker immediately after DELETE success.
+                    // A later DB outage must not make this process DELETE again.
+                    self.registry.mark_remote_closed(&session_id);
+                    remote_confirmed = true;
+                    if let Err(error) = self.session_store.mark_remote_closed(&session_id).await {
+                        tracing::warn!(
+                            session = %session_id,
+                            "recording remote-close phase failed after DELETE; retaining in-process marker for closure retry: {error}"
+                        );
+                    }
+                }
+            }
+
+            if let Err(error) = self.session_store.record_closed(&session_id).await {
                 tracing::warn!(
                     session = %session_id,
-                    "saving transcript snapshot failed; leaving session open: {error}"
+                    "recording closed session failed after remote close; durable closing marker remains for retry: {error}"
                 );
                 continue;
             }
-            if let Err(error) = self.sessions.close(&session_id).await {
-                tracing::warn!(session = %session_id, "closing session failed: {error}");
-            }
-            if let Err(error) = self.session_store.record_closed(&session_id).await {
-                tracing::warn!(session = %session_id, "recording closed session failed: {error}");
-            }
             self.registry.mark_closed(&session_id);
+            self.fanout.publish(BoardEvent::SessionActivity {
+                ticket_id: id.to_string(),
+                session_id: session_id.clone(),
+                generating: false,
+            });
             closed += 1;
         }
         Ok(closed)

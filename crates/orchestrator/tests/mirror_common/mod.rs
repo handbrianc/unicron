@@ -132,6 +132,14 @@ impl unicron_core::SessionStore for GatedSessionStore {
         self.inner.record_closed(session_id).await
     }
 
+    async fn mark_closing(&self, session_id: &str) -> Result<(), unicron_core::StorageError> {
+        self.inner.mark_closing(session_id).await
+    }
+
+    async fn mark_remote_closed(&self, session_id: &str) -> Result<(), unicron_core::StorageError> {
+        self.inner.mark_remote_closed(session_id).await
+    }
+
     async fn list_for_ticket(
         &self,
         ticket_id: unicron_core::TicketId,
@@ -224,6 +232,14 @@ impl unicron_core::SessionStore for CountingSessionStore {
         self.inner.record_closed(session_id).await
     }
 
+    async fn mark_closing(&self, session_id: &str) -> Result<(), unicron_core::StorageError> {
+        self.inner.mark_closing(session_id).await
+    }
+
+    async fn mark_remote_closed(&self, session_id: &str) -> Result<(), unicron_core::StorageError> {
+        self.inner.mark_remote_closed(session_id).await
+    }
+
     async fn list_for_ticket(
         &self,
         ticket_id: unicron_core::TicketId,
@@ -294,6 +310,14 @@ impl unicron_core::SessionStore for FlakySessionStore {
             ));
         }
         self.inner.record_closed(session_id).await
+    }
+
+    async fn mark_closing(&self, session_id: &str) -> Result<(), unicron_core::StorageError> {
+        self.inner.mark_closing(session_id).await
+    }
+
+    async fn mark_remote_closed(&self, session_id: &str) -> Result<(), unicron_core::StorageError> {
+        self.inner.mark_remote_closed(session_id).await
     }
 
     async fn list_for_ticket(

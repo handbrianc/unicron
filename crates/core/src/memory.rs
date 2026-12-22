@@ -277,10 +277,35 @@ impl crate::ports::SessionStore for InMemorySessionStore {
                         handle: handle.clone(),
                         closed: false,
                         closed_at: None,
+                        closing: false,
+                        closing_phase: None,
                     },
                 );
             }
         }
+        Ok(())
+    }
+
+    async fn mark_closing(&self, session_id: &str) -> Result<(), StorageError> {
+        let mut sessions = lock(&self.sessions);
+        let record = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| StorageError::Backend(format!("session {session_id} not found")))?;
+        if record.closed {
+            return Ok(());
+        }
+        record.closing = true;
+        record.closing_phase = Some("snapshot_saved".to_string());
+        Ok(())
+    }
+
+    async fn mark_remote_closed(&self, session_id: &str) -> Result<(), StorageError> {
+        let mut sessions = lock(&self.sessions);
+        let record = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| StorageError::Backend(format!("session {session_id} not found")))?;
+        record.closing = true;
+        record.closing_phase = Some("remote_closed".to_string());
         Ok(())
     }
 
@@ -290,6 +315,8 @@ impl crate::ports::SessionStore for InMemorySessionStore {
             .get_mut(session_id)
             .ok_or_else(|| StorageError::Backend(format!("session {session_id} not found")))?;
         record.closed = true;
+        record.closing = false;
+        record.closing_phase = None;
         if record.closed_at.is_none() {
             record.closed_at = Some(crate::time::now());
         }

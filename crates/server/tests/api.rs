@@ -9,7 +9,10 @@
 #![cfg(feature = "ssr")]
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -29,6 +32,7 @@ use unicron_orchestrator::TranscriptMirror;
 use unicron_server::bootstrap::{
     BootstrapError, BootstrapReport, BootstrapStep, ProjectBootstrapper,
 };
+use unicron_server::dto::BoardEvent;
 use unicron_server::state::{AppServices, ProjectHandle, SessionRegistry};
 use unicron_server::{events::InMemoryFanout, serve::build_router};
 
@@ -66,6 +70,128 @@ impl ProjectBootstrapper for TestBootstrap {
             }
             Ok(BootstrapReport::default())
         })
+    }
+}
+
+#[derive(Clone)]
+struct FinalizationSessionStore {
+    inner: Arc<InMemorySessionStore>,
+    fail_record_closed: Arc<AtomicBool>,
+}
+
+impl unicron_server::state::SessionLedger for FinalizationSessionStore {
+    fn record_opened<'a>(
+        &'a self,
+        handle: &'a SessionHandle,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::SessionStore::record_opened(
+            &*self.inner,
+            handle,
+        ))
+    }
+
+    fn record_closed<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        let fail = self.fail_record_closed.swap(false, Ordering::SeqCst);
+        Box::pin(async move {
+            if fail {
+                Err(unicron_core::StorageError::Backend(
+                    "injected closure write failure".to_string(),
+                ))
+            } else {
+                unicron_core::SessionStore::record_closed(&*self.inner, session_id).await
+            }
+        })
+    }
+
+    fn mark_closing<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::SessionStore::mark_closing(
+            &*self.inner,
+            session_id,
+        ))
+    }
+
+    fn mark_remote_closed<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::SessionStore::mark_remote_closed(
+            &*self.inner,
+            session_id,
+        ))
+    }
+
+    fn list_for_ticket(
+        &self,
+        ticket_id: unicron_core::TicketId,
+    ) -> BoxFuture<'_, Result<Vec<SessionHandle>, unicron_core::StorageError>> {
+        Box::pin(unicron_core::SessionStore::list_for_ticket(
+            &*self.inner,
+            ticket_id,
+        ))
+    }
+
+    fn list_session_records_for_ticket(
+        &self,
+        ticket_id: unicron_core::TicketId,
+    ) -> BoxFuture<'_, Result<Vec<unicron_core::ports::StoredSession>, unicron_core::StorageError>>
+    {
+        Box::pin(unicron_core::SessionStore::list_session_records_for_ticket(
+            &*self.inner,
+            ticket_id,
+        ))
+    }
+}
+
+#[derive(Clone)]
+struct FinalizationGateway {
+    inner: Arc<InMemorySessionGateway>,
+    close_failures: Arc<AtomicUsize>,
+    close_calls: Arc<AtomicUsize>,
+}
+
+impl unicron_server::state::AgentSessions for FinalizationGateway {
+    fn open(
+        &self,
+        request: unicron_core::SessionRequest,
+    ) -> BoxFuture<'_, Result<SessionHandle, unicron_core::GatewayError>> {
+        Box::pin(unicron_core::SessionGateway::open(&*self.inner, request))
+    }
+
+    fn send_prompt<'a>(
+        &'a self,
+        session_id: &'a str,
+        prompt: String,
+    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>> {
+        Box::pin(unicron_core::SessionGateway::send_prompt(
+            &*self.inner,
+            session_id,
+            prompt,
+        ))
+    }
+
+    fn close<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>> {
+        let call = self.close_calls.fetch_add(1, Ordering::SeqCst);
+        let failures = self.close_failures.load(Ordering::SeqCst);
+        if call < failures {
+            return Box::pin(async {
+                Err(unicron_core::GatewayError::Backend(
+                    "injected DELETE failure".to_string(),
+                ))
+            });
+        }
+        Box::pin(unicron_core::SessionGateway::close(
+            &*self.inner,
+            session_id,
+        ))
     }
 }
 
@@ -3354,6 +3480,7 @@ async fn done_transition_finalizes_open_sessions() {
     let (status, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
     assert_eq!(status, StatusCode::CREATED, "{session}");
     let session_id = session["session_id"].as_str().unwrap().to_string();
+    let mut events = app.services.fanout.subscribe();
 
     let (status, done) = post(
         &app,
@@ -3363,6 +3490,25 @@ async fn done_transition_finalizes_open_sessions() {
     .await;
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_eq!(done["status"], "done");
+    let activity = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            match events.recv().await.unwrap() {
+                BoardEvent::SessionActivity {
+                    session_id: event_id,
+                    generating,
+                    ..
+                } if event_id == session_id && !generating => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        activity.is_ok(),
+        "terminal finalization must publish SessionActivity"
+    );
 
     let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
     assert_eq!(detail["sessions"][0]["closed"], true, "{detail}");
@@ -3418,6 +3564,309 @@ async fn snapshot_failure_leaves_session_open_on_terminal_transition() {
         0
     );
     assert!(app.transcripts.read(&session_id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_delete_and_closure_write_leave_uncertain_sessions_retryable() {
+    // Failed remote DELETE must leave the session open and report zero closures.
+    let message_fetches = Arc::new(AtomicUsize::new(0));
+    let fetch_clone = message_fetches.clone();
+    let api = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get(move || {
+            fetch_clone.fetch_add(1, Ordering::SeqCst);
+            async {
+                axum::Json(json!({"data": [{
+                    "type": "assistant",
+                    "id": "msg_1",
+                    "time": {"created": 1700000000000i64},
+                    "agent": "stub",
+                    "content": [{"type": "text", "text": "before delete"}]
+                }]}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let mut app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "delete retry"})).await;
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    let inner_gateway = Arc::new(InMemorySessionGateway::new());
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let gateway = FinalizationGateway {
+        inner: inner_gateway.clone(),
+        close_failures: Arc::new(AtomicUsize::new(1)),
+        close_calls: close_calls.clone(),
+    };
+    let inner_store = Arc::new(InMemorySessionStore::new());
+    let store = Arc::new(FinalizationSessionStore {
+        inner: inner_store.clone(),
+        fail_record_closed: Arc::new(AtomicBool::new(false)),
+    });
+    let handle = unicron_core::SessionGateway::open(
+        &*inner_gateway,
+        unicron_core::SessionRequest {
+            ticket_id,
+            role: ActorRole::Implementer,
+            model: None,
+            directory: None,
+        },
+    )
+    .await
+    .unwrap();
+    unicron_core::SessionStore::record_opened(&*inner_store, &handle)
+        .await
+        .unwrap();
+    app.services.registry.insert(handle.clone());
+    app.services.sessions = Arc::new(gateway);
+    app.services.session_store = store.clone();
+
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        !unicron_core::SessionStore::list_session_records_for_ticket(&*inner_store, ticket_id,)
+            .await
+            .unwrap()[0]
+            .closed
+    );
+
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(close_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(message_fetches.load(Ordering::SeqCst), 2);
+    assert!(
+        unicron_core::SessionStore::list_session_records_for_ticket(&*inner_store, ticket_id,)
+            .await
+            .unwrap()[0]
+            .closed
+    );
+    server.abort();
+
+    // Closure write failure: after remote DELETE succeeds, retry persists
+    // closure without fetching or deleting the session again.
+    let message_fetches = Arc::new(AtomicUsize::new(0));
+    let fetch_clone = message_fetches.clone();
+    let api = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get(move || {
+            fetch_clone.fetch_add(1, Ordering::SeqCst);
+            async {
+                axum::Json(json!({"data": [{
+                    "type": "assistant",
+                    "id": "msg_2",
+                    "time": {"created": 1700000000001i64},
+                    "agent": "stub",
+                    "content": [{"type": "text", "text": "before closure write"}]
+                }]}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let mut app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "write retry"})).await;
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+    let inner_gateway = Arc::new(InMemorySessionGateway::new());
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let gateway = FinalizationGateway {
+        inner: inner_gateway.clone(),
+        close_failures: Arc::new(AtomicUsize::new(0)),
+        close_calls: close_calls.clone(),
+    };
+    let inner_store = Arc::new(InMemorySessionStore::new());
+    let store = Arc::new(FinalizationSessionStore {
+        inner: inner_store.clone(),
+        fail_record_closed: Arc::new(AtomicBool::new(true)),
+    });
+    let handle = unicron_core::SessionGateway::open(
+        &*inner_gateway,
+        unicron_core::SessionRequest {
+            ticket_id,
+            role: ActorRole::Implementer,
+            model: None,
+            directory: None,
+        },
+    )
+    .await
+    .unwrap();
+    unicron_core::SessionStore::record_opened(&*inner_store, &handle)
+        .await
+        .unwrap();
+    app.services.registry.insert(handle);
+    app.services.sessions = Arc::new(gateway);
+    app.services.session_store = store;
+
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(message_fetches.load(Ordering::SeqCst), 1);
+
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(message_fetches.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn restart_snapshot_saved_marker_accepts_typed_404_for_empty_200() {
+    let api = axum::Router::new()
+        .route(
+            "/api/session/{session_id}/message",
+            axum::routing::get(|| async { axum::Json(json!({"data": []})) }),
+        )
+        .route(
+            "/api/session/{session_id}",
+            axum::routing::get(|| async {
+                (StatusCode::NOT_FOUND, axum::Json(json!({"error":"gone"})))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let mut app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "crash restart"})).await;
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    let gateway = Arc::new(InMemorySessionGateway::new());
+    let handle = unicron_core::SessionGateway::open(
+        &*gateway,
+        unicron_core::SessionRequest {
+            ticket_id,
+            role: ActorRole::Implementer,
+            model: None,
+            directory: None,
+        },
+    )
+    .await
+    .unwrap();
+    let store = Arc::new(InMemorySessionStore::new());
+    unicron_core::SessionStore::record_opened(&*store, &handle)
+        .await
+        .unwrap();
+    unicron_core::SessionStore::mark_closing(&*store, &handle.session_id)
+        .await
+        .unwrap();
+    app.services.registry = SessionRegistry::new();
+    app.services.sessions = gateway;
+    app.services.session_store = store.clone();
+
+    app.transcripts
+        .append(
+            &handle.session_id,
+            &unicron_core::TranscriptEntry {
+                speaker: "assistant".to_string(),
+                content: "durable before crash".to_string(),
+                at: chrono::Utc::now(),
+                model: None,
+                previous_model: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        unicron_core::SessionStore::list_session_records_for_ticket(&*store, ticket_id,)
+            .await
+            .unwrap()[0]
+            .closed
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn snapshot_refuses_to_replace_durable_rows_with_unrenderable_live_rows() {
+    let app = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get(|| async {
+            axum::Json(json!({
+                "data": [{
+                    "type": "mystery",
+                    "id": "msg_unrenderable",
+                    "time": {"created": 1700000000000i64}
+                }]
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let test_app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(
+        &test_app,
+        "/api/tickets",
+        json!({"title": "snapshot guard"}),
+    )
+    .await;
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+    let (_, session) = post(
+        &test_app,
+        &format!("/api/tickets/{ticket_id}/sessions"),
+        json!({}),
+    )
+    .await;
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+
+    let durable = unicron_core::TranscriptEntry {
+        speaker: "assistant".to_string(),
+        content: "durable prior snapshot".to_string(),
+        at: chrono::Utc::now(),
+        model: None,
+        previous_model: None,
+    };
+    test_app
+        .transcripts
+        .append(&session_id, &durable)
+        .await
+        .unwrap();
+
+    let error = test_app
+        .services
+        .snapshot_session_transcript(&session_id)
+        .await
+        .unwrap_err();
+    assert!(error.contains("no renderable entries"), "{error}");
+    assert_eq!(
+        test_app.transcripts.read(&session_id).await.unwrap(),
+        vec![durable]
+    );
+
+    server.abort();
 }
 
 #[tokio::test]

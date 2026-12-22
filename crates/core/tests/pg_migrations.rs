@@ -91,6 +91,8 @@ async fn migrations_create_the_baseline_schema() {
         "state",
         "opened_at",
         "closed_at",
+        "closing",
+        "closing_phase",
     ] {
         assert!(
             session_columns.contains(&column.to_string()),
