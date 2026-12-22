@@ -496,6 +496,70 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
     await expect(transcript.locator(".msg-assistant .msg-role")).toHaveText("assistant");
   });
 
+  test("transcript shows model and effort and model switches", async ({ page }) => {
+    await page.goto(boardUrl());
+
+    const created = await api("POST", "/api/tickets", { title: "model effort transcript" });
+    const { id } = (await created.json()) as { id: string };
+    const opened = await api("POST", `/api/tickets/${id}/sessions`, {});
+    const { session_id: sessionId } = (await opened.json()) as { session_id: string };
+
+    await card(page, id).locator(".card-title").click();
+    const detail = page.locator(".detail");
+    await detail.getByRole("button", { name: "Transcript" }).click();
+    const transcript = page.locator(".transcript");
+    await expect(transcript).toBeVisible();
+    await expect(transcript).toContainText("No messages yet");
+
+    const modelA = { providerID: "litellm", id: "model-a", variant: "low" };
+    const modelB = { providerID: "anthropic", id: "claude-sonnet-4", variant: "high" };
+
+    await emitStub({
+      session_id: sessionId,
+      model_switch: {
+        model: modelA,
+        previous: {
+          providerID: "litellm",
+          id: "deepseek-ai/DeepSeek-V4-Flash",
+          variant: "default",
+        },
+      },
+    });
+    await emitStub({ session_id: sessionId, text: "first reply", model: modelA });
+    await expect(transcript).toContainText("first reply");
+
+    const firstAssistant = transcript.locator(".msg-assistant").first();
+    await expect(firstAssistant.locator(".msg-model")).toHaveText("litellm/model-a");
+    await expect(firstAssistant.locator(".msg-effort")).toHaveText("effort: low");
+    const firstSwitch = transcript.locator(".msg-model-switched").first();
+    await expect(firstSwitch).toContainText("from");
+    await expect(firstSwitch).toContainText("litellm/deepseek-ai/DeepSeek-V4-Flash");
+    await expect(firstSwitch).toContainText("default");
+    await expect(firstSwitch).toContainText("→");
+    await expect(firstSwitch).toContainText("litellm/model-a");
+    await expect(firstSwitch).toContainText("low");
+
+    await emitStub({
+      session_id: sessionId,
+      model_switch: { model: modelB, previous: modelA },
+    });
+    await emitStub({ session_id: sessionId, text: "second reply", model: modelB });
+    await expect(transcript).toContainText("second reply");
+
+    const switches = transcript.locator(".msg-model-switched");
+    await expect(switches).toHaveCount(2);
+    const secondSwitch = switches.last();
+    await expect(secondSwitch).toContainText("from");
+    await expect(secondSwitch).toContainText("litellm/model-a");
+    await expect(secondSwitch).toContainText("low");
+    await expect(secondSwitch).toContainText("anthropic/claude-sonnet-4");
+    await expect(secondSwitch).toContainText("high");
+
+    const secondAssistant = transcript.locator(".msg-assistant").last();
+    await expect(secondAssistant.locator(".msg-model")).toHaveText("anthropic/claude-sonnet-4");
+    await expect(secondAssistant.locator(".msg-effort")).toHaveText("effort: high");
+  });
+
   test("tool and subagent output stream into the transcript pane", async ({ page }) => {
     await page.goto(boardUrl());
 

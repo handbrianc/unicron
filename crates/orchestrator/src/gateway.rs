@@ -22,7 +22,7 @@ use chrono::{DateTime, Utc};
 use tracing::warn;
 use unicron_core::{
     ActorRole, GatewayError, SessionGateway, SessionHandle, SessionRequest, TicketId,
-    TranscriptEntry, USER_SPEAKER,
+    TranscriptEntry, TranscriptModel, USER_SPEAKER,
 };
 use unicron_opencode_client::{
     AssistantContent, ClientError, CreateSessionRequest, KnownContent, KnownMessage,
@@ -446,9 +446,9 @@ fn client_error(error: ClientError, session: &str) -> GatewayError {
 /// OpenCode adds later are skipped here rather than rendered blank — the
 /// client crate keeps them decodable for the raw-transcript lane.
 fn transcript_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
-    let (speaker, content, created) = match message {
+    let (speaker, content, created, model, previous_model) = match message {
         SessionMessage::Known(KnownMessage::User(m)) => {
-            (USER_SPEAKER, m.text.clone(), m.time.created)
+            (USER_SPEAKER, m.text.clone(), m.time.created, None, None)
         }
         SessionMessage::Known(KnownMessage::Assistant(m)) => {
             let text = m
@@ -460,13 +460,19 @@ fn transcript_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            ("assistant", text, m.time.created)
+            (
+                "assistant",
+                text,
+                m.time.created,
+                Some(core_transcript_model(&m.model)),
+                None,
+            )
         }
         SessionMessage::Known(KnownMessage::System(m)) => {
-            ("system", m.text.clone(), m.time.created)
+            ("system", m.text.clone(), m.time.created, None, None)
         }
         SessionMessage::Known(KnownMessage::Synthetic(m)) => {
-            ("synthetic", m.text.clone(), m.time.created)
+            ("synthetic", m.text.clone(), m.time.created, None, None)
         }
         SessionMessage::Known(KnownMessage::Idle(m)) => (
             SPEAKER_IDLE,
@@ -475,32 +481,68 @@ fn transcript_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
                 m.error.as_ref().map(|error| error.message.as_str()),
             ),
             m.time.created,
+            None,
+            None,
         ),
         SessionMessage::Known(KnownMessage::Shell(m)) => {
-            ("shell", m.command.clone(), m.time.created)
+            ("shell", m.command.clone(), m.time.created, None, None)
         }
         SessionMessage::Known(KnownMessage::Compaction(m)) => {
-            ("compaction", m.summary.clone(), m.time.created)
+            ("compaction", m.summary.clone(), m.time.created, None, None)
         }
-        SessionMessage::Known(KnownMessage::Skill(m)) => ("skill", m.name.clone(), m.time.created),
-        SessionMessage::Known(KnownMessage::AgentSwitched(m)) => {
-            ("agent-switched", m.agent.clone(), m.time.created)
+        SessionMessage::Known(KnownMessage::Skill(m)) => {
+            ("skill", m.name.clone(), m.time.created, None, None)
         }
-        SessionMessage::Known(KnownMessage::ModelSwitched(m)) => (
-            "model-switched",
-            format!("{}/{}", m.model.provider_id, m.model.id),
+        SessionMessage::Known(KnownMessage::AgentSwitched(m)) => (
+            "agent-switched",
+            m.agent.clone(),
             m.time.created,
+            None,
+            None,
         ),
-        SessionMessage::Known(KnownMessage::LocationSwitched(m)) => {
-            ("location-switched", String::new(), m.time.created)
+        SessionMessage::Known(KnownMessage::ModelSwitched(m)) => {
+            let current = core_transcript_model(&m.model);
+            let previous = m.previous.as_ref().map(core_transcript_model);
+            let content = match &previous {
+                Some(previous) => format!(
+                    "Model changed from {} to {}",
+                    previous.describe(),
+                    current.describe()
+                ),
+                None => format!("Model set to {}", current.describe()),
+            };
+            (
+                "model-switched",
+                content,
+                m.time.created,
+                Some(current),
+                previous,
+            )
         }
+        SessionMessage::Known(KnownMessage::LocationSwitched(m)) => (
+            "location-switched",
+            String::new(),
+            m.time.created,
+            None,
+            None,
+        ),
         SessionMessage::Unknown(_) => return None,
     };
     Some(TranscriptEntry {
         speaker: speaker.to_string(),
         content,
         at: epoch_millis_to_utc(Some(created)),
+        model,
+        previous_model,
     })
+}
+
+fn core_transcript_model(model: &ModelRef) -> TranscriptModel {
+    TranscriptModel {
+        provider: model.provider_id.clone(),
+        id: model.id.clone(),
+        variant: model.variant.clone(),
+    }
 }
 
 /// Speaker names the two transcript renderers share: the gateway's

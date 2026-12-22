@@ -2274,6 +2274,8 @@ mod tests {
             speaker: "assistant".to_string(),
             content: content.to_string(),
             at: unicron_core::time::now(),
+            model: None,
+            previous_model: None,
         }
     }
 
@@ -2284,6 +2286,8 @@ mod tests {
             speaker: crate::gateway::SPEAKER_IDLE.to_string(),
             content: marker.to_string(),
             at: unicron_core::time::now(),
+            model: None,
+            previous_model: None,
         }
     }
 
@@ -4648,6 +4652,8 @@ mod tests {
                 speaker: "user".into(),
                 content: "do the thing".into(),
                 at: unicron_core::time::now(),
+                model: None,
+                previous_model: None,
             }]),
             Verdict::Failed {
                 summary: "the transcript has no assistant message".to_string()
@@ -5682,6 +5688,8 @@ mod tests {
                         speaker: "user".to_string(),
                         content: prompt.clone(),
                         at: unicron_core::time::now(),
+                        model: None,
+                        previous_model: None,
                     });
                     let reply = if index == 0 {
                         Some(&self.selection_reply)
@@ -5704,6 +5712,8 @@ mod tests {
                     speaker: "user".to_string(),
                     content: task_prompt,
                     at: unicron_core::time::now(),
+                    model: None,
+                    previous_model: None,
                 },
             ];
             if let Some(reply) = &self.task_reply {

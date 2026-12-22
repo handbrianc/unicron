@@ -50,7 +50,8 @@ use crate::dto::{
 use crate::events::{EventFanout, InMemoryFanout};
 use mapping::{
     blocked_info, intake_info, intent_proof, next_free_change_id, slugify_title, store_entry,
-    suite_result, supplemental_doc_names, transcript_is_live, transcript_message, valid_change_id,
+    stored_transcript_message, suite_result, supplemental_doc_names, transcript_is_live,
+    transcript_message, valid_change_id,
 };
 
 /// Session slots the in-memory fan-out buffers before dropping the oldest for
@@ -458,13 +459,7 @@ impl AppServices {
                         messages: entries
                             .iter()
                             .filter(|entry| entry.speaker != "reasoning")
-                            .map(|entry| crate::dto::TranscriptMessage {
-                                id: None,
-                                role: entry.speaker.clone(),
-                                text: entry.content.clone(),
-                                at: Some(entry.at.to_rfc3339()),
-                                parts: Vec::new(),
-                            })
+                            .map(stored_transcript_message)
                             .collect(),
                         generating,
                         live: generating,
