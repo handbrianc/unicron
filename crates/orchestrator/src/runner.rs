@@ -15,10 +15,12 @@
 //! The piece catalog carries each piece's character length and the catalog
 //! total, and the piece prompt states the configured character budget
 //! ([`DEFAULT_PIECE_BUDGET_CHARS`] unless the server wiring overrides it) and
-//! asks for ids ordered by necessity. Resolved pieces are applied in selection
-//! order until the next piece would exceed the remaining budget; that piece
-//! and every later selection are omitted with a warning while the step
-//! proceeds with the kept pieces (design D1).
+//! asks for ids ordered by necessity, explaining that the runner applies the
+//! ordered selection as a budget prefix and that fewer genuinely necessary
+//! pieces are preferred to filling the budget. Resolved pieces are applied in
+//! selection order until the next piece would exceed the remaining budget;
+//! that piece and every later selection are omitted with a warning while the
+//! step proceeds with the kept pieces (design D1).
 //!
 //! When the configuration resolves an explicit selection model for the role
 //! (role override or instance default; see [`RoleModels::selection_model_for`])
@@ -40,7 +42,8 @@
 //! context. Ticket details are deduplicated so a current-state document that
 //! also appears among supplemental docs is rendered once (design D3). Task
 //! prompts carry concise operating rules (pinned versions, single-default
-//! decisions, no re-deriving context, bounded environment probes, CodeGraph
+//! decisions, no re-deriving context, bounded environment probes, avoiding
+//! redundant workflow-guide reads and duplicate build/test runs, CodeGraph
 //! scope with direct-read fallback, byte-check tools), with planner prompts
 //! pinning exact versions in `design.md` for downstream roles.
 //!
@@ -587,9 +590,11 @@ fn build_document_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &s
 /// The piece-pruning prompt delivered after document selection: the ticket's
 /// task context and the piece catalog restricted to the selected documents,
 /// asking the role agent to prune to only the pieces needed for its context.
-/// The prompt states the applicable character budget and asks for piece ids
-/// ordered by necessity (most necessary first) so the most necessary pieces
-/// fit within the budget.
+/// The prompt states the applicable character budget, asks for piece ids
+/// ordered by necessity (most necessary first), and explains that the runner
+/// applies the ordered selection as a budget prefix without requiring exact
+/// sum arithmetic; fewer genuinely necessary pieces are preferred over filling
+/// the budget.
 fn build_piece_selection_prompt(
     ticket: &Ticket,
     role: ActorRole,
@@ -613,9 +618,10 @@ fn build_piece_selection_prompt(
          message.\n\n\
          The piece catalog shows each piece's character length and the total character length. \
          The applicable character budget is {budget_chars} characters. Order the selected piece \
-         ids by necessity, most necessary first, so the pieces most necessary to this task fit \
-         within the character budget, and keep the combined selection within the {budget_chars} \
-         character budget.\n\n\
+         ids by necessity, most necessary first; the runner applies your ordered selection as a \
+         prefix that fits the budget, so you do not need to compute exact sums. Select only \
+         pieces genuinely necessary for this role and ticket, and prefer fewer pieces over \
+         filling the budget.\n\n\
          ## Selected documents and pieces\n{}\n\n\
          Reply with ONLY the marker line in exactly this format — no prose, no explanations, \
          no extra lines:\n\
@@ -826,6 +832,11 @@ fn build_task_prompt(
          - Do not re-derive facts already present in the ticket context.\n\
          - Do not probe speculatively for environment tools; after a missing utility, fall \
          back once to a simpler available approach.\n\
+         - Avoid redundant reading: use at most one OpenSpec workflow guide (skill or command) \
+         for your step, prefer `openspec instructions` over exploring full CLI help, and bound \
+         long file or shell output.\n\
+         - Avoid duplicate work: do not re-run the same build or test suite within a role \
+         unless inputs changed.\n\
          - Use CodeGraph for symbol lookup in non-trivial indexed codebases; read known paths \
          directly for tiny or new workspaces, or when CodeGraph output omits the source.\n\
          - Prefer `cmp`/`sha256sum`-style byte checks over shell-capture tricks.\n",
@@ -5216,8 +5227,20 @@ mod tests {
             "piece prompt asks for necessity-ordered ids: {prompt}"
         );
         assert!(
-            prompt.contains("fit within the character budget"),
-            "piece prompt asks for budget adherence: {prompt}"
+            prompt.contains("applies your ordered selection as a"),
+            "piece prompt explains runner-applied prefix budget: {prompt}"
+        );
+        assert!(
+            prompt.contains("prefix that fits the budget"),
+            "piece prompt explains runner-applied prefix budget: {prompt}"
+        );
+        assert!(
+            prompt.contains("do not need to compute exact sums"),
+            "piece prompt relieves exact-sum arithmetic: {prompt}"
+        );
+        assert!(
+            prompt.contains("prefer fewer pieces over filling the budget"),
+            "piece prompt prefers fewer necessary pieces: {prompt}"
         );
         assert!(prompt.contains("Do not perform the step yet"), "{prompt}");
         assert!(!prompt.contains("unicron-verdict:"), "{prompt}");
@@ -5448,6 +5471,13 @@ mod tests {
                     "Do not re-derive facts already present in the ticket context",
                     "Do not probe speculatively for environment tools",
                     "fall back once to a simpler available approach",
+                    "Avoid redundant reading",
+                    "at most one OpenSpec workflow guide (skill or command)",
+                    "prefer `openspec instructions` over exploring full CLI help",
+                    "bound long file or shell output",
+                    "Avoid duplicate work",
+                    "do not re-run the same build or test suite within a role",
+                    "unless inputs changed",
                     "Use CodeGraph for symbol lookup in non-trivial indexed codebases",
                     "read known paths directly for tiny or new workspaces",
                     "when CodeGraph output omits the source",

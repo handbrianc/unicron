@@ -269,27 +269,36 @@ context: |
     a valid empty piece selection, unknown/out-of-scope ids are ignored with a
     warning, malformed/missing selections fail the step, and no/empty library
     keeps the single-prompt behavior.
-  - Token-efficient agent runs (reduce-agent-token-verbosity): piece catalogs
-    show each piece's character length and the catalog total; piece-selection
-    prompts state the configured per-step character budget
-    (`UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS`, default 12000) and ask for
-    ids ordered by necessity. The runner applies selected pieces in selection
-    order while their verbatim text fits the budget, omits an over-budget
-    piece and later selections with a warning, and logs kept/omitted char
-    totals. When a selection model is configured the runner switches the same
-    session to it before the first selection prompt and restores the role task
-    model before the task prompt; switch/restore failures fail the step and
-    send no later prompt. Selection prompts ask only for the marker line.
-    When selection turns already carried the ticket's proposal/docs in the
-    session, task prompts reuse that context instead of repeating it (keeping
-    applied pieces, verifier retry context, role instructions, step ask, and
-    verdict protocol) and deduplicate identical current-state/supplemental
-    docs; the no-library path still sends full ticket context. All task
-    prompts carry concise operating rules (honor pinned versions, choose one
-    default when requirements decide, do not re-derive ticket facts, bound
-    speculative environment probing and fall back after a missing utility,
-    scope CodeGraph to non-trivial indexed lookups with direct-read fallback,
-    prefer `cmp`/`sha256sum` byte checks); the planner is directed to pin exact
+  - Token-efficient agent runs (reduce-agent-token-verbosity,
+    trim-selection-prompt-overhead): document catalogs and selected-document
+    piece-catalog headers render compact summary excerpts capped at 160
+    characters (word-boundary truncated with an ellipsis, full summary
+    retained on the document); piece catalogs show each piece's character
+    length and the catalog total; piece-selection prompts state the
+    configured per-step character budget
+    (`UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS`, default 12000), ask for ids
+    ordered by necessity, explain that the runner applies the ordered
+    selection as a budget prefix without requiring exact-sum arithmetic, and
+    prefer fewer genuinely necessary pieces over filling the budget. The
+    runner applies selected pieces in selection order while their verbatim
+    text fits the budget, omits an over-budget piece and later selections
+    with a warning, and logs kept/omitted char totals. When a selection model
+    is configured the runner switches the same session to it before the first
+    selection prompt and restores the role task model before the task prompt;
+    switch/restore failures fail the step and send no later prompt. Selection
+    prompts ask only for the marker line. When selection turns already
+    carried the ticket's proposal/docs in the session, task prompts reuse that
+    context instead of repeating it (keeping applied pieces, verifier retry
+    context, role instructions, step ask, and verdict protocol) and
+    deduplicate identical current-state/supplemental docs; the no-library path
+    still sends full ticket context. All task prompts carry concise operating
+    rules (honor pinned versions, choose one default when requirements decide,
+    do not re-derive ticket facts, bound speculative environment probing and
+    fall back after a missing utility, avoid redundant workflow-guide reads
+    and bound long output, avoid duplicate build/test runs within a role
+    unless inputs changed, scope CodeGraph to non-trivial indexed lookups with
+    direct-read fallback, prefer `cmp`/`sha256sum` byte checks); the planner
+    is directed to pin exact
     versions of direct dependencies, build/test plugins, and named toolchain
     commands in `design.md` (or the project-provided resolution rule), and
     downstream roles use those pins rather than re-researching latest. Fresh

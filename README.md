@@ -367,19 +367,25 @@ unicron references read-only. Its Markdown documents are indexed into
 documents and selectable pieces; before each role step the role agent first
 chooses only the bestpractices documents needed for its role and the ticket,
 then prunes those documents to only the pieces its role and ticket context
-needs. The piece catalog shows each piece's character length and total, and
-the pruning prompt states the configured character budget and asks for piece
-ids ordered by necessity; the runner applies selected pieces in that order up
-to the budget and omits any over-budget selection with a warning. Selection
+needs. Document catalogs (and the selected-document headers of piece
+catalogs) show a compact word-boundary summary excerpt capped at 160
+characters instead of the full summary. The piece catalog shows each piece's
+character length and total, and the pruning prompt states the configured
+character budget, asks for piece ids ordered by necessity, explains that the
+runner applies the ordered selection as a budget prefix without requiring
+exact-sum arithmetic, and prefers fewer genuinely necessary pieces over
+filling the budget; the runner applies selected pieces in that order up to
+the budget and omits any over-budget selection with a warning. Selection
 prompts ask only for the marker line, and when selection turns already
 delivered the ticket's proposal and documentation in the session, the task
 prompt reuses that context instead of repeating it (current-state and
 supplemental documentation with identical content appear once). Task prompts
 carry concise operating rules (honor pinned versions, avoid speculative
-environment probing, scope CodeGraph use, prefer `cmp`/`sha256sum` byte
-checks), and the planner is directed to pin exact dependency, plugin, and
-named toolchain versions in `design.md`, or the project-provided resolution
-rule, so downstream roles do not re-research them. Unicron reads only those
+environment probing, avoid redundant workflow-guide reading and duplicate
+build/test runs within a role, scope CodeGraph use, prefer `cmp`/`sha256sum`
+byte checks), and the planner is directed to pin exact dependency, plugin,
+and named toolchain versions in `design.md`, or the project-provided
+resolution rule, so downstream roles do not re-research them. Unicron reads only those
 selected pieces into the task prompt; every sidecar `src/` document,
 including the role-foundations volume, is selectable, and the sidecar
 repository's own `AGENTS.md` and any fixed baseline text are never injected.
