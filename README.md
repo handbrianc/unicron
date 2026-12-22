@@ -24,13 +24,14 @@ CLI), and reuses an already-running one otherwise.
    docker compose up -d
    ```
 
-   The app mounts a dedicated projects volume at `/projects`
+   The app mounts a dedicated projects directory at `/projects`
    (`UNICRON_PROJECTS_ROOT`); the unicron checkout itself is not mounted, so
    nothing unicron-specific leaks into the projects the factory builds.
-   By default that volume is Docker-managed (`projects`). To expose the
-   projects directory on the host instead, set `UNICRON_PROJECTS_HOST_PATH`
-   in `.env` to a host directory (absolute, or `./` relative): Compose then
-   bind-mounts that directory into the app and the read-only `lean-verifier`
+   By default that directory is the host's `~/project` (the `project` folder
+   under the home directory of the machine running Compose). Set
+   `UNICRON_PROJECTS_HOST_PATH` in `.env` to another host directory (absolute
+   or `./` relative) — or to `projects` to use the Docker-managed named volume
+   — and Compose bind-mounts it into the app and the read-only `lean-verifier`
    container at `UNICRON_PROJECTS_ROOT` (see "Project toolchains" below). Open
    the board at <http://localhost:8080> and create the first project from the
    create-project form: the name you type becomes the top-level folder
@@ -125,8 +126,10 @@ UNICRON_PROJECTS_ROOT=/home/user/projects
 ```
 
 `UNICRON_PROJECTS_HOST_PATH` is the host-side bind source; unset or empty
-keeps the Docker-managed named volume `projects`. Use an absolute path or a
-`./` relative path. `UNICRON_PROJECTS_ROOT` is the in-container projects root
+defaults to `~/project` on the host running Compose (Compose expands `~` to
+the host's home directory). Use an absolute path, a `./` relative path, or
+`projects` to keep the Docker-managed named volume `projects`.
+`UNICRON_PROJECTS_ROOT` is the in-container projects root
 (default `/projects`) and the verifier's allowlisted root
 (`UNICRON_LEAN_VERIFIER_ROOTS`). The app mounts the projects source there
 writable and `lean-verifier` mounts the same source read-only there. Setting

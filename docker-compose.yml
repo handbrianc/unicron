@@ -75,11 +75,11 @@ services:
     volumes:
       # The projects root (UNICRON_PROJECTS_ROOT): dashboard-created projects
       # live here as <root>/<name>, one folder per project, durable across
-      # restarts. UNICRON_PROJECTS_HOST_PATH selects the host bind source:
-      # unset or empty keeps the Docker-managed named volume `projects`; an
-      # absolute path (or a ./ relative path) bind-mounts that host directory
-      # at UNICRON_PROJECTS_ROOT instead.
-      - ${UNICRON_PROJECTS_HOST_PATH:-projects}:${UNICRON_PROJECTS_ROOT:-/projects}
+      # restarts. The host source defaults to ~/project (expanded to the home
+      # directory's project on the host running Compose); set
+      # UNICRON_PROJECTS_HOST_PATH in .env to an absolute or ./ relative host
+      # directory, or to `projects` to use the Docker-managed named volume.
+      - ${UNICRON_PROJECTS_HOST_PATH:-~/project}:${UNICRON_PROJECTS_ROOT:-/projects}
       - lean-verifier-socket:/run/lean-verifier
     ports:
       # The board's OpenCode deep links are same-origin: the dashboard
@@ -110,9 +110,10 @@ services:
       UNICRON_LEAN_VERIFIER_WORKER: "1"
       UNICRON_LEAN_BIN: /opt/lean/bin/lean
     volumes:
-      # Same projects source as the app, mounted read-only at the same root
-      # the worker allowlists (UNICRON_LEAN_VERIFIER_ROOTS).
-      - ${UNICRON_PROJECTS_HOST_PATH:-projects}:${UNICRON_PROJECTS_ROOT:-/projects}:ro
+      # Same projects source as the app (default ~/project on the host, or
+      # UNICRON_PROJECTS_HOST_PATH), mounted read-only at the same root the
+      # worker allowlists (UNICRON_LEAN_VERIFIER_ROOTS).
+      - ${UNICRON_PROJECTS_HOST_PATH:-~/project}:${UNICRON_PROJECTS_ROOT:-/projects}:ro
       - lean-verifier-socket:/run/lean-verifier
     network_mode: none
     read_only: true
