@@ -70,9 +70,10 @@ RUN set -eux; \
         "$root/home/unicron/.config/opencode"; \
     cp -aL /etc/ssl/certs/ca-certificates.crt "$root/etc/ssl/certs/"; \
     ln -s certs/ca-certificates.crt "$root/etc/ssl/cert.pem"; \
-    cp -a /etc/passwd /etc/group "$root/etc/"; \
-    printf 'unicron:x:1000:1000:unicron:/home/unicron:/bin/sh\n' >> "$root/etc/passwd"; \
-    printf 'unicron:x:1000:\n' >> "$root/etc/group"; \
+    cp -a /etc/passwd "$root/etc/passwd.base"; \
+    cp -a /etc/group "$root/etc/group.base"; \
+    ln -s /tmp/unicron-identity/passwd "$root/etc/passwd"; \
+    ln -s /tmp/unicron-identity/group "$root/etc/group"; \
     cp -a /etc/ssh/ssh_config "$root/etc/ssh/"; \
     install -D -m 0755 /usr/bin/git "$root/usr/bin/git"; \
     install -D -m 0755 /usr/bin/ssh "$root/usr/bin/ssh"; \
@@ -139,10 +140,12 @@ RUN set -eux; \
         "$root/home/unicron/.config/opencode"; \
     cp -aL /etc/ssl/certs/ca-certificates.crt "$root/etc/ssl/certs/"; \
     ln -s certs/ca-certificates.crt "$root/etc/ssl/cert.pem"; \
-    cp -a /etc/nsswitch.conf /etc/passwd /etc/group /etc/protocols /etc/services \
+    cp -a /etc/nsswitch.conf /etc/protocols /etc/services \
         "$root/etc/"; \
-    printf 'unicron:x:1000:1000:unicron:/home/unicron:/bin/sh\n' >> "$root/etc/passwd"; \
-    printf 'unicron:x:1000:\n' >> "$root/etc/group"; \
+    cp -a /etc/passwd "$root/etc/passwd.base"; \
+    cp -a /etc/group "$root/etc/group.base"; \
+    ln -s /tmp/unicron-identity/passwd "$root/etc/passwd"; \
+    ln -s /tmp/unicron-identity/group "$root/etc/group"; \
     cp -a /etc/ssh/ssh_config "$root/etc/ssh/"; \
     cp -a /usr/local/lib/node_modules "$root/usr/local/lib/"; \
     cp -a /usr/local/bin/openspec /usr/local/bin/codegraph /usr/local/bin/opencode \
@@ -267,6 +270,7 @@ CMD ["intent-proof-verifier"]
 # with the host runtime user (`UNICRON_UID`/`UNICRON_GID`).
 FROM scratch AS app
 COPY --from=app-toolchain /out/rootfs/ /
+COPY --chmod=0755 docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint
 COPY --from=cargo-builder --chmod=1777 /out/empty-tmp /tmp
 COPY --from=cargo-builder /out/bin/unicron /usr/local/bin/unicron
 COPY --from=cargo-builder /out/unicron.toml /app/unicron.toml
@@ -277,6 +281,7 @@ ENV HOME=/home/unicron
 WORKDIR /app
 EXPOSE 8080
 USER 1000:1000
+ENTRYPOINT ["runtime-entrypoint"]
 CMD ["unicron", "serve"]
 
 # Shared full-flow e2e image: app runtime + stub server + Lean verifier, all
@@ -303,6 +308,7 @@ ENV UNICRON_LEAN_BIN=/opt/lean/bin/lean
 WORKDIR /app
 EXPOSE 8080
 USER 1000:1000
+ENTRYPOINT ["runtime-entrypoint"]
 CMD ["unicron", "serve"]
 
 # ---------------------------------------------------------------------------
@@ -312,6 +318,7 @@ CMD ["unicron", "serve"]
 # ---------------------------------------------------------------------------
 FROM scratch AS unicron
 COPY --from=git-tools /out/rootfs/ /
+COPY --chmod=0755 docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint
 COPY --from=cargo-builder --chmod=1777 /out/empty-tmp /tmp
 COPY --from=cargo-builder /out/bin/unicron /usr/local/bin/unicron
 COPY --from=cargo-builder /out/unicron.toml /app/unicron.toml
@@ -322,4 +329,5 @@ ENV HOME=/home/unicron
 WORKDIR /app
 EXPOSE 8080
 USER 1000:1000
+ENTRYPOINT ["runtime-entrypoint"]
 CMD ["unicron", "serve"]
