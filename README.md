@@ -90,9 +90,9 @@ named targets per service:
 - `stub` — the stub OpenCode server binary alone.
 - `e2e` — the combined full-flow E2E image.
 
-The non-verifier runtime targets default to non-root UID/GID `1000:1000`,
-with a writable `/home/unicron` home (`HOME=/home/unicron`). The app, e2e,
-and slim images generate a matching `unicron` passwd/group entry at startup,
+The non-verifier runtime targets default to non-root UID/GID `1000:1000`.
+The app, e2e, and slim images provide a writable `/home/unicron` home
+(`HOME=/home/unicron`) and generate a matching `unicron` passwd/group entry at startup,
 including for arbitrary `docker run --user` identities, so SSH can resolve
 the runtime user. Compose overrides the identity with the host user's
 `UNICRON_UID`/`UNICRON_GID`. Do not override the image entrypoint without
@@ -161,7 +161,7 @@ older root-running container, stop the stack and migrate it once:
 
 ```bash
 docker compose down
-docker compose run --rm --no-deps --user 0:0 --entrypoint /bin/sh \
+docker compose run --rm --no-deps --user 0:0 --cap-add DAC_OVERRIDE --entrypoint /bin/sh \
   projects-init -c 'chown -R "$UNICRON_UID:$UNICRON_GID" /projects'
 ```
 
