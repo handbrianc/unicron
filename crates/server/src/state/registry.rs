@@ -2,6 +2,7 @@
 //! knows about (the persisted session store cannot carry the generating flag
 //! or list closed sessions).
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
@@ -18,14 +19,33 @@ pub struct SessionEntry {
     pub opened_at: DateTime<Utc>,
     /// The session is currently generating (OpenCode reported activity).
     pub active: bool,
-    /// Closed by a human stop action.
+    /// Persisted closed state (closed by a stop/finalization action).
     pub closed: bool,
+    /// When the session was closed, when known.
+    pub closed_at: Option<DateTime<Utc>>,
 }
 
 /// Live session registry (shared mutable state, mutex-guarded).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct SessionRegistry {
     entries: Arc<Mutex<Vec<SessionEntry>>>,
+    /// Serializes snapshot/delete/closure-write phases across concurrent
+    /// finalizers and role-step snapshots.
+    pub finalization_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Successful remote DELETEs observed by this process.  This distinguishes
+    /// them from failed DELETEs and keeps closure-write retries from deleting
+    /// again or reporting closure too early.
+    remote_closed: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Default for SessionRegistry {
+    fn default() -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(Vec::new())),
+            finalization_lock: Arc::new(tokio::sync::Mutex::new(())),
+            remote_closed: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
 }
 
 /// Locks the registry's mutex, recovering the entries after a poison (design
@@ -33,6 +53,10 @@ pub struct SessionRegistry {
 /// the lock, and the entry list is small — recovering beats panicking a
 /// request task.
 fn lock(mutex: &Mutex<Vec<SessionEntry>>) -> std::sync::MutexGuard<'_, Vec<SessionEntry>> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_set(mutex: &Mutex<HashSet<String>>) -> std::sync::MutexGuard<'_, HashSet<String>> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -57,6 +81,7 @@ impl SessionRegistry {
             opened_at: handle.opened_at,
             active: false,
             closed: false,
+            closed_at: None,
         });
     }
 
@@ -87,7 +112,19 @@ impl SessionRegistry {
         {
             entry.closed = true;
             entry.active = false;
+            if entry.closed_at.is_none() {
+                entry.closed_at = Some(Utc::now());
+            }
         }
+        lock_set(&self.remote_closed).remove(session_id);
+    }
+
+    pub fn mark_remote_closed(&self, session_id: &str) {
+        lock_set(&self.remote_closed).insert(session_id.to_string());
+    }
+
+    pub fn remote_closed(&self, session_id: &str) -> bool {
+        lock_set(&self.remote_closed).contains(session_id)
     }
 
     pub fn ticket_of(&self, session_id: &str) -> Option<TicketId> {

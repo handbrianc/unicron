@@ -9,7 +9,10 @@
 #![cfg(feature = "ssr")]
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -29,6 +32,7 @@ use unicron_orchestrator::TranscriptMirror;
 use unicron_server::bootstrap::{
     BootstrapError, BootstrapReport, BootstrapStep, ProjectBootstrapper,
 };
+use unicron_server::dto::BoardEvent;
 use unicron_server::state::{AppServices, ProjectHandle, SessionRegistry};
 use unicron_server::{events::InMemoryFanout, serve::build_router};
 
@@ -66,6 +70,128 @@ impl ProjectBootstrapper for TestBootstrap {
             }
             Ok(BootstrapReport::default())
         })
+    }
+}
+
+#[derive(Clone)]
+struct FinalizationSessionStore {
+    inner: Arc<InMemorySessionStore>,
+    fail_record_closed: Arc<AtomicBool>,
+}
+
+impl unicron_server::state::SessionLedger for FinalizationSessionStore {
+    fn record_opened<'a>(
+        &'a self,
+        handle: &'a SessionHandle,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::SessionStore::record_opened(
+            &*self.inner,
+            handle,
+        ))
+    }
+
+    fn record_closed<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        let fail = self.fail_record_closed.swap(false, Ordering::SeqCst);
+        Box::pin(async move {
+            if fail {
+                Err(unicron_core::StorageError::Backend(
+                    "injected closure write failure".to_string(),
+                ))
+            } else {
+                unicron_core::SessionStore::record_closed(&*self.inner, session_id).await
+            }
+        })
+    }
+
+    fn mark_closing<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::SessionStore::mark_closing(
+            &*self.inner,
+            session_id,
+        ))
+    }
+
+    fn mark_remote_closed<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::SessionStore::mark_remote_closed(
+            &*self.inner,
+            session_id,
+        ))
+    }
+
+    fn list_for_ticket(
+        &self,
+        ticket_id: unicron_core::TicketId,
+    ) -> BoxFuture<'_, Result<Vec<SessionHandle>, unicron_core::StorageError>> {
+        Box::pin(unicron_core::SessionStore::list_for_ticket(
+            &*self.inner,
+            ticket_id,
+        ))
+    }
+
+    fn list_session_records_for_ticket(
+        &self,
+        ticket_id: unicron_core::TicketId,
+    ) -> BoxFuture<'_, Result<Vec<unicron_core::ports::StoredSession>, unicron_core::StorageError>>
+    {
+        Box::pin(unicron_core::SessionStore::list_session_records_for_ticket(
+            &*self.inner,
+            ticket_id,
+        ))
+    }
+}
+
+#[derive(Clone)]
+struct FinalizationGateway {
+    inner: Arc<InMemorySessionGateway>,
+    close_failures: Arc<AtomicUsize>,
+    close_calls: Arc<AtomicUsize>,
+}
+
+impl unicron_server::state::AgentSessions for FinalizationGateway {
+    fn open(
+        &self,
+        request: unicron_core::SessionRequest,
+    ) -> BoxFuture<'_, Result<SessionHandle, unicron_core::GatewayError>> {
+        Box::pin(unicron_core::SessionGateway::open(&*self.inner, request))
+    }
+
+    fn send_prompt<'a>(
+        &'a self,
+        session_id: &'a str,
+        prompt: String,
+    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>> {
+        Box::pin(unicron_core::SessionGateway::send_prompt(
+            &*self.inner,
+            session_id,
+            prompt,
+        ))
+    }
+
+    fn close<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>> {
+        let call = self.close_calls.fetch_add(1, Ordering::SeqCst);
+        let failures = self.close_failures.load(Ordering::SeqCst);
+        if call < failures {
+            return Box::pin(async {
+                Err(unicron_core::GatewayError::Backend(
+                    "injected DELETE failure".to_string(),
+                ))
+            });
+        }
+        Box::pin(unicron_core::SessionGateway::close(
+            &*self.inner,
+            session_id,
+        ))
     }
 }
 
@@ -789,10 +915,16 @@ async fn session_lifecycle_and_transcript_link_check() {
         "{transcript}"
     );
 
-    // Stop closes every open session and reports the count.
+    // Stop attempts finalization, but OpenCode is unreachable here, so the
+    // snapshot fails and the session stays open for a later retry (closing
+    // after a failed snapshot would discard the only transcript). Nothing is
+    // closed and a repeat call remains a no-op.
     let (status, stopped) = post(&app, &format!("/api/tickets/{id}/stop"), json!({})).await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
-    assert_eq!(stopped["closed"], 1);
+    assert_eq!(stopped["closed"], 0);
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["sessions"][0]["closed"], false, "{detail}");
     let (status, stopped) = post(&app, &format!("/api/tickets/{id}/stop"), json!({})).await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
     assert_eq!(stopped["closed"], 0);
@@ -2779,4 +2911,986 @@ async fn a_resumed_create_preserves_the_folder_when_bootstrap_fails() {
             Some(project_dir.to_string_lossy().into_owned())
         );
     }
+}
+
+/// A fresh server wiring over the same stores with an empty live registry —
+/// what a restart looks like after the previous server closed sessions.
+fn restarted_services(app: &TestApp) -> AppServices {
+    AppServices {
+        tickets: app.services.tickets.clone(),
+        sessions: app.services.sessions.clone(),
+        session_store: app.services.session_store.clone(),
+        transcripts: app.services.transcripts.clone(),
+        escalations: app.services.escalations.clone(),
+        factory_state: app.services.factory_state.clone(),
+        fanout: app.services.fanout.clone(),
+        client: app.services.client.clone(),
+        registry: SessionRegistry::new(),
+        project: app.services.project.clone(),
+        boot_binding: app.services.boot_binding.clone(),
+        binding_lock: app.services.binding_lock.clone(),
+        projects_root: app.services.projects_root.clone(),
+        triggers: app.services.triggers.clone(),
+        project_bootstrapper: app.services.project_bootstrapper.clone(),
+        bootstrap_lock: app.services.bootstrap_lock.clone(),
+    }
+}
+
+#[tokio::test]
+async fn session_model_and_persisted_closed_state_survive_restart() {
+    let (_dir, project) = tmp_project();
+    let (base, server, _down) = stub_opencode().await;
+    let app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "restart proof"})).await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+
+    let model = "litellm/deepseek-ai/DeepSeek-V4-Flash#high";
+    let (status, session) = post(
+        &app,
+        &format!("/api/tickets/{id}/sessions"),
+        json!({"model": model}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{session}");
+    assert_eq!(session["model"], model);
+    assert_eq!(session["closed"], false);
+    assert!(session["closed_at"].is_null());
+
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["sessions"][0]["model"], model);
+    assert_eq!(detail["sessions"][0]["closed"], false);
+    assert!(detail["sessions"][0]["closed_at"].is_null());
+
+    let (status, stopped) = post(&app, &format!("/api/tickets/{id}/stop"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert_eq!(stopped["closed"], 1);
+
+    // A restarted server has no live registry entries; the persisted session
+    // records still carry the model, closed flag, and closure timestamp.
+    let restarted = restarted_services(&app);
+    let ticket_id: uuid::Uuid = id.parse().unwrap();
+    let detail = restarted.ticket_detail(ticket_id).await.unwrap();
+    assert_eq!(detail.sessions.len(), 1);
+    assert_eq!(detail.sessions[0].model.as_deref(), Some(model));
+    assert!(detail.sessions[0].closed);
+    assert!(detail.sessions[0].closed_at.is_some());
+    assert!(!detail.sessions[0].active);
+    server.abort();
+}
+
+#[tokio::test]
+async fn live_transcript_paginates_sorts_oldest_first_and_drops_blank_rows() {
+    let app = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get(
+            move |axum::extract::Query(query): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| async move {
+                if query.contains_key("cursor") {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({"data": [
+                            {"type": "assistant", "id": "msg_2",
+                             "time": {"created": 1700000002000i64},
+                             "agent": "stub",
+                             "model": {"providerID": "litellm", "id": "model-a"},
+                             "content": [{"type": "text", "text": "second"}]}
+                        ]})),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "data": [
+                                {"type": "assistant", "id": "msg_3",
+                                 "time": {"created": 1700000003000i64},
+                                 "agent": "stub",
+                                 "model": {"providerID": "litellm", "id": "model-a"},
+                                 "content": [{"type": "text", "text": "third"}]},
+                                {"type": "mystery", "id": "msg_blank",
+                                 "time": {"created": 1700000002500i64}},
+                                {"type": "user", "id": "msg_1",
+                                 "time": {"created": 1700000001000i64},
+                                 "text": "first"},
+                                {"type": "system", "id": "msg_sys",
+                                 "time": {"created": 1700000000500i64},
+                                 "text": "system prompt"}
+                            ],
+                            "cursor": {"next": "page-2"}
+                        })),
+                    )
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let test_app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(&test_app, "/api/tickets", json!({"title": "pages"})).await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let (_, session) = post(&test_app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+
+    let (status, transcript) = get(
+        &test_app,
+        &format!("/api/tickets/{id}/sessions/{session_id}/transcript"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{transcript}");
+    assert!(transcript["error"].is_null(), "{transcript}");
+    let messages = transcript["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4, "{transcript}");
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, vec!["system", "user", "assistant", "assistant"]);
+    let texts: Vec<&str> = messages
+        .iter()
+        .map(|message| message["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, vec!["system prompt", "first", "second", "third"]);
+    let times: Vec<&str> = messages
+        .iter()
+        .map(|message| message["at"].as_str().unwrap())
+        .collect();
+    let mut sorted = times.clone();
+    sorted.sort();
+    assert_eq!(times, sorted);
+    assert!(
+        messages.iter().all(|message| message["role"] != "mystery"),
+        "blank unknown message is filtered: {transcript}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn closed_session_empty_live_list_returns_all_stored_entries_chronologically() {
+    let app = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get(|| async { axum::Json(json!({"data": []})) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let test_app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(
+        &test_app,
+        "/api/tickets",
+        json!({"title": "closed fallback"}),
+    )
+    .await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let (_, session) = post(&test_app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+
+    let base_time =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(1_700_000_000_000).unwrap();
+    let entry = |speaker: &str, content: &str, offset_ms: i64| unicron_core::TranscriptEntry {
+        speaker: speaker.to_string(),
+        content: content.to_string(),
+        at: base_time + chrono::Duration::milliseconds(offset_ms),
+        model: None,
+        previous_model: None,
+    };
+    // Store in reverse chronological order, with reasoning and blank rows
+    // mixed in: the fallback must return every valid row, sorted oldest-first.
+    for index in (0..70i64).rev() {
+        let speaker = match index % 3 {
+            0 => "user",
+            1 => "assistant",
+            _ => "idle",
+        };
+        let content = if speaker == "idle" {
+            "Run succeeded".to_string()
+        } else {
+            format!("entry {index}")
+        };
+        test_app
+            .transcripts
+            .append(&session_id, &entry(speaker, &content, index * 1_000))
+            .await
+            .unwrap();
+    }
+    test_app
+        .transcripts
+        .append(
+            &session_id,
+            &entry("reasoning", "private reasoning", 80_000),
+        )
+        .await
+        .unwrap();
+    test_app
+        .transcripts
+        .append(&session_id, &entry("assistant", "   ", 81_000))
+        .await
+        .unwrap();
+
+    let (status, transcript) = get(
+        &test_app,
+        &format!("/api/tickets/{id}/sessions/{session_id}/transcript"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{transcript}");
+    assert!(transcript["error"].is_null(), "{transcript}");
+    let messages = transcript["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 70, "no row cap or reasoning/blank rows");
+    assert!(
+        !transcript.to_string().contains("private reasoning"),
+        "{transcript}"
+    );
+    let times: Vec<&str> = messages
+        .iter()
+        .map(|message| message["at"].as_str().unwrap())
+        .collect();
+    let mut sorted = times.clone();
+    sorted.sort();
+    assert_eq!(times, sorted, "fallback is chronological oldest-first");
+    for (index, message) in messages.iter().enumerate() {
+        match index % 3 {
+            1 => assert_eq!(message["text"], format!("entry {index}")),
+            2 => assert_eq!(message["text"], "Run succeeded"),
+            _ => assert_eq!(message["text"], format!("entry {index}")),
+        }
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn snapshot_maps_system_and_tool_summaries_and_excludes_reasoning() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let down = Arc::new(AtomicBool::new(false));
+    let kill = down.clone();
+    let messages = json!({
+        "data": [
+            {"type": "user", "id": "msg_u1",
+             "time": {"created": 1700000000000i64}, "text": "prompt"},
+            {"type": "system", "id": "msg_sys",
+             "time": {"created": 1700000000500i64}, "text": "system rules"},
+            {"type": "assistant", "id": "msg_a1",
+             "time": {"created": 1700000001000i64},
+             "agent": "stub",
+             "model": {"providerID": "litellm", "id": "model-a", "variant": "high"},
+             "content": [
+                 {"type": "reasoning", "text": "secret thinking"},
+                 {"type": "tool", "id": "call_1", "name": "shell",
+                  "state": {"status": "completed", "input": {"command": "ls"},
+                            "content": [{"type": "text", "text": "ok"}], "metadata": {}},
+                  "time": {"created": 1700000001000i64}}
+             ]},
+            {"type": "mystery", "id": "msg_blank",
+             "time": {"created": 1700000001200i64}},
+            {"type": "assistant", "id": "msg_a2",
+             "time": {"created": 1700000001500i64},
+             "agent": "stub",
+             "model": {"providerID": "litellm", "id": "model-a"},
+             "content": [{"type": "reasoning", "text": "only private"}]}
+        ]
+    });
+    let app = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get(move || {
+            let down = kill.clone();
+            let messages = messages.clone();
+            async move {
+                if down.load(Ordering::SeqCst) {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(Value::Null));
+                }
+                (StatusCode::OK, axum::Json(messages))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let test_app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(
+        &test_app,
+        "/api/tickets",
+        json!({"title": "snapshot mapping"}),
+    )
+    .await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let (_, session) = post(&test_app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+
+    let (status, stopped) = post(&test_app, &format!("/api/tickets/{id}/stop"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert_eq!(stopped["closed"], 1);
+
+    let stored = test_app.transcripts.read(&session_id).await.unwrap();
+    let speakers: Vec<&str> = stored.iter().map(|entry| entry.speaker.as_str()).collect();
+    assert_eq!(speakers, vec!["user", "system", "assistant"]);
+    assert_eq!(stored[1].content, "system rules");
+    assert_eq!(stored[2].content, "[tool shell — completed]");
+    assert_eq!(stored[0].at.timestamp_millis(), 1_700_000_000_000);
+    assert_eq!(stored[1].at.timestamp_millis(), 1_700_000_000_500);
+    assert_eq!(stored[2].at.timestamp_millis(), 1_700_000_001_000);
+
+    // Once OpenCode is gone the fallback returns the complete chronological
+    // snapshot with system/tool content and no reasoning or blank rows.
+    down.store(true, Ordering::SeqCst);
+    let (status, transcript) = get(
+        &test_app,
+        &format!("/api/tickets/{id}/sessions/{session_id}/transcript"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{transcript}");
+    assert!(transcript["error"].is_null(), "{transcript}");
+    let messages = transcript["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3, "{transcript}");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "system");
+    assert_eq!(messages[1]["text"], "system rules");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["text"], "[tool shell — completed]");
+    assert!(
+        !transcript.to_string().contains("secret thinking")
+            && !transcript.to_string().contains("only private"),
+        "{transcript}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn ticket_detail_exposes_best_practices_audit_records() {
+    use unicron_core::{
+        Actor, BestPracticesAudit, KeptPieceAudit, OmittedPieceAudit, PracticeAttestation,
+        QaAdherence, StepOutcome,
+    };
+
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (status, ticket) = post(&app, "/api/tickets", json!({"title": "audit proof"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    // A fresh ticket carries the empty audit list.
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["best_practices_audit"], json!([]), "{detail}");
+
+    let mut stored = app.services.tickets.get(id).await.unwrap().unwrap();
+
+    let mut implementer = BestPracticesAudit::new(ActorRole::Implementer, 100);
+    implementer.outcome = StepOutcome::Completed;
+    implementer.task_model = Some("litellm/deepseek-ai/DeepSeek-V4-Flash#high".to_string());
+    implementer.task_effort = Some("high".to_string());
+    implementer.selection_model = Some("provider/selector".to_string());
+    implementer.selection_effort = Some("default".to_string());
+    implementer.selected_documents = vec!["vol-01-code".to_string()];
+    implementer.requested_pieces = vec![
+        "vol-01-code#1-1-clarity".to_string(),
+        "vol-01-code#2-3-tests".to_string(),
+        "vol-01-code#9-big".to_string(),
+    ];
+    let mut applied = KeptPieceAudit::new("vol-01-code#1-1-clarity", "vol-01-code", 42);
+    applied.attestation = PracticeAttestation::applied("added focused tests");
+    let missing = KeptPieceAudit::new("vol-01-code#2-3-tests", "vol-01-code", 11);
+    implementer.kept_pieces = vec![applied, missing];
+    implementer.omitted_pieces = vec![
+        OmittedPieceAudit::over_budget("vol-01-code#9-big", "vol-01-code", 500),
+        OmittedPieceAudit::duplicate_or_subsumed("vol-01-code#10-dup", "vol-01-code", 80),
+        OmittedPieceAudit::unknown("vol-01-code#11-unknown"),
+    ];
+    implementer.total_chars = 53;
+    implementer.selection_ran = true;
+    stored.record_best_practices_audit(
+        Actor::agent(ActorRole::Implementer, "impl-session"),
+        implementer,
+    );
+
+    let mut verifier_pass = BestPracticesAudit::new(ActorRole::Verifier, 200);
+    verifier_pass.outcome = StepOutcome::Failed;
+    verifier_pass.failure_stage = Some("transcript_fetch".to_string());
+    verifier_pass.qa_adherence = Some(QaAdherence::passed(Some(
+        "guardrails satisfied".to_string(),
+    )));
+    stored.record_best_practices_audit(
+        Actor::agent(ActorRole::Verifier, "verifier-pass"),
+        verifier_pass,
+    );
+
+    let mut verifier_fail = BestPracticesAudit::new(ActorRole::Verifier, 200);
+    verifier_fail.qa_adherence = Some(QaAdherence::failed("missing integration tests"));
+    stored.record_best_practices_audit(
+        Actor::agent(ActorRole::Verifier, "verifier-fail"),
+        verifier_fail,
+    );
+
+    let mut verifier_missing = BestPracticesAudit::new(ActorRole::Verifier, 200);
+    verifier_missing.selection_skipped_reason = Some("no library configured".to_string());
+    verifier_missing.qa_adherence = Some(QaAdherence::Missing);
+    stored.record_best_practices_audit(
+        Actor::agent(ActorRole::Verifier, "verifier-missing"),
+        verifier_missing,
+    );
+
+    app.services.tickets.save(&mut stored).await.unwrap();
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let audits = detail["best_practices_audit"].as_array().unwrap();
+    assert_eq!(audits.len(), 4, "{detail}");
+
+    let first = &audits[0];
+    assert_eq!(first["role"], "implementer");
+    assert_eq!(first["outcome"], "completed");
+    assert_eq!(
+        first["task_model"],
+        "litellm/deepseek-ai/DeepSeek-V4-Flash#high"
+    );
+    assert_eq!(first["task_effort"], "high");
+    assert_eq!(first["selection_model"], "provider/selector");
+    assert_eq!(first["selection_effort"], "default");
+    assert_eq!(first["selected_documents"], json!(["vol-01-code"]));
+    assert_eq!(
+        first["requested_pieces"],
+        json!([
+            "vol-01-code#1-1-clarity",
+            "vol-01-code#2-3-tests",
+            "vol-01-code#9-big"
+        ])
+    );
+    assert_eq!(first["kept_pieces"][0]["id"], "vol-01-code#1-1-clarity");
+    assert_eq!(first["kept_pieces"][0]["document_id"], "vol-01-code");
+    assert_eq!(first["kept_pieces"][0]["chars"], 42);
+    assert_eq!(first["kept_pieces"][0]["attestation"]["status"], "applied");
+    assert_eq!(
+        first["kept_pieces"][0]["attestation"]["evidence"],
+        "added focused tests"
+    );
+    assert_eq!(first["kept_pieces"][1]["attestation"]["status"], "missing");
+    assert!(first["kept_pieces"][1]["attestation"]["evidence"].is_null());
+    assert_eq!(first["omitted_pieces"][0]["reason"], "over_budget");
+    assert_eq!(first["omitted_pieces"][1]["reason"], "duplicate_subsumed");
+    assert_eq!(first["omitted_pieces"][2]["reason"], "unknown");
+    assert_eq!(first["total_chars"], 53);
+    assert_eq!(first["budget_chars"], 100);
+    assert_eq!(first["selection_ran"], true);
+    assert!(first["selection_skipped_reason"].is_null());
+    assert!(first["qa_adherence"].is_null());
+    assert!(first["timestamp"].as_str().is_some_and(|t| !t.is_empty()));
+
+    let pass = &audits[1];
+    assert_eq!(pass["role"], "verifier");
+    assert_eq!(pass["outcome"], "failed");
+    assert_eq!(pass["failure_stage"], "transcript_fetch");
+    assert_eq!(pass["qa_adherence"]["status"], "pass");
+    assert_eq!(pass["qa_adherence"]["detail"], "guardrails satisfied");
+
+    let fail = &audits[2];
+    assert_eq!(fail["qa_adherence"]["status"], "fail");
+    assert_eq!(fail["qa_adherence"]["detail"], "missing integration tests");
+
+    let missing = &audits[3];
+    assert_eq!(missing["selection_ran"], false);
+    assert_eq!(missing["selection_skipped_reason"], "no library configured");
+    assert_eq!(missing["qa_adherence"]["status"], "missing");
+    assert!(missing["qa_adherence"]["detail"].is_null());
+}
+
+#[tokio::test]
+async fn blocked_transition_finalizes_open_sessions_idempotently() {
+    let (_dir, project) = tmp_project();
+    let (base, server, _down) = stub_opencode().await;
+    let app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "block finalize"})).await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let ticket_id: unicron_core::TicketId = id.parse().unwrap();
+    let (_, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+
+    let (status, blocked) = post(
+        &app,
+        &format!("/api/tickets/{id}/escalate"),
+        json!({"case": "failing_tests", "reason": "suite red"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+    assert_eq!(blocked["status"], "blocked");
+
+    // The terminal transition snapshots then closes the open session and
+    // records the persisted closure.
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["sessions"][0]["closed"], true, "{detail}");
+    assert!(
+        detail["sessions"][0]["closed_at"]
+            .as_str()
+            .is_some_and(|at| !at.is_empty()),
+        "{detail}"
+    );
+    assert!(app.services.registry.open_for_ticket(&ticket_id).is_empty());
+    let records = app
+        .services
+        .session_store
+        .list_session_records_for_ticket(ticket_id)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].closed);
+    assert!(records[0].closed_at.is_some());
+    let stored = app.transcripts.read(&session_id).await.unwrap();
+    assert_eq!(stored.len(), 2, "snapshot captured the stub transcript");
+
+    // Re-finalizing already closed sessions is a no-op: no duplicate
+    // snapshot, close, or closure record.
+    let closed = app
+        .services
+        .finalize_ticket_sessions(ticket_id)
+        .await
+        .unwrap();
+    assert_eq!(closed, 0);
+    let stored_again = app.transcripts.read(&session_id).await.unwrap();
+    assert_eq!(stored_again, stored);
+    let records_again = app
+        .services
+        .session_store
+        .list_session_records_for_ticket(ticket_id)
+        .await
+        .unwrap();
+    assert_eq!(records_again[0].closed_at, records[0].closed_at);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn done_transition_finalizes_open_sessions() {
+    let (_dir, project) = tmp_project();
+    let (base, server, _down) = stub_opencode().await;
+    let app = test_app_with_client(&project, &base);
+
+    let mut ticket = unicron_core::test_support::verifying_ticket();
+    ticket.attach_test_results(unicron_core::test_support::passing_results(false));
+    ticket.attach_intent_proof(unicron_core::test_support::passing_intent_proof(
+        unicron_core::test_support::CHANGE_ID,
+    ));
+    ticket.project = Some(project.to_string_lossy().into_owned());
+    app.services.tickets.save(&mut ticket).await.unwrap();
+    let id = ticket.id.to_string();
+
+    let (status, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{session}");
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+    let mut events = app.services.fanout.subscribe();
+
+    let (status, done) = post(
+        &app,
+        &format!("/api/tickets/{id}/advance"),
+        json!({"to": "done"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["status"], "done");
+    let activity = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            match events.recv().await.unwrap() {
+                BoardEvent::SessionActivity {
+                    session_id: event_id,
+                    generating,
+                    ..
+                } if event_id == session_id && !generating => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        activity.is_ok(),
+        "terminal finalization must publish SessionActivity"
+    );
+
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["sessions"][0]["closed"], true, "{detail}");
+    assert!(app.services.registry.open_for_ticket(&ticket.id).is_empty());
+    let stored = app.transcripts.read(&session_id).await.unwrap();
+    assert_eq!(
+        stored.len(),
+        2,
+        "done transition snapshot captured transcript"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn snapshot_failure_leaves_session_open_on_terminal_transition() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "snapshot safety"})).await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let ticket_id: unicron_core::TicketId = id.parse().unwrap();
+    let (_, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+
+    // OpenCode is unreachable, so the snapshot fails. The ticket still moves
+    // to blocked, but the session must stay open rather than close and lose
+    // its only transcript.
+    let (status, blocked) = post(
+        &app,
+        &format!("/api/tickets/{id}/escalate"),
+        json!({"case": "contradictory_requirements", "reason": "cannot decide"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+    assert_eq!(blocked["status"], "blocked");
+
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["sessions"][0]["closed"], false, "{detail}");
+    assert!(detail["sessions"][0]["closed_at"].is_null(), "{detail}");
+    assert_eq!(app.services.registry.open_for_ticket(&ticket_id).len(), 1);
+    let records = app
+        .services
+        .session_store
+        .list_session_records_for_ticket(ticket_id)
+        .await
+        .unwrap();
+    assert!(!records[0].closed);
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(app.transcripts.read(&session_id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_delete_and_closure_write_leave_uncertain_sessions_retryable() {
+    // Failed remote DELETE must leave the session open and report zero closures.
+    let message_fetches = Arc::new(AtomicUsize::new(0));
+    let fetch_clone = message_fetches.clone();
+    let api = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get(move || {
+            fetch_clone.fetch_add(1, Ordering::SeqCst);
+            async {
+                axum::Json(json!({"data": [{
+                    "type": "assistant",
+                    "id": "msg_1",
+                    "time": {"created": 1700000000000i64},
+                    "agent": "stub",
+                    "content": [{"type": "text", "text": "before delete"}]
+                }]}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let mut app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "delete retry"})).await;
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    let inner_gateway = Arc::new(InMemorySessionGateway::new());
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let gateway = FinalizationGateway {
+        inner: inner_gateway.clone(),
+        close_failures: Arc::new(AtomicUsize::new(1)),
+        close_calls: close_calls.clone(),
+    };
+    let inner_store = Arc::new(InMemorySessionStore::new());
+    let store = Arc::new(FinalizationSessionStore {
+        inner: inner_store.clone(),
+        fail_record_closed: Arc::new(AtomicBool::new(false)),
+    });
+    let handle = unicron_core::SessionGateway::open(
+        &*inner_gateway,
+        unicron_core::SessionRequest {
+            ticket_id,
+            role: ActorRole::Implementer,
+            model: None,
+            directory: None,
+        },
+    )
+    .await
+    .unwrap();
+    unicron_core::SessionStore::record_opened(&*inner_store, &handle)
+        .await
+        .unwrap();
+    app.services.registry.insert(handle.clone());
+    app.services.sessions = Arc::new(gateway);
+    app.services.session_store = store.clone();
+
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        !unicron_core::SessionStore::list_session_records_for_ticket(&*inner_store, ticket_id,)
+            .await
+            .unwrap()[0]
+            .closed
+    );
+
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(close_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(message_fetches.load(Ordering::SeqCst), 2);
+    assert!(
+        unicron_core::SessionStore::list_session_records_for_ticket(&*inner_store, ticket_id,)
+            .await
+            .unwrap()[0]
+            .closed
+    );
+    server.abort();
+
+    // Closure write failure: after remote DELETE succeeds, retry persists
+    // closure without fetching or deleting the session again.
+    let message_fetches = Arc::new(AtomicUsize::new(0));
+    let fetch_clone = message_fetches.clone();
+    let api = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get(move || {
+            fetch_clone.fetch_add(1, Ordering::SeqCst);
+            async {
+                axum::Json(json!({"data": [{
+                    "type": "assistant",
+                    "id": "msg_2",
+                    "time": {"created": 1700000000001i64},
+                    "agent": "stub",
+                    "content": [{"type": "text", "text": "before closure write"}]
+                }]}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let mut app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "write retry"})).await;
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+    let inner_gateway = Arc::new(InMemorySessionGateway::new());
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let gateway = FinalizationGateway {
+        inner: inner_gateway.clone(),
+        close_failures: Arc::new(AtomicUsize::new(0)),
+        close_calls: close_calls.clone(),
+    };
+    let inner_store = Arc::new(InMemorySessionStore::new());
+    let store = Arc::new(FinalizationSessionStore {
+        inner: inner_store.clone(),
+        fail_record_closed: Arc::new(AtomicBool::new(true)),
+    });
+    let handle = unicron_core::SessionGateway::open(
+        &*inner_gateway,
+        unicron_core::SessionRequest {
+            ticket_id,
+            role: ActorRole::Implementer,
+            model: None,
+            directory: None,
+        },
+    )
+    .await
+    .unwrap();
+    unicron_core::SessionStore::record_opened(&*inner_store, &handle)
+        .await
+        .unwrap();
+    app.services.registry.insert(handle);
+    app.services.sessions = Arc::new(gateway);
+    app.services.session_store = store;
+
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(message_fetches.load(Ordering::SeqCst), 1);
+
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(message_fetches.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn restart_snapshot_saved_marker_accepts_typed_404_for_empty_200() {
+    let api = axum::Router::new()
+        .route(
+            "/api/session/{session_id}/message",
+            axum::routing::get(|| async { axum::Json(json!({"data": []})) }),
+        )
+        .route(
+            "/api/session/{session_id}",
+            axum::routing::get(|| async {
+                (StatusCode::NOT_FOUND, axum::Json(json!({"error":"gone"})))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let mut app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "crash restart"})).await;
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    let gateway = Arc::new(InMemorySessionGateway::new());
+    let handle = unicron_core::SessionGateway::open(
+        &*gateway,
+        unicron_core::SessionRequest {
+            ticket_id,
+            role: ActorRole::Implementer,
+            model: None,
+            directory: None,
+        },
+    )
+    .await
+    .unwrap();
+    let store = Arc::new(InMemorySessionStore::new());
+    unicron_core::SessionStore::record_opened(&*store, &handle)
+        .await
+        .unwrap();
+    unicron_core::SessionStore::mark_closing(&*store, &handle.session_id)
+        .await
+        .unwrap();
+    app.services.registry = SessionRegistry::new();
+    app.services.sessions = gateway;
+    app.services.session_store = store.clone();
+
+    app.transcripts
+        .append(
+            &handle.session_id,
+            &unicron_core::TranscriptEntry {
+                speaker: "assistant".to_string(),
+                content: "durable before crash".to_string(),
+                at: chrono::Utc::now(),
+                model: None,
+                previous_model: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        unicron_core::SessionStore::list_session_records_for_ticket(&*store, ticket_id,)
+            .await
+            .unwrap()[0]
+            .closed
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn snapshot_refuses_to_replace_durable_rows_with_unrenderable_live_rows() {
+    let app = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get(|| async {
+            axum::Json(json!({
+                "data": [{
+                    "type": "mystery",
+                    "id": "msg_unrenderable",
+                    "time": {"created": 1700000000000i64}
+                }]
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let test_app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(
+        &test_app,
+        "/api/tickets",
+        json!({"title": "snapshot guard"}),
+    )
+    .await;
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+    let (_, session) = post(
+        &test_app,
+        &format!("/api/tickets/{ticket_id}/sessions"),
+        json!({}),
+    )
+    .await;
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+
+    let durable = unicron_core::TranscriptEntry {
+        speaker: "assistant".to_string(),
+        content: "durable prior snapshot".to_string(),
+        at: chrono::Utc::now(),
+        model: None,
+        previous_model: None,
+    };
+    test_app
+        .transcripts
+        .append(&session_id, &durable)
+        .await
+        .unwrap();
+
+    let error = test_app
+        .services
+        .snapshot_session_transcript(&session_id)
+        .await
+        .unwrap_err();
+    assert!(error.contains("no renderable entries"), "{error}");
+    assert_eq!(
+        test_app.transcripts.read(&session_id).await.unwrap(),
+        vec![durable]
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn non_terminal_save_does_not_finalize_sessions() {
+    let (_dir, project) = tmp_project();
+    let (base, server, _down) = stub_opencode().await;
+    let app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "not terminal"})).await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let (_, session) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+
+    let (status, approved) = post(
+        &app,
+        &format!("/api/tickets/{id}/approve"),
+        json!({"approved_by": "alice"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["sessions"][0]["closed"], false, "{detail}");
+    assert!(detail["sessions"][0]["closed_at"].is_null(), "{detail}");
+    assert!(app.transcripts.read(&session_id).await.unwrap().is_empty());
+
+    server.abort();
 }

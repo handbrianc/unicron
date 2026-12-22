@@ -560,6 +560,58 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
     await expect(secondAssistant.locator(".msg-effort")).toHaveText("effort: high");
   });
 
+  test("session rows show model, effort, and persisted closed state", async ({ page }) => {
+    await page.goto(boardUrl());
+
+    const created = await api("POST", "/api/tickets", { title: "session badges" });
+    const { id } = (await created.json()) as { id: string };
+    const variant = await api("POST", `/api/tickets/${id}/sessions`, {
+      model: "litellm/deepseek-ai/DeepSeek-V4-Flash#high",
+    });
+    expect(variant.status).toBe(201);
+    const defaultEffort = await api("POST", `/api/tickets/${id}/sessions`, {
+      model: "anthropic/claude-sonnet-4",
+    });
+    expect(defaultEffort.status).toBe(201);
+    const modelless = await api("POST", `/api/tickets/${id}/sessions`, {});
+    expect(modelless.status).toBe(201);
+
+    await card(page, id).locator(".card-title").click();
+    const detail = page.locator(".detail");
+    await expect(detail).toBeVisible();
+    const rows = detail.locator(".session");
+    await expect(rows).toHaveCount(3);
+
+    await expect(rows.nth(0).locator(".session-model")).toHaveText(
+      "litellm/deepseek-ai/DeepSeek-V4-Flash",
+    );
+    await expect(rows.nth(0).locator(".session-effort")).toHaveText("effort: high");
+    await expect(rows.nth(1).locator(".session-model")).toHaveText(
+      "anthropic/claude-sonnet-4",
+    );
+    await expect(rows.nth(1).locator(".session-effort")).toHaveText("effort: default");
+    await expect(rows.nth(2).locator(".session-model-unknown")).toHaveText("model unknown");
+    await expect(rows.nth(0).locator(".session-state")).toHaveText("idle");
+
+    const stopped = await api("POST", `/api/tickets/${id}/stop`, {});
+    expect(stopped.status).toBe(200);
+    await expect(rows.nth(0).locator(".session-state")).toHaveText("closed");
+    await expect(rows.nth(1).locator(".session-state")).toHaveText("closed");
+    await expect(rows.nth(2).locator(".session-state")).toHaveText("closed");
+
+    // Reload the board and reopen the drill-down: persisted closure and the
+    // recorded model/effort still render.
+    await page.reload();
+    await card(page, id).locator(".card-title").click();
+    const reloaded = page.locator(".detail .session");
+    await expect(reloaded).toHaveCount(3);
+    await expect(reloaded.nth(0).locator(".session-state")).toHaveText("closed");
+    await expect(reloaded.nth(0).locator(".session-model")).toHaveText(
+      "litellm/deepseek-ai/DeepSeek-V4-Flash",
+    );
+    await expect(reloaded.nth(0).locator(".session-effort")).toHaveText("effort: high");
+  });
+
   test("tool and subagent output stream into the transcript pane", async ({ page }) => {
     await page.goto(boardUrl());
 
@@ -806,6 +858,232 @@ test.describe("7.5 — blocked UX", () => {
 
     // Sanity: the session id was used above.
     expect(sessionId).toBeTruthy();
+  });
+});
+
+// --- audit-factory-runs — bestpractices audit ------------------------------
+
+function auditRecord(fields: Record<string, unknown>): Record<string, unknown> {
+  return {
+    role: "verifier",
+    outcome: "completed",
+    task_model: null,
+    task_effort: null,
+    selection_model: null,
+    selection_effort: null,
+    selected_documents: [],
+    requested_pieces: [],
+    kept_pieces: [],
+    omitted_pieces: [],
+    total_chars: 0,
+    budget_chars: 100,
+    selection_ran: false,
+    selection_skipped_reason: "no library configured",
+    failure_stage: null,
+    qa_adherence: null,
+    timestamp: "2026-12-22T00:01:00+00:00",
+    ...fields,
+  };
+}
+
+const implementerAudit = auditRecord({
+  role: "implementer",
+  outcome: "completed",
+  task_model: "litellm/deepseek-ai/DeepSeek-V4-Flash#high",
+  task_effort: "high",
+  selection_model: "provider/selector",
+  selection_effort: "default",
+  selected_documents: ["vol-01-code"],
+  requested_pieces: [
+    "vol-01-code#1-1-clarity",
+    "vol-01-code#2-3-tests",
+    "vol-01-code#9-big",
+  ],
+  kept_pieces: [
+    {
+      id: "vol-01-code#1-1-clarity",
+      document_id: "vol-01-code",
+      chars: 42,
+      attestation: { status: "applied", evidence: "added focused tests" },
+    },
+    {
+      id: "vol-01-code#2-3-tests",
+      document_id: "vol-01-code",
+      chars: 30,
+      attestation: { status: "not_applicable", evidence: "no UI work in this step" },
+    },
+    {
+      id: "vol-01-code#2-4-missing",
+      document_id: "vol-01-code",
+      chars: 11,
+      attestation: { status: "missing", evidence: null },
+    },
+  ],
+  omitted_pieces: [
+    {
+      id: "vol-01-code#9-big",
+      document_id: "vol-01-code",
+      chars: 500,
+      reason: "over_budget",
+    },
+    {
+      id: "vol-01-code#10-dup",
+      document_id: "vol-01-code",
+      chars: 80,
+      reason: "duplicate_subsumed",
+    },
+    { id: "vol-01-code#11-unknown", document_id: null, chars: null, reason: "unknown" },
+  ],
+  total_chars: 83,
+  budget_chars: 12000,
+  selection_ran: true,
+  selection_skipped_reason: null,
+});
+
+const verifierPassAudit = auditRecord({
+  qa_adherence: { status: "pass", detail: "guardrails satisfied" },
+});
+const verifierFailAudit = auditRecord({
+  outcome: "failed",
+  qa_adherence: { status: "fail", detail: "missing integration tests" },
+});
+const verifierMissingAudit = auditRecord({
+  qa_adherence: { status: "missing", detail: null },
+});
+
+/**
+ * Replace the ticket-detail server function's audit list with whatever
+ * `current()` returns at request time, so live drill-down refreshes pick up
+ * mutated records without polluting the global server state.
+ */
+async function overrideTicketDetailAudit(
+  page: Page,
+  current: () => unknown[],
+): Promise<void> {
+  await page.route("**/fn/ticket_detail", async (route) => {
+    const response = await route.fetch();
+    const parsed = await response.json();
+    const target =
+      parsed && typeof parsed === "object"
+        ? "Ok" in parsed
+          ? parsed.Ok
+          : "data" in parsed
+            ? parsed.data
+            : parsed
+        : parsed;
+    if (target && typeof target === "object") {
+      target.best_practices_audit = current();
+    }
+    await route.fulfill({
+      status: response.status(),
+      contentType: "application/json",
+      body: JSON.stringify(parsed),
+    });
+  });
+}
+
+test.describe("audit-factory-runs — bestpractices audit", () => {
+  test("audit renders models, pieces, attestation flags, omissions, and QA", async ({
+    page,
+  }) => {
+    await page.goto(boardUrl());
+    const created = await api("POST", "/api/tickets", { title: "audit render work" });
+    const { id } = (await created.json()) as { id: string };
+    const audits = [
+      implementerAudit,
+      verifierPassAudit,
+      verifierFailAudit,
+      verifierMissingAudit,
+    ];
+    await overrideTicketDetailAudit(page, () => audits);
+    await card(page, id).locator(".card-title").click();
+
+    const section = page.locator(".detail .best-practices-audit");
+    await expect(section).toBeVisible();
+    await expect(section.locator("h3")).toHaveText("Best practices audit");
+    await expect(section.locator(".audit-record")).toHaveCount(4);
+
+    const implementer = section.locator(".audit-record").nth(0);
+    await expect(implementer.locator(".audit-role")).toHaveText("implementer");
+    await expect(implementer.locator(".audit-outcome")).toHaveText("completed");
+    await expect(implementer).toContainText("Task model:");
+    await expect(implementer.locator(".audit-model-ref").first()).toHaveText(
+      "litellm/deepseek-ai/DeepSeek-V4-Flash",
+    );
+    await expect(implementer.locator(".audit-effort").first()).toHaveText(
+      "effort: high",
+    );
+    await expect(implementer).toContainText("Selection model:");
+    await expect(implementer).toContainText("provider/selector");
+    await expect(implementer).toContainText("effort: default");
+    await expect(implementer.locator(".audit-selected-documents")).toContainText(
+      "vol-01-code",
+    );
+    await expect(implementer).toContainText("Budget: 83 / 12000 chars");
+
+    const kept = implementer.locator(".audit-kept-piece");
+    await expect(kept).toHaveCount(3);
+    await expect(kept.nth(0)).toContainText("vol-01-code#1-1-clarity");
+    await expect(kept.nth(0).locator(".audit-attestation")).toHaveText("applied");
+    await expect(kept.nth(0)).toContainText("added focused tests");
+    await expect(kept.nth(1).locator(".audit-attestation")).toHaveText(
+      "not applicable",
+    );
+    await expect(kept.nth(1)).toContainText("no UI work in this step");
+    await expect(kept.nth(2).locator(".audit-attestation-missing")).toHaveText(
+      "missing attestation",
+    );
+    await expect(kept.nth(2).locator(".audit-attestation-missing")).toHaveClass(/warn/);
+    await expect(implementer.locator(".audit-missing-flag")).toContainText(
+      "missing attestations",
+    );
+
+    const omitted = implementer.locator(".audit-omitted-piece");
+    await expect(omitted).toHaveCount(3);
+    await expect(omitted.nth(0)).toContainText("over budget");
+    await expect(omitted.nth(1)).toContainText("duplicate/subsumed");
+    await expect(omitted.nth(2)).toContainText("unknown");
+
+    const pass = section.locator(".audit-record").nth(1);
+    await expect(pass.locator(".audit-qa")).toContainText("QA adherence:");
+    await expect(pass.locator(".audit-qa-status")).toHaveText("passed");
+    await expect(pass.locator(".audit-qa-detail")).toHaveText("guardrails satisfied");
+    const fail = section.locator(".audit-record").nth(2);
+    await expect(fail.locator(".audit-qa-status")).toHaveText("failed");
+    await expect(fail.locator(".audit-qa-detail")).toHaveText("missing integration tests");
+    const missing = section.locator(".audit-record").nth(3);
+    await expect(missing.locator(".audit-qa-status")).toHaveText("missing");
+  });
+
+  test("empty audit state refreshes live when records arrive", async ({ page }) => {
+    await page.goto(boardUrl());
+    const created = await api("POST", "/api/tickets", { title: "live audit work" });
+    const { id } = (await created.json()) as { id: string };
+    let audits: unknown[] = [];
+    await overrideTicketDetailAudit(page, () => audits);
+
+    await card(page, id).locator(".card-title").click();
+    const detail = page.locator(".detail");
+    const section = detail.locator(".best-practices-audit");
+    await expect(section).toBeVisible();
+    await expect(section.locator(".audit-empty")).toContainText(
+      "No bestpractices audit records exist.",
+    );
+    await expect(section.locator(".audit-record")).toHaveCount(0);
+
+    // The ticket changes outside the page (an external API save emits a live
+    // ticket update); the open drawer refetches and renders the new records.
+    audits = [implementerAudit];
+    const approved = await api("POST", `/api/tickets/${id}/approve`, {
+      approved_by: "alice",
+    });
+    expect(approved.status).toBe(200);
+
+    await expect(detail).toBeVisible();
+    await expect(section.locator(".audit-empty")).toHaveCount(0);
+    await expect(section.locator(".audit-record")).toHaveCount(1);
+    await expect(section.locator(".audit-role")).toHaveText("implementer");
+    await expect(section).toContainText("litellm/deepseek-ai/DeepSeek-V4-Flash");
   });
 });
 

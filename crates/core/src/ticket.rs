@@ -7,6 +7,7 @@ use crate::time::now;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::audit::BestPracticesAudit;
 use crate::escalation::EscalationCase;
 use crate::event::{ActionOutcome, Actor, DomainEvent, EventKind};
 use crate::gate::{GateKind, GateResult};
@@ -319,6 +320,17 @@ impl Ticket {
         )
     }
 
+    /// Record the structured bestpractices audit record for a role step
+    /// (audit-factory-runs design D4): emitted on the existing ticket audit
+    /// event trail without a SQL schema migration.
+    pub fn record_best_practices_audit(
+        &mut self,
+        actor: Actor,
+        audit: BestPracticesAudit,
+    ) -> DomainEvent {
+        self.emit(actor, EventKind::BestPracticesAudit { audit })
+    }
+
     /// Emit and record a domain event, assigning the next per-ticket
     /// sequence number.
     pub fn emit(&mut self, actor: Actor, kind: EventKind) -> DomainEvent {
@@ -480,6 +492,24 @@ mod tests {
             .remove("project");
         let unstamped: Ticket = serde_json::from_value(legacy).unwrap();
         assert_eq!(unstamped.project, None, "no key reads as unstamped");
+    }
+
+    #[test]
+    fn best_practices_audit_events_round_trip_on_the_ticket() {
+        let mut ticket = Ticket::new("audit trail");
+        let audit = BestPracticesAudit::new(crate::event::ActorRole::Verifier, 10);
+        let event = ticket.record_best_practices_audit(
+            Actor::agent(crate::event::ActorRole::Verifier, "v1"),
+            audit.clone(),
+        );
+        assert_eq!(event.kind.name(), "best_practices_audit");
+        assert!(matches!(event.kind, EventKind::BestPracticesAudit { .. }));
+        let json = serde_json::to_string(&ticket).unwrap();
+        let back: Ticket = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.events.last().expect("audit event").kind,
+            EventKind::BestPracticesAudit { audit }
+        );
     }
 
     #[test]

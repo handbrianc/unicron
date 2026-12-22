@@ -37,7 +37,9 @@ pub use queue::{
 };
 pub use runner::{
     DEFAULT_PIECE_BUDGET_CHARS, DEFAULT_RUNNER_POLL_MS, DOCUMENTS_PREFIX, PIECES_PREFIX,
-    RoleRunner, RunnerOptions, SharedWorkGate, VERDICT_PREFIX, Verdict, WorkGate,
-    parse_document_selection, parse_piece_selection, parse_verdict,
+    PRACTICE_PREFIX, ParsedPracticeAttestations, QA_PREFIX, RoleRunner, RunnerOptions,
+    SharedWorkGate, TranscriptFinalizer, VERDICT_PREFIX, Verdict, WorkGate,
+    parse_document_selection, parse_piece_selection, parse_practice_attestation_line,
+    parse_practice_attestations, parse_qa_adherence, parse_qa_line, parse_verdict,
 };
 pub use stub::StubSessionGateway;

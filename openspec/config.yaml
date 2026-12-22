@@ -378,6 +378,51 @@ context: |
     flash light. `ThemeToggle` is a hydrated island; all color literals live in
     the token blocks of `crates/server/assets/board.css`.
 
+  ## Audit and deployment hardening (audit-factory-runs)
+  - Session model/effort and closure visibility: persisted session records
+    keep closed/closed_at across restarts, and the board's ticket session list
+    shows each session's configured task model and effort (`<provider>/<model>`
+    with `#variant` or `default`); model switches and selection/task model
+    effort appear in transcripts and audit records.
+  - Complete durable transcripts: the server snapshots the full OpenCode
+    message list after every role step and finalizes (snapshot then close)
+    sessions idempotently when a ticket reaches `done` or `blocked`, refusing
+    to close on snapshot failure. Fallback stores prompts, assistant text,
+    tool/action summaries, model switches, and run markers (raw reasoning stays
+    live-only); live and fallback reads paginate/sort chronologically, filter
+    blanks/reasoning, and the UI collapses system prompts.
+  - Structured bestpractices audit: role steps emit
+    `EventKind::BestPracticesAudit` ticket events (JSONB, no schema migration)
+    recording role, task/selection models, selected document ids,
+    requested/kept/omitted pieces, budget/chars, skip/failure stage, and
+    per-piece application/n-a attestations; verifier steps record QA adherence
+    attestations. Missing/unknown attestations are flagged, never change verdict
+    semantics; the ticket drill-down renders the audit section.
+  - Durable OpenCode volumes and deployment provenance: Compose mounts named
+    volumes `opencode-data` and `opencode-cache` on `app` at
+    `/home/unicron/.local/share/opencode` and `/home/unicron/.cache/opencode`
+    (Dockerfile runtime rootfs creates them world-writable for arbitrary
+    non-root UID/GID); `e2e-app` uses isolated `e2e-opencode-data`/
+    `e2e-opencode-cache`; the provider config stays at
+    `/home/unicron/.config/opencode/opencode.json` outside the volumes.
+    `docker compose down` preserves volumes, `down -v` resets them. Dockerfile
+    global build args `BUILD_REVISION`/`BUILD_SOURCE`/`BUILD_VERSION`/
+    `BUILD_CREATED` (defaults unknown/unknown/0.1.0/unknown) emit OCI labels
+    `org.opencontainers.image.{revision,source,version,created}` on runtime
+    targets `stub`, `verifier`, `app`, `e2e`, and `unicron`; Compose passes
+    them from optional `UNICRON_BUILD_*` env vars. The trunk v0.22.2 download
+    is pinned and SHA-256 verified in Dockerfile and CI. The app image ships no
+    application SDKs/toolchains (no JDK/Maven); `README.md` documents runtime
+    contents, non-root identity, volumes, and provenance args.
+  - CI gates (`.github/workflows/ci.yml`): runs on pull requests to `main` and
+    pushes to `main` with per-PR/ref concurrency and cancel-in-progress.
+    Jobs: Rust (SQLX_OFFLINE=true, fmt, workspace clippy `-D warnings`, hydrate
+    clippy for wasm32-unknown-unknown, `cargo test --workspace`), OpenSpec
+    (pinned `@fission-ai/openspec@1.13.2`, strict specs/changes validation),
+    Playwright dashboard dev suite (Rust/Trunk/Node, Chromium with deps,
+    `npm test`), and image provenance (build `app` with explicit args and
+    assert OCI labels via `docker image inspect`).
+
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.
   - MANDATORY change lifecycle — every change MUST have: its own branch or worktree

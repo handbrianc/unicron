@@ -7,19 +7,23 @@ use std::path::Path;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use unicron_core::{
-    ActorRole, BlockInfo, EscalationCase, GateKind, Intake, IntentProofResult, Status, SuiteResult,
-    TranscriptEntry, TranscriptModel as CoreTranscriptModel, USER_SPEAKER, VerifiedClaim,
+    ActorRole, BestPracticesAudit, BlockInfo, EscalationCase, EventKind, GateKind, Intake,
+    IntentProofResult, QaAdherence, Status, StepOutcome, SuiteResult, Ticket, TranscriptEntry,
+    TranscriptModel as CoreTranscriptModel, USER_SPEAKER, VerifiedClaim,
 };
 use unicron_opencode_client::types::message::{
-    AssistantContent, AssistantMessage, KnownContent, KnownMessage, MessageOutcome, SessionMessage,
-    StructuredError, ToolPart, ToolState,
+    AgentSwitchedMessage, AssistantContent, AssistantMessage, CompactionMessage, CompactionStatus,
+    KnownContent, KnownMessage, LocationSwitchedMessage, MessageOutcome, SessionMessage,
+    ShellMessage, ShellStatus, SkillMessage, StructuredError, ToolPart, ToolState,
 };
 use unicron_opencode_client::types::session::{ListOrder, MessageListQuery, ModelRef};
 use unicron_opencode_client::{ActiveSessions, OpenCodeClient};
 
 use crate::dto::{
-    BlockedInfo, IntakeInfo, IntentClaimDto, IntentProofDto, MutationError, ProofArtifactDto,
+    BestPracticesAuditInfo, BlockedInfo, IntakeInfo, IntentClaimDto, IntentProofDto, KeptPieceInfo,
+    MutationError, OmittedPieceInfo, PracticeAttestationInfo, ProofArtifactDto, QaAdherenceInfo,
     SuiteResultDto, TranscriptMessage, TranscriptModel, TranscriptPart,
+    compare_transcript_timestamps,
 };
 
 pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
@@ -76,6 +80,85 @@ pub(super) fn intent_proof(proof: &IntentProofResult) -> IntentProofDto {
         lean_version: proof.lean_version.clone(),
         output: proof.output.clone(),
     }
+}
+
+/// Step-outcome slug matching the core audit vocabulary's serde spelling.
+fn step_outcome_slug(outcome: StepOutcome) -> &'static str {
+    match outcome {
+        StepOutcome::Completed => "completed",
+        StepOutcome::Failed => "failed",
+        StepOutcome::FailingTests => "failing_tests",
+        StepOutcome::ContradictoryRequirements => "contradictory_requirements",
+    }
+}
+
+/// One recorded step's audit record in wire form.
+fn best_practices_audit(audit: &BestPracticesAudit) -> BestPracticesAuditInfo {
+    BestPracticesAuditInfo {
+        role: role_slug(audit.role).to_string(),
+        outcome: step_outcome_slug(audit.outcome).to_string(),
+        task_model: audit.task_model.clone(),
+        task_effort: audit.task_effort.clone(),
+        selection_model: audit.selection_model.clone(),
+        selection_effort: audit.selection_effort.clone(),
+        selected_documents: audit.selected_documents.clone(),
+        requested_pieces: audit.requested_pieces.clone(),
+        kept_pieces: audit
+            .kept_pieces
+            .iter()
+            .map(|piece| KeptPieceInfo {
+                id: piece.id.clone(),
+                document_id: piece.document_id.clone(),
+                chars: piece.chars,
+                attestation: PracticeAttestationInfo {
+                    status: piece.attestation.status.as_str().to_string(),
+                    evidence: piece.attestation.evidence.clone(),
+                },
+            })
+            .collect(),
+        omitted_pieces: audit
+            .omitted_pieces
+            .iter()
+            .map(|piece| OmittedPieceInfo {
+                id: piece.id.clone(),
+                document_id: piece.document_id.clone(),
+                chars: piece.chars,
+                reason: piece.reason.as_str().to_string(),
+            })
+            .collect(),
+        total_chars: audit.total_chars,
+        budget_chars: audit.budget_chars,
+        selection_ran: audit.selection_ran,
+        selection_skipped_reason: audit.selection_skipped_reason.clone(),
+        failure_stage: audit.failure_stage.clone(),
+        qa_adherence: audit.qa_adherence.as_ref().map(|qa| match qa {
+            QaAdherence::Pass { summary } => QaAdherenceInfo {
+                status: "pass".to_string(),
+                detail: summary.clone(),
+            },
+            QaAdherence::Fail { reason } => QaAdherenceInfo {
+                status: "fail".to_string(),
+                detail: Some(reason.clone()),
+            },
+            QaAdherence::Missing => QaAdherenceInfo {
+                status: "missing".to_string(),
+                detail: None,
+            },
+        }),
+        timestamp: audit.timestamp.to_rfc3339(),
+    }
+}
+
+/// The ticket's structured bestpractices audit records, in event order.
+pub(super) fn best_practices_audit_records(ticket: &Ticket) -> Vec<BestPracticesAuditInfo> {
+    ticket
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BestPracticesAudit { audit } => Some(best_practices_audit(audit)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The drill-down's view of a ticket's guided intake (design D1).
@@ -249,6 +332,119 @@ const SHELL_OUTPUT_LIMIT: u64 = 1_048_576;
 /// Maximum number of child transcript pages embedded in the board response.
 const MAX_CHILD_TRANSCRIPT_PAGES: usize = 50;
 
+/// Render a system/synthetic message's text, falling back to its optional
+/// description when the text is blank.
+fn text_or_description(text: &str, description: Option<&str>) -> String {
+    if !text.trim().is_empty() {
+        text.to_string()
+    } else {
+        description.unwrap_or_default().to_string()
+    }
+}
+
+fn shell_status_label(status: ShellStatus) -> &'static str {
+    match status {
+        ShellStatus::Running => "running",
+        ShellStatus::Exited => "exited",
+        ShellStatus::Timeout => "timeout",
+        ShellStatus::Killed => "killed",
+    }
+}
+
+fn shell_message_text(shell: &ShellMessage) -> String {
+    let mut content = String::new();
+    if !shell.command.trim().is_empty() {
+        content.push_str("$ ");
+        content.push_str(&shell.command);
+    }
+    if let Some(output) = &shell.output
+        && !output.output.trim().is_empty()
+    {
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(&output.output);
+    }
+    if content.is_empty() {
+        content = format!("Shell {}", shell_status_label(shell.status));
+    }
+    content
+}
+
+fn compaction_message_text(compaction: &CompactionMessage) -> String {
+    if !compaction.summary.trim().is_empty() {
+        compaction.summary.clone()
+    } else {
+        let status = match compaction.status {
+            CompactionStatus::Running => "running",
+            CompactionStatus::Completed => "completed",
+            CompactionStatus::Failed => "failed",
+        };
+        format!("Compaction {status}")
+    }
+}
+
+fn skill_message_text(skill: &SkillMessage) -> String {
+    if !skill.text.trim().is_empty() {
+        skill.text.clone()
+    } else if !skill.name.trim().is_empty() {
+        format!("Skill: {}", skill.name)
+    } else if !skill.skill.trim().is_empty() {
+        format!("Skill: {}", skill.skill)
+    } else {
+        String::new()
+    }
+}
+
+fn agent_switch_text(agent: &AgentSwitchedMessage) -> String {
+    if agent.agent.trim().is_empty() {
+        return String::new();
+    }
+    match agent
+        .previous
+        .as_deref()
+        .filter(|previous| !previous.trim().is_empty())
+    {
+        Some(previous) => format!("Agent changed from {previous} to {}", agent.agent),
+        None => format!("Agent set to {}", agent.agent),
+    }
+}
+
+fn location_label(value: &Value) -> Option<String> {
+    if let Some(directory) = value.get("directory").and_then(Value::as_str)
+        && !directory.trim().is_empty()
+    {
+        return Some(directory.to_string());
+    }
+    if let Some(directory) = value.as_str()
+        && !directory.trim().is_empty()
+    {
+        return Some(directory.to_string());
+    }
+    if value.is_null() {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+fn location_switch_text(message: &LocationSwitchedMessage) -> String {
+    let current = message.location.as_ref().and_then(location_label);
+    let previous = message.previous.as_ref().and_then(location_label);
+    match (previous, current) {
+        (Some(previous), Some(current)) => {
+            format!("Location changed from {previous} to {current}")
+        }
+        (Some(previous), None) => format!("Location changed from {previous}"),
+        (None, Some(current)) => format!("Location set to {current}"),
+        (None, None) => message
+            .subpath
+            .clone()
+            .or_else(|| message.project_id.clone())
+            .map(|fallback| format!("Location {fallback}"))
+            .unwrap_or_default(),
+    }
+}
+
 /// Map one OpenCode message into a transcript entry, enriching running shell
 /// tools with live output and embedding subagent child transcripts. All
 /// enrichment is passive GET reads; failures degrade to partial rendering.
@@ -297,6 +493,69 @@ fn transcript_message_with_enrichment<'a>(
                     previous_model: previous,
                 }
             }
+            SessionMessage::Known(KnownMessage::System(system)) => TranscriptMessage {
+                id: Some(system.id.clone()),
+                role: "system".to_string(),
+                text: text_or_description(&system.text, system.description.as_deref()),
+                at: Some(epoch_to_rfc3339(system.time.created)),
+                parts: Vec::new(),
+                model: None,
+                previous_model: None,
+            },
+            SessionMessage::Known(KnownMessage::Synthetic(synthetic)) => TranscriptMessage {
+                id: Some(synthetic.id.clone()),
+                role: "synthetic".to_string(),
+                text: text_or_description(&synthetic.text, synthetic.description.as_deref()),
+                at: Some(epoch_to_rfc3339(synthetic.time.created)),
+                parts: Vec::new(),
+                model: None,
+                previous_model: None,
+            },
+            SessionMessage::Known(KnownMessage::Shell(shell)) => TranscriptMessage {
+                id: Some(shell.id.clone()),
+                role: "shell".to_string(),
+                text: shell_message_text(shell),
+                at: Some(epoch_to_rfc3339(shell.time.created)),
+                parts: Vec::new(),
+                model: None,
+                previous_model: None,
+            },
+            SessionMessage::Known(KnownMessage::Compaction(compaction)) => TranscriptMessage {
+                id: Some(compaction.id.clone()),
+                role: "compaction".to_string(),
+                text: compaction_message_text(compaction),
+                at: Some(epoch_to_rfc3339(compaction.time.created)),
+                parts: Vec::new(),
+                model: compaction.model.as_ref().map(transcript_model),
+                previous_model: None,
+            },
+            SessionMessage::Known(KnownMessage::Skill(skill)) => TranscriptMessage {
+                id: Some(skill.id.clone()),
+                role: "skill".to_string(),
+                text: skill_message_text(skill),
+                at: Some(epoch_to_rfc3339(skill.time.created)),
+                parts: Vec::new(),
+                model: None,
+                previous_model: None,
+            },
+            SessionMessage::Known(KnownMessage::AgentSwitched(agent)) => TranscriptMessage {
+                id: Some(agent.id.clone()),
+                role: "agent-switched".to_string(),
+                text: agent_switch_text(agent),
+                at: Some(epoch_to_rfc3339(agent.time.created)),
+                parts: Vec::new(),
+                model: None,
+                previous_model: None,
+            },
+            SessionMessage::Known(KnownMessage::LocationSwitched(location)) => TranscriptMessage {
+                id: Some(location.id.clone()),
+                role: "location-switched".to_string(),
+                text: location_switch_text(location),
+                at: Some(epoch_to_rfc3339(location.time.created)),
+                parts: Vec::new(),
+                model: None,
+                previous_model: None,
+            },
             SessionMessage::Known(KnownMessage::Idle(idle)) => TranscriptMessage {
                 id: Some(idle.id.clone()),
                 role: "idle".to_string(),
@@ -436,6 +695,21 @@ pub(super) fn stored_transcript_message(entry: &TranscriptEntry) -> TranscriptMe
         model: entry.model.as_ref().map(model_from_core),
         previous_model: entry.previous_model.as_ref().map(model_from_core),
     }
+}
+
+/// Build the mirrored fallback transcript from every stored entry: raw
+/// reasoning stays live-only, blank/unrenderable entries are dropped, and the
+/// remaining messages are sorted chronologically oldest-first.
+pub(super) fn fallback_transcript_messages(entries: &[TranscriptEntry]) -> Vec<TranscriptMessage> {
+    let mut messages: Vec<TranscriptMessage> = entries
+        .iter()
+        .filter(|entry| entry.speaker != "reasoning")
+        .filter(|entry| !entry.speaker.trim().is_empty() && !entry.content.trim().is_empty())
+        .map(stored_transcript_message)
+        .filter(TranscriptMessage::is_renderable)
+        .collect();
+    messages.sort_by(|a, b| compare_transcript_timestamps(a.at.as_deref(), b.at.as_deref()));
+    messages
 }
 
 /// Extracted tool state details, owned so they can cross await points.
@@ -801,23 +1075,29 @@ fn non_empty(value: String) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-fn epoch_to_rfc3339(epoch_ms: f64) -> String {
-    chrono::DateTime::from_timestamp_millis(epoch_ms as i64)
-        .unwrap_or_default()
-        .to_rfc3339()
+fn epoch_ms_to_datetime(epoch_ms: f64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp_millis(epoch_ms as i64).unwrap_or_default()
 }
 
-/// Best-effort transcript mirror entry for the store (user/assistant text
-/// only; the full history lives in OpenCode). The caller owns the session id
-/// the entry is keyed under — a message's own id is a message id, not a
-/// session id.
+fn epoch_to_rfc3339(epoch_ms: f64) -> String {
+    epoch_ms_to_datetime(epoch_ms).to_rfc3339()
+}
+
+/// Map one OpenCode message to its durable transcript mirror entry using the
+/// message's own creation timestamp. Blank/unrenderable kinds and raw
+/// reasoning are dropped; assistant tool/action summaries are retained as
+/// `[tool <name> — <status>]` lines even when the assistant text is empty.
 pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
-    let (speaker, content, model, previous_model) = match message {
-        SessionMessage::Known(KnownMessage::User(user)) => {
-            (USER_SPEAKER, user.text.clone(), None, None)
-        }
+    let entry = match message {
+        SessionMessage::Known(KnownMessage::User(user)) => TranscriptEntry {
+            speaker: USER_SPEAKER.to_string(),
+            content: user.text.clone(),
+            at: epoch_ms_to_datetime(user.time.created),
+            model: None,
+            previous_model: None,
+        },
         SessionMessage::Known(KnownMessage::Assistant(assistant)) => {
-            let text = assistant
+            let mut text = assistant
                 .content
                 .iter()
                 .filter_map(|part| match part {
@@ -828,35 +1108,108 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            if text.is_empty() {
-                return None;
+            let text_blank = text.trim().is_empty();
+            let mut tool_lines: Vec<String> = assistant
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    AssistantContent::Known(KnownContent::Tool(tool)) => Some(format!(
+                        "[tool {} — {}]",
+                        tool.name,
+                        tool_state_label(&tool.state)
+                    )),
+                    _ => None,
+                })
+                .collect();
+            if text_blank {
+                text.clear();
+                tool_lines.retain(|line| !line.trim().is_empty());
+                text = tool_lines.join("\n");
+            } else if !tool_lines.is_empty() {
+                text.push('\n');
+                text.push_str(&tool_lines.join("\n"));
             }
-            (
-                "assistant",
-                text,
-                Some(core_transcript_model(&assistant.model)),
-                None,
-            )
+            TranscriptEntry {
+                speaker: "assistant".to_string(),
+                content: text,
+                at: epoch_ms_to_datetime(assistant.time.created),
+                model: Some(core_transcript_model(&assistant.model)),
+                previous_model: None,
+            }
         }
         SessionMessage::Known(KnownMessage::ModelSwitched(switched)) => {
             let current = transcript_model(&switched.model);
             let previous = switched.previous.as_ref().map(transcript_model);
-            (
-                "model-switched",
-                model_switch_text(previous.as_ref(), &current),
-                Some(core_transcript_model(&switched.model)),
-                switched.previous.as_ref().map(core_transcript_model),
-            )
+            TranscriptEntry {
+                speaker: "model-switched".to_string(),
+                content: model_switch_text(previous.as_ref(), &current),
+                at: epoch_ms_to_datetime(switched.time.created),
+                model: Some(core_transcript_model(&switched.model)),
+                previous_model: switched.previous.as_ref().map(core_transcript_model),
+            }
         }
+        SessionMessage::Known(KnownMessage::System(system)) => TranscriptEntry {
+            speaker: "system".to_string(),
+            content: text_or_description(&system.text, system.description.as_deref()),
+            at: epoch_ms_to_datetime(system.time.created),
+            model: None,
+            previous_model: None,
+        },
+        SessionMessage::Known(KnownMessage::Synthetic(synthetic)) => TranscriptEntry {
+            speaker: "synthetic".to_string(),
+            content: text_or_description(&synthetic.text, synthetic.description.as_deref()),
+            at: epoch_ms_to_datetime(synthetic.time.created),
+            model: None,
+            previous_model: None,
+        },
+        SessionMessage::Known(KnownMessage::Shell(shell)) => TranscriptEntry {
+            speaker: "shell".to_string(),
+            content: shell_message_text(shell),
+            at: epoch_ms_to_datetime(shell.time.created),
+            model: None,
+            previous_model: None,
+        },
+        SessionMessage::Known(KnownMessage::Compaction(compaction)) => TranscriptEntry {
+            speaker: "compaction".to_string(),
+            content: compaction_message_text(compaction),
+            at: epoch_ms_to_datetime(compaction.time.created),
+            model: compaction.model.as_ref().map(core_transcript_model),
+            previous_model: None,
+        },
+        SessionMessage::Known(KnownMessage::Skill(skill)) => TranscriptEntry {
+            speaker: "skill".to_string(),
+            content: skill_message_text(skill),
+            at: epoch_ms_to_datetime(skill.time.created),
+            model: None,
+            previous_model: None,
+        },
+        SessionMessage::Known(KnownMessage::AgentSwitched(agent)) => TranscriptEntry {
+            speaker: "agent-switched".to_string(),
+            content: agent_switch_text(agent),
+            at: epoch_ms_to_datetime(agent.time.created),
+            model: None,
+            previous_model: None,
+        },
+        SessionMessage::Known(KnownMessage::LocationSwitched(location)) => TranscriptEntry {
+            speaker: "location-switched".to_string(),
+            content: location_switch_text(location),
+            at: epoch_ms_to_datetime(location.time.created),
+            model: None,
+            previous_model: None,
+        },
+        SessionMessage::Known(KnownMessage::Idle(idle)) => TranscriptEntry {
+            speaker: "idle".to_string(),
+            content: idle_message_text(idle),
+            at: epoch_ms_to_datetime(idle.time.created),
+            model: None,
+            previous_model: None,
+        },
         _ => return None,
     };
-    Some(TranscriptEntry {
-        speaker: speaker.to_string(),
-        content,
-        at: unicron_core::time::now(),
-        model,
-        previous_model,
-    })
+    if entry.content.trim().is_empty() {
+        return None;
+    }
+    Some(entry)
 }
 
 #[cfg(test)]
@@ -954,6 +1307,127 @@ mod tests {
             "Model set to anthropic/claude-sonnet-4 (effort high)"
         );
         assert!(stored.previous_model.is_none());
+    }
+
+    #[test]
+    fn store_entry_uses_message_time_and_keeps_system_and_tool_summaries() {
+        let system: SessionMessage = serde_json::from_value(json!({
+            "type": "system",
+            "id": "msg_sys_1",
+            "time": {"created": 1700000001500i64},
+            "text": "You are a careful engineer."
+        }))
+        .expect("system message");
+        let stored = store_entry(&system).expect("system entry");
+        assert_eq!(stored.speaker, "system");
+        assert_eq!(stored.content, "You are a careful engineer.");
+        assert_eq!(stored.at.timestamp_millis(), 1_700_000_001_500);
+
+        let tool_only: SessionMessage = serde_json::from_value(json!({
+            "type": "assistant",
+            "id": "msg_tool_1",
+            "time": {"created": 1700000002000i64},
+            "agent": "stub",
+            "model": {"providerID": "litellm", "id": "model-a", "variant": "high"},
+            "content": [
+                {"type": "reasoning", "text": "secret thinking"},
+                {"type": "tool", "id": "call_1", "name": "shell",
+                 "state": {"status": "completed", "input": {"command": "ls"},
+                           "content": [{"type": "text", "text": "ok"}], "metadata": {}},
+                 "time": {"created": 1700000002000i64}}
+            ]
+        }))
+        .expect("tool-only assistant");
+        let stored = store_entry(&tool_only).expect("tool-only assistant entry");
+        assert_eq!(stored.speaker, "assistant");
+        assert_eq!(stored.content, "[tool shell — completed]");
+        assert!(!stored.content.contains("secret thinking"));
+        assert_eq!(stored.at.timestamp_millis(), 1_700_000_002_000);
+        assert_eq!(
+            stored.model.as_ref().map(|model| model.effort()),
+            Some("high")
+        );
+
+        let text_and_tool: SessionMessage = serde_json::from_value(json!({
+            "type": "assistant",
+            "id": "msg_tool_2",
+            "time": {"created": 1700000003000i64},
+            "agent": "stub",
+            "model": {"providerID": "litellm", "id": "model-a"},
+            "content": [
+                {"type": "text", "text": "running checks"},
+                {"type": "tool", "id": "call_2", "name": "read",
+                 "state": {"status": "error", "input": {"path": "a"},
+                           "error": {"type": "provider_error", "message": "boom"},
+                           "metadata": {}},
+                 "time": {"created": 1700000003000i64}}
+            ]
+        }))
+        .expect("text and tool assistant");
+        let stored = store_entry(&text_and_tool).expect("text and tool entry");
+        assert_eq!(stored.content, "running checks\n[tool read — error]");
+
+        // Reasoning-only assistant, blank user, and unknown messages are
+        // unrenderable and dropped; raw reasoning is never mirrored.
+        let reasoning_only: SessionMessage = serde_json::from_value(json!({
+            "type": "assistant",
+            "id": "msg_reason_1",
+            "time": {"created": 1700000004000i64},
+            "agent": "stub",
+            "model": {"providerID": "litellm", "id": "model-a"},
+            "content": [{"type": "reasoning", "text": "just thoughts"}]
+        }))
+        .expect("reasoning-only assistant");
+        assert!(store_entry(&reasoning_only).is_none());
+        let blank_user: SessionMessage = serde_json::from_value(json!({
+            "type": "user",
+            "id": "msg_blank",
+            "time": {"created": 1700000005000i64},
+            "text": "   "
+        }))
+        .expect("blank user");
+        assert!(store_entry(&blank_user).is_none());
+        let unknown: SessionMessage =
+            serde_json::from_value(json!({"type": "mystery", "id": "msg_unknown"}))
+                .expect("unknown message");
+        assert!(store_entry(&unknown).is_none());
+    }
+
+    #[test]
+    fn fallback_filters_reasoning_and_blanks_and_sorts_chronologically() {
+        let entry = |speaker: &str, content: &str, epoch_ms: i64| TranscriptEntry {
+            speaker: speaker.to_string(),
+            content: content.to_string(),
+            at: chrono::DateTime::from_timestamp_millis(epoch_ms).unwrap(),
+            model: None,
+            previous_model: None,
+        };
+        let entries = vec![
+            entry("assistant", "third", 1_700_000_003_000),
+            entry("reasoning", "private", 1_700_000_001_500),
+            entry("blank", "  ", 1_700_000_001_800),
+            entry("user", "first", 1_700_000_001_000),
+            entry("idle", "Run succeeded", 1_700_000_005_000),
+            entry("assistant", "second", 1_700_000_002_000),
+        ];
+        let messages = fallback_transcript_messages(&entries);
+        let contents: Vec<&str> = messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(contents, vec!["first", "second", "third", "Run succeeded"]);
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|message| message.role.as_str())
+            .collect();
+        assert_eq!(roles, vec!["user", "assistant", "assistant", "idle"]);
+        let timestamps: Vec<&str> = messages
+            .iter()
+            .map(|message| message.at.as_deref().unwrap())
+            .collect();
+        let mut sorted = timestamps.clone();
+        sorted.sort();
+        assert_eq!(timestamps, sorted);
     }
 
     #[test]

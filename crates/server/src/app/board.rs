@@ -13,9 +13,10 @@ use std::{
 };
 
 use crate::dto::{
-    BoardData, COLUMNS, IntakeInfo, IntentClaimDto, IntentProofDto, ProofArtifactDto,
+    BestPracticesAuditInfo, BoardData, COLUMNS, IntakeInfo, IntentClaimDto, IntentProofDto,
+    KeptPieceInfo, OmittedPieceInfo, PracticeAttestationInfo, ProofArtifactDto, QaAdherenceInfo,
     SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary, TranscriptData, TranscriptMessage,
-    TranscriptModel, TranscriptPart,
+    TranscriptModel, TranscriptPart, compare_transcript_timestamps, parse_session_model,
 };
 
 /// Accessible theme toggle in the topbar. Its first render is deterministic on
@@ -1566,6 +1567,305 @@ fn intent_proof_view(proof: IntentProofDto) -> impl IntoView {
     }
 }
 
+/// User-facing label for an attestation status slug.
+fn attestation_status_label(status: &str) -> &str {
+    match status {
+        "applied" => "applied",
+        "not_applicable" => "not applicable",
+        "missing" => "missing attestation",
+        other => other,
+    }
+}
+
+/// User-facing label for an omission reason slug.
+fn omission_reason_label(reason: &str) -> &str {
+    match reason {
+        "over_budget" => "over budget",
+        "duplicate_subsumed" => "duplicate/subsumed",
+        "unknown" => "unknown",
+        other => other,
+    }
+}
+
+/// User-facing label for a verifier QA adherence status slug.
+fn qa_status_label(status: &str) -> &str {
+    match status {
+        "pass" => "passed",
+        "fail" => "failed",
+        "missing" => "missing",
+        other => other,
+    }
+}
+
+/// A step audit's task or selection model line with its effort level. When
+/// the model is absent the explicit missing text (not recorded, or selection
+/// not run) renders muted instead of dropping the line.
+fn audit_model_line(
+    label: &'static str,
+    model: Option<String>,
+    effort: Option<String>,
+    missing_text: &'static str,
+) -> AnyView {
+    let value: AnyView = match model {
+        Some(model) => {
+            let trimmed = model.trim().to_string();
+            let (model_ref, derived_effort) = parse_session_model(&trimmed);
+            let effort = effort
+                .filter(|effort| !effort.trim().is_empty())
+                .unwrap_or(derived_effort);
+            let title = format!("{model_ref} (effort {effort})");
+            let effort_label = format!("effort: {effort}");
+            view! {
+                <span class="audit-model" title=title>
+                    <span class="audit-model-ref">{model_ref}</span>
+                    <span class="audit-effort">{effort_label}</span>
+                </span>
+            }
+            .into_any()
+        }
+        None => view! {
+            <span class="muted audit-model-unknown">{missing_text}</span>
+        }
+        .into_any(),
+    };
+    view! {
+        <div class="audit-model-line">
+            <span class="audit-label">{format!("{label}:")}</span>
+            {value}
+        </div>
+    }
+    .into_any()
+}
+
+/// One kept bestpractices piece with its attestation status and evidence or
+/// reason; a missing attestation is visibly flagged on the piece itself.
+fn kept_piece_row(piece: KeptPieceInfo) -> impl IntoView {
+    let KeptPieceInfo {
+        id,
+        document_id,
+        chars,
+        attestation,
+    } = piece;
+    let PracticeAttestationInfo { status, evidence } = attestation;
+    let missing = status == "missing";
+    let status_class = if missing {
+        format!("chip warn audit-attestation audit-attestation-{status}")
+    } else {
+        format!("chip audit-attestation audit-attestation-{status}")
+    };
+    let status_label = attestation_status_label(&status).to_string();
+    view! {
+        <li class="audit-piece audit-kept-piece" data-attestation-status=status.clone()>
+            <code class="audit-piece-id">{id}</code>
+            {(!document_id.is_empty())
+                .then(|| view! { <span class="muted audit-doc">{document_id}</span> })}
+            <span class="muted audit-chars">{format!("{chars} chars")}</span>
+            <span class=status_class>{status_label}</span>
+            {evidence
+                .map(|evidence| {
+                    view! { <span class="audit-attestation-detail">{evidence}</span> }
+                })}
+        </li>
+    }
+}
+
+/// One omitted bestpractices piece with its omission reason.
+fn omitted_piece_row(piece: OmittedPieceInfo) -> impl IntoView {
+    let OmittedPieceInfo {
+        id,
+        document_id,
+        chars,
+        reason,
+    } = piece;
+    let reason_label = omission_reason_label(&reason).to_string();
+    let raw_reason = reason;
+    let data_reason = raw_reason.clone();
+    let title = raw_reason;
+    view! {
+        <li class="audit-piece audit-omitted-piece" data-reason=data_reason>
+            <code class="audit-piece-id">{id}</code>
+            {document_id
+                .map(|document_id| {
+                    view! { <span class="muted audit-doc">{document_id}</span> }
+                })}
+            {chars
+                .map(|chars| {
+                    view! { <span class="muted audit-chars">{format!("{chars} chars")}</span> }
+                })}
+            <span class="chip audit-omission-reason" title=title>{reason_label}</span>
+        </li>
+    }
+}
+
+/// The verifier's QA adherence result, or its missing flag.
+fn qa_adherence_view(qa: QaAdherenceInfo) -> impl IntoView {
+    let QaAdherenceInfo { status, detail } = qa;
+    let label = qa_status_label(&status).to_string();
+    let class = match status.as_str() {
+        "pass" => "chip audit-qa-status audit-qa-pass",
+        "fail" => "chip warn audit-qa-status audit-qa-fail",
+        _ => "chip warn audit-qa-status audit-qa-missing",
+    };
+    view! {
+        <div class=format!("audit-qa audit-qa-{status}")>
+            <span class="audit-label">"QA adherence:"</span>
+            <span class=class>{label}</span>
+            {detail
+                .map(|detail| view! { <span class="audit-qa-detail">{detail}</span> })}
+        </div>
+    }
+}
+
+/// One recorded role step's bestpractices audit card: role/outcome, models
+/// and effort, selected documents, kept pieces with attestations (and missing
+/// flags), omitted pieces with reasons, budget usage, and verifier QA.
+fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
+    let BestPracticesAuditInfo {
+        role,
+        outcome,
+        task_model,
+        task_effort,
+        selection_model,
+        selection_effort,
+        selected_documents,
+        requested_pieces,
+        kept_pieces,
+        omitted_pieces,
+        total_chars,
+        budget_chars,
+        selection_ran,
+        selection_skipped_reason,
+        failure_stage,
+        qa_adherence,
+        timestamp,
+    } = audit;
+    let has_missing = kept_pieces
+        .iter()
+        .any(|piece| piece.attestation.status == "missing");
+    let no_selected = selected_documents.is_empty();
+    let selected_rows: Vec<_> = selected_documents
+        .into_iter()
+        .map(|document| view! { <li><code>{document}</code></li> })
+        .collect();
+    let requested_details = (!requested_pieces.is_empty()).then(|| {
+        let rows: Vec<_> = requested_pieces
+            .into_iter()
+            .map(|piece| view! { <li><code>{piece}</code></li> })
+            .collect();
+        view! {
+            <details class="doc-details audit-requested">
+                <summary>"Requested pieces"</summary>
+                <ul class="audit-list">{rows}</ul>
+            </details>
+        }
+    });
+    let no_kept = kept_pieces.is_empty();
+    let kept_rows: Vec<_> = kept_pieces.into_iter().map(kept_piece_row).collect();
+    let no_omitted = omitted_pieces.is_empty();
+    let omitted_rows: Vec<_> = omitted_pieces.into_iter().map(omitted_piece_row).collect();
+    let selection_missing = if selection_ran {
+        "Selection model not recorded"
+    } else {
+        "Selection not run"
+    };
+    let selection_skipped = selection_skipped_reason
+        .map(|reason| view! { <div class="audit-meta">"Selection skipped: "{reason}</div> });
+    let failure = failure_stage.map(|stage| {
+        view! { <div class="audit-meta audit-failure-stage">"Failure stage: "{stage}</div> }
+    });
+    let qa_row = qa_adherence.map(qa_adherence_view);
+    let outcome_class = format!("chip audit-outcome audit-outcome-{outcome}");
+    view! {
+        <article class="audit-record">
+            <div class="audit-record-head">
+                <span class="chip audit-role">{role}</span>
+                <span class=outcome_class>{outcome}</span>
+                {has_missing
+                    .then(|| {
+                        view! {
+                            <span class="chip warn audit-missing-flag">"missing attestations"</span>
+                        }
+                    })}
+                <span class="muted audit-timestamp">{timestamp}</span>
+            </div>
+            <div class="audit-models">
+                {audit_model_line(
+                    "Task model",
+                    task_model,
+                    task_effort,
+                    "Task model not recorded",
+                )}
+                {audit_model_line(
+                    "Selection model",
+                    selection_model,
+                    selection_effort,
+                    selection_missing,
+                )}
+            </div>
+            <div class="audit-selected">
+                <span class="audit-label">"Selected documents:"</span>
+                {(!no_selected)
+                    .then(|| {
+                        view! {
+                            <ul class="audit-list audit-selected-documents">{selected_rows}</ul>
+                        }
+                    })}
+                {no_selected
+                    .then(|| view! { <span class="muted audit-selected-empty">"none"</span> })}
+            </div>
+            {requested_details}
+            <div class="audit-group">
+                <span class="audit-label">"Kept pieces:"</span>
+                {(!no_kept)
+                    .then(|| view! { <ul class="audit-list audit-kept-pieces">{kept_rows}</ul> })}
+                {no_kept.then(|| view! { <span class="muted audit-kept-empty">"none"</span> })}
+            </div>
+            <div class="audit-group">
+                <span class="audit-label">"Omitted pieces:"</span>
+                {(!no_omitted)
+                    .then(|| {
+                        view! {
+                            <ul class="audit-list audit-omitted-pieces">{omitted_rows}</ul>
+                        }
+                    })}
+                {no_omitted
+                    .then(|| view! { <span class="muted audit-omitted-empty">"none"</span> })}
+            </div>
+            <div class="audit-budget">
+                {format!("Budget: {total_chars} / {budget_chars} chars")}
+            </div>
+            {selection_skipped}
+            {failure}
+            {qa_row}
+        </article>
+    }
+}
+
+/// The "Best practices audit" drill-down section: every recorded role step
+/// in event order, or the explicit empty state when the ticket has none.
+fn best_practices_audit_view(audits: Vec<BestPracticesAuditInfo>) -> impl IntoView {
+    let empty = audits.is_empty();
+    let records: Vec<_> = audits
+        .into_iter()
+        .map(best_practices_audit_record)
+        .collect();
+    view! {
+        <section class="detail-section best-practices-audit">
+            <h3>"Best practices audit"</h3>
+            {empty
+                .then(|| {
+                    view! {
+                        <p class="muted audit-empty">
+                            "No bestpractices audit records exist."
+                        </p>
+                    }
+                })}
+            {(!empty)
+                .then(|| view! { <div class="audit-records">{records}</div> })}
+        </section>
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detail_view(
     data: TicketDetail,
@@ -1810,6 +2110,8 @@ fn detail_view(
 
             {data.intent_proof.clone().map(intent_proof_view)}
 
+            {best_practices_audit_view(data.best_practices_audit.clone())}
+
             <section class="detail-section">
                 <h3>"Sessions"</h3>
                 <ul class="sessions">
@@ -1821,16 +2123,52 @@ fn detail_view(
                             let ticket = data.id.clone();
                             let sid = session.session_id.clone();
                             let refresh = transcript_refresh.clone();
+                            let model_info = session
+                                .model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|model| !model.is_empty())
+                                .map(parse_session_model);
+                            let model_view: AnyView = match model_info {
+                                Some((model_ref, effort)) => {
+                                    let title = format!("{model_ref} (effort {effort})");
+                                    view! {
+                                        <span class="session-model-info" title=title>
+                                            <span class="session-model">{model_ref}</span>
+                                            <span class="session-effort">
+                                                {format!("effort: {effort}")}
+                                            </span>
+                                        </span>
+                                    }
+                                    .into_any()
+                                }
+                                None => view! {
+                                    <span class="session-model-info">
+                                        <span class="session-model session-model-unknown">
+                                            "model unknown"
+                                        </span>
+                                    </span>
+                                }
+                                .into_any(),
+                            };
+                            let state = if session.closed {
+                                "closed"
+                            } else if session.active {
+                                "active"
+                            } else {
+                                "idle"
+                            };
+                            let state_class =
+                                format!("chip session-state session-state-{state}");
                             view! {
                                 <li class="session">
                                     <span class="chip">{session.role.clone()}</span>
                                     <span class="muted session-id">{session.session_id.clone()}</span>
+                                    {model_view}
                                     {session
                                         .active
                                         .then(|| view! { <span class="dot active" title="generating"></span> })}
-                                    {session
-                                        .closed
-                                        .then(|| view! { <span class="muted">"closed"</span> })}
+                                    <span class=state_class>{state}</span>
                                     <a class="link" href=link target="_blank" rel="noopener">
                                         "open in OpenCode"
                                     </a>
@@ -1916,20 +2254,17 @@ fn transcript_view(
             </div>
             {match data {
                 Some(data) => {
+                    let messages = normalized_messages(&data.messages);
+                    let empty = messages.is_empty();
+                    let error = data.error.clone();
                     view! {
                         <div class="messages">
-                            {data
-                                .messages
-                                .iter()
-                                .map(message_view)
+                            {messages
+                                .into_iter()
+                                .filter_map(message_view)
                                 .collect::<Vec<_>>()}
-                            {data
-                                .messages
-                                .is_empty()
-                                .then(|| view! { <p class="muted">"No messages yet."</p> })}
-                            {data
-                                .error
-                                .clone()
+                            {empty.then(|| view! { <p class="muted">"No messages yet."</p> })}
+                            {error
                                 .map(|error| view! { <p class="error-line">{error}</p> })}
                         </div>
                     }
@@ -1941,34 +2276,65 @@ fn transcript_view(
     }
 }
 
+/// Renderable messages in chronological oldest-first order, preserving the
+/// relative order of entries without a timestamp. Blank/unrenderable rows are
+/// suppressed.
+fn normalized_messages(messages: &[TranscriptMessage]) -> Vec<&TranscriptMessage> {
+    let mut messages: Vec<&TranscriptMessage> = messages
+        .iter()
+        .filter(|message| message.is_renderable())
+        .collect();
+    messages.sort_by(|a, b| compare_transcript_timestamps(a.at.as_deref(), b.at.as_deref()));
+    messages
+}
+
 /// One transcript message: user/plain messages keep the legacy `.msg-*` and
 /// `.msg-text` markup; assistant messages with structured parts render their
 /// parts (text, reasoning, tool, subagent). Assistant headers show the model
-/// and effort level; `model-switched` entries render a from → to notice.
-fn message_view(entry: &TranscriptMessage) -> AnyView {
+/// and effort level; `model-switched` entries render a from → to notice and
+/// system prompts render as a collapsed detail block.
+fn message_view(entry: &TranscriptMessage) -> Option<AnyView> {
+    if !entry.is_renderable() {
+        return None;
+    }
+    if entry.role == "system" {
+        return Some(
+            view! {
+                <details class="msg msg-system">
+                    <summary>"System prompt"</summary>
+                    <pre class="msg-text">{entry.text.clone()}</pre>
+                </details>
+            }
+            .into_any(),
+        );
+    }
     if entry.role == "model-switched" && entry.model.is_some() {
-        return model_switch_view(entry);
+        return Some(model_switch_view(entry));
     }
     if entry.parts.is_empty() {
-        return view! {
+        return Some(
+            view! {
+                <div class=format!("msg msg-{}", entry.role)>
+                    {message_head(entry)}
+                    <pre class="msg-text">{entry.text.clone()}</pre>
+                </div>
+            }
+            .into_any(),
+        );
+    }
+    Some(
+        view! {
             <div class=format!("msg msg-{}", entry.role)>
                 {message_head(entry)}
-                <pre class="msg-text">{entry.text.clone()}</pre>
+                {entry
+                    .parts
+                    .iter()
+                    .map(part_view)
+                    .collect::<Vec<_>>()}
             </div>
         }
-        .into_any();
-    }
-    view! {
-        <div class=format!("msg msg-{}", entry.role)>
-            {message_head(entry)}
-            {entry
-                .parts
-                .iter()
-                .map(part_view)
-                .collect::<Vec<_>>()}
-        </div>
-    }
-    .into_any()
+        .into_any(),
+    )
 }
 
 fn message_head(entry: &TranscriptMessage) -> AnyView {
@@ -2130,10 +2496,17 @@ fn part_view(part: &TranscriptPart) -> AnyView {
                     .clone()
                     .map(|error| view! { <pre class="part-error">{error}</pre> })}
                 <div class="subagent-messages">
-                    {if transcript.is_empty() {
-                        view! { <p class="muted">"No child output yet."</p> }.into_any()
-                    } else {
-                        transcript.iter().map(message_view).collect::<Vec<_>>().into_any()
+                    {{
+                        let child_messages = normalized_messages(transcript);
+                        if child_messages.is_empty() {
+                            view! { <p class="muted">"No child output yet."</p> }.into_any()
+                        } else {
+                            child_messages
+                                .into_iter()
+                                .filter_map(message_view)
+                                .collect::<Vec<_>>()
+                                .into_any()
+                        }
                     }}
                 </div>
             </div>
@@ -2162,9 +2535,86 @@ fn opencode_session_link(session_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoardRefreshState, DetailRefreshState, TranscriptRefreshState, creation_step_label,
-        opencode_session_link,
+        BoardRefreshState, DetailRefreshState, TranscriptRefreshState, best_practices_audit_view,
+        creation_step_label, message_view, normalized_messages, opencode_session_link,
+        parse_session_model,
     };
+    use crate::dto::{
+        BestPracticesAuditInfo, KeptPieceInfo, OmittedPieceInfo, PracticeAttestationInfo,
+        QaAdherenceInfo, TranscriptMessage, TranscriptModel,
+    };
+    use leptos::prelude::*;
+
+    #[test]
+    fn session_model_parses_variant_and_defaults_effort() {
+        assert_eq!(
+            parse_session_model("litellm/deepseek-ai/DeepSeek-V4-Flash#high"),
+            (
+                "litellm/deepseek-ai/DeepSeek-V4-Flash".to_string(),
+                "high".to_string()
+            )
+        );
+        assert_eq!(
+            parse_session_model("anthropic/claude-sonnet-4"),
+            (
+                "anthropic/claude-sonnet-4".to_string(),
+                "default".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn transcript_messages_render_chronologically_without_blanks() {
+        let message = |role: &str, text: &str, at: Option<&str>| TranscriptMessage {
+            role: role.to_string(),
+            text: text.to_string(),
+            at: at.map(str::to_string),
+            ..Default::default()
+        };
+        let messages = vec![
+            message("assistant", "third", Some("2026-01-01T00:00:03+00:00")),
+            message("generic", "", Some("2026-01-01T00:00:00+00:00")),
+            message("system", "system prompt", Some("2026-01-01T00:00:01+00:00")),
+            message("user", "first", Some("2026-01-01T00:00:02+00:00")),
+            TranscriptMessage {
+                role: "model-switched".to_string(),
+                at: Some("2026-01-01T00:00:04+00:00".to_string()),
+                model: Some(TranscriptModel {
+                    provider: "litellm".to_string(),
+                    id: "model-a".to_string(),
+                    variant: None,
+                }),
+                ..Default::default()
+            },
+        ];
+        let normalized = normalized_messages(&messages);
+        let roles: Vec<&str> = normalized
+            .iter()
+            .map(|message| message.role.as_str())
+            .collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "model-switched"]);
+        assert!(message_view(&messages[1]).is_none());
+    }
+
+    #[test]
+    fn system_prompt_renders_as_collapsed_details() {
+        let system = TranscriptMessage {
+            role: "system".to_string(),
+            text: "follow the rules".to_string(),
+            ..Default::default()
+        };
+        let html = Owner::new().with(|| message_view(&system).expect("system view").to_html());
+        assert!(
+            html.contains("<details class=\"msg msg-system\">"),
+            "{html}"
+        );
+        assert!(html.contains("<summary>System prompt</summary>"), "{html}");
+        assert!(html.contains("follow the rules"), "{html}");
+        assert!(
+            !html.contains(" open"),
+            "details must start collapsed: {html}"
+        );
+    }
 
     #[test]
     fn session_link_targets_the_proxied_opencode_ui_mount() {
@@ -2285,5 +2735,107 @@ mod tests {
         refresh.cancel();
         assert!(refresh.begin());
         assert!(!refresh.finish());
+    }
+
+    #[test]
+    fn best_practices_audit_empty_state_is_explicit() {
+        let html = Owner::new().with(|| best_practices_audit_view(Vec::new()).into_any().to_html());
+        assert!(html.contains("Best practices audit"), "{html}");
+        assert!(
+            html.contains("No bestpractices audit records exist."),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn best_practices_audit_renders_models_pieces_flags_and_qa() {
+        let audits = vec![
+            BestPracticesAuditInfo {
+                role: "implementer".to_string(),
+                outcome: "completed".to_string(),
+                task_model: Some("litellm/deepseek-ai/DeepSeek-V4-Flash#high".to_string()),
+                task_effort: Some("high".to_string()),
+                selection_model: Some("provider/selector".to_string()),
+                selection_effort: Some("default".to_string()),
+                selected_documents: vec!["vol-01-code".to_string()],
+                requested_pieces: vec!["vol-01-code#1-1-clarity".to_string()],
+                kept_pieces: vec![
+                    KeptPieceInfo {
+                        id: "vol-01-code#1-1-clarity".to_string(),
+                        document_id: "vol-01-code".to_string(),
+                        chars: 42,
+                        attestation: PracticeAttestationInfo {
+                            status: "applied".to_string(),
+                            evidence: Some("added focused tests".to_string()),
+                        },
+                    },
+                    KeptPieceInfo {
+                        id: "vol-01-code#2-3-tests".to_string(),
+                        document_id: "vol-01-code".to_string(),
+                        chars: 11,
+                        attestation: PracticeAttestationInfo {
+                            status: "missing".to_string(),
+                            evidence: None,
+                        },
+                    },
+                ],
+                omitted_pieces: vec![
+                    OmittedPieceInfo {
+                        id: "vol-01-code#9-big".to_string(),
+                        document_id: Some("vol-01-code".to_string()),
+                        chars: Some(500),
+                        reason: "over_budget".to_string(),
+                    },
+                    OmittedPieceInfo {
+                        id: "vol-01-code#11-unknown".to_string(),
+                        document_id: None,
+                        chars: None,
+                        reason: "unknown".to_string(),
+                    },
+                ],
+                total_chars: 53,
+                budget_chars: 100,
+                selection_ran: true,
+                selection_skipped_reason: None,
+                failure_stage: None,
+                qa_adherence: None,
+                timestamp: "2026-12-22T00:00:00+00:00".to_string(),
+            },
+            BestPracticesAuditInfo {
+                role: "verifier".to_string(),
+                outcome: "failed".to_string(),
+                qa_adherence: Some(QaAdherenceInfo {
+                    status: "fail".to_string(),
+                    detail: Some("missing integration tests".to_string()),
+                }),
+                timestamp: "2026-12-22T00:01:00+00:00".to_string(),
+                ..Default::default()
+            },
+        ];
+        let html = Owner::new().with(|| best_practices_audit_view(audits).into_any().to_html());
+        for expected in [
+            "Best practices audit",
+            "implementer",
+            "completed",
+            "litellm/deepseek-ai/DeepSeek-V4-Flash",
+            "effort: high",
+            "provider/selector",
+            "effort: default",
+            "vol-01-code",
+            "applied",
+            "added focused tests",
+            "missing attestation",
+            "missing attestations",
+            "over budget",
+            "unknown",
+            "Budget: 53 / 100 chars",
+            "verifier",
+            "QA adherence:",
+            "failed",
+            "missing integration tests",
+        ] {
+            assert!(html.contains(expected), "missing {expected:?} in {html}");
+        }
+        assert!(html.contains("audit-attestation-missing"), "{html}");
     }
 }

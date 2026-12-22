@@ -8,6 +8,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::audit::BestPracticesAudit;
 use crate::escalation::EscalationCase;
 use crate::gate::GateKind;
 use crate::status::Status;
@@ -137,6 +138,7 @@ pub enum ActionOutcome {
 /// is self-contained: `{"event": "status_changed", "from": ..., "to": ...}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum EventKind {
     TicketCreated {
         title: String,
@@ -173,6 +175,9 @@ pub enum EventKind {
         action: String,
         outcome: ActionOutcome,
     },
+    BestPracticesAudit {
+        audit: BestPracticesAudit,
+    },
 }
 
 impl EventKind {
@@ -189,6 +194,7 @@ impl EventKind {
             EventKind::EscalationResolved { .. } => "escalation_resolved",
             EventKind::FailureRecorded { .. } => "failure_recorded",
             EventKind::AgentAction { .. } => "agent_action",
+            EventKind::BestPracticesAudit { .. } => "best_practices_audit",
         }
     }
 }
@@ -315,6 +321,9 @@ mod tests {
                 action: "a".into(),
                 outcome: ActionOutcome::Succeeded,
             },
+            EventKind::BestPracticesAudit {
+                audit: BestPracticesAudit::default(),
+            },
         ];
         let expected = [
             "ticket_created",
@@ -325,6 +334,7 @@ mod tests {
             "escalation_resolved",
             "failure_recorded",
             "agent_action",
+            "best_practices_audit",
         ];
         for (kind, name) in names.iter().zip(expected) {
             assert_eq!(kind.name(), name);

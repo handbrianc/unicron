@@ -29,7 +29,7 @@ CLI), and reuses an already-running one otherwise.
    ```
 
    The app and e2e containers run as that host user (`UNICRON_UID` /
-   `UNICRON_GID`), never root, so the project files they create under the
+   `UNICRON_GID`), so the project files they create under the
    projects mount are owned by you on the host. If an older root-running
    container already created root-owned files in `~/project`, chown the tree
    once before starting (`sudo chown -R "$(id -u):$(id -g)" ~/project`).
@@ -90,23 +90,81 @@ named targets per service:
 - `stub` — the stub OpenCode server binary alone.
 - `e2e` — the combined full-flow E2E image.
 
-The non-verifier runtime targets default to non-root UID/GID `1000:1000`.
-The app, e2e, and slim images provide a writable `/home/unicron` home
-(`HOME=/home/unicron`) and generate a matching `unicron` passwd/group entry at startup,
-including for arbitrary `docker run --user` identities, so SSH can resolve
-the runtime user. Compose overrides the identity with the host user's
-`UNICRON_UID`/`UNICRON_GID`. Do not override the image entrypoint without
-providing equivalent identity resolution. Build a target directly with
+The `unicron`, `app`, and `e2e` targets default to non-root UID/GID
+`1000:1000`, with a writable `/home/unicron` home (`HOME=/home/unicron`)
+and matching runtime passwd/group entries; Compose overrides the identity with
+the host user's `UNICRON_UID`/`UNICRON_GID`. The entrypoint generates entries
+for the actual numeric UID/GID before starting the command, including for
+arbitrary `docker run --user` identities, so OpenSSH also works with
+non-default identities. Overriding the image entrypoint bypasses this
+setup; a read-only container root filesystem must provide a writable
+`/home/unicron` for it. `docker exec --user` does not rerun the entrypoint:
+use the container's configured user, and rebuild and recreate existing
+containers to pick up image or UID/GID changes. Build a target directly with
 `docker build --target <name> .`.
+
+Every runtime target carries standard OCI provenance labels
+(`org.opencontainers.image.revision`, `org.opencontainers.image.source`,
+`org.opencontainers.image.version`, and `org.opencontainers.image.created`).
+The `Dockerfile` declares global build arguments `BUILD_REVISION` (default
+`unknown`), `BUILD_SOURCE` (default `unknown`), `BUILD_VERSION` (default
+`0.1.0`), and `BUILD_CREATED` (default `unknown`). Compose maps them from the
+optional environment variables `UNICRON_BUILD_REVISION`,
+`UNICRON_BUILD_SOURCE`, `UNICRON_BUILD_VERSION`, and `UNICRON_BUILD_CREATED`
+with the same defaults; pass `docker build --build-arg BUILD_REVISION=...`
+(and likewise for the others) when building a target directly. For example:
+
+```bash
+UNICRON_BUILD_REVISION="$(git rev-parse HEAD)" \
+UNICRON_BUILD_SOURCE="https://github.com/handbrianc/unicron" \
+UNICRON_BUILD_VERSION="0.1.0" \
+UNICRON_BUILD_CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+docker compose build app
+```
+
+or directly:
+
+```bash
+docker build --target app \
+  --build-arg BUILD_REVISION="$(git rev-parse HEAD)" \
+  --build-arg BUILD_SOURCE="https://github.com/handbrianc/unicron" \
+  --build-arg BUILD_VERSION="0.1.0" \
+  --build-arg BUILD_CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  -t unicron-app .
+```
+
+Inspect them with `docker image inspect <image> --format '{{json .Config.Labels}}'`.
+
+### OpenCode state volumes
+
+The Compose `app` service persists OpenCode sessions, messages, and database
+state in two named Docker volumes mounted at the non-root user's OpenCode
+directories: `opencode-data` at `/home/unicron/.local/share/opencode` and
+`opencode-cache` at `/home/unicron/.cache/opencode`. The volumes are created on
+first `docker compose up -d` and survive app container recreation and
+`docker compose down` (which removes containers but keeps volumes). The image
+creates those directories writable by an arbitrary non-root UID/GID, matching
+the `UNICRON_UID`/`UNICRON_GID` runtime identity. The provider config bind
+mount at `/home/unicron/.config/opencode/opencode.json` stays outside these
+volumes and is not shadowed by them. To reset OpenCode state, remove the
+volumes with `docker compose down -v` (this also removes the Compose named
+volumes `pgdata`, `natsdata`, `projects`, and the verifier sockets); plain
+`docker compose down` preserves them.
+
+The `e2e` Compose profile uses separate named volumes `e2e-opencode-data` and
+`e2e-opencode-cache` (and points `e2e-app` at the stub OpenCode server), so e2e
+runs never share or corrupt the production OpenCode state.
 
 ### Project toolchains
 
 The `app` image is deliberately stack-agnostic: it carries Unicron itself,
 the OpenCode CLI, Unicron's own bootstrap tooling (`git`, `openspec`,
-`codegraph`), and general-purpose POSIX verification utilities (`uname`,
-`cmp`, `od`, `base64`); the Compose `verifier` image carries Lean for isolated
-intent proofs. It does not bake application-project SDKs or build tools (JDK,
-Maven, Node, Python, Go, ...). Agent shell commands
+`codegraph`, with Node/npm as the runtime for the pinned bootstrap CLIs), and
+general-purpose POSIX verification utilities (`uname`, `cmp`, `od`, `base64`);
+the Compose `verifier` image carries Lean for isolated intent proofs. It does
+not bake application-project SDKs or build tools (OpenJDK, Maven, Python, Go,
+...); Node/npm is present only for the pinned bootstrap CLIs, not as a project
+toolchain guarantee. Agent shell commands
 run inside whichever OpenCode server executes the session, so the project's
 stack belongs to that execution environment:
 
@@ -154,20 +212,29 @@ created by an older root-running container.
 defaults to `~/project` on the host running Compose (Compose expands `~` to
 the host's home directory). Use an absolute path, a `./` relative path, or
 `projects` to keep the Docker-managed named volume `projects`.
-Before the app starts, `projects-init` sets the named volume's root directory
-owner to the configured UID/GID; it never changes bind mounts or recursively
-changes existing files. For an existing named volume with files created by an
-older root-running container, stop the stack and migrate it once:
+Compose starts a short-lived root `projects-init` service before the app. If
+`projects` is selected, it sets **only the volume root** ownership to
+`UNICRON_UID:UNICRON_GID`, including for a fresh empty volume; it never
+recursively changes existing projects or touches a host bind mount. This
+initialization is bypassed by `docker compose run --no-deps app`, so start the
+stack normally first.
+
+Upgrades from the former named-volume default do not move data into the new
+`~/project` default. Set `UNICRON_PROJECTS_HOST_PATH=projects` to keep using
+the existing Compose project's volume. For existing root-owned contents, or
+after changing UID/GID, stop the app and back up the volume before explicitly
+transferring ownership of **all** its contents:
 
 ```bash
-docker compose down
-docker compose run --rm --no-deps --user 0:0 --cap-add DAC_OVERRIDE --entrypoint /bin/sh \
-  projects-init -c 'chown -R "$UNICRON_UID:$UNICRON_GID" /projects'
+docker compose stop app
+docker compose run --rm --no-deps --cap-add DAC_OVERRIDE \
+  --entrypoint /bin/sh projects-init -ec 'chown -R "$PROJECTS_UID:$PROJECTS_GID" /volume'
+docker compose up -d
 ```
 
-This changes ownership of every file in the named volume. Back up the volume
-first if its ownership needs to be preserved. The initializer also runs when
-a bind mount is selected, but only touches the separate named volume.
+This affects every file in that named volume, not host bind mounts or
+OpenCode's separate state volumes. Review ownership before running it; migrate
+those state volumes separately if the runtime UID/GID changes.
 `UNICRON_PROJECTS_ROOT` is the in-container projects root
 (default `/projects`) and the verifier's allowlisted root
 (`UNICRON_LEAN_VERIFIER_ROOTS`). The app mounts the projects source there
@@ -378,10 +445,14 @@ the `oh-my-opencode-slim` plugin registration, and OpenCode `/init` for
 `AGENTS.md`); it therefore needs the toolchain
 (`git`, `openspec`, `codegraph` on `PATH`) and a reachable OpenCode server
 for the project-facing parts. The Compose image ships Node/npm with pinned
-`@fission-ai/openspec` and `@colbymchenry/codegraph` so project creation works
-out of the box, and OpenJDK 21 plus Maven 3.9 so Java factory projects can
-build and test inside the app container. With a server running, the CLI drives
-the same factory the board shows:
+`@fission-ai/openspec` and `@colbymchenry/codegraph`, the OpenCode v2 CLI, and
+git/CA/bootstrap/verification tools (`awk`, `cmp`, `od`, `base64`,
+`sha256sum`, and friends) so project creation works out of the box.
+Application-project SDKs and build toolchains (such as OpenJDK, Maven, Python,
+or Go) are not baked into the image: run sessions against a host or
+project-image OpenCode server that provides the project's stack (see "Project
+toolchains"). With a server running, the CLI drives the same factory the board
+shows:
 
 ```bash
 cargo run -- project create my-app   # create a project on the projects root
@@ -464,6 +535,11 @@ cargo test
 cargo fmt
 cargo clippy
 ```
+
+CI (`.github/workflows/ci.yml`) runs on pull requests targeting `main` and
+pushes to `main`: Rust formatting, workspace and hydrate clippy, workspace
+tests, strict OpenSpec validation, the Playwright dev suite, and an image
+provenance label check.
 
 The server crate's two render configurations are mutually exclusive:
 default features build the Axum server (`ssr`), and the WASM islands

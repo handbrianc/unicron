@@ -63,7 +63,7 @@
 //! which the runner attaches to the ticket before the advance attempt
 //! (D3–D5).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -76,11 +76,13 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use unicron_config::{Role, SidecarLibrary, SidecarSection};
 use unicron_core::{
-    ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, DomainEvent, EventKind, GateKind,
-    Intake, IntentProofResult, RuleBasedGateDecider, SessionGateway, SessionRequest, Status,
-    StorageError, Ticket, TicketRepository, TranscriptEntry, TransitionError, WorkQueue,
-    WorkTrigger, apply_change_artifacts, change_ids_on_disk, escalate, machine,
-    proposal_awaiting_approval, read_change_artifacts, read_test_results, valid_change_id,
+    ActionOutcome, Actor, ActorRole, BestPracticesAudit, DEFAULT_FAILURE_THRESHOLD, DomainEvent,
+    EventKind, GateKind, Intake, IntentProofResult, KeptPieceAudit, OmittedPieceAudit,
+    PracticeAttestation, PracticeAttestationStatus, QaAdherence, RuleBasedGateDecider,
+    SessionGateway, SessionRequest, Status, StepOutcome, StorageError, Ticket, TicketId,
+    TicketRepository, TranscriptEntry, TransitionError, WorkQueue, WorkTrigger,
+    apply_change_artifacts, change_ids_on_disk, escalate, machine, proposal_awaiting_approval,
+    read_change_artifacts, read_test_results, valid_change_id,
 };
 
 use crate::engine::{EscalationEngine, OutcomeKind, RoleOutcome};
@@ -101,6 +103,14 @@ pub const DOCUMENTS_PREFIX: &str = "unicron-documents:";
 /// agent answers the piece-pruning turn with.
 pub const PIECES_PREFIX: &str = "unicron-pieces:";
 
+/// Prefix of the per-piece bestpractices attestation lines required in a
+/// role's final assistant message (audit-factory-runs design D4).
+pub const PRACTICE_PREFIX: &str = "unicron-practice:";
+
+/// Prefix of the verifier QA adherence line required for verifier steps in
+/// `verifying`.
+pub const QA_PREFIX: &str = "unicron-qa:";
+
 /// The actor name recorded in the audit trail when a step's outcome carries
 /// no session id (the gateway never opened one): one spelling for every
 /// fallback site.
@@ -108,6 +118,7 @@ pub const NO_SESSION_ACTOR: &str = "no-session";
 const MAX_VERIFIER_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_VERIFIER_RESPONSE_BYTES: usize = 1024 * 1024;
 const VERIFIER_SOCKET_TIMEOUT: Duration = Duration::from_secs(125);
+const PRE_SAVE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn verify_intent_proof_over_socket(
     socket_path: &Path,
@@ -374,6 +385,138 @@ fn parse_selection_ids(rest: &str, pieces: bool) -> Result<Vec<String>, String> 
         }
     }
     Ok(ids)
+}
+
+/// Parsed per-piece attestations and verifier QA adherence from a role's
+/// final assistant message (audit-factory-runs design D4).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedPracticeAttestations {
+    /// Attestations keyed by kept piece id; unknown piece ids are excluded.
+    pub attestations: HashMap<String, PracticeAttestation>,
+    /// Attestation lines naming piece ids not kept for the step, in encounter
+    /// order; the caller logs them as warnings.
+    pub unknown_piece_ids: Vec<String>,
+    /// The verifier's QA adherence line when one was present.
+    pub qa: Option<QaAdherence>,
+}
+
+/// Parses an attestation line:
+/// `unicron-practice: <piece-id> applied — <evidence>` or
+/// `unicron-practice: <piece-id> n/a — <reason>`. Spacing and common dash/colon
+/// separators are tolerated.
+pub fn parse_practice_attestation_line(line: &str) -> Option<(String, PracticeAttestation)> {
+    let normalized = normalize_verdict_line(line);
+    let rest = normalized.strip_prefix(PRACTICE_PREFIX)?.trim();
+    let split = rest.find(char::is_whitespace)?;
+    let id = rest[..split]
+        .trim()
+        .trim_matches(|ch| matches!(ch, '`' | '"' | '\''));
+    if id.is_empty() {
+        return None;
+    }
+    let after_id = rest[split..].trim_start();
+    let (status, remainder) = if let Some(remainder) = strip_status_keyword(after_id, "applied") {
+        (PracticeAttestationStatus::Applied, remainder)
+    } else {
+        let remainder = strip_status_keyword(after_id, "n/a")
+            .or_else(|| strip_status_keyword(after_id, "not applicable"))
+            .or_else(|| strip_status_keyword(after_id, "not-applicable"))?;
+        (PracticeAttestationStatus::NotApplicable, remainder)
+    };
+    let detail = strip_status_separator(remainder);
+    let evidence = if detail.is_empty() {
+        return None;
+    } else {
+        Some(detail.to_string())
+    };
+    Some((id.to_string(), PracticeAttestation { status, evidence }))
+}
+
+/// Parses a verifier QA adherence line:
+/// `unicron-qa: pass[ — <summary>]` or `unicron-qa: fail — <reason>`.
+pub fn parse_qa_line(line: &str) -> Option<QaAdherence> {
+    let normalized = normalize_verdict_line(line);
+    let rest = normalized.strip_prefix(QA_PREFIX)?.trim();
+    if let Some(remainder) = strip_status_keyword(rest, "pass") {
+        let summary = strip_status_separator(remainder);
+        return Some(QaAdherence::passed(
+            (!summary.is_empty()).then(|| summary.to_string()),
+        ));
+    }
+    if let Some(remainder) = strip_status_keyword(rest, "fail") {
+        let reason = strip_status_separator(remainder);
+        return Some(QaAdherence::failed(if reason.is_empty() {
+            "verifier reported failing QA adherence without detail"
+        } else {
+            reason
+        }));
+    }
+    None
+}
+
+fn strip_status_keyword<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
+    let prefix = input.get(..keyword.len())?;
+    if !prefix.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    let remainder = &input[keyword.len()..];
+    let boundary = remainder
+        .chars()
+        .next()
+        .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '—' | '–' | '-' | ':' | ','));
+    boundary.then_some(remainder)
+}
+
+fn strip_status_separator(input: &str) -> &str {
+    let trimmed = input.trim();
+    for separator in ["—", "–", "--", "-", ":", ","] {
+        if let Some(rest) = trimmed.strip_prefix(separator) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
+/// Parses attestation and QA lines from the final assistant message of
+/// `transcript`, matching attestations against `kept_ids`. Kept ids without a
+/// valid line are absent from `attestations` (the caller marks them missing);
+/// unknown ids are reported separately and never added to the attestations.
+pub fn parse_practice_attestations(
+    transcript: &[TranscriptEntry],
+    kept_ids: &[String],
+) -> ParsedPracticeAttestations {
+    let kept: HashSet<&str> = kept_ids.iter().map(String::as_str).collect();
+    let mut parsed = ParsedPracticeAttestations::default();
+    let mut unknown_seen: HashSet<String> = HashSet::new();
+    let Some(entry) = transcript
+        .iter()
+        .rev()
+        .find(|entry| entry.speaker == "assistant")
+    else {
+        return parsed;
+    };
+    for line in entry.content.lines() {
+        if let Some((id, attestation)) = parse_practice_attestation_line(line) {
+            if kept.contains(id.as_str()) {
+                parsed.attestations.insert(id, attestation);
+            } else if unknown_seen.insert(id.clone()) {
+                parsed.unknown_piece_ids.push(id);
+            }
+        }
+        if let Some(qa) = parse_qa_line(line) {
+            parsed.qa = Some(qa);
+        }
+    }
+    parsed
+}
+
+/// Parses the verifier QA adherence line from the final assistant message.
+pub fn parse_qa_adherence(transcript: &[TranscriptEntry]) -> Option<QaAdherence> {
+    let entry = transcript
+        .iter()
+        .rev()
+        .find(|entry| entry.speaker == "assistant")?;
+    entry.content.lines().rev().find_map(parse_qa_line)
 }
 
 /// The audit-trail name of a role's step action.
@@ -681,6 +824,45 @@ fn apply_piece_budget(
     (kept, omitted, kept_chars)
 }
 
+/// Effective effort level of a configured model string:
+/// `<provider>/<model>#<variant>` yields `<variant>`, otherwise `default`.
+fn model_effort(model: &str) -> String {
+    model
+        .rsplit_once('#')
+        .map(|(_, variant)| variant)
+        .filter(|variant| !variant.is_empty())
+        .unwrap_or("default")
+        .to_string()
+}
+
+/// Maps a step outcome kind onto the core audit vocabulary.
+fn audit_step_outcome(kind: &OutcomeKind) -> StepOutcome {
+    match kind {
+        OutcomeKind::Completed => StepOutcome::Completed,
+        OutcomeKind::Failed { .. } => StepOutcome::Failed,
+        OutcomeKind::FailingTests { .. } => StepOutcome::FailingTests,
+        OutcomeKind::ContradictoryRequirements { .. } => StepOutcome::ContradictoryRequirements,
+    }
+}
+
+/// Finalizes an audit record against the constructed outcome and attaches it
+/// to the outcome. Verifier steps in `verifying` always carry QA adherence:
+/// when no QA line was parsed (including early failures/transcript-fetch
+/// failures), the record flags it missing.
+fn attach_step_audit(
+    mut audit: BestPracticesAudit,
+    role: ActorRole,
+    status: Status,
+    outcome: RoleOutcome,
+) -> RoleOutcome {
+    audit.outcome = audit_step_outcome(&outcome.kind);
+    if role == ActorRole::Verifier && status == Status::Verifying && audit.qa_adherence.is_none() {
+        audit.qa_adherence = Some(QaAdherence::Missing);
+    }
+    audit.timestamp = unicron_core::time::now();
+    outcome.with_audit(audit)
+}
+
 /// The prompt delivered to a role's session: the ticket's proposal and
 /// documentation, the step's ask, and the verdict protocol. Bestpractices
 /// content reaches a task prompt only through pieces the agent selected as
@@ -727,6 +909,18 @@ fn build_task_prompt(
                 section.id, section.document, section.text
             ));
         }
+        let kept_ids: Vec<&str> = sections.iter().map(|section| section.id.as_str()).collect();
+        prompt.push_str(&format!(
+            "\n## Best practices attestation\n\
+             In your final assistant message, attest every kept best practices piece id ({}) \
+             on its own plain line using exactly one of these formats:\n\
+             `{PRACTICE_PREFIX} <piece-id> applied — <concrete evidence from this work>`\n\
+             `{PRACTICE_PREFIX} <piece-id> n/a — <reason>`\n\
+             Use `applied` with concrete evidence from the work you did, or `n/a` with a reason \
+             when the piece does not apply to this task. List one attestation line per kept piece \
+             id above; do not attest piece ids that were not kept for this step.\n",
+            kept_ids.join(", ")
+        ));
         prompt.push('\n');
     }
     if reuse_selection_context {
@@ -849,6 +1043,15 @@ fn build_task_prompt(
             }
         ));
     }
+    if role == ActorRole::Verifier && ticket.status == Status::Verifying {
+        prompt.push_str(&format!(
+            "\nAs the verifier, state whether the verified artifacts satisfy the bestpractices \
+             guardrails applied in this step on its own plain line in your final assistant \
+             message using exactly one of these formats:\n\
+             `{QA_PREFIX} pass — <summary>`\n\
+             `{QA_PREFIX} fail — <reason>`\n"
+        ));
+    }
     prompt.push_str(
         "\n## Operating rules\n\
          - Honor exact versions pinned in the proposal or design; use them instead of \
@@ -912,8 +1115,21 @@ impl std::fmt::Debug for SharedWorkGate {
     }
 }
 
+/// Transcript snapshot/finalization port (audit-factory-runs design D3): the
+/// runner snapshots a session's transcript after every role step and finalizes
+/// a ticket's open sessions after it reaches `done` or `blocked`, without
+/// coupling the orchestrator to server persistence or the OpenCode client.
+pub trait TranscriptFinalizer: Send + Sync {
+    /// Snapshot one session's transcript into the durable fallback.
+    fn snapshot<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
+
+    /// Snapshot then close every open session linked to the ticket; returns
+    /// the number of sessions finalized.
+    fn finalize_ticket<'a>(&'a self, ticket_id: TicketId) -> BoxFuture<'a, Result<u32, String>>;
+}
+
 /// Tuning for a [`RoleRunner`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RunnerOptions {
     /// Parsed bestpractices sidecar library used to let each role agent first
     /// select the documents necessary for its ticket and then prune them to
@@ -925,6 +1141,11 @@ pub struct RunnerOptions {
     /// [`DEFAULT_PIECE_BUDGET_CHARS`]. The server wiring resolves
     /// `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` and overrides it.
     pub piece_budget_chars: usize,
+    /// Maximum time allowed for the pre-save transcript snapshot. A 30-second
+    /// default leaves room for a paginated message-list read while bounding
+    /// persistence behind the runner. Tests may shorten it to keep deadlines
+    /// deterministic.
+    pub pre_save_snapshot_timeout: Duration,
     /// How long to wait between polls when the queue is empty.
     pub poll_interval: Duration,
     /// Consecutive-failure threshold for the repeatedly-failing-loop case
@@ -956,6 +1177,32 @@ pub struct RunnerOptions {
     /// Private Unix socket for the isolated production intent proof worker.
     /// No in-process fallback is used if this is missing.
     pub proof_verifier_socket: Option<PathBuf>,
+    /// Transcript snapshot/finalization port (audit-factory-runs design D3):
+    /// snapshots after each role step and finalizes linked sessions when the
+    /// ticket reaches `done` or `blocked`. `None` leaves the hooks inert (the
+    /// in-memory runner tests).
+    pub finalizer: Option<Arc<dyn TranscriptFinalizer>>,
+}
+
+impl std::fmt::Debug for RunnerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunnerOptions")
+            .field("library", &self.library)
+            .field("piece_budget_chars", &self.piece_budget_chars)
+            .field("pre_save_snapshot_timeout", &self.pre_save_snapshot_timeout)
+            .field("poll_interval", &self.poll_interval)
+            .field("failure_threshold", &self.failure_threshold)
+            .field("work_gate", &self.work_gate)
+            .field("factory_root", &self.factory_root)
+            .field("lean_bin", &self.lean_bin)
+            .field("proof_verifier", &self.proof_verifier.map(|_| "fn(..)"))
+            .field("proof_verifier_socket", &self.proof_verifier_socket)
+            .field(
+                "finalizer",
+                &self.finalizer.as_ref().map(|_| "TranscriptFinalizer"),
+            )
+            .finish()
+    }
 }
 
 impl Default for RunnerOptions {
@@ -963,6 +1210,7 @@ impl Default for RunnerOptions {
         Self {
             library: None,
             piece_budget_chars: DEFAULT_PIECE_BUDGET_CHARS,
+            pre_save_snapshot_timeout: PRE_SAVE_SNAPSHOT_TIMEOUT,
             work_gate: None,
             poll_interval: DEFAULT_RUNNER_POLL_MS,
             failure_threshold: DEFAULT_FAILURE_THRESHOLD,
@@ -970,6 +1218,7 @@ impl Default for RunnerOptions {
             lean_bin: PathBuf::from("lean"),
             proof_verifier: None,
             proof_verifier_socket: None,
+            finalizer: None,
         }
     }
 }
@@ -990,12 +1239,14 @@ pub struct RoleRunner<Q, G, R, F> {
     engine: EscalationEngine,
     library: Option<Arc<SidecarLibrary>>,
     piece_budget_chars: usize,
+    pre_save_snapshot_timeout: Duration,
     work_gate: Option<SharedWorkGate>,
     poll_interval: Duration,
     factory_root: Option<PathBuf>,
     lean_bin: PathBuf,
     proof_verifier: Option<fn(&Path, &str, &Path) -> IntentProofResult>,
     proof_verifier_socket: Option<PathBuf>,
+    finalizer: Option<Arc<dyn TranscriptFinalizer>>,
 }
 
 impl<Q, G, R, F> RoleRunner<Q, G, R, F>
@@ -1023,12 +1274,14 @@ where
             engine,
             library: options.library,
             piece_budget_chars: options.piece_budget_chars,
+            pre_save_snapshot_timeout: options.pre_save_snapshot_timeout,
             work_gate: options.work_gate,
             poll_interval: options.poll_interval,
             factory_root: options.factory_root,
             lean_bin: options.lean_bin,
             proof_verifier: options.proof_verifier,
             proof_verifier_socket: options.proof_verifier_socket,
+            finalizer: options.finalizer,
         }
     }
 
@@ -1192,9 +1445,13 @@ where
                         .persist(&mut ticket, &trigger, &events, Step::Gate, false)
                         .await?
                     {
-                        Persisted::Applied { events, .. } => self.publish_events(&events).await,
+                        Persisted::Applied { events, .. } => {
+                            self.publish_events(&events).await;
+                            self.finalize_if_terminal(&ticket).await;
+                        }
                         Persisted::Refused(events) => {
                             self.publish_events(&events).await;
+                            self.finalize_if_terminal(&ticket).await;
                             return Ok(());
                         }
                         Persisted::Stale => return Ok(()),
@@ -1214,9 +1471,11 @@ where
                     {
                         Persisted::Applied { events, .. } => {
                             self.publish_events(&events).await;
+                            self.finalize_if_terminal(&ticket).await;
                         }
                         Persisted::Refused(events) => {
                             self.publish_events(&events).await;
+                            self.finalize_if_terminal(&ticket).await;
                             return Ok(());
                         }
                         Persisted::Stale => return Ok(()),
@@ -1249,6 +1508,11 @@ where
             .run_step(&ticket, role, config_role, change_snapshot)
             .await;
 
+        // Snapshot the session transcript after the step, before applying the
+        // step outcome (audit-factory-runs design D3). Best-effort: a snapshot
+        // failure is logged and never blocks the persisted audit/transition.
+        self.snapshot_after_step(&ticket, &outcome).await;
+
         // Audit, escalation engine, pipeline advance — then persist with
         // conflict re-apply (design D2). The step itself is never re-run.
         let delegated = self.apply_step_outcome(&mut ticket, role, &outcome).await;
@@ -1271,6 +1535,9 @@ where
                 // Board fan-out records the exact event batch from the
                 // successful save, regardless of a later queue failure.
                 self.publish_events(&events).await;
+                // A terminal ticket finalizes every open linked session
+                // (snapshot then close) after the successful save (design D3).
+                self.finalize_if_terminal(&ticket).await;
                 // On a completed step, delegate: the new status's role is
                 // invoked via a fresh work trigger ("agents delegate to each
                 // other").
@@ -1280,7 +1547,10 @@ where
                     self.queue.publish(trigger).await?;
                 }
             }
-            Persisted::Refused(events) => self.publish_events(&events).await,
+            Persisted::Refused(events) => {
+                self.publish_events(&events).await;
+                self.finalize_if_terminal(&ticket).await;
+            }
             Persisted::Stale => {
                 // The ticket moved on mid-step (e.g. a human blocked it): no
                 // transition was applied — the human's decision survives
@@ -1384,7 +1654,11 @@ where
                                 let audit_events: Vec<_> = pending_events
                                     .iter()
                                     .filter(|event| {
-                                        matches!(event.kind, EventKind::AgentAction { .. })
+                                        matches!(
+                                            event.kind,
+                                            EventKind::AgentAction { .. }
+                                                | EventKind::BestPracticesAudit { .. }
+                                        )
                                     })
                                     .cloned()
                                     .collect();
@@ -1458,7 +1732,12 @@ where
             } else {
                 let audit_events: Vec<_> = pending_events
                     .iter()
-                    .filter(|event| matches!(&event.kind, EventKind::AgentAction { .. }))
+                    .filter(|event| {
+                        matches!(
+                            &event.kind,
+                            EventKind::AgentAction { .. } | EventKind::BestPracticesAudit { .. }
+                        )
+                    })
                     .cloned()
                     .collect();
                 ticket.append_replayed(audit_events);
@@ -1547,6 +1826,9 @@ where
                 ActionOutcome::Failed
             },
         );
+        if let Some(audit) = &outcome.audit {
+            ticket.record_best_practices_audit(actor.clone(), audit.clone());
+        }
 
         // The verifier's recorded results (record-test-results D2): attach
         // what the verifier wrote into the linked change directory BEFORE
@@ -1672,6 +1954,54 @@ where
         delegated
     }
 
+    /// Best-effort transcript snapshot after a role step that reached a
+    /// session (success or failure). Runs before the step outcome is applied
+    /// or saved; failures are logged and never block persistence.
+    async fn snapshot_after_step(&self, ticket: &Ticket, outcome: &RoleOutcome) {
+        let (Some(finalizer), Some(session_id)) =
+            (self.finalizer.as_ref(), outcome.session_id.as_deref())
+        else {
+            return;
+        };
+        match tokio::time::timeout(
+            self.pre_save_snapshot_timeout,
+            finalizer.snapshot(session_id),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(
+                ticket = %ticket.id,
+                session = %session_id,
+                "snapshotting the transcript after the role step failed: {error}"
+            ),
+            Err(_) => warn!(
+                ticket = %ticket.id,
+                session = %session_id,
+                timeout_seconds = self.pre_save_snapshot_timeout.as_secs(),
+                "snapshotting the transcript after the role step timed out"
+            ),
+        }
+    }
+
+    /// Best-effort finalization of a ticket's open linked sessions after a
+    /// successful save when the ticket reached `done` or `blocked`.
+    async fn finalize_if_terminal(&self, ticket: &Ticket) {
+        if !matches!(ticket.status, Status::Done | Status::Blocked) {
+            return;
+        }
+        let Some(finalizer) = self.finalizer.as_ref() else {
+            return;
+        };
+        if let Err(error) = finalizer.finalize_ticket(ticket.id).await {
+            warn!(
+                ticket = %ticket.id,
+                status = %ticket.status,
+                "finalizing the ticket's transcript sessions failed: {error}"
+            );
+        }
+    }
+
     async fn publish_events(&self, events: &[DomainEvent]) {
         if let Err(error) = self.fanout.publish_all(events).await {
             // Best-effort by design (D8): observers miss one update; the
@@ -1705,14 +2035,22 @@ where
         config_role: Role,
         change_snapshot: Option<HashSet<String>>,
     ) -> RoleOutcome {
+        let mut audit = BestPracticesAudit::new(role, self.piece_budget_chars);
         let model = match self.models.for_actor(role) {
-            Some(model) => model.to_string(),
+            Some(model) => {
+                let model = model.to_string();
+                audit.task_model = Some(model.clone());
+                audit.task_effort = Some(model_effort(&model));
+                model
+            }
             None => {
-                return RoleOutcome::failed(
+                audit.failure_stage = Some("model_resolution".to_string());
+                let outcome = RoleOutcome::failed(
                     None,
                     format!("no model configured for role {role}"),
                     Vec::new(),
                 );
+                return attach_step_audit(audit, role, ticket.status, outcome);
             }
         };
 
@@ -1731,11 +2069,13 @@ where
         let handle = match self.gateway.open(request).await {
             Ok(handle) => handle,
             Err(error) => {
-                return RoleOutcome::failed(
+                audit.failure_stage = Some("session_open".to_string());
+                let outcome = RoleOutcome::failed(
                     None,
                     format!("failed to open the {role} session: {error}"),
                     Vec::new(),
                 );
+                return attach_step_audit(audit, role, ticket.status, outcome);
             }
         };
 
@@ -1744,23 +2084,38 @@ where
             .as_deref()
             .filter(|library| !library.is_empty());
         let selection_turns_ran = selection_library.is_some();
+        if selection_library.is_none() {
+            audit.selection_skipped_reason = Some("no library configured".to_string());
+        }
         // Selection turns use the configured selection model only when they
         // actually run; absent a selection model (or library) no switch calls
         // occur (design D2).
-        let selection_model = selection_library
+        let configured_selection_model = selection_library
             .and_then(|_| self.models.selection_model_for(config_role))
             .map(str::to_string);
-        if let Some(selection_model) = selection_model.as_deref()
+        let selection_model_for_switch = configured_selection_model.clone();
+        let effective_selection_model = selection_library
+            .map(|_| {
+                configured_selection_model
+                    .as_deref()
+                    .unwrap_or(model.as_str())
+            })
+            .map(str::to_string);
+        audit.selection_model = effective_selection_model.clone();
+        audit.selection_effort = effective_selection_model.as_deref().map(model_effort);
+        if let Some(selection_model) = selection_model_for_switch.as_deref()
             && let Err(error) = self
                 .gateway
                 .switch_model(&handle.session_id, selection_model)
                 .await
         {
-            return RoleOutcome::failed(
-                Some(handle.session_id),
+            audit.failure_stage = Some("selection_model_switch".to_string());
+            let outcome = RoleOutcome::failed(
+                Some(handle.session_id.clone()),
                 format!("failed to switch the {role} session to the selection model: {error}"),
                 Vec::new(),
             );
+            return attach_step_audit(audit, role, ticket.status, outcome);
         }
 
         // Task-scoped bestpractices context: when the sidecar library is
@@ -1777,32 +2132,39 @@ where
                     .send_prompt_without_tools(&handle.session_id, document_prompt)
                     .await
                 {
-                    return RoleOutcome::failed(
-                        Some(handle.session_id),
+                    audit.failure_stage = Some("document_selection_prompt".to_string());
+                    let outcome = RoleOutcome::failed(
+                        Some(handle.session_id.clone()),
                         format!("failed to deliver the {role} document-selection prompt: {error}"),
                         Vec::new(),
                     );
+                    return attach_step_audit(audit, role, ticket.status, outcome);
                 }
+                audit.selection_ran = true;
                 let transcript = match self.gateway.transcript(&handle.session_id).await {
                     Ok(transcript) => transcript,
                     Err(error) => {
-                        return RoleOutcome::failed(
-                            Some(handle.session_id),
+                        audit.failure_stage = Some("document_selection_transcript".to_string());
+                        let outcome = RoleOutcome::failed(
+                            Some(handle.session_id.clone()),
                             format!(
                                 "failed to read the {role} document-selection transcript: {error}"
                             ),
                             Vec::new(),
                         );
+                        return attach_step_audit(audit, role, ticket.status, outcome);
                     }
                 };
                 let document_ids = match parse_document_selection(&transcript) {
                     Ok(ids) => ids,
                     Err(error) => {
-                        return RoleOutcome::failed(
-                            Some(handle.session_id),
+                        audit.failure_stage = Some("document_selection_protocol".to_string());
+                        let outcome = RoleOutcome::failed(
+                            Some(handle.session_id.clone()),
                             format!("bestpractices document selection failed: {error}"),
                             Vec::new(),
                         );
+                        return attach_step_audit(audit, role, ticket.status, outcome);
                     }
                 };
                 let unknown_documents: Vec<&str> = document_ids
@@ -1823,7 +2185,9 @@ where
                     .iter()
                     .map(|document| document.id.clone())
                     .collect();
+                audit.selected_documents = selected_document_ids.clone();
                 if selected_document_ids.is_empty() {
+                    audit.selection_skipped_reason = Some("no documents selected".to_string());
                     Vec::new()
                 } else {
                     let piece_catalog = library.catalog_for_documents(&selected_document_ids);
@@ -1838,56 +2202,65 @@ where
                         .send_prompt_without_tools(&handle.session_id, piece_prompt.clone())
                         .await
                     {
-                        return RoleOutcome::failed(
-                            Some(handle.session_id),
+                        audit.failure_stage = Some("piece_selection_prompt".to_string());
+                        let outcome = RoleOutcome::failed(
+                            Some(handle.session_id.clone()),
                             format!("failed to deliver the {role} piece-selection prompt: {error}"),
                             Vec::new(),
                         );
+                        return attach_step_audit(audit, role, ticket.status, outcome);
                     }
                     let transcript = match self.gateway.transcript(&handle.session_id).await {
                         Ok(transcript) => transcript,
                         Err(error) => {
-                            return RoleOutcome::failed(
-                                Some(handle.session_id),
+                            audit.failure_stage = Some("piece_selection_transcript".to_string());
+                            let outcome = RoleOutcome::failed(
+                                Some(handle.session_id.clone()),
                                 format!(
                                     "failed to read the {role} piece-selection transcript: {error}"
                                 ),
                                 Vec::new(),
                             );
+                            return attach_step_audit(audit, role, ticket.status, outcome);
                         }
                     };
                     let Some(piece_prompt_index) = transcript.iter().rposition(|entry| {
                         entry.speaker == "user" && entry.content == piece_prompt
                     }) else {
-                        return RoleOutcome::failed(
-                            Some(handle.session_id),
+                        audit.failure_stage = Some("piece_selection_prompt_missing".to_string());
+                        let outcome = RoleOutcome::failed(
+                            Some(handle.session_id.clone()),
                             format!("the {role} transcript has no piece-selection prompt message"),
                             Vec::new(),
                         );
+                        return attach_step_audit(audit, role, ticket.status, outcome);
                     };
                     let piece_ids =
                         match parse_piece_selection(&transcript[piece_prompt_index + 1..]) {
                             Ok(ids) => ids,
                             Err(error) => {
-                                return RoleOutcome::failed(
-                                    Some(handle.session_id),
+                                audit.failure_stage = Some("piece_selection_protocol".to_string());
+                                let outcome = RoleOutcome::failed(
+                                    Some(handle.session_id.clone()),
                                     format!("bestpractices piece selection failed: {error}"),
                                     Vec::new(),
                                 );
+                                return attach_step_audit(audit, role, ticket.status, outcome);
                             }
                         };
+                    audit.requested_pieces = piece_ids.clone();
                     let allowed_documents: HashSet<&str> =
                         selected_document_ids.iter().map(String::as_str).collect();
-                    let known: HashSet<&str> = library
+                    let known_by_id: HashMap<&str, &SidecarSection> = library
                         .sections()
                         .iter()
                         .filter(|piece| allowed_documents.contains(piece.document_id.as_str()))
-                        .map(|piece| piece.id.as_str())
+                        .map(|piece| (piece.id.as_str(), piece))
                         .collect();
                     let unknown: Vec<&str> = piece_ids
                         .iter()
                         .map(String::as_str)
-                        .filter(|id| !known.contains(id))
+                        .filter(|id| !known_by_id.contains_key(*id))
                         .collect();
                     if !unknown.is_empty() {
                         warn!(
@@ -1898,6 +2271,8 @@ where
                         );
                     }
                     let resolved = library.resolve_pieces(&selected_document_ids, &piece_ids);
+                    let resolved_ids: HashSet<&str> =
+                        resolved.iter().map(|piece| piece.id.as_str()).collect();
                     let (kept, omitted, kept_chars) =
                         apply_piece_budget(resolved, self.piece_budget_chars);
                     let omitted_chars: usize = omitted.iter().map(|piece| piece.char_count()).sum();
@@ -1925,6 +2300,43 @@ where
                             "omitted bestpractices pieces over the character budget"
                         );
                     }
+                    audit.kept_pieces = kept
+                        .iter()
+                        .map(|piece| {
+                            KeptPieceAudit::new(
+                                piece.id.clone(),
+                                piece.document_id.clone(),
+                                piece.char_count(),
+                            )
+                        })
+                        .collect();
+                    audit.total_chars = kept_chars;
+                    let budget_omitted_ids: HashSet<&str> =
+                        omitted.iter().map(|piece| piece.id.as_str()).collect();
+                    let mut seen: HashSet<&str> = HashSet::new();
+                    for id in &piece_ids {
+                        let Some(piece) = known_by_id.get(id.as_str()) else {
+                            audit
+                                .omitted_pieces
+                                .push(OmittedPieceAudit::unknown(id.clone()));
+                            continue;
+                        };
+                        if !seen.insert(id.as_str()) || !resolved_ids.contains(id.as_str()) {
+                            audit
+                                .omitted_pieces
+                                .push(OmittedPieceAudit::duplicate_or_subsumed(
+                                    id.clone(),
+                                    piece.document_id.clone(),
+                                    piece.char_count(),
+                                ));
+                        } else if budget_omitted_ids.contains(id.as_str()) {
+                            audit.omitted_pieces.push(OmittedPieceAudit::over_budget(
+                                id.clone(),
+                                piece.document_id.clone(),
+                                piece.char_count(),
+                            ));
+                        }
+                    }
                     kept
                 }
             }
@@ -1935,14 +2347,16 @@ where
         // selection flow ran under a configured selection model (including
         // document `none` and piece `none` paths). A restore failure fails the
         // step and delivers no task prompt (design D2).
-        if selection_model.is_some()
+        if selection_model_for_switch.is_some()
             && let Err(error) = self.gateway.switch_model(&handle.session_id, &model).await
         {
-            return RoleOutcome::failed(
-                Some(handle.session_id),
+            audit.failure_stage = Some("task_model_restore".to_string());
+            let outcome = RoleOutcome::failed(
+                Some(handle.session_id.clone()),
                 format!("failed to restore the {role} task model before the task prompt: {error}"),
                 Vec::new(),
             );
+            return attach_step_audit(audit, role, ticket.status, outcome);
         }
 
         let prompt = if selection_turns_ran {
@@ -1952,21 +2366,25 @@ where
         };
         let task_prompt_to_match = selection_turns_ran.then(|| prompt.clone());
         if let Err(error) = self.gateway.send_prompt(&handle.session_id, prompt).await {
-            return RoleOutcome::failed(
-                Some(handle.session_id),
+            audit.failure_stage = Some("task_prompt".to_string());
+            let outcome = RoleOutcome::failed(
+                Some(handle.session_id.clone()),
                 format!("failed to deliver the {role} prompt: {error}"),
                 Vec::new(),
             );
+            return attach_step_audit(audit, role, ticket.status, outcome);
         }
 
         let transcript = match self.gateway.transcript(&handle.session_id).await {
             Ok(transcript) => transcript,
             Err(error) => {
-                return RoleOutcome::failed(
-                    Some(handle.session_id),
+                audit.failure_stage = Some("task_transcript".to_string());
+                let outcome = RoleOutcome::failed(
+                    Some(handle.session_id.clone()),
                     format!("failed to read the {role} transcript: {error}"),
                     Vec::new(),
                 );
+                return attach_step_audit(audit, role, ticket.status, outcome);
             }
         };
 
@@ -1981,18 +2399,44 @@ where
             {
                 Some(index) => &transcript[index + 1..],
                 None => {
-                    return RoleOutcome::failed(
-                        Some(handle.session_id),
+                    audit.failure_stage = Some("task_prompt_missing".to_string());
+                    let outcome = RoleOutcome::failed(
+                        Some(handle.session_id.clone()),
                         format!("the {role} transcript has no task-prompt message"),
                         Vec::new(),
                     );
+                    return attach_step_audit(audit, role, ticket.status, outcome);
                 }
             }
         } else {
             &transcript
         };
 
-        match parse_verdict(task_transcript) {
+        // Parse per-piece attestations and (for verifier steps) QA adherence
+        // from the task's final assistant message. Missing lines are flagged
+        // in the audit record and never change the verdict outcome.
+        let kept_ids = audit.kept_piece_ids();
+        let parsed = parse_practice_attestations(task_transcript, &kept_ids);
+        for unknown in &parsed.unknown_piece_ids {
+            warn!(
+                ticket = %ticket.id,
+                role = %role,
+                piece_id = %unknown,
+                "ignoring attestation for a bestpractices piece id that was not kept for the step"
+            );
+        }
+        for piece in &mut audit.kept_pieces {
+            piece.attestation = parsed
+                .attestations
+                .get(&piece.id)
+                .cloned()
+                .unwrap_or_else(PracticeAttestation::missing);
+        }
+        if role == ActorRole::Verifier && ticket.status == Status::Verifying {
+            audit.qa_adherence = Some(parsed.qa.unwrap_or(QaAdherence::Missing));
+        }
+
+        let outcome = match parse_verdict(task_transcript) {
             Verdict::Completed { change_id } => {
                 // The planner's drafted change rides the verdict line (D3);
                 // when the verdict carries no id, the directory diff decides
@@ -2023,7 +2467,8 @@ where
             Verdict::ContradictoryRequirements { reason } => {
                 RoleOutcome::contradictory_requirements(handle.session_id, reason, Vec::new())
             }
-        }
+        };
+        attach_step_audit(audit, role, ticket.status, outcome)
     }
 
     /// The directory-diff fallback (design D4): the exactly-one change
@@ -2058,9 +2503,9 @@ mod tests {
     use std::sync::Mutex;
     use unicron_config::{DefaultsConfig, ProjectConfig, RoleConfig, RolesConfig};
     use unicron_core::{
-        Escalation, EscalationCase, EventKind, GateKind, GatewayError, OpenSpecLink, SessionHandle,
-        SuiteResult, TestResults, TicketId, advance, memory::InMemoryTicketRepository,
-        memory::InMemoryWorkQueue,
+        Escalation, EscalationCase, EventKind, GateKind, GatewayError, OmissionReason,
+        OpenSpecLink, SessionHandle, SuiteResult, TestResults, TicketId, advance,
+        memory::InMemoryTicketRepository, memory::InMemoryWorkQueue,
     };
 
     #[cfg(unix)]
@@ -4345,11 +4790,16 @@ mod tests {
         let activity: Vec<_> = saved.agent_activity().collect();
         assert_eq!(activity.len(), 2, "the step's audit events are recorded");
         let published = runner.fanout().events();
-        // The audit append carries the step's agent actions only (the run
-        // and the refused-gate failed step) — the failure record is the
-        // moved-on ticket's business, not the human block's.
-        assert_eq!(published.len(), 2);
+        // The audit append carries the step's agent actions and structured
+        // bestpractices audit record (the run, its audit, and the refused-gate
+        // failed step) — the failure record is the moved-on ticket's business,
+        // not the human block's.
+        assert_eq!(published.len(), 3);
         assert!(matches!(published[0].kind, EventKind::AgentAction { .. }));
+        assert!(matches!(
+            published[1].kind,
+            EventKind::BestPracticesAudit { .. }
+        ));
         assert_eq!(
             published.last().expect("events published"),
             saved.events.last().expect("audit was saved")
@@ -5970,6 +6420,13 @@ mod tests {
             }
             other => panic!("expected a failed step, got {other:?}"),
         }
+        let audit = outcome.audit.as_ref().expect("selection failure audit");
+        assert_eq!(
+            audit.failure_stage.as_deref(),
+            Some("document_selection_protocol")
+        );
+        assert!(audit.selection_ran);
+        assert_eq!(audit.outcome, StepOutcome::Failed);
         let prompts = runner.gateway().prompts();
         assert_eq!(prompts.len(), 1, "no task prompt after a selection failure");
         assert!(
@@ -6089,6 +6546,18 @@ mod tests {
             .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
             .await;
         assert_eq!(outcome.kind, OutcomeKind::Completed);
+        let audit = outcome.audit.as_ref().expect("step audit attached");
+        assert_eq!(audit.task_model.as_deref(), Some("other/verifier-model"));
+        assert_eq!(audit.task_effort.as_deref(), Some("default"));
+        assert_eq!(audit.selection_model, None);
+        assert!(!audit.selection_ran);
+        assert_eq!(
+            audit.selection_skipped_reason.as_deref(),
+            Some("no library configured")
+        );
+        assert_eq!(audit.budget_chars, DEFAULT_PIECE_BUDGET_CHARS);
+        assert!(audit.selected_documents.is_empty());
+        assert!(audit.kept_pieces.is_empty());
         let prompts = runner.gateway().prompts();
         assert_eq!(prompts.len(), 1);
         assert!(
@@ -6304,6 +6773,13 @@ mod tests {
             .await;
         assert_eq!(outcome.kind, OutcomeKind::Completed);
         assert!(runner.gateway().inner.model_switches().is_empty());
+        let audit = outcome.audit.as_ref().expect("selection audit");
+        assert_eq!(
+            audit.selection_model.as_deref(),
+            Some("other/verifier-model"),
+            "selection falls back to the role task model"
+        );
+        assert_eq!(audit.selection_effort.as_deref(), Some("default"));
         let session_id = runner.gateway().prompts()[0].0.clone();
         assert_eq!(
             runner.gateway().inner.active_model(&session_id).as_deref(),
@@ -6354,6 +6830,38 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(empty_library_runner.gateway().prompts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn explicitly_configured_selection_model_equal_to_task_model_keeps_switches() {
+        let runner = turn_scripted_runner_with_config(
+            section_library(),
+            "unicron-documents: vol-01-code\n\
+             unicron-pieces: vol-01-code#1-1-clarity\n\
+             unicron-verdict: ok",
+            Some("unicron-verdict: ok"),
+            config_with_selection_model(Some("other/verifier-model")),
+            DEFAULT_PIECE_BUDGET_CHARS,
+        );
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+        let session_id = runner.gateway().prompts()[0].0.clone();
+        assert_eq!(
+            runner.gateway().inner.model_switches(),
+            vec![
+                (session_id.clone(), "other/verifier-model".to_string()),
+                (session_id.clone(), "other/verifier-model".to_string()),
+            ],
+            "an explicit selection model remains explicit even when equal to the task model"
+        );
+        assert_eq!(
+            runner.gateway().inner.active_model(&session_id).as_deref(),
+            Some("other/verifier-model")
+        );
     }
 
     #[tokio::test]
@@ -6417,6 +6925,17 @@ mod tests {
             }
             other => panic!("expected a failed step, got {other:?}"),
         }
+        let audit = outcome.audit.as_ref().expect("switch failure audit");
+        assert_eq!(
+            audit.failure_stage.as_deref(),
+            Some("selection_model_switch")
+        );
+        assert_eq!(
+            audit.selection_model.as_deref(),
+            Some("opencode/selection-model")
+        );
+        assert_eq!(audit.task_model.as_deref(), Some("other/verifier-model"));
+        assert!(!audit.selection_ran);
         assert!(
             runner.gateway().prompts().is_empty(),
             "no selection or task prompt is delivered after a switch failure"
@@ -6478,6 +6997,657 @@ mod tests {
             runner.gateway().inner.model_switches(),
             vec![(prompts[0].0.clone(), "opencode/selection-model".to_string())],
             "the failed restore was not recorded as a switch"
+        );
+        let audit = outcome.audit.as_ref().expect("restore failure audit");
+        assert_eq!(audit.failure_stage.as_deref(), Some("task_model_restore"));
+        assert_eq!(audit.selected_documents, vec!["vol-01-code".to_string()]);
+        assert_eq!(
+            audit.requested_pieces,
+            vec!["vol-01-code#1-1-clarity".to_string()]
+        );
+        assert_eq!(audit.kept_pieces.len(), 1);
+    }
+
+    #[test]
+    fn practice_attestations_and_qa_lines_parse_from_the_final_assistant_message() {
+        let kept = vec![
+            "vol-01-code#1-1-clarity".to_string(),
+            "vol-02-deps#1-scope".to_string(),
+        ];
+        let transcript = vec![
+            assistant_entry("unicron-practice: vol-01-code#1-1-clarity applied — old"),
+            assistant_entry(
+                "unicron-practice: vol-01-code#1-1-clarity applied — added tests for login\n\
+                 unicron-practice: vol-02-deps#1-scope n/a - already covered elsewhere\n\
+                 unicron-practice: bogus#id applied — should be ignored\n\
+                 unicron-qa: pass — guardrails satisfied\n\
+                 unicron-verdict: ok",
+            ),
+        ];
+        let parsed = parse_practice_attestations(&transcript, &kept);
+        let applied = parsed
+            .attestations
+            .get("vol-01-code#1-1-clarity")
+            .expect("applied attestation");
+        assert_eq!(applied.status, PracticeAttestationStatus::Applied);
+        assert_eq!(applied.evidence.as_deref(), Some("added tests for login"));
+        let not_applicable = parsed
+            .attestations
+            .get("vol-02-deps#1-scope")
+            .expect("n/a attestation");
+        assert_eq!(
+            not_applicable.status,
+            PracticeAttestationStatus::NotApplicable
+        );
+        assert_eq!(
+            not_applicable.evidence.as_deref(),
+            Some("already covered elsewhere")
+        );
+        assert_eq!(parsed.unknown_piece_ids, vec!["bogus#id".to_string()]);
+        assert_eq!(
+            parsed.qa,
+            Some(QaAdherence::passed(Some(
+                "guardrails satisfied".to_string()
+            )))
+        );
+        assert_eq!(
+            parse_qa_adherence(&transcript),
+            Some(QaAdherence::passed(Some(
+                "guardrails satisfied".to_string()
+            )))
+        );
+
+        // Kept ids with no line stay absent (the caller marks them missing);
+        // a failing QA line records the reason; malformed lines are ignored.
+        let parsed = parse_practice_attestations(
+            &[assistant_entry(
+                "unicron-qa: fail — violated guardrail 2\nunicron-verdict: ok",
+            )],
+            &kept,
+        );
+        assert!(parsed.attestations.is_empty());
+        assert_eq!(parsed.qa, Some(QaAdherence::failed("violated guardrail 2")));
+        assert!(parse_practice_attestation_line("unicron-practice: id").is_none());
+        assert!(parse_practice_attestation_line("unicron-practice: id rejected — no").is_none());
+        assert!(
+            parse_practice_attestation_line("unicron-practice: vol-01-code#1-1-clarity applied")
+                .is_none(),
+            "applied attestations require evidence"
+        );
+        assert!(
+            parse_practice_attestation_line("unicron-practice: vol-01-code#1-1-clarity n/a —")
+                .is_none(),
+            "not-applicable attestations require a reason"
+        );
+        assert!(parse_qa_adherence(&[assistant_entry("unicron-verdict: ok")]).is_none());
+    }
+
+    #[test]
+    fn verifier_prompt_requires_piece_attestation_and_qa_without_other_roles() {
+        let ticket = ticket_in(Status::Verifying);
+        let library = two_document_library();
+        let sections: Vec<&SidecarSection> = library
+            .sections()
+            .iter()
+            .filter(|piece| piece.id == "vol-01-code#1-scope" || piece.id == "vol-02-deps#1-scope")
+            .collect();
+        let prompt = build_task_prompt(&ticket, ActorRole::Verifier, &sections, false);
+        assert!(prompt.contains("vol-01-code#1-scope"), "{prompt}");
+        assert!(prompt.contains("vol-02-deps#1-scope"), "{prompt}");
+        assert!(
+            prompt.contains("unicron-practice: <piece-id> applied — <concrete evidence"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("unicron-practice: <piece-id> n/a — <reason>"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("unicron-qa: pass — <summary>"), "{prompt}");
+        assert!(prompt.contains("unicron-qa: fail — <reason>"), "{prompt}");
+
+        for role in [
+            ActorRole::Planner,
+            ActorRole::Implementer,
+            ActorRole::Gatekeeper,
+        ] {
+            let other = build_task_prompt(&ticket, role, &sections, false);
+            assert!(
+                other.contains("unicron-practice: <piece-id> applied"),
+                "{role} prompt still requires per-piece attestation: {other}"
+            );
+            assert!(
+                !other.contains("unicron-qa:"),
+                "{role} prompt must not ask for the verifier QA line: {other}"
+            );
+        }
+
+        // No kept pieces means no attestation section; non-verifiers never
+        // receive the QA instruction.
+        let empty = build_task_prompt(&ticket, ActorRole::Planner, &[], false);
+        assert!(!empty.contains("## Best practices attestation"), "{empty}");
+        assert!(!empty.contains("unicron-qa:"), "{empty}");
+    }
+
+    #[tokio::test]
+    async fn step_audit_records_selection_metadata_budget_and_attestations() {
+        let runner = turn_scripted_runner_with_config(
+            budget_library(),
+            "unicron-documents: a, b, c\n\
+             unicron-pieces: a#document, b#document, c#document\n\
+             unicron-verdict: ok",
+            Some(
+                "unicron-practice: a#document applied — abbreviated the budget\n\
+                 unicron-practice: bogus#id applied — should be ignored\n\
+                 unicron-qa: pass — guardrails honored\n\
+                 unicron-verdict: ok",
+            ),
+            config(),
+            6,
+        );
+        let ticket = ticket_in(Status::Verifying);
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+        let audit = outcome.audit.as_ref().expect("audit attached");
+        assert_eq!(audit.role, ActorRole::Verifier);
+        assert_eq!(audit.outcome, StepOutcome::Completed);
+        assert_eq!(audit.task_model.as_deref(), Some("other/verifier-model"));
+        assert_eq!(audit.task_effort.as_deref(), Some("default"));
+        assert_eq!(
+            audit.selection_model.as_deref(),
+            Some("other/verifier-model"),
+            "selection falls back to the role task model"
+        );
+        assert_eq!(audit.selection_effort.as_deref(), Some("default"));
+        assert!(audit.selection_ran);
+        assert_eq!(audit.selection_skipped_reason, None);
+        assert_eq!(audit.selected_documents, vec!["a", "b", "c"]);
+        assert_eq!(
+            audit.requested_pieces,
+            vec!["a#document", "b#document", "c#document"]
+        );
+        assert_eq!(audit.budget_chars, 6);
+        assert_eq!(audit.total_chars, 4);
+        assert_eq!(audit.kept_pieces.len(), 1);
+        let kept = &audit.kept_pieces[0];
+        assert_eq!(kept.id, "a#document");
+        assert_eq!(kept.document_id, "a");
+        assert_eq!(kept.chars, 4);
+        assert_eq!(kept.attestation.status, PracticeAttestationStatus::Applied);
+        assert_eq!(
+            kept.attestation.evidence.as_deref(),
+            Some("abbreviated the budget")
+        );
+        assert_eq!(audit.omitted_pieces.len(), 2);
+        assert_eq!(audit.omitted_pieces[0].id, "b#document");
+        assert_eq!(audit.omitted_pieces[0].document_id.as_deref(), Some("b"));
+        assert_eq!(audit.omitted_pieces[0].chars, Some(10));
+        assert_eq!(audit.omitted_pieces[0].reason, OmissionReason::OverBudget);
+        assert_eq!(audit.omitted_pieces[1].id, "c#document");
+        assert_eq!(audit.omitted_pieces[1].reason, OmissionReason::OverBudget);
+        assert_eq!(
+            audit.qa_adherence,
+            Some(QaAdherence::passed(Some("guardrails honored".to_string())))
+        );
+        assert_eq!(audit.failure_stage, None);
+        assert!(!audit.has_missing_attestations());
+    }
+
+    #[tokio::test]
+    async fn missing_attestations_and_unknown_subsumed_omissions_are_flagged_without_failing_the_step()
+     {
+        let runner = turn_scripted_runner(
+            two_document_library(),
+            "unicron-documents: missing-doc, vol-01-code, vol-02-deps\n\
+             unicron-pieces: vol-01-code#1-scope, vol-01-code#1-1-clarity, \
+             vol-02-deps#1-scope, bogus#id\n\
+             unicron-verdict: ok",
+            Some(
+                "unicron-practice: vol-01-code#1-scope applied — kept the scope\n\
+                 unicron-verdict: ok",
+            ),
+        );
+        let ticket = ticket_in(Status::Verifying);
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(
+            outcome.kind,
+            OutcomeKind::Completed,
+            "missing attestation/QA never changes the verdict"
+        );
+        let audit = outcome.audit.as_ref().expect("audit attached");
+        assert_eq!(audit.selected_documents, vec!["vol-01-code", "vol-02-deps"]);
+        assert_eq!(audit.kept_pieces.len(), 2);
+        assert_eq!(audit.kept_pieces[0].id, "vol-01-code#1-scope");
+        assert_eq!(
+            audit.kept_pieces[0].attestation.status,
+            PracticeAttestationStatus::Applied
+        );
+        assert_eq!(audit.kept_pieces[1].id, "vol-02-deps#1-scope");
+        assert!(audit.kept_pieces[1].attestation.is_missing());
+        assert!(audit.has_missing_attestations());
+        let subsumed = audit
+            .omitted_pieces
+            .iter()
+            .find(|piece| piece.id == "vol-01-code#1-1-clarity")
+            .expect("subsumed descendant omitted");
+        assert_eq!(subsumed.reason, OmissionReason::DuplicateSubsumed);
+        assert_eq!(subsumed.document_id.as_deref(), Some("vol-01-code"));
+        let unknown = audit
+            .omitted_pieces
+            .iter()
+            .find(|piece| piece.id == "bogus#id")
+            .expect("unknown piece omitted");
+        assert_eq!(unknown.reason, OmissionReason::Unknown);
+        assert_eq!(unknown.document_id, None);
+        assert_eq!(unknown.chars, None);
+        assert_eq!(audit.qa_adherence, Some(QaAdherence::Missing));
+    }
+
+    #[tokio::test]
+    async fn verifier_qa_failure_is_recorded_without_changing_the_verdict() {
+        let runner = turn_scripted_runner(
+            section_library(),
+            "unicron-documents: vol-01-code\n\
+             unicron-pieces: vol-01-code#1-1-clarity\n\
+             unicron-verdict: ok",
+            Some(
+                "unicron-practice: vol-01-code#1-1-clarity applied — followed it\n\
+                 unicron-qa: fail — guardrails ignored\n\
+                 unicron-verdict: ok",
+            ),
+        );
+        let ticket = ticket_in(Status::Verifying);
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+        let audit = outcome.audit.as_ref().expect("audit attached");
+        assert_eq!(
+            audit.qa_adherence,
+            Some(QaAdherence::failed("guardrails ignored"))
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_step_outcome_records_the_best_practices_audit_event() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Implementing);
+        runner.repo().save(&mut ticket).await.unwrap();
+        let mut audit = BestPracticesAudit::new(ActorRole::Implementer, 100);
+        audit.task_model = Some("test/model".to_string());
+        audit.task_effort = Some("default".to_string());
+        audit.kept_pieces = vec![KeptPieceAudit::new("a#document", "a", 4)];
+        let outcome = RoleOutcome::completed("impl-session").with_audit(audit.clone());
+        runner
+            .apply_step_outcome(&mut ticket, ActorRole::Implementer, &outcome)
+            .await;
+        let event = ticket
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::BestPracticesAudit { audit } => Some((event, audit)),
+                _ => None,
+            })
+            .expect("bestpractices audit event recorded on the ticket");
+        assert_eq!(event.1, &audit);
+        assert_eq!(event.0.actor.name, "impl-session");
+        assert_eq!(event.0.kind.name(), "best_practices_audit");
+    }
+
+    #[tokio::test]
+    async fn conflict_replay_preserves_agent_action_and_best_practices_audit_events() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Implementing);
+        runner.repo().save(&mut ticket).await.unwrap();
+        let mut fresh = ticket.clone();
+        let before = ticket.events.len();
+        let mut audit = BestPracticesAudit::new(ActorRole::Implementer, 100);
+        audit.task_model = Some("test/model".to_string());
+        let outcome = RoleOutcome::completed("implementer-session").with_audit(audit);
+        runner
+            .apply_step_outcome(&mut ticket, ActorRole::Implementer, &outcome)
+            .await;
+        let pending = ticket.events[before..].to_vec();
+        escalate(
+            &mut fresh,
+            Escalation::new(EscalationCase::FailingTests, "human blocked the ticket"),
+            Actor::human("carol"),
+        )
+        .unwrap();
+        runner.repo().save(&mut fresh).await.unwrap();
+        let fresh_start = fresh.events.len();
+        let trigger = WorkTrigger::for_status(ticket.id, Status::Implementing);
+
+        let result = runner
+            .persist(
+                &mut ticket,
+                &trigger,
+                &pending,
+                Step::Outcome {
+                    role: ActorRole::Implementer,
+                    outcome: &outcome,
+                    step_start_status: Status::Implementing,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let Persisted::Applied { delegated, events } = result else {
+            panic!("observed audit should be saved onto the moved ticket");
+        };
+        assert!(!delegated);
+        assert_eq!(ticket.status, Status::Blocked);
+        assert_eq!(events, ticket.events[fresh_start..]);
+        assert_eq!(
+            events.len(),
+            2,
+            "agent action + bestpractices audit preserved"
+        );
+        assert!(matches!(events[0].kind, EventKind::AgentAction { .. }));
+        assert!(matches!(
+            events[1].kind,
+            EventKind::BestPracticesAudit { .. }
+        ));
+    }
+
+    #[derive(Default)]
+    struct MockFinalizer {
+        log: Arc<Mutex<Vec<String>>>,
+        snapshot_error: Option<String>,
+        finalize_error: Option<String>,
+        snapshot_pending: bool,
+    }
+
+    impl MockFinalizer {
+        fn new(log: Arc<Mutex<Vec<String>>>) -> Self {
+            Self {
+                log,
+                ..Self::default()
+            }
+        }
+    }
+
+    impl TranscriptFinalizer for MockFinalizer {
+        fn snapshot<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("snapshot:{session_id}"));
+                if self.snapshot_pending {
+                    let _ = std::future::pending::<Result<(), String>>().await;
+                }
+                match &self.snapshot_error {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(()),
+                }
+            })
+        }
+
+        fn finalize_ticket<'a>(
+            &'a self,
+            ticket_id: TicketId,
+        ) -> BoxFuture<'a, Result<u32, String>> {
+            Box::pin(async move {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("finalize:{ticket_id}"));
+                match &self.finalize_error {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(1),
+                }
+            })
+        }
+    }
+
+    struct LoggingRepo {
+        inner: InMemoryTicketRepository,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TicketRepository for LoggingRepo {
+        async fn save(&self, ticket: &mut Ticket) -> Result<(), StorageError> {
+            self.log.lock().unwrap().push("save".to_string());
+            self.inner.save(ticket).await
+        }
+
+        async fn get(&self, id: TicketId) -> Result<Option<Ticket>, StorageError> {
+            self.inner.get(id).await
+        }
+
+        async fn list(&self) -> Result<Vec<Ticket>, StorageError> {
+            self.inner.list().await
+        }
+    }
+
+    type FinalizerRunner<G = StubSessionGateway> =
+        RoleRunner<InMemoryWorkQueue, G, LoggingRepo, CollectorFanout>;
+
+    fn finalizer_runner(
+        gateway: StubSessionGateway,
+        log: Arc<Mutex<Vec<String>>>,
+        finalizer: Arc<dyn TranscriptFinalizer>,
+        extra: impl FnOnce(&mut RunnerOptions),
+    ) -> FinalizerRunner {
+        let mut options = RunnerOptions {
+            proof_verifier: Some(fake_verified_proof),
+            finalizer: Some(finalizer),
+            ..RunnerOptions::default()
+        };
+        extra(&mut options);
+        RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            LoggingRepo {
+                inner: InMemoryTicketRepository::new(),
+                log,
+            },
+            gateway,
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            options,
+        )
+    }
+
+    #[tokio::test]
+    async fn role_step_snapshots_before_persisting_and_nonterminal_does_not_finalize() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let finalizer = Arc::new(MockFinalizer::new(log.clone()));
+        let runner = finalizer_runner(StubSessionGateway::new(), log.clone(), finalizer, |_| {});
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        log.lock().unwrap().clear();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Verifying);
+        let entries = log.lock().unwrap().clone();
+        let snapshot = entries
+            .iter()
+            .position(|entry| entry.starts_with("snapshot:"))
+            .expect("session snapshot called");
+        let save = entries
+            .iter()
+            .position(|entry| entry == "save")
+            .expect("outcome save called");
+        assert!(
+            snapshot < save,
+            "snapshot runs before the step outcome is applied/saved: {entries:?}"
+        );
+        assert!(
+            entries.iter().all(|entry| !entry.starts_with("finalize:")),
+            "a non-terminal ticket does not finalize: {entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_save_snapshot_is_bounded_and_does_not_block_persistence() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut finalizer_impl = MockFinalizer::new(log.clone());
+        finalizer_impl.snapshot_pending = true;
+        let finalizer = Arc::new(finalizer_impl);
+        let runner = finalizer_runner(
+            StubSessionGateway::new(),
+            log.clone(),
+            finalizer,
+            |options| {
+                options.pre_save_snapshot_timeout = Duration::from_millis(20);
+            },
+        );
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        log.lock().unwrap().clear();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(4), runner.run_once())
+            .await
+            .expect("bounded snapshot does not block outcome persistence")
+            .unwrap();
+
+        let entries = log.lock().unwrap().clone();
+        assert!(
+            entries.iter().any(|entry| entry.starts_with("snapshot:")),
+            "snapshot was attempted: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|entry| entry == "save"),
+            "outcome was still saved after snapshot timeout: {entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reaching_blocked_finalizes_sessions_after_the_successful_save() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let finalizer = Arc::new(MockFinalizer::new(log.clone()));
+        let runner = finalizer_runner(StubSessionGateway::new(), log.clone(), finalizer, |_| {});
+        let mut ticket = ticket_in(Status::Verifying);
+        ticket.attach_test_results(TestResults {
+            unit: Some(SuiteResult {
+                passed: true,
+                summary: "12 passed".into(),
+                output_ref: None,
+            }),
+            integration: Some(SuiteResult {
+                passed: false,
+                summary: "2 failed".into(),
+                output_ref: Some("run://42".into()),
+            }),
+            e2e: None,
+        });
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        log.lock().unwrap().clear();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Blocked);
+        let entries = log.lock().unwrap().clone();
+        let snapshot = entries
+            .iter()
+            .position(|entry| entry.starts_with("snapshot:"))
+            .expect("session snapshot called");
+        let save = entries
+            .iter()
+            .position(|entry| entry == "save")
+            .expect("outcome save called");
+        let finalize = entries
+            .iter()
+            .position(|entry| entry == &format!("finalize:{ticket_id}"))
+            .expect("terminal ticket finalized");
+        assert!(
+            snapshot < save && save < finalize,
+            "snapshot before save, finalize after successful save: {entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reaching_done_finalizes_sessions_after_the_successful_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let finalizer = Arc::new(MockFinalizer::new(log.clone()));
+        let runner: RoleRunner<InMemoryWorkQueue, DraftingGateway, LoggingRepo, CollectorFanout> =
+            RoleRunner::new(
+                InMemoryWorkQueue::new(),
+                LoggingRepo {
+                    inner: InMemoryTicketRepository::new(),
+                    log: log.clone(),
+                },
+                DraftingGateway {
+                    inner: StubSessionGateway::new(),
+                    root: root.clone(),
+                    drafts: vec![(
+                        "add-login".to_string(),
+                        vec![(
+                            "test-results.json",
+                            r#"{"unit":{"passed":true,"summary":"42 passed"},"integration":{"passed":true,"summary":"7 passed"}}"#,
+                        )],
+                    )],
+                },
+                CollectorFanout::new(),
+                RoleModels::from_config(&config()).expect("models resolve"),
+                RunnerOptions {
+                    factory_root: Some(root),
+                    proof_verifier: Some(fake_verified_proof),
+                    finalizer: Some(finalizer),
+                    ..RunnerOptions::default()
+                },
+            );
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        log.lock().unwrap().clear();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_until_idle(4).await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Done);
+        let entries = log.lock().unwrap().clone();
+        let snapshot = entries
+            .iter()
+            .position(|entry| entry.starts_with("snapshot:"))
+            .expect("session snapshot called");
+        let save = entries
+            .iter()
+            .position(|entry| entry == "save")
+            .expect("outcome save called");
+        let finalize = entries
+            .iter()
+            .position(|entry| entry == &format!("finalize:{ticket_id}"))
+            .expect("terminal ticket finalized");
+        assert!(
+            snapshot < save && save < finalize,
+            "snapshot before save, finalize after successful save: {entries:?}"
         );
     }
 }

@@ -27,7 +27,7 @@ use unicron_core::{
 use unicron_opencode_client::{
     AssistantContent, ClientError, CreateSessionRequest, KnownContent, KnownMessage,
     MessageListQuery, MessageOutcome, MessagesResponse, ModelRef, OpenCodeClient, PermissionRule,
-    PromptRequest, SessionInfo, SessionMessage,
+    PromptRequest, SessionInfo, SessionMessage, ToolState,
 };
 
 /// Safety cap on transcript pagination so a broken cursor cannot loop
@@ -451,7 +451,7 @@ fn transcript_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
             (USER_SPEAKER, m.text.clone(), m.time.created, None, None)
         }
         SessionMessage::Known(KnownMessage::Assistant(m)) => {
-            let text = m
+            let mut text = m
                 .content
                 .iter()
                 .filter_map(|part| match part {
@@ -460,6 +460,18 @@ fn transcript_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            // Tool/action summaries survive in the durable fallback: the
+            // assistant entry is kept even when it carries only tools (no
+            // text parts), appending one marker line per tool call.
+            for part in &m.content {
+                if let AssistantContent::Known(KnownContent::Tool(tool)) = part {
+                    text.push_str(&format!(
+                        "\n[tool {} — {}]",
+                        tool.name,
+                        tool_state_label(&tool.state)
+                    ));
+                }
+            }
             (
                 "assistant",
                 text,
@@ -542,6 +554,17 @@ fn core_transcript_model(model: &ModelRef) -> TranscriptModel {
         provider: model.provider_id.clone(),
         id: model.id.clone(),
         variant: model.variant.clone(),
+    }
+}
+
+/// The tool state label shared with the server's transcript mapper:
+/// `streaming`, `running`, `completed`, or `error`.
+fn tool_state_label(state: &ToolState) -> &'static str {
+    match state {
+        ToolState::Streaming { .. } => "streaming",
+        ToolState::Running { .. } => "running",
+        ToolState::Completed { .. } => "completed",
+        ToolState::Error { .. } => "error",
     }
 }
 
@@ -677,6 +700,27 @@ mod tests {
         let entry = transcript_entry(&idle).expect("entry");
         assert_eq!(entry.speaker, "idle");
         assert_eq!(entry.content, "run succeeded");
+    }
+
+    #[test]
+    fn transcript_assistant_entries_keep_tool_summaries_even_without_text() {
+        let assistant: SessionMessage = serde_json::from_str(
+            r#"{"type":"assistant","id":"msg_tool","time":{"created":1700000003000},"agent":"verifier","model":{"id":"m","providerID":"p","variant":"high"},"content":[{"type":"tool","id":"t1","name":"read","state":{"status":"completed","input":{},"content":[]},"time":{"created":1700000003000}},{"type":"tool","id":"t2","name":"shell","state":{"status":"running","input":{}},"time":{"created":1700000003001}}]}"#,
+        )
+        .expect("assistant message with tools");
+        let entry = transcript_entry(&assistant).expect("tool-only assistant entry is kept");
+        assert_eq!(entry.speaker, "assistant");
+        assert_eq!(
+            entry.content,
+            "\n[tool read — completed]\n[tool shell — running]"
+        );
+        assert_eq!(
+            entry.at,
+            DateTime::from_timestamp_millis(1_700_000_003_000).expect("valid timestamp")
+        );
+        let model = entry.model.expect("model preserved");
+        assert_eq!(model.model_ref(), "p/m");
+        assert_eq!(model.effort(), "high");
     }
 
     #[test]

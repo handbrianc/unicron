@@ -1,0 +1,216 @@
+name: CI
+
+"on":
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Cancel superseded runs for the same pull request or ref, while runs for
+# different refs stay independent.
+concurrency:
+  group: "ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust quality and tests
+    runs-on: ubuntu-latest
+    env:
+      SQLX_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Add wasm target
+        run: rustup target add wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy hydrate target
+        run: cargo clippy -p unicron-server --no-default-features --features hydrate --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+  openspec:
+    name: OpenSpec validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pinned OpenSpec CLI
+        run: npm install -g @fission-ai/openspec@1.13.2
+
+      - name: Validate specs
+        run: openspec validate --specs --strict
+
+      - name: Validate changes
+        run: openspec validate --changes --strict
+
+  browser:
+    name: Playwright dashboard tests
+    runs-on: ubuntu-latest
+    env:
+      SQLX_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Add wasm target
+        run: rustup target add wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install Trunk
+        run: |
+          set -euo pipefail
+          TRUNK_VERSION="0.22.2"
+          TRUNK_SHA256="26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f"
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/trunk.tar.gz
+          echo "${TRUNK_SHA256}  /tmp/trunk.tar.gz" | sha256sum -c -
+          mkdir -p "${HOME}/.local/bin"
+          tar -xzf /tmp/trunk.tar.gz -C "${HOME}/.local/bin"
+          chmod +x "${HOME}/.local/bin/trunk"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/trunk" --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+
+      - name: Install e2e dependencies
+        working-directory: e2e
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        working-directory: e2e
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright suite
+        working-directory: e2e
+        run: npm test
+
+  image-provenance:
+    name: Image provenance labels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Compose volume and provenance configuration
+        run: |
+          set -euo pipefail
+          docker compose --profile e2e config --format json > /tmp/compose.json
+          python3 - <<'PY'
+          import json
+
+          with open("/tmp/compose.json", encoding="utf-8") as f:
+              cfg = json.load(f)
+
+          services = cfg["services"]
+
+          def volume_targets(service):
+              return {
+                  volume["source"]: volume["target"]
+                  for volume in services[service].get("volumes", [])
+                  if volume.get("type") == "volume"
+              }
+
+          app_volumes = volume_targets("app")
+          assert app_volumes.get("opencode-data") == "/home/unicron/.local/share/opencode"
+          assert app_volumes.get("opencode-cache") == "/home/unicron/.cache/opencode"
+          assert not any(t.startswith("/home/unicron/.config") for t in app_volumes.values())
+
+          e2e_volumes = volume_targets("e2e-app")
+          assert e2e_volumes.get("e2e-opencode-data") == "/home/unicron/.local/share/opencode"
+          assert e2e_volumes.get("e2e-opencode-cache") == "/home/unicron/.cache/opencode"
+          assert "opencode-data" not in e2e_volumes
+          assert "opencode-cache" not in e2e_volumes
+
+          for name in ("opencode-data", "opencode-cache", "e2e-opencode-data", "e2e-opencode-cache"):
+              assert name in cfg["volumes"], name
+
+          expected_args = {
+              "BUILD_REVISION": "unknown",
+              "BUILD_SOURCE": "unknown",
+              "BUILD_VERSION": "0.1.0",
+              "BUILD_CREATED": "unknown",
+          }
+          for service in ("app", "lean-verifier", "stub-opencode", "e2e-app", "e2e-lean-verifier"):
+              args = services[service]["build"].get("args") or {}
+              assert args == expected_args, (service, args)
+
+          print("Compose volume and provenance configuration checks passed")
+          PY
+
+      - name: Record build timestamp
+        run: echo "BUILD_CREATED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_ENV}"
+
+      - name: Build app image with provenance args
+        run: |
+          set -euo pipefail
+          docker build \
+            --target app \
+            --build-arg "BUILD_REVISION=${GITHUB_SHA}" \
+            --build-arg "BUILD_SOURCE=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --build-arg "BUILD_VERSION=0.1.0" \
+            --build-arg "BUILD_CREATED=${BUILD_CREATED}" \
+            -t unicron-app:ci \
+            .
+
+      - name: Verify runtime OpenCode directories are writable by non-root
+        run: |
+          set -euo pipefail
+          docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron-app:ci -w /home/unicron/.local/share/opencode
+          docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron-app:ci -w /home/unicron/.cache/opencode
+          docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron-app:ci -w /home/unicron/.config/opencode
+
+      - name: Verify OCI provenance labels
+        env:
+          EXPECTED_REVISION: "${{ github.sha }}"
+          EXPECTED_SOURCE: "${{ github.server_url }}/${{ github.repository }}"
+          EXPECTED_VERSION: "0.1.0"
+        run: |
+          set -euo pipefail
+          image="unicron-app:ci"
+          check_label() {
+            local key="$1" expected="$2" actual
+            actual="$(docker image inspect --format '{{ index .Config.Labels "'"${key}"'" }}' "${image}")"
+            if [ "${actual}" != "${expected}" ]; then
+              echo "::error::OCI label ${key} mismatch: expected '${expected}', got '${actual}'" >&2
+              exit 1
+            fi
+            echo "${key}=${actual}"
+          }
+          check_label org.opencontainers.image.revision "${EXPECTED_REVISION}"
+          check_label org.opencontainers.image.source "${EXPECTED_SOURCE}"
+          check_label org.opencontainers.image.version "${EXPECTED_VERSION}"
+          check_label org.opencontainers.image.created "${BUILD_CREATED}"

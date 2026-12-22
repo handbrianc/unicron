@@ -4,6 +4,8 @@
 //! timestamps so the `hydrate` build needs no `uuid`/`chrono`; the server maps
 //! from `unicron-core` types into these (feature `ssr`).
 
+use std::cmp::Ordering;
+
 use serde::{Deserialize, Serialize};
 
 /// A ticket as shown on the board (one card) and in drill-down summaries.
@@ -49,12 +51,30 @@ pub struct SessionInfo {
     pub ticket_id: String,
     /// The agent role driving the session (`planner`, `implementer`, …).
     pub role: String,
+    /// The configured task model (`<provider>/<model>[#variant]`). `None`
+    /// for historical sessions recorded before model capture.
     pub model: Option<String>,
     pub opened_at: String,
     /// Currently generating (live indicator).
     pub active: bool,
-    /// Closed by a human stop action.
+    /// Persisted closed state (survives a server restart).
     pub closed: bool,
+    /// When the persisted session was closed, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<String>,
+}
+
+/// Split a session's task model string (`<provider>/<model>[#variant]`) into
+/// the model reference and its effort level (`variant`, else `default`).
+/// Shared by the board's session list and audit rendering.
+pub fn parse_session_model(model: &str) -> (String, String) {
+    let trimmed = model.trim();
+    match trimmed.rsplit_once('#') {
+        Some((reference, variant)) if !reference.is_empty() && !variant.is_empty() => {
+            (reference.to_string(), variant.to_string())
+        }
+        _ => (trimmed.to_string(), "default".to_string()),
+    }
 }
 
 /// A rendered document (proposal or supplemental doc) in the drill-down.
@@ -156,6 +176,83 @@ pub struct IntentProofDto {
     pub output: Option<String>,
 }
 
+/// One kept bestpractices piece's audit record: identity, owning document,
+/// character length, and the agent's parsed attestation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct KeptPieceInfo {
+    pub id: String,
+    #[serde(default)]
+    pub document_id: String,
+    #[serde(default)]
+    pub chars: usize,
+    #[serde(default)]
+    pub attestation: PracticeAttestationInfo,
+}
+
+/// The parsed application attestation for one kept piece: `applied`,
+/// `not_applicable`, or `missing`, with the evidence or reason when present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PracticeAttestationInfo {
+    /// `applied`, `not_applicable`, or `missing` (snake_case, as recorded).
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+/// One requested bestpractices piece omitted from the applied set, with the
+/// reason it was omitted (`over_budget`, `duplicate_subsumed`, `unknown`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct OmittedPieceInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chars: Option<usize>,
+    pub reason: String,
+}
+
+/// The verifier's QA adherence result in the drill-down's audit record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct QaAdherenceInfo {
+    /// `pass`, `fail`, or `missing`.
+    pub status: String,
+    /// The pass summary or the fail reason, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One recorded role step's structured bestpractices audit: what guidance the
+/// step received and how it attested applying it (audit-factory-runs design
+/// D4). The wire mirror of `unicron_core::audit::BestPracticesAudit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BestPracticesAuditInfo {
+    pub role: String,
+    /// `completed`, `failed`, `failing_tests`, or `contradictory_requirements`.
+    pub outcome: String,
+    pub task_model: Option<String>,
+    pub task_effort: Option<String>,
+    pub selection_model: Option<String>,
+    pub selection_effort: Option<String>,
+    #[serde(default)]
+    pub selected_documents: Vec<String>,
+    #[serde(default)]
+    pub requested_pieces: Vec<String>,
+    #[serde(default)]
+    pub kept_pieces: Vec<KeptPieceInfo>,
+    #[serde(default)]
+    pub omitted_pieces: Vec<OmittedPieceInfo>,
+    #[serde(default)]
+    pub total_chars: usize,
+    #[serde(default)]
+    pub budget_chars: usize,
+    #[serde(default)]
+    pub selection_ran: bool,
+    pub selection_skipped_reason: Option<String>,
+    pub failure_stage: Option<String>,
+    pub qa_adherence: Option<QaAdherenceInfo>,
+    pub timestamp: String,
+}
+
 /// Full drill-down data for one ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TicketDetail {
@@ -189,6 +286,11 @@ pub struct TicketDetail {
     /// verification failed. `None` until a verifier runs.
     #[serde(default)]
     pub intent_proof: Option<IntentProofDto>,
+    /// Structured bestpractices audit records recorded on the ticket, in
+    /// event order. Empty for tickets with no audit events; serde-defaulted
+    /// so older fixtures without the field still decode.
+    #[serde(default)]
+    pub best_practices_audit: Vec<BestPracticesAuditInfo>,
     /// The project the ticket is stamped with (design D4 — the folder its
     /// OpenSpec change lives in), falling back to the active binding for
     /// legacy rows; empty when neither. Informational: its `openspec/` docs
@@ -249,6 +351,42 @@ impl TranscriptModel {
     /// One-line model and effort description used for fallback text and titles.
     pub fn describe(&self) -> String {
         format!("{} (effort {})", self.model_ref(), self.effort())
+    }
+}
+
+impl TranscriptPart {
+    /// Whether this structured part carries something visible to render.
+    pub fn is_renderable(&self) -> bool {
+        match self {
+            TranscriptPart::Text { text } => !text.trim().is_empty(),
+            TranscriptPart::Reasoning { text } => !text.trim().is_empty(),
+            TranscriptPart::Tool { .. } | TranscriptPart::Subagent { .. } => true,
+        }
+    }
+}
+
+impl TranscriptMessage {
+    /// Whether this message has any renderable content. Blank rows (for
+    /// example an unknown/generic message with no text and no parts, or an
+    /// empty message kind) must not be shown; model-switch entries stay
+    /// renderable through their model metadata even with empty text.
+    pub fn is_renderable(&self) -> bool {
+        if self.role == "model-switched" && self.model.is_some() {
+            return true;
+        }
+        !self.text.trim().is_empty() || self.parts.iter().any(TranscriptPart::is_renderable)
+    }
+}
+
+/// Total chronological order for transcript message timestamps: timed
+/// messages sort oldest-first, untimed entries keep their relative order at
+/// the end (used with a stable sort).
+pub fn compare_transcript_timestamps(a: Option<&str>, b: Option<&str>) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => a.cmp(b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
     }
 }
 

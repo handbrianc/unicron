@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::pg::{
     SESSION_STATE_CLOSED, SESSION_STATE_OPEN, role_from_str, role_name, storage_error,
 };
-use crate::ports::{SessionHandle, SessionStore, StorageError};
+use crate::ports::{SessionHandle, SessionStore, StorageError, StoredSession};
 use crate::ticket::TicketId;
 use crate::time::now;
 
@@ -110,18 +110,55 @@ impl SessionStore for PgSessionStore {
     }
 
     async fn record_closed(&self, session_id: &str) -> Result<(), StorageError> {
-        let result = sqlx::query!(
-            "UPDATE sessions SET state = $1, closed_at = $2 WHERE id = $3",
-            SESSION_STATE_CLOSED,
-            now(),
-            session_id,
+        let result = sqlx::query(
+            "UPDATE sessions SET state = $1, closing = FALSE, closing_phase = NULL,
+             closed_at = COALESCE(closed_at, $2) WHERE id = $3",
         )
+        .bind(SESSION_STATE_CLOSED)
+        .bind(now())
+        .bind(session_id)
         .execute(&self.pool)
         .await
         .map_err(storage_error)?;
         if result.rows_affected() == 0 {
             return Err(StorageError::Backend(format!(
                 "session {session_id} not found"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn mark_closing(&self, session_id: &str) -> Result<(), StorageError> {
+        let result = sqlx::query(
+            "UPDATE sessions SET closing = TRUE, closing_phase = 'snapshot_saved'
+             WHERE id = $1 AND state = $2",
+        )
+        .bind(session_id)
+        .bind(SESSION_STATE_OPEN)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::Backend(format!(
+                "session {session_id} not found or already closed"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn mark_remote_closed(&self, session_id: &str) -> Result<(), StorageError> {
+        let result = sqlx::query(
+            "UPDATE sessions SET closing = TRUE, closing_phase = 'remote_closed'
+             WHERE id = $1 AND state = $2",
+        )
+        .bind(session_id)
+        .bind(SESSION_STATE_OPEN)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::Backend(format!(
+                "session {session_id} not found or already closed"
             )));
         }
         Ok(())
@@ -149,6 +186,52 @@ impl SessionStore for PgSessionStore {
                     role: role_from_str(&row.role)?,
                     model: row.model,
                     opened_at: row.opened_at,
+                })
+            })
+            .collect()
+    }
+
+    async fn list_session_records_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> Result<Vec<StoredSession>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT id, ticket_id, role, model, opened_at, state, closed_at, closing, closing_phase
+             FROM sessions WHERE ticket_id = $1 ORDER BY opened_at, id",
+        )
+        .bind(ticket_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_error)?;
+
+        rows.into_iter()
+            .map(|row| {
+                let role: String = row.try_get("role").map_err(storage_error)?;
+                let state: String = row.try_get("state").map_err(storage_error)?;
+                let closed = match state.as_str() {
+                    SESSION_STATE_OPEN => false,
+                    SESSION_STATE_CLOSED => true,
+                    other => {
+                        return Err(StorageError::Serde(format!(
+                            "unknown session state: {other}"
+                        )));
+                    }
+                };
+                let closed_at: Option<DateTime<Utc>> =
+                    row.try_get("closed_at").map_err(storage_error)?;
+                let closing: bool = row.try_get("closing").map_err(storage_error)?;
+                Ok(StoredSession {
+                    handle: SessionHandle {
+                        session_id: row.try_get("id").map_err(storage_error)?,
+                        ticket_id: row.try_get("ticket_id").map_err(storage_error)?,
+                        role: role_from_str(&role)?,
+                        model: row.try_get("model").map_err(storage_error)?,
+                        opened_at: row.try_get("opened_at").map_err(storage_error)?,
+                    },
+                    closed,
+                    closed_at,
+                    closing,
+                    closing_phase: row.try_get("closing_phase").map_err(storage_error)?,
                 })
             })
             .collect()

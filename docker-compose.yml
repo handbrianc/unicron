@@ -29,33 +29,49 @@ services:
       timeout: 3s
       retries: 10
 
+  # Initialize only the selected named volume's root; never chown bind mounts
+  # or recursively alter existing project files.
   projects-init:
     image: alpine:3.22
     user: "0:0"
     network_mode: none
+    read_only: true
     cap_drop: [ALL]
     cap_add: [CHOWN]
     security_opt:
       - no-new-privileges:true
     environment:
-      UNICRON_UID: ${UNICRON_UID:-1000}
-      UNICRON_GID: ${UNICRON_GID:-1000}
+      PROJECTS_SOURCE: ${UNICRON_PROJECTS_HOST_PATH:-~/project}
+      PROJECTS_UID: ${UNICRON_UID:-1000}
+      PROJECTS_GID: ${UNICRON_GID:-1000}
+    entrypoint: ["/bin/sh", "-ec"]
     command:
-      - /bin/sh
-      - -ec
       - |
-        case "$$UNICRON_UID:$$UNICRON_GID" in
-          *[!0-9:]*|:*|*:|*:*:*) echo "Invalid UID/GID" >&2; exit 1 ;;
-        esac
-        chown "$$UNICRON_UID:$$UNICRON_GID" /projects
+        if [ "$$PROJECTS_SOURCE" = projects ]; then
+          case "$$PROJECTS_UID:$$PROJECTS_GID" in
+            *[!0-9:]*|:*|*:|*:*:*) echo "Invalid UID/GID" >&2; exit 1 ;;
+          esac
+          chown "$$PROJECTS_UID:$$PROJECTS_GID" /volume
+        fi
     volumes:
-      - projects:/projects
+      - type: volume
+        source: projects
+        target: /volume
+        volume:
+          nocopy: true
     restart: "no"
 
   app:
     build:
       context: .
       target: app
+      # OCI provenance labels: pass build args from optional UNICRON_BUILD_*
+      # env vars (.env or environment), defaulting to non-empty values.
+      args:
+        BUILD_REVISION: ${UNICRON_BUILD_REVISION:-unknown}
+        BUILD_SOURCE: ${UNICRON_BUILD_SOURCE:-unknown}
+        BUILD_VERSION: ${UNICRON_BUILD_VERSION:-0.1.0}
+        BUILD_CREATED: ${UNICRON_BUILD_CREATED:-unknown}
     # Run as the host user running Unicron (not root) so files written into
     # the projects bind mount are owned by that user on the host. Set
     # UNICRON_UID/UNICRON_GID in .env when the host user is not 1000:1000.
@@ -110,6 +126,12 @@ services:
       # root-owned; existing root-owned trees need a one-time host chown.
       - ${UNICRON_PROJECTS_HOST_PATH:-~/project}:${UNICRON_PROJECTS_ROOT:-/projects}
       - lean-verifier-socket:/run/lean-verifier
+      # Durable OpenCode state: sessions, messages, and the OpenCode database
+      # live in named volumes and survive app container recreation. The
+      # provider config bind mount stays separate at
+      # /home/unicron/.config/opencode/opencode.json (not shadowed by these).
+      - opencode-data:/home/unicron/.local/share/opencode
+      - opencode-cache:/home/unicron/.cache/opencode
     ports:
       # The board's OpenCode deep links are same-origin: the dashboard
       # reverse-proxies its OpenCode server, so only the dashboard's port is
@@ -133,6 +155,11 @@ services:
     build:
       context: .
       target: verifier
+      args:
+        BUILD_REVISION: ${UNICRON_BUILD_REVISION:-unknown}
+        BUILD_SOURCE: ${UNICRON_BUILD_SOURCE:-unknown}
+        BUILD_VERSION: ${UNICRON_BUILD_VERSION:-0.1.0}
+        BUILD_CREATED: ${UNICRON_BUILD_CREATED:-unknown}
     command: ["intent-proof-verifier"]
     user: "0:0"
     environment:
@@ -177,6 +204,11 @@ services:
     build:
       context: .
       target: e2e
+      args:
+        BUILD_REVISION: ${UNICRON_BUILD_REVISION:-unknown}
+        BUILD_SOURCE: ${UNICRON_BUILD_SOURCE:-unknown}
+        BUILD_VERSION: ${UNICRON_BUILD_VERSION:-0.1.0}
+        BUILD_CREATED: ${UNICRON_BUILD_CREATED:-unknown}
     image: unicron-e2e:local
     command: ["stub_opencode"]
     # Matches the e2e app user so the stub's test-results writes in the
@@ -204,6 +236,11 @@ services:
     build:
       context: .
       target: e2e
+      args:
+        BUILD_REVISION: ${UNICRON_BUILD_REVISION:-unknown}
+        BUILD_SOURCE: ${UNICRON_BUILD_SOURCE:-unknown}
+        BUILD_VERSION: ${UNICRON_BUILD_VERSION:-0.1.0}
+        BUILD_CREATED: ${UNICRON_BUILD_CREATED:-unknown}
     image: unicron-e2e:local
     # Run as the host test-runner user so the shared fixture mount stays
     # host-owned (compose-global-setup.ts passes the runner's UID/GID).
@@ -230,6 +267,10 @@ services:
       # the mount stays writable so bootstrap could backfill a real fixture.
       - ./e2e/.compose-factory:/app/factory
       - e2e-lean-verifier-socket:/run/lean-verifier
+      # Isolated OpenCode state for e2e: never share the production
+      # opencode-data/opencode-cache volumes.
+      - e2e-opencode-data:/home/unicron/.local/share/opencode
+      - e2e-opencode-cache:/home/unicron/.cache/opencode
     ports:
       # The e2e harness reads the app's published port from E2E_APP_PORT
       # (e2e/compose-global-setup.ts, fallback 8081): change it here and set
@@ -251,9 +292,14 @@ services:
     build:
       context: .
       target: e2e
+      args:
+        BUILD_REVISION: ${UNICRON_BUILD_REVISION:-unknown}
+        BUILD_SOURCE: ${UNICRON_BUILD_SOURCE:-unknown}
+        BUILD_VERSION: ${UNICRON_BUILD_VERSION:-0.1.0}
+        BUILD_CREATED: ${UNICRON_BUILD_CREATED:-unknown}
     image: unicron-e2e:local
-    command: ["intent-proof-verifier"]
     entrypoint: []
+    command: ["intent-proof-verifier"]
     user: "0:0"
     environment:
       UNICRON_LEAN_VERIFIER_SOCKET: /run/lean-verifier/verify.sock
@@ -288,4 +334,8 @@ volumes:
   natsdata:
   projects:
   lean-verifier-socket:
+  opencode-data:
+  opencode-cache:
   e2e-lean-verifier-socket:
+  e2e-opencode-data:
+  e2e-opencode-cache:

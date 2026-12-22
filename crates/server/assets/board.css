@@ -692,6 +692,290 @@ summary:focus-visible {
   font-size: 0.75rem;
 }
 
+/* Session task model and effort badges derived from SessionInfo.model
+   (`provider/model[#variant]`); a missing model shows an explicit unknown
+   cue instead of dropping the session row. */
+.session-model-info {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+  font-size: 0.68rem;
+  color: var(--muted);
+}
+
+.session-model {
+  font-family: var(--mono);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.session-model-unknown {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.session-effort {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0 4px;
+  background: var(--surface-muted);
+  font-size: 0.62rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.session-state {
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.session-state-active {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.session-state-closed {
+  color: var(--blocked);
+  border-color: var(--border);
+  background: var(--surface-muted);
+}
+
+/* Bestpractices audit (audit-factory-runs design D4): one card per recorded
+   role step with models, selected/kept/omitted pieces, attestation flags,
+   budget usage, and verifier QA adherence. */
+.audit-records {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.audit-record {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-3);
+  background: var(--surface-muted);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.audit-record-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.audit-timestamp {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 0.65rem;
+}
+
+.audit-models {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+}
+
+.audit-model-line,
+.audit-selected,
+.audit-group,
+.audit-qa {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-2);
+}
+
+.audit-selected,
+.audit-group {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.audit-label {
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.audit-model {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.audit-model-ref {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.audit-effort {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0 4px;
+  background: var(--surface);
+  font-size: 0.62rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.audit-model-unknown {
+  font-size: 0.75rem;
+  font-style: italic;
+}
+
+.audit-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+}
+
+.audit-selected .audit-list {
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.audit-selected-documents code,
+.audit-selected-empty {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+}
+
+.audit-selected-documents li {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0 5px;
+}
+
+.audit-piece {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-2);
+  font-size: 0.78rem;
+  padding: 1px 0;
+  min-width: 0;
+}
+
+.audit-piece-id {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.audit-doc {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+}
+
+.audit-chars {
+  font-size: 0.68rem;
+}
+
+.audit-attestation {
+  font-size: 0.64rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.audit-attestation-applied {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.audit-attestation-not_applicable {
+  color: var(--muted);
+}
+
+.audit-attestation-missing {
+  font-weight: 600;
+}
+
+.audit-attestation-detail {
+  flex-basis: 100%;
+  font-size: 0.75rem;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.audit-omitted-piece {
+  color: var(--muted);
+}
+
+.audit-omission-reason {
+  font-size: 0.64rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.audit-budget {
+  margin-top: var(--space-2);
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+
+.audit-meta {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.audit-failure-stage {
+  color: var(--blocked);
+}
+
+.audit-qa {
+  margin-top: var(--space-2);
+  font-size: 0.78rem;
+}
+
+.audit-qa-status {
+  font-size: 0.64rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.audit-qa-pass {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.audit-qa-fail {
+  color: var(--blocked);
+  border-color: var(--blocked);
+}
+
+.audit-qa-detail {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.audit-empty {
+  margin: 0;
+}
+
 .link {
   color: var(--accent);
   text-decoration: none;
@@ -768,6 +1052,19 @@ summary:focus-visible {
 .msg-model-switched {
   border-left: 3px solid var(--accent);
   padding-left: var(--space-2);
+}
+
+/* System prompts render as a collapsed detail block rather than a raw row. */
+.msg-system summary {
+  cursor: pointer;
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.msg-system .msg-text {
+  margin-top: var(--space-1);
 }
 
 .msg-model-change {

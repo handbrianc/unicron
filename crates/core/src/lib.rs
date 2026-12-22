@@ -23,6 +23,7 @@
 //! The crate is framework-free by default: sqlx sits behind the `postgres`
 //! feature and no other external framework is pulled in.
 
+pub mod audit;
 pub mod escalation;
 pub mod event;
 pub mod gate;
@@ -46,6 +47,10 @@ pub mod time;
 pub mod test_support;
 
 // Core domain surface, re-exported for downstream crates.
+pub use audit::{
+    BestPracticesAudit, KeptPieceAudit, OmissionReason, OmittedPieceAudit, PracticeAttestation,
+    PracticeAttestationStatus, QaAdherence, StepOutcome,
+};
 pub use escalation::{
     DEFAULT_FAILURE_THRESHOLD, Escalation, EscalationCase, escalate, failing_tests, failure_loop,
     proposal_awaiting_approval, record_failure, resume,
