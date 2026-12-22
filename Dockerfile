@@ -276,6 +276,7 @@ COPY --from=cargo-builder /out/bin/unicron /usr/local/bin/unicron
 COPY --from=cargo-builder /out/unicron.toml /app/unicron.toml
 COPY --from=assets-builder /build/dist /app/dist
 COPY e2e/fixtures/compose/demo-change /app/factory/openspec/changes/demo-change
+RUN ["/usr/bin/chmod", "1777", "/tmp"]
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV HOME=/home/unicron
 WORKDIR /app
@@ -302,6 +303,7 @@ COPY --from=lean-toolchain /lib/x86_64-linux-gnu/libpthread.so.0 /lib/x86_64-lin
 COPY --from=lean-toolchain /lib/x86_64-linux-gnu/libdl.so.2 /lib/x86_64-linux-gnu/
 COPY --from=lean-toolchain /lib/x86_64-linux-gnu/libm.so.6 /lib/x86_64-linux-gnu/
 COPY --from=lean-toolchain /lib/x86_64-linux-gnu/librt.so.1 /lib/x86_64-linux-gnu/
+RUN ["/usr/bin/chmod", "1777", "/tmp"]
 ENV PATH=/opt/lean/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV HOME=/home/unicron
 ENV UNICRON_LEAN_BIN=/opt/lean/bin/lean
@@ -324,6 +326,7 @@ COPY --from=cargo-builder /out/bin/unicron /usr/local/bin/unicron
 COPY --from=cargo-builder /out/unicron.toml /app/unicron.toml
 COPY --from=assets-builder /build/dist /app/dist
 COPY e2e/fixtures/compose/demo-change /app/factory/openspec/changes/demo-change
+RUN ["/usr/bin/chmod", "1777", "/tmp"]
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV HOME=/home/unicron
 WORKDIR /app
