@@ -29,7 +29,7 @@ CLI), and reuses an already-running one otherwise.
    ```
 
    The app and e2e containers run as that host user (`UNICRON_UID` /
-   `UNICRON_GID`), never root, so the project files they create under the
+   `UNICRON_GID`), so the project files they create under the
    projects mount are owned by you on the host. If an older root-running
    container already created root-owned files in `~/project`, chown the tree
    once before starting (`sudo chown -R "$(id -u):$(id -g)" ~/project`).
@@ -90,10 +90,16 @@ named targets per service:
 - `stub` — the stub OpenCode server binary alone.
 - `e2e` — the combined full-flow E2E image.
 
-The non-verifier runtime targets default to non-root UID/GID `1000:1000`,
-with a writable `/home/unicron` home (`HOME=/home/unicron`) and a matching
-`unicron` passwd entry; Compose overrides the identity with the host user's
-`UNICRON_UID`/`UNICRON_GID`. Build a target directly with
+The `unicron`, `app`, and `e2e` targets default to non-root UID/GID
+`1000:1000`, with a writable `/home/unicron` home (`HOME=/home/unicron`)
+and a matching runtime passwd/group entry; Compose overrides the identity with the host user's
+`UNICRON_UID`/`UNICRON_GID`. The app and slim entrypoints generate entries for
+the actual numeric UID/GID before starting the command, so OpenSSH also works
+with non-default identities. Overriding the image entrypoint bypasses this
+setup; a read-only container root filesystem must provide a writable
+`/home/unicron` for it. `docker exec --user` does not rerun the entrypoint:
+use the container's configured user, and rebuild and recreate existing
+containers to pick up image or UID/GID changes. Build a target directly with
 `docker build --target <name> .`.
 
 Every runtime target carries standard OCI provenance labels
@@ -205,6 +211,29 @@ created by an older root-running container.
 defaults to `~/project` on the host running Compose (Compose expands `~` to
 the host's home directory). Use an absolute path, a `./` relative path, or
 `projects` to keep the Docker-managed named volume `projects`.
+Compose starts a short-lived root `projects-init` service before the app. If
+`projects` is selected, it sets **only the volume root** ownership to
+`UNICRON_UID:UNICRON_GID`, including for a fresh empty volume; it never
+recursively changes existing projects or touches a host bind mount. This
+initialization is bypassed by `docker compose run --no-deps app`, so start the
+stack normally first.
+
+Upgrades from the former named-volume default do not move data into the new
+`~/project` default. Set `UNICRON_PROJECTS_HOST_PATH=projects` to keep using
+the existing Compose project's volume. For existing root-owned contents, or
+after changing UID/GID, stop the app and back up the volume before explicitly
+transferring ownership of **all** its contents:
+
+```bash
+docker compose stop app
+docker compose run --rm --no-deps --cap-add DAC_OVERRIDE \
+  --entrypoint /bin/sh projects-init -ec 'chown -R "$PROJECTS_UID:$PROJECTS_GID" /volume'
+docker compose up -d
+```
+
+This affects every file in that named volume, not host bind mounts or
+OpenCode's separate state volumes. Review ownership before running it; migrate
+those state volumes separately if the runtime UID/GID changes.
 `UNICRON_PROJECTS_ROOT` is the in-container projects root
 (default `/projects`) and the verifier's allowlisted root
 (`UNICRON_LEAN_VERIFIER_ROOTS`). The app mounts the projects source there

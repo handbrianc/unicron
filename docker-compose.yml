@@ -29,6 +29,33 @@ services:
       timeout: 3s
       retries: 10
 
+  # Initialize only the selected named volume's root; never chown bind mounts
+  # or recursively alter existing project files.
+  projects-init:
+    image: alpine:3.22
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    environment:
+      PROJECTS_SOURCE: ${UNICRON_PROJECTS_HOST_PATH:-~/project}
+      PROJECTS_UID: ${UNICRON_UID:-1000}
+      PROJECTS_GID: ${UNICRON_GID:-1000}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        if [ "$$PROJECTS_SOURCE" = projects ]; then
+          chown "$$PROJECTS_UID:$$PROJECTS_GID" /volume
+        fi
+    volumes:
+      - type: volume
+        source: projects
+        target: /volume
+        volume:
+          nocopy: true
+    restart: "no"
+
   app:
     build:
       context: .
@@ -107,6 +134,8 @@ services:
       # `127.0.0.1:4096:4096`.
       - "8080:8080"
     depends_on:
+      projects-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       nats:
@@ -264,6 +293,7 @@ services:
         BUILD_VERSION: ${UNICRON_BUILD_VERSION:-0.1.0}
         BUILD_CREATED: ${UNICRON_BUILD_CREATED:-unknown}
     image: unicron-e2e:local
+    entrypoint: []
     command: ["intent-proof-verifier"]
     user: "0:0"
     environment:

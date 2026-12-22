@@ -585,7 +585,10 @@ non-empty, and SHALL default to `~/project` (the `project` directory under the
 home directory of the host running Compose) when the variable is unset or
 empty, bind-mounting that host directory into both services. The
 Docker-managed named volume `projects` SHALL remain available when
-`UNICRON_PROJECTS_HOST_PATH` names it. The app mount SHALL be writable and the
+`UNICRON_PROJECTS_HOST_PATH` names it. Before the app starts, Compose SHALL
+set the selected named volume root's ownership to the configured runtime
+UID/GID, without recursively changing existing contents or changing bind
+mounts. The app mount SHALL be writable and the
 Lean verifier mount SHALL be read-only. `UNICRON_PROJECTS_ROOT` SHALL set the
 in-container projects root for the app and the mount target and allowlisted
 root (`UNICRON_LEAN_VERIFIER_ROOTS`) for the Lean verifier, both defaulting to
@@ -604,7 +607,17 @@ root (`UNICRON_LEAN_VERIFIER_ROOTS`) for the Lean verifier, both defaulting to
 #### Scenario: Named volume is selected explicitly
 
 - **WHEN** `UNICRON_PROJECTS_HOST_PATH` is set to `projects`
-- **THEN** the app and Lean verifier use the Docker-managed named volume `projects`
+- **THEN** the app and Lean verifier use the Docker-managed named volume `projects`, and its root is writable by the configured UID/GID
+
+#### Scenario: Existing named volume data
+
+- **WHEN** the projects named volume already contains files
+- **THEN** startup changes only the volume root ownership; existing file ownership is migrated explicitly by the operator
+
+#### Scenario: Host bind mounts are not initialized
+
+- **WHEN** the projects source is a host path
+- **THEN** volume initialization does not change ownership of the host path
 
 #### Scenario: Container root path is configured
 
@@ -649,9 +662,10 @@ The Compose services that write to project mounts (`app`, `stub-opencode`, and
 `e2e-app`) SHALL run as the host UID/GID configured by `UNICRON_UID` and
 `UNICRON_GID`, defaulting to `1000:1000` when unset or empty, so files and
 directories created in the projects mount are owned by the host user running
-Unicron instead of root. Non-verifier runtime images SHALL default to UID/GID
+Unicron instead of root. The `unicron`, `app`, and `e2e` runtime images SHALL default to UID/GID
 `1000:1000` and SHALL provide a writable `/home/unicron` home (with `HOME`
-set to it) and a matching `unicron` passwd/group entry so OpenCode, git,
+set to it) and runtime passwd/group entries matching the actual numeric UID/GID
+so OpenSSH, OpenCode, git,
 OpenSpec, and CodeGraph run without root. `README.md` SHALL document setting
 `UNICRON_UID`/`UNICRON_GID` from the host identity (including `.env`), creating
 the host projects directory with user ownership, and the one-time ownership
@@ -682,6 +696,11 @@ The OpenCode global provider config mount SHALL use the non-root home path
 - **THEN** `HOME` is `/home/unicron`, the home directories needed by tool
   caches are writable, and a provider config mounted at
   `/home/unicron/.config/opencode/opencode.json` is readable by OpenCode
+
+#### Scenario: Arbitrary numeric runtime identity
+
+- **WHEN** the slim or full app image starts with a non-default numeric UID/GID
+- **THEN** passwd and group lookups resolve that identity and OpenSSH can determine its local username without root privileges
 
 #### Scenario: e2e Compose harness uses the runner identity
 
