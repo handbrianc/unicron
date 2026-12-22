@@ -809,13 +809,20 @@ fn build_task_prompt(
              applicable suites. Also formalize the proposal's outcomes for Lean intent \
              proof verification: write {manifest_target} declaring `change_id` and a \
              non-empty `claims` list, where each claim has a unique `id`, non-empty \
-             `outcome_id`, `statement`, and Lean `theorem` name, `artifacts` entries with \
-             relative `path` and `kind` of `proposal`, `built_code`, or `test_code` (at \
-             least one of each, pointing at the actual proposal and built/test code files), \
-             and non-empty `required_suites` drawn from `unit`, `integration`, `e2e`. Write \
-             {proof_target} importing `Unicron.Intent` and `UnicronGenerated`, opening \
-             `Unicron.Intent` in namespace `UnicronProofs`; for each claim define its \
-             `theorem` with the conjunction of \
+             `outcome_id`, `statement`, `artifacts` entries with relative `path` and \
+             `kind` of `proposal`, `built_code`, or `test_code` (at least one of each, \
+             pointing at the actual proposal and built/test code files), non-empty \
+             `required_suites` drawn from `unit`, `integration`, `e2e`, and a `theorem` \
+             field holding only the bare Lean identifier declared inside \
+             `namespace UnicronProofs` (for example `claim_demo_outcome`, never \
+             `UnicronProofs.claim_demo_outcome`; use only ASCII letters, digits, `_`, or \
+             `'`, starting with a letter or `_`). Write {proof_target} importing \
+             `Unicron.Intent` and `UnicronGenerated`; after the imports and before \
+             `namespace UnicronProofs`, set `set_option maxRecDepth 100000` because \
+             `by decide` over long statements/evidence can exceed Lean's default \
+             recursion depth; inside the namespace open `Unicron.Intent` and, for each \
+             claim, define its `theorem` matching the manifest field with the conjunction \
+             of \
              `(UnicronGenerated.claim_<safe>).id = \"<id>\"`, \
              `(UnicronGenerated.claim_<safe>).outcomeId = \"<outcome_id>\"`, \
              `(UnicronGenerated.claim_<safe>).statement = \"<statement>\"`, and \
@@ -4875,6 +4882,44 @@ mod tests {
             assert_eq!(
                 prompt.contains("(this ticket is dashboard-facing)"),
                 dashboard_facing
+            );
+        }
+    }
+
+    #[test]
+    fn verifier_prompt_guides_intent_proof_manifest_and_lean_shape() {
+        let ticket = ticket_in(Status::Verifying);
+        let prompt = build_prompt(&ticket, ActorRole::Verifier);
+        assert!(prompt.contains("bare Lean identifier"), "{prompt}");
+        assert!(prompt.contains("claim_demo_outcome"), "{prompt}");
+        assert!(
+            prompt.contains("never `UnicronProofs.claim_demo_outcome`"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("set_option maxRecDepth 100000"), "{prompt}");
+        assert!(
+            prompt.contains(
+                "after the imports and before `namespace UnicronProofs`, set \
+                 `set_option maxRecDepth 100000`"
+            ),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("can exceed Lean's default recursion depth"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("matching the manifest field"), "{prompt}");
+
+        for role in [
+            ActorRole::Planner,
+            ActorRole::Implementer,
+            ActorRole::Gatekeeper,
+        ] {
+            let other = build_prompt(&ticket, role);
+            assert!(!other.contains("bare Lean identifier"), "{role}: {other}");
+            assert!(
+                !other.contains("set_option maxRecDepth 100000"),
+                "{role}: {other}"
             );
         }
     }

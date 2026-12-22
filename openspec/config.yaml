@@ -143,12 +143,18 @@ context: |
     `test-results.json`, `intent-proof.json`, and `proofs/IntentProofs.lean`
     and warns that a missing or misplaced file fails verification; a verifier
     retry in `verifying` carries the latest recorded failure summary so the
-    agent can correct the missing or invalid artifact. The prompt also states
-    that Lean verification is project-agnostic: Unicron's dedicated verifier
-    service supplies Lean and the embedded `Unicron.Intent` / generated
-    `UnicronGenerated` modules for any project regardless of language or
-    toolchain, so the agent must not search the project or host toolchain for
-    Lean or its modules and must not try to run Lean itself.
+    agent can correct the missing or invalid artifact. The prompt also directs
+    each claim's `theorem` field to hold only the bare Lean identifier declared
+    inside `namespace UnicronProofs` (never a namespace-qualified name) and
+    the proof module to set `set_option maxRecDepth 100000` after the imports
+    and before the namespace because `by decide` over long statements and
+    evidence can exceed Lean's default recursion depth; an invalid theorem
+    field fails closed with a reason naming the expected bare form. The prompt
+    also states that Lean verification is project-agnostic: Unicron's
+    dedicated verifier service supplies Lean and the embedded `Unicron.Intent`
+    / generated `UnicronGenerated` modules for any project regardless of
+    language or toolchain, so the agent must not search the project or host
+    toolchain for Lean or its modules and must not try to run Lean itself.
   - Lean proof verification runs in a dedicated container with no network,
     a read-only project mount and bounded resources; authored Lean runs under
     a separate unprivileged UID and cannot modify root-owned checker inputs.

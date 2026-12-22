@@ -192,11 +192,17 @@ deadline. The verifier's task prompt names the exact project-relative paths
 for `test-results.json`, `intent-proof.json`, and `proofs/IntentProofs.lean`
 under `openspec/changes/<change-id>/`, and a retry after a refused Definition
 of Done carries the previous failure summary so the agent can fix the
-missing or misplaced artifact. The prompt also states that Lean verification
-is project-agnostic — Unicron supplies the Lean toolchain and embedded
-`Unicron.Intent` / generated `UnicronGenerated` modules for any project — so
-the agent writes the proof artifacts and does not search the project or
-toolchain for Lean or try to run it itself. The instance
+missing or misplaced artifact. The prompt also requires each claim's
+`theorem` field to hold only the bare Lean identifier declared inside
+`namespace UnicronProofs` (never a namespace-qualified name), and directs the
+proof module to set `set_option maxRecDepth 100000` after the imports and
+before the namespace so `by decide` over long statements/evidence does not hit
+Lean's default recursion-depth limit; an invalid theorem field fails closed
+with a reason naming the expected bare form. The prompt also states that Lean
+verification is project-agnostic — Unicron supplies the Lean toolchain and
+embedded `Unicron.Intent` / generated `UnicronGenerated` modules for any
+project — so the agent writes the proof artifacts and does not search the
+project or toolchain for Lean or try to run it itself. The instance
 default model is a third: `UNICRON_DEFAULT_MODEL` overrides `[defaults]`
 `model` in `unicron.toml` (an empty value means unset); `unicron config
 check` reports which layer — environment, file, or built-in default —
