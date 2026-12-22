@@ -57,9 +57,11 @@
 //! message without a verdict line are all failed steps (honest-step-
 //! completion D1/D2) — they feed the [`EscalationEngine`] like any failure.
 //! The runner parses the last such line of the last assistant message and
-//! passes the verdict to the engine; the planner's `ok` may name the change
-//! it drafted (`unicron-verdict: ok: <change-id>`), which the runner attaches
-//! to the ticket before the advance attempt (D3–D5).
+//! passes the verdict to the engine; a verdict line wrapped in one matching
+//! pair of inline-code backticks is normalized before parsing. The planner's
+//! `ok` may name the change it drafted (`unicron-verdict: ok: <change-id>`),
+//! which the runner attaches to the ticket before the advance attempt
+//! (D3–D5).
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -217,7 +219,7 @@ pub fn parse_verdict(transcript: &[TranscriptEntry]) -> Verdict {
         .content
         .lines()
         .rev()
-        .find(|line| line.trim().starts_with(VERDICT_PREFIX))
+        .find(|line| normalize_verdict_line(line).starts_with(VERDICT_PREFIX))
     else {
         return Verdict::Failed {
             summary: "the final assistant message has no verdict line".to_string(),
@@ -231,8 +233,23 @@ pub fn parse_verdict(transcript: &[TranscriptEntry]) -> Verdict {
     })
 }
 
+/// Normalizes a verdict line for parsing: trims surrounding whitespace and
+/// strips one matching pair of inline-code backticks (and any whitespace just
+/// inside them). Anything else is left intact, so unrecognized markers and
+/// non-verdict lines still fail parsing.
+fn normalize_verdict_line(line: &str) -> &str {
+    let trimmed = line.trim();
+    trimmed
+        .strip_prefix('`')
+        .and_then(|rest| rest.strip_suffix('`'))
+        .map(str::trim)
+        .unwrap_or(trimmed)
+}
+
 fn parse_verdict_line(line: &str) -> Option<Verdict> {
-    let rest = line.trim().strip_prefix(VERDICT_PREFIX)?.trim();
+    let rest = normalize_verdict_line(line)
+        .strip_prefix(VERDICT_PREFIX)?
+        .trim();
     let (head, detail) = match rest.split_once(':') {
         Some((head, detail)) => (head.trim(), detail.trim()),
         None => (rest, ""),
@@ -745,7 +762,9 @@ fn build_task_prompt(
         "\nEnd your final message with a machine-readable verdict line \
          (`{VERDICT_PREFIX} ok`, `{VERDICT_PREFIX} failed: <summary>`, \
          `{VERDICT_PREFIX} failing-tests: <summary>`, or \
-         `{VERDICT_PREFIX} contradictory-requirements: <reason>`).\n"
+         `{VERDICT_PREFIX} contradictory-requirements: <reason>`). \
+         Write the verdict on its own final plain line with no backticks, code \
+         fences, or surrounding markup.\n"
     ));
     if role == ActorRole::Planner {
         prompt.push_str(&format!(
@@ -790,13 +809,20 @@ fn build_task_prompt(
              applicable suites. Also formalize the proposal's outcomes for Lean intent \
              proof verification: write {manifest_target} declaring `change_id` and a \
              non-empty `claims` list, where each claim has a unique `id`, non-empty \
-             `outcome_id`, `statement`, and Lean `theorem` name, `artifacts` entries with \
-             relative `path` and `kind` of `proposal`, `built_code`, or `test_code` (at \
-             least one of each, pointing at the actual proposal and built/test code files), \
-             and non-empty `required_suites` drawn from `unit`, `integration`, `e2e`. Write \
-             {proof_target} importing `Unicron.Intent` and `UnicronGenerated`, opening \
-             `Unicron.Intent` in namespace `UnicronProofs`; for each claim define its \
-             `theorem` with the conjunction of \
+             `outcome_id`, `statement`, `artifacts` entries with relative `path` and \
+             `kind` of `proposal`, `built_code`, or `test_code` (at least one of each, \
+             pointing at the actual proposal and built/test code files), non-empty \
+             `required_suites` drawn from `unit`, `integration`, `e2e`, and a `theorem` \
+             field holding only the bare Lean identifier declared inside \
+             `namespace UnicronProofs` (for example `claim_demo_outcome`, never \
+             `UnicronProofs.claim_demo_outcome`; use only ASCII letters, digits, `_`, or \
+             `'`, starting with a letter or `_`). Write {proof_target} importing \
+             `Unicron.Intent` and `UnicronGenerated`; after the imports and before \
+             `namespace UnicronProofs`, set `set_option maxRecDepth 100000` because \
+             `by decide` over long statements/evidence can exceed Lean's default \
+             recursion depth; inside the namespace open `Unicron.Intent` and, for each \
+             claim, define its `theorem` matching the manifest field with the conjunction \
+             of \
              `(UnicronGenerated.claim_<safe>).id = \"<id>\"`, \
              `(UnicronGenerated.claim_<safe>).outcomeId = \"<outcome_id>\"`, \
              `(UnicronGenerated.claim_<safe>).statement = \"<statement>\"`, and \
@@ -832,9 +858,10 @@ fn build_task_prompt(
          - Do not re-derive facts already present in the ticket context.\n\
          - Do not probe speculatively for environment tools; after a missing utility, fall \
          back once to a simpler available approach.\n\
-         - Avoid redundant reading: use at most one OpenSpec workflow guide (skill or command) \
-         for your step, prefer `openspec instructions` over exploring full CLI help, and bound \
-         long file or shell output.\n\
+         - Avoid redundant reading: rely on the ticket context and change artifacts already in \
+         this session; do not open OpenSpec workflow-guide skills or CLI help unless a required \
+         step is otherwise unclear, prefer `openspec instructions` when CLI guidance is needed, \
+         and bound long file or shell output.\n\
          - Avoid duplicate work: do not re-run the same build or test suite within a role \
          unless inputs changed.\n\
          - Use CodeGraph for symbol lookup in non-trivial indexed codebases; read known paths \
@@ -4662,6 +4689,36 @@ mod tests {
                 summary: "the verdict line was not recognized".to_string()
             }
         );
+
+        // A recognized verdict line wrapped in one matching pair of inline-code
+        // backticks is normalized before parsing; unmatched or mismatched
+        // backticks still fail.
+        assert_eq!(
+            parse_verdict(&[assistant_entry(
+                "implemented and verified\n`unicron-verdict: ok`"
+            )]),
+            Verdict::Completed { change_id: None }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry(
+                "implemented and verified\n`unicron-verdict: failed: tests broke`"
+            )]),
+            Verdict::Failed {
+                summary: "tests broke".to_string()
+            }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry("`unicron-verdict: ok")]),
+            Verdict::Failed {
+                summary: "the final assistant message has no verdict line".to_string()
+            }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry("``unicron-verdict: ok``")]),
+            Verdict::Failed {
+                summary: "the final assistant message has no verdict line".to_string()
+            }
+        );
     }
 
     #[test]
@@ -4825,6 +4882,44 @@ mod tests {
             assert_eq!(
                 prompt.contains("(this ticket is dashboard-facing)"),
                 dashboard_facing
+            );
+        }
+    }
+
+    #[test]
+    fn verifier_prompt_guides_intent_proof_manifest_and_lean_shape() {
+        let ticket = ticket_in(Status::Verifying);
+        let prompt = build_prompt(&ticket, ActorRole::Verifier);
+        assert!(prompt.contains("bare Lean identifier"), "{prompt}");
+        assert!(prompt.contains("claim_demo_outcome"), "{prompt}");
+        assert!(
+            prompt.contains("never `UnicronProofs.claim_demo_outcome`"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("set_option maxRecDepth 100000"), "{prompt}");
+        assert!(
+            prompt.contains(
+                "after the imports and before `namespace UnicronProofs`, set \
+                 `set_option maxRecDepth 100000`"
+            ),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("can exceed Lean's default recursion depth"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("matching the manifest field"), "{prompt}");
+
+        for role in [
+            ActorRole::Planner,
+            ActorRole::Implementer,
+            ActorRole::Gatekeeper,
+        ] {
+            let other = build_prompt(&ticket, role);
+            assert!(!other.contains("bare Lean identifier"), "{role}: {other}");
+            assert!(
+                !other.contains("set_option maxRecDepth 100000"),
+                "{role}: {other}"
             );
         }
     }
@@ -5353,6 +5448,10 @@ mod tests {
             reused.contains("End your final message with a machine-readable verdict line"),
             "{reused}"
         );
+        assert!(
+            reused.contains("Write the verdict on its own final plain line"),
+            "{reused}"
+        );
         assert!(reused.contains("## Operating rules"), "{reused}");
         assert!(
             reused.contains("Lean verification is project-agnostic"),
@@ -5472,8 +5571,10 @@ mod tests {
                     "Do not probe speculatively for environment tools",
                     "fall back once to a simpler available approach",
                     "Avoid redundant reading",
-                    "at most one OpenSpec workflow guide (skill or command)",
-                    "prefer `openspec instructions` over exploring full CLI help",
+                    "rely on the ticket context and change artifacts already in this session",
+                    "do not open OpenSpec workflow-guide skills or CLI help",
+                    "unless a required step is otherwise unclear",
+                    "prefer `openspec instructions` when CLI guidance is needed",
                     "bound long file or shell output",
                     "Avoid duplicate work",
                     "do not re-run the same build or test suite within a role",

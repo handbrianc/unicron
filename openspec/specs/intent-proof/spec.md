@@ -14,10 +14,15 @@ claims manifest at `openspec/changes/<change-id>/intent-proof.json` and a Lean
 proof module at `openspec/changes/<change-id>/proofs/IntentProofs.lean`.
 The manifest SHALL declare the change id and a non-empty list of claims; each
 claim SHALL carry a unique claim id, a non-empty outcome id and statement, a
-valid Lean theorem name, at least one `proposal` artifact, at least one
-`built_code` artifact, at least one `test_code` artifact, and at least one
-required passing suite. Artifact paths SHALL be relative paths inside the
-project and SHALL NOT escape it.
+valid bare Lean theorem identifier (the theorem name declared inside namespace
+`UnicronProofs`, without a namespace prefix or dotted qualification; only
+ASCII letters, digits, underscores, or apostrophes, starting with a letter or
+underscore), at least one `proposal` artifact, at least one `built_code`
+artifact, at least one `test_code` artifact, and at least one required passing
+suite. Artifact paths SHALL be relative paths inside the project and SHALL NOT
+escape it. When a claim's theorem field is not a valid bare Lean identifier,
+verification SHALL fail closed with a reason that names the expected bare
+identifier form and the namespace convention.
 
 #### Scenario: Valid manifest and proof artifacts
 
@@ -46,6 +51,14 @@ project and SHALL NOT escape it.
 - **WHEN** the manifest's declared change id differs from the change
   directory id being verified
 - **THEN** intent proof verification fails closed and no proof is accepted
+
+#### Scenario: Namespace-qualified theorem name is rejected with guidance
+
+- **WHEN** a claim's `theorem` field is namespace-qualified or otherwise not
+  a bare Lean identifier (for example `UnicronProofs.claim_HW_1`)
+- **THEN** verification fails closed and the reason states that the theorem
+  field must be a bare identifier declared inside namespace `UnicronProofs`,
+  not a namespace-qualified name
 
 ### Requirement: Evidence deterministically binds actual code digests and test results
 
