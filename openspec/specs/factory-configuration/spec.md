@@ -607,7 +607,7 @@ root (`UNICRON_LEAN_VERIFIER_ROOTS`) for the Lean verifier, both defaulting to
 #### Scenario: Named volume is selected explicitly
 
 - **WHEN** `UNICRON_PROJECTS_HOST_PATH` is set to `projects`
-- **THEN** the app and Lean verifier use the Docker-managed named volume `projects`, and its root is writable by the configured UID/GID
+- **THEN** the app and Lean verifier use the Docker-managed named volume `projects`, and before the app starts its root directory is owned by the configured UID/GID
 
 #### Scenario: Existing named volume data
 
@@ -662,14 +662,15 @@ The Compose services that write to project mounts (`app`, `stub-opencode`, and
 `e2e-app`) SHALL run as the host UID/GID configured by `UNICRON_UID` and
 `UNICRON_GID`, defaulting to `1000:1000` when unset or empty, so files and
 directories created in the projects mount are owned by the host user running
-Unicron instead of root. The `unicron`, `app`, and `e2e` runtime images SHALL default to UID/GID
-`1000:1000` and SHALL provide a writable `/home/unicron` home (with `HOME`
-set to it) and runtime passwd/group entries matching the actual numeric UID/GID
-so OpenSSH, OpenCode, git,
-OpenSpec, and CodeGraph run without root. `README.md` SHALL document setting
+Unicron instead of root. The `unicron`, `app`, and `e2e` runtime images SHALL
+default to UID/GID `1000:1000` and SHALL provide a writable `/home/unicron`
+home (with `HOME` set to it) and runtime passwd/group entries matching the
+actual numeric UID/GID so OpenSSH, OpenCode, git, OpenSpec, and CodeGraph run
+without root. `README.md` SHALL document setting
 `UNICRON_UID`/`UNICRON_GID` from the host identity (including `.env`), creating
 the host projects directory with user ownership, and the one-time ownership
-migration for project trees created by an older root-running container.
+migration for project trees and named volumes created by an older root-running
+container.
 
 The OpenCode global provider config mount SHALL use the non-root home path
 `/home/unicron/.config/opencode/opencode.json` rather than
@@ -699,14 +700,15 @@ The OpenCode global provider config mount SHALL use the non-root home path
 
 #### Scenario: Arbitrary numeric runtime identity
 
-- **WHEN** the slim or full app image starts with a non-default numeric UID/GID
-- **THEN** passwd and group lookups resolve that identity and OpenSSH can determine its local username without root privileges
+- **WHEN** the app, e2e, or slim image starts as a configured UID/GID
+- **THEN** passwd and group lookup resolve that identity with home `/home/unicron`, including for IDs absent from the baked account files, and OpenSSH can determine its local username without root privileges
 
 #### Scenario: e2e Compose harness uses the runner identity
 
 - **WHEN** the Compose e2e harness starts its services
 - **THEN** it passes the test runner's UID/GID as `UNICRON_UID`/`UNICRON_GID`
-  so the fixture project mount and container processes agree on ownership
+  when the corresponding override is unset or empty, and preserves non-empty
+  overrides
 
 ### Requirement: Compose persists OpenCode state in named volumes
 

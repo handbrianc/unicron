@@ -92,10 +92,11 @@ named targets per service:
 
 The `unicron`, `app`, and `e2e` targets default to non-root UID/GID
 `1000:1000`, with a writable `/home/unicron` home (`HOME=/home/unicron`)
-and a matching runtime passwd/group entry; Compose overrides the identity with the host user's
-`UNICRON_UID`/`UNICRON_GID`. The app and slim entrypoints generate entries for
-the actual numeric UID/GID before starting the command, so OpenSSH also works
-with non-default identities. Overriding the image entrypoint bypasses this
+and matching runtime passwd/group entries; Compose overrides the identity with
+the host user's `UNICRON_UID`/`UNICRON_GID`. The entrypoint generates entries
+for the actual numeric UID/GID before starting the command, including for
+arbitrary `docker run --user` identities, so OpenSSH also works with
+non-default identities. Overriding the image entrypoint bypasses this
 setup; a read-only container root filesystem must provide a writable
 `/home/unicron` for it. `docker exec --user` does not rerun the entrypoint:
 use the container's configured user, and rebuild and recreate existing
