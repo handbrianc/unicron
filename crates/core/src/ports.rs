@@ -166,6 +166,20 @@ pub trait SessionGateway: Send + Sync {
         }
     }
 
+    /// Switch the model used by the session's next model call. Unsupported
+    /// gateways must fail rather than silently ignore the switch.
+    fn switch_model(
+        &self,
+        _session_id: &str,
+        _model: &str,
+    ) -> impl Future<Output = Result<(), GatewayError>> + Send {
+        async {
+            Err(GatewayError::Backend(
+                "model switching is not supported by this gateway".to_string(),
+            ))
+        }
+    }
+
     fn transcript(
         &self,
         session_id: &str,

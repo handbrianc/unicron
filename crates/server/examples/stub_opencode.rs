@@ -13,6 +13,8 @@
 //! - `GET    /api/session/{id}` — the session detail (`time.busy`/`time.idle`
 //!   the runner's prompt completion poll reads),
 //! - `PATCH  /api/session/{id}` — replace the session's permission rules,
+//! - `POST   /api/session/{id}/model` — switch the session's model (updates
+//!   the detail's `model`; unknown sessions answer 404),
 //! - `DELETE /api/session/{id}` — closes a session (emits `session.deleted`),
 //! - `GET    /api/session/{id}/message` — the transcript (stored messages),
 //! - `POST   /stub/emit` — test hook: `{session_id, text?, status?, error?}`
@@ -30,9 +32,11 @@
 //!
 //! The verifier records what it ran (record-test-results D1): it writes
 //! `test-results.json` into the linked change directory of its session's
-//! factory project (`OpenSpec change: <id>` in the prompt, the location
-//! directory as the root), before answering `ok`. A ticket whose title
-//! carries `(no recorded results)` exercises the failure path: the verifier
+//! factory project (the change id comes from `OpenSpec change: <id>` in a
+//! full-context prompt, or from the verifier's `openspec/changes/<id>/...`
+//! path instructions when the task prompt reuses earlier selection context;
+//! the location directory is the root), before answering `ok`. A ticket whose
+//! title carries `(no recorded results)` exercises the failure path: the verifier
 //! answers `ok` but records nothing, the Definition-of-done gate refuses,
 //! and the refusal escalates as a failed step.
 //!
@@ -190,6 +194,11 @@ struct UpdateSessionBody {
 }
 
 #[derive(Debug, Deserialize)]
+struct SwitchModelBody {
+    model: Value,
+}
+
+#[derive(Debug, Deserialize)]
 struct LocationBody {
     #[serde(default)]
     directory: Option<String>,
@@ -255,6 +264,10 @@ fn app(state: StubState) -> axum::Router {
         .route(
             "/api/session/{session_id}/command",
             axum::routing::post(run_command),
+        )
+        .route(
+            "/api/session/{session_id}/model",
+            axum::routing::post(switch_model),
         )
         .route(
             "/api/session/{session_id}",
@@ -376,8 +389,13 @@ async fn prompt(
         // The verifier records what it ran BEFORE the answer lands: the runner
         // reads the transcript exactly once, right after the prompt, and
         // attaches the recorded results before the advance attempt
-        // (record-test-results D2).
-        verifier_records_results(&binding, &text);
+        // (record-test-results D2). The title marker may have been delivered
+        // in an earlier selection prompt when the task prompt reuses context.
+        let prior_transcript = lock(&state.messages)
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default();
+        verifier_records_results(&binding, &text, &prior_transcript);
     }
     let verdict = match selection_reply {
         Some(reply) => reply,
@@ -559,6 +577,23 @@ async fn update_session(
     StatusCode::NO_CONTENT
 }
 
+async fn switch_model(
+    State(state): State<StubState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<SwitchModelBody>,
+) -> Response {
+    let mut details = lock(&state.details);
+    let Some(info) = details.get_mut(&session_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("session {session_id} not found")})),
+        )
+            .into_response();
+    };
+    info["model"] = body.model;
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn messages(State(state): State<StubState>, Path(session_id): Path<String>) -> Json<Value> {
     let messages = lock(&state.messages)
         .get(&session_id)
@@ -618,6 +653,26 @@ mod tests {
     use unicron_opencode_client::OpenCodeClient;
     use unicron_orchestrator::OpenCodeSessionGateway;
 
+    #[test]
+    fn change_id_from_prompt_reads_ticket_line_or_verifier_paths() {
+        assert_eq!(
+            change_id_from_prompt("Title\nOpenSpec change: demo-change\n").as_deref(),
+            Some("demo-change")
+        );
+        assert_eq!(
+            change_id_from_prompt(
+                "As the verifier, write `openspec/changes/demo-change-no-results/test-results.json`"
+            )
+            .as_deref(),
+            Some("demo-change-no-results")
+        );
+        assert_eq!(change_id_from_prompt("no change id here"), None);
+        assert_eq!(
+            change_id_from_prompt("openspec/changes/bad id/test-results.json"),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn selection_restores_permissions_before_a_normal_task() {
         let state = stub_state();
@@ -649,7 +704,8 @@ mod tests {
             std::time::Duration::from_secs(5),
             gateway.send_prompt_without_tools(
                 &handle.session_id,
-                "You are selecting best practices context before acting as the implementer".into(),
+                "You are selecting best practices documents before acting as the implementer"
+                    .into(),
             ),
         )
         .await
@@ -676,7 +732,7 @@ mod tests {
         assert!(
             transcript
                 .iter()
-                .any(|entry| entry.content == "unicron-sections: none")
+                .any(|entry| entry.content == "unicron-documents: none")
         );
         assert!(
             transcript
@@ -735,6 +791,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn model_switch_updates_session_detail_and_unknown_is_not_found() {
+        let state = stub_state();
+        let router = app(state.clone());
+        let created = create_session(
+            State(state),
+            Json(CreateSessionBody {
+                title: Some("model switch".into()),
+                agent: None,
+                model: None,
+                location: None,
+                permissions: None,
+            }),
+        )
+        .await;
+        let id = created.0["data"]["id"].as_str().unwrap().to_string();
+        let model_path = format!("/api/session/{id}/model");
+        let detail_path = format!("/api/session/{id}");
+        let switch = |uri: &str, body: Value| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let switched = json!({
+            "id": "deepseek-ai/DeepSeek-V4-Flash",
+            "providerID": "litellm",
+            "variant": "low"
+        });
+        let response = router
+            .clone()
+            .oneshot(switch(&model_path, json!({"model": switched})))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&detail_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let detail: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail["data"]["model"], switched);
+
+        let missing = router
+            .oneshot(switch(
+                "/api/session/ses_missing/model",
+                json!({"model": {"id": "m", "providerID": "p"}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let body = missing.into_body().collect().await.unwrap().to_bytes();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            error.get("error").is_some(),
+            "the 404 carries a JSON error body: {error}"
+        );
     }
 
     #[tokio::test]
@@ -840,11 +964,10 @@ async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) 
                 "status": { "type": status },
             },
         }));
-        if status == "idle" {
-            if let Some(update) = child_idle_job_update(&lock(&state.details), &request.session_id)
-            {
-                let _ = state.tx.send(update);
-            }
+        if status == "idle"
+            && let Some(update) = child_idle_job_update(&lock(&state.details), &request.session_id)
+        {
+            let _ = state.tx.send(update);
         }
     }
     if let Some(append) = &request.shell_append {
@@ -1273,29 +1396,55 @@ fn parse_session_title(title: &str) -> Option<(String, String)> {
 /// `proofs/IntentProofs.lean` proving the generated claim by `by decide`. The
 /// runner reads all three back and verifies the proof with Lean before the
 /// advance attempt. The change id comes from the prompt (`OpenSpec change:
-/// <id>`), the factory root from the session's location directory. A ticket
-/// titled `(no recorded results)` skips every write: the verifier's `ok` then
-/// cannot clear the gate, and the refusal escalates.
+/// <id>` in full-context prompts, or the verifier path instructions
+/// `openspec/changes/<id>/...` when a selection-turn task prompt reuses the
+/// earlier ticket context), the factory root from the session's location
+/// directory. A ticket titled `(no recorded results)` skips every write: the
+/// verifier's `ok` then cannot clear the gate, and the refusal escalates.
 ///
 /// Best-effort: a failed write leaves no file, which is exactly the failure
 /// path the runner must handle.
-fn verifier_records_results(binding: &SessionBinding, prompt: &str) {
-    let (ticket, role, directory) = binding;
-    if role != "verifier" || ticket.is_empty() || prompt.contains("(no recorded results)") {
-        return;
-    }
-    let Some(change_id) = prompt
+fn change_id_from_prompt(prompt: &str) -> Option<String> {
+    if let Some(id) = prompt
         .lines()
         .find_map(|line| line.strip_prefix("OpenSpec change: "))
         .map(str::trim)
         .filter(|id| !id.is_empty())
-    else {
+    {
+        return Some(id.to_string());
+    }
+    const MARKER: &str = "openspec/changes/";
+    let start = prompt.find(MARKER)? + MARKER.len();
+    let id = prompt[start..].split('/').next()?.trim();
+    let valid = !id.is_empty()
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
+    valid.then(|| id.to_string())
+}
+
+fn verifier_records_results(binding: &SessionBinding, prompt: &str, prior_transcript: &[Value]) {
+    let (ticket, role, directory) = binding;
+    if role != "verifier" || ticket.is_empty() {
+        return;
+    }
+    let no_recorded_results = prompt.contains("(no recorded results)")
+        || prior_transcript.iter().any(|message| {
+            message
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("(no recorded results)"))
+        });
+    if no_recorded_results {
+        return;
+    }
+    let Some(change_id) = change_id_from_prompt(prompt) else {
         return;
     };
     let change_dir = std::path::Path::new(directory)
         .join("openspec")
         .join("changes")
-        .join(change_id);
+        .join(&change_id);
     if std::fs::create_dir_all(&change_dir).is_err() {
         return;
     }

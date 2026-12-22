@@ -328,6 +328,14 @@ impl SessionGateway for OpenCodeSessionGateway {
         Ok(())
     }
 
+    async fn switch_model(&self, session_id: &str, model: &str) -> Result<(), GatewayError> {
+        let model = model_ref(model)?;
+        self.client
+            .switch_model(session_id, &model)
+            .await
+            .map_err(|error| client_error(error, session_id))
+    }
+
     async fn transcript(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, GatewayError> {
         let mut entries = Vec::new();
         let mut query = MessageListQuery::default();
@@ -381,9 +389,26 @@ impl SessionGateway for OpenCodeSessionGateway {
     }
 }
 
-/// Parses a config-shaped model id `<provider>/<model>` into the wire type.
+/// Parses a config-shaped model id `<provider>/<model>` with an optional
+/// `#<variant>` suffix into the wire type. Only the first `/` splits the
+/// provider from the model id (model ids may contain nested `/`); at most one
+/// `#` separator is accepted; provider, model id, and variant (when present)
+/// must be non-empty and whitespace-free.
 fn model_ref(model: &str) -> Result<ModelRef, GatewayError> {
-    let (provider, id) = model.split_once('/').ok_or_else(|| {
+    if model.chars().any(char::is_whitespace) {
+        return Err(GatewayError::Backend(format!(
+            "model `{model}` must not contain whitespace: expected `<provider>/<model>#<variant>`"
+        )));
+    }
+    let mut parts = model.split('#');
+    let selector = parts.next().unwrap_or_default();
+    let variant = parts.next();
+    if parts.next().is_some() {
+        return Err(GatewayError::Backend(format!(
+            "model `{model}` contains more than one `#`: expected at most `<provider>/<model>#<variant>`"
+        )));
+    }
+    let (provider, id) = selector.split_once('/').ok_or_else(|| {
         GatewayError::Backend(format!(
             "model `{model}` is missing a provider prefix: expected `<provider>/<model>`"
         ))
@@ -393,10 +418,15 @@ fn model_ref(model: &str) -> Result<ModelRef, GatewayError> {
             "model `{model}` must be `<provider>/<model>` with both parts non-empty"
         )));
     }
+    if variant == Some("") {
+        return Err(GatewayError::Backend(format!(
+            "model `{model}` has an empty `#variant`; expected `<provider>/<model>#<variant>`"
+        )));
+    }
     Ok(ModelRef {
         id: id.to_string(),
         provider_id: provider.to_string(),
-        variant: None,
+        variant: variant.map(str::to_string),
     })
 }
 
@@ -541,6 +571,38 @@ mod tests {
 
         for bad in ["", "no-slash", "/leading", "trailing/"] {
             assert!(model_ref(bad).is_err(), "`{bad}` must not parse as a model");
+        }
+    }
+
+    #[test]
+    fn model_refs_parse_variants_and_preserve_nested_ids() {
+        let model = model_ref("anthropic/claude-sonnet-4#low").expect("valid variant");
+        assert_eq!(model.provider_id, "anthropic");
+        assert_eq!(model.id, "claude-sonnet-4");
+        assert_eq!(model.variant.as_deref(), Some("low"));
+
+        let model =
+            model_ref("litellm/deepseek-ai/DeepSeek-V4-Flash#low").expect("nested model id");
+        assert_eq!(model.provider_id, "litellm");
+        assert_eq!(model.id, "deepseek-ai/DeepSeek-V4-Flash");
+        assert_eq!(model.variant.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn model_refs_reject_invalid_variants_and_whitespace() {
+        for bad in [
+            "p/m#", "#low", "p/m#a#b", "p/m#a#", " p/m", "p/m ", "p /m", "p/ m", "p/m#low ",
+            "p/m #low", "p/m#lo w",
+        ] {
+            let error = model_ref(bad).expect_err("invalid model reference");
+            assert!(
+                matches!(error, GatewayError::Backend(_)),
+                "`{bad}` must fail as a backend error naming the model: {error}"
+            );
+            assert!(
+                error.to_string().contains(bad),
+                "the error names the offending model `{bad}`: {error}"
+            );
         }
     }
 
@@ -1271,6 +1333,104 @@ mod prompt_completion {
             crate::runner::Verdict::Completed {
                 change_id: Some("board-dark-mode".to_string())
             }
+        );
+    }
+}
+
+/// Model switching through the gateway port: the client POST carries the
+/// parsed `ModelRef` (variant included), a 204 succeeds, and errors map onto
+/// the port's failure vocabulary.
+#[cfg(test)]
+mod model_switching {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    #[tokio::test]
+    async fn switch_model_posts_parsed_model_with_variant() {
+        let server = MockServer::start().await;
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let bodies = seen.clone();
+        Mock::given(method("POST"))
+            .and(path("/api/session/ses_switch/model"))
+            .respond_with(move |request: &Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                bodies.lock().unwrap().push(body);
+                ResponseTemplate::new(204)
+            })
+            .mount(&server)
+            .await;
+
+        let client = OpenCodeClient::new(&server.uri()).expect("valid base URL");
+        let gateway = OpenCodeSessionGateway::new(client, "/work");
+        gateway
+            .switch_model("ses_switch", "litellm/deepseek-ai/DeepSeek-V4-Flash#low")
+            .await
+            .expect("204 switch succeeds");
+        gateway
+            .switch_model("ses_switch", "anthropic/claude-sonnet-4")
+            .await
+            .expect("204 switch without variant succeeds");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                json!({
+                    "model": {
+                        "providerID": "litellm",
+                        "id": "deepseek-ai/DeepSeek-V4-Flash",
+                        "variant": "low"
+                    }
+                }),
+                json!({
+                    "model": {"providerID": "anthropic", "id": "claude-sonnet-4"}
+                }),
+            ]
+        );
+
+        // Invalid references fail before any request is sent.
+        let error = gateway
+            .switch_model("ses_switch", "p/m#a#b")
+            .await
+            .expect_err("invalid model reference");
+        assert!(matches!(error, GatewayError::Backend(_)), "{error}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn switch_model_maps_http_errors_to_gateway_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/session/ses_broken/model"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/session/ses_missing/model"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let client = OpenCodeClient::new(&server.uri()).expect("valid base URL");
+        let gateway = OpenCodeSessionGateway::new(client, "/work");
+
+        let error = gateway
+            .switch_model("ses_broken", "p/m")
+            .await
+            .expect_err("500 fails");
+        assert!(
+            matches!(&error, GatewayError::Backend(message) if message.contains("boom")),
+            "{error}"
+        );
+        let error = gateway
+            .switch_model("ses_missing", "p/m")
+            .await
+            .expect_err("404 fails");
+        assert!(
+            matches!(&error, GatewayError::SessionNotFound(session) if session == "ses_missing"),
+            "{error}"
         );
     }
 }

@@ -48,6 +48,14 @@ pub struct SidecarPiece {
     pub text: String,
 }
 
+impl SidecarPiece {
+    /// Character length of the piece's verbatim text (`chars().count()`,
+    /// consistent with UTF-8/user-facing Markdown length).
+    pub fn char_count(&self) -> usize {
+        self.text.chars().count()
+    }
+}
+
 /// Historical name for a selectable piece, kept for callers that speak of
 /// bestpractices "sections".
 pub type SidecarSection = SidecarPiece;
@@ -137,10 +145,14 @@ impl SidecarLibrary {
 
     /// Renders the deterministic piece catalog limited to the given selected
     /// document ids or paths, in selection order. Unknown document ids are
-    /// ignored.
+    /// ignored. Each piece heading carries its character length and, when at
+    /// least one piece is listed, the catalog ends with the total character
+    /// length across all listed pieces.
     pub fn catalog_for_documents(&self, document_ids: &[String]) -> String {
         let selected = self.resolve_documents(document_ids);
         let mut out = String::new();
+        let mut total_chars = 0usize;
+        let mut piece_count = 0usize;
         for document in selected {
             let pieces: Vec<&SidecarPiece> = self
                 .sections
@@ -159,8 +171,19 @@ impl SidecarLibrary {
             }
             for piece in pieces {
                 let indent = "  ".repeat(piece.level.saturating_sub(1) as usize);
-                out.push_str(&format!("{indent}- [{}] {}\n", piece.id, piece.heading));
+                let chars = piece.char_count();
+                total_chars += chars;
+                piece_count += 1;
+                out.push_str(&format!(
+                    "{indent}- [{}] {} ({}c)\n",
+                    piece.id, piece.heading, chars
+                ));
             }
+        }
+        if piece_count > 0 {
+            out.push_str(&format!(
+                "Total: {total_chars} chars across {piece_count} pieces"
+            ));
         }
         out.trim_end().to_string()
     }
@@ -799,11 +822,56 @@ mod tests {
             "vol-01-code".to_string(),
         ]);
         assert!(catalog.starts_with("### 1. Scope (src/vol-01-code.md)"));
-        assert!(catalog.contains("- [vol-01-code#1-scope] 1. Scope"));
+        let pieces: Vec<&SidecarPiece> = library
+            .sections()
+            .iter()
+            .filter(|piece| piece.document_id == "vol-01-code")
+            .collect();
+        for piece in &pieces {
+            let expected = format!(
+                "- [{}] {} ({}c)",
+                piece.id,
+                piece.heading,
+                piece.char_count()
+            );
+            assert!(catalog.contains(&expected), "{catalog}");
+        }
+        let total: usize = pieces.iter().map(|piece| piece.char_count()).sum();
         assert!(catalog.contains("  - [vol-01-code#1-1-clarity] 1.1 Clarity"));
         assert!(catalog.contains("    - [vol-01-code#1-1-1-detail] 1.1.1 Detail"));
+        assert!(
+            catalog.ends_with(&format!(
+                "Total: {total} chars across {} pieces",
+                pieces.len()
+            )),
+            "{catalog}"
+        );
         assert!(!catalog.contains("vol-02-deps"));
         assert!(!catalog.contains("Dependency"));
+    }
+
+    #[test]
+    fn piece_char_count_counts_unicode_scalars() {
+        let library =
+            SidecarLibrary::from_documents([document("src/unicode.md", "# Café\n\nnaïve 😀\n")]);
+        let piece = &library.sections()[0];
+        assert_eq!(piece.text, "# Café\n\nnaïve 😀");
+        assert_eq!(piece.char_count(), 15);
+        assert_eq!(piece.char_count(), piece.text.chars().count());
+    }
+
+    #[test]
+    fn piece_catalog_renders_exact_lengths_total_and_no_total_when_empty() {
+        let library = SidecarLibrary::from_documents([document("src/notes.md", "Hello\n")]);
+        let catalog = library.catalog_for_documents(&["notes".to_string()]);
+        assert_eq!(
+            catalog,
+            "### notes (src/notes.md)\nHello\n- [notes#document] notes (5c)\nTotal: 5 chars across 1 pieces"
+        );
+        assert_eq!(library.catalog(), catalog);
+
+        assert_eq!(library.catalog_for_documents(&["missing".to_string()]), "");
+        assert_eq!(SidecarLibrary::default().catalog(), "");
     }
 
     #[test]

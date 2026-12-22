@@ -36,8 +36,8 @@ pub use queue::{
     trigger_subject,
 };
 pub use runner::{
-    DEFAULT_RUNNER_POLL_MS, DOCUMENTS_PREFIX, PIECES_PREFIX, RoleRunner, RunnerOptions,
-    SharedWorkGate, VERDICT_PREFIX, Verdict, WorkGate, parse_document_selection,
-    parse_piece_selection, parse_verdict,
+    DEFAULT_PIECE_BUDGET_CHARS, DEFAULT_RUNNER_POLL_MS, DOCUMENTS_PREFIX, PIECES_PREFIX,
+    RoleRunner, RunnerOptions, SharedWorkGate, VERDICT_PREFIX, Verdict, WorkGate,
+    parse_document_selection, parse_piece_selection, parse_verdict,
 };
 pub use stub::StubSessionGateway;

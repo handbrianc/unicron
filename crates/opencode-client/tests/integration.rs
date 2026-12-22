@@ -8,7 +8,7 @@ use wiremock::matchers::{body_partial_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use unicron_opencode_client::{
-    ClientError, CreateSessionRequest, MessageListQuery, OpenCodeClient, PromptRequest,
+    ClientError, CreateSessionRequest, MessageListQuery, ModelRef, OpenCodeClient, PromptRequest,
     RunCommandRequest, SessionListQuery, SessionMessage,
 };
 
@@ -335,6 +335,114 @@ async fn switch_agent_204_and_404() {
         .await
         .expect_err("404");
     assert_eq!(err.status(), Some(404));
+}
+
+#[tokio::test]
+async fn switch_model_posts_model_body_with_and_without_variant() {
+    let (server, client) = stub().await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_a/model"))
+        .and(body_partial_json(json!({
+            "model": {
+                "id": "deepseek-ai/DeepSeek-V4-Flash",
+                "providerID": "litellm",
+                "variant": "low"
+            }
+        })))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_plain/model"))
+        .and(body_partial_json(json!({
+            "model": {"id": "claude-sonnet-4", "providerID": "anthropic"}
+        })))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let with_variant = ModelRef {
+        id: "deepseek-ai/DeepSeek-V4-Flash".into(),
+        provider_id: "litellm".into(),
+        variant: Some("low".into()),
+    };
+    client
+        .switch_model("ses_a", &with_variant)
+        .await
+        .expect("204 switch with variant");
+
+    let without_variant = ModelRef {
+        id: "claude-sonnet-4".into(),
+        provider_id: "anthropic".into(),
+        variant: None,
+    };
+    client
+        .switch_model("ses_plain", &without_variant)
+        .await
+        .expect("204 switch without variant");
+
+    let requests = server.received_requests().await.expect("recorded");
+    assert_eq!(requests.len(), 2);
+    let first: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        first,
+        json!({
+            "model": {
+                "id": "deepseek-ai/DeepSeek-V4-Flash",
+                "providerID": "litellm",
+                "variant": "low"
+            }
+        })
+    );
+    let second: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(
+        second,
+        json!({
+            "model": {"id": "claude-sonnet-4", "providerID": "anthropic"}
+        }),
+        "an absent variant is omitted, not sent as null"
+    );
+}
+
+#[tokio::test]
+async fn switch_model_maps_non_success_status_to_status_error() {
+    let (server, client) = stub().await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_missing/model"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "_tag": "SessionNotFoundError",
+            "message": "Session not found"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_broken/model"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+
+    let model = ModelRef {
+        id: "m".into(),
+        provider_id: "p".into(),
+        variant: None,
+    };
+    let err = client
+        .switch_model("ses_missing", &model)
+        .await
+        .expect_err("404");
+    match err {
+        ClientError::Status { status, body } => {
+            assert_eq!(status, 404);
+            assert!(body.contains("Session not found"), "body: {body}");
+        }
+        other => panic!("expected Status, got {other:?}"),
+    }
+    let err = client
+        .switch_model("ses_broken", &model)
+        .await
+        .expect_err("500");
+    assert_eq!(err.status(), Some(500));
+    assert!(matches!(err, ClientError::Status { status: 500, .. }));
 }
 
 #[tokio::test]

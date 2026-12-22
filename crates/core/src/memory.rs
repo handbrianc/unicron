@@ -155,6 +155,13 @@ impl InMemorySessionGateway {
         handles.sort_by_key(|handle| handle.opened_at);
         handles
     }
+
+    /// The model a session is currently configured to use.
+    pub fn active_model(&self, session_id: &str) -> Option<String> {
+        lock(&self.sessions)
+            .get(session_id)
+            .and_then(|record| record.handle.model.clone())
+    }
 }
 
 impl crate::ports::SessionGateway for InMemorySessionGateway {
@@ -190,6 +197,18 @@ impl crate::ports::SessionGateway for InMemorySessionGateway {
             content: prompt,
             at: crate::time::now(),
         });
+        Ok(())
+    }
+
+    async fn switch_model(&self, session_id: &str, model: &str) -> Result<(), GatewayError> {
+        let mut sessions = lock(&self.sessions);
+        let record = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| GatewayError::SessionNotFound(session_id.to_string()))?;
+        if record.closed {
+            return Err(GatewayError::SessionClosed(session_id.to_string()));
+        }
+        record.handle.model = Some(model.to_string());
         Ok(())
     }
 
@@ -793,6 +812,39 @@ mod tests {
         assert!(matches!(
             gateway.transcript("missing").await,
             Err(GatewayError::SessionNotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_gateway_switches_and_tracks_the_active_model() {
+        let gateway = InMemorySessionGateway::new();
+        let ticket = Ticket::new("switchful");
+        let handle = gateway
+            .open(session_request(ticket.id, ActorRole::Implementer))
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway.active_model(&handle.session_id).as_deref(),
+            Some("test-model")
+        );
+
+        gateway
+            .switch_model(&handle.session_id, "selection/model#low")
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway.active_model(&handle.session_id).as_deref(),
+            Some("selection/model#low")
+        );
+        assert!(matches!(
+            gateway.switch_model("missing", "p/m").await,
+            Err(GatewayError::SessionNotFound(_))
+        ));
+
+        gateway.close(&handle.session_id).await.unwrap();
+        assert!(matches!(
+            gateway.switch_model(&handle.session_id, "p/m").await,
+            Err(GatewayError::SessionClosed(_))
         ));
     }
 

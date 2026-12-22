@@ -6,6 +6,44 @@
 //! events (audit + board fan-out), advancing the pipeline and delegating to
 //! the next role when the step completes.
 //!
+//! # Bestpractices selection, budget, and model switching
+//!
+//! When a bestpractices sidecar library is loaded, a role step runs two
+//! tool-free selection turns in the same session before the task turn: the
+//! document-selection turn names the documents needed for the role and ticket,
+//! and the piece-pruning turn prunes them to the pieces needed for the context.
+//! The piece catalog carries each piece's character length and the catalog
+//! total, and the piece prompt states the configured character budget
+//! ([`DEFAULT_PIECE_BUDGET_CHARS`] unless the server wiring overrides it) and
+//! asks for ids ordered by necessity. Resolved pieces are applied in selection
+//! order until the next piece would exceed the remaining budget; that piece
+//! and every later selection are omitted with a warning while the step
+//! proceeds with the kept pieces (design D1).
+//!
+//! When the configuration resolves an explicit selection model for the role
+//! (role override or instance default; see [`RoleModels::selection_model_for`])
+//! and selection turns run, the runner switches the session to that model
+//! before the first selection prompt and restores the role's task model before
+//! delivering the task prompt. A failure of either switch fails the step
+//! naming the model-switch failure and delivers no later prompt. Without an
+//! explicit selection model — or without a non-empty library — no switch calls
+//! occur (design D2).
+//!
+//! # Prompt economy
+//!
+//! Selection prompts require only the marker line (no prose, explanations, or
+//! extra lines). After selection turns delivered the ticket context in the
+//! same session, the task prompt reuses that context: it omits the repeated
+//! ticket intro/details while keeping the applied pieces, verifier retry
+//! context, role instructions, step ask, verdict protocol, and operating
+//! rules; without selection turns the task prompt keeps the full ticket
+//! context. Ticket details are deduplicated so a current-state document that
+//! also appears among supplemental docs is rendered once (design D3). Task
+//! prompts carry concise operating rules (pinned versions, single-default
+//! decisions, no re-deriving context, bounded environment probes, CodeGraph
+//! scope with direct-read fallback, byte-check tools), with planner prompts
+//! pinning exact versions in `design.md` for downstream roles.
+//!
 //! # Step outcomes and the verdict protocol
 //!
 //! The baseline runner judges what it can observe mechanically: a step is
@@ -339,6 +377,14 @@ const STEP_REAPPLIES: u32 = 2;
 /// passes the resolved interval in; this const is the fallback it shares).
 pub const DEFAULT_RUNNER_POLL_MS: Duration = Duration::from_millis(250);
 
+/// Default character budget for applied bestpractices pieces (design D1):
+/// resolved pieces are applied in selection order while their verbatim text
+/// fits; the first piece that would exceed the remaining budget and every
+/// later selection are omitted with a warning. The server wiring resolves
+/// `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` and passes the override in
+/// [`RunnerOptions::piece_budget_chars`]; this const is the fallback default.
+pub const DEFAULT_PIECE_BUDGET_CHARS: usize = 12_000;
+
 /// The decisions a trigger still needs to write at one save point (design
 /// D2's re-apply surface). On a save conflict they re-run on the fresh
 /// aggregate — the domain operations are deterministic and regenerate their
@@ -465,30 +511,39 @@ fn push_ticket_intro(prompt: &mut String, ticket: &Ticket, role: ActorRole) {
 
 /// The ticket-specific context shared by the selection and task prompts:
 /// guided intake, linked OpenSpec change documents, and current-state
-/// documentation.
+/// documentation. Exact duplicate supplemental documents (by trimmed content)
+/// collapse to one, and a current-state document that matches one of the
+/// supplemental docs is included only once (design D3).
 fn push_ticket_details(prompt: &mut String, ticket: &Ticket) {
     if let Some(intake) = &ticket.intake
         && let Some(section) = details_and_context(intake)
     {
         prompt.push_str(&section);
     }
+    let mut supplemental_seen: HashSet<&str> = HashSet::new();
     if let Some(link) = &ticket.openspec {
         prompt.push_str(&format!("\nOpenSpec change: {}\n", link.change_id));
         if let Some(proposal) = &link.proposal {
             prompt.push_str(&format!("\n## Proposal\n{}\n", proposal.trim()));
         }
         for doc in &link.supplemental_docs {
-            prompt.push_str(&format!(
-                "\n## Supplemental documentation\n{}\n",
-                doc.trim()
-            ));
+            let trimmed = doc.trim();
+            if !supplemental_seen.insert(trimmed) {
+                continue;
+            }
+            prompt.push_str(&format!("\n## Supplemental documentation\n{}\n", trimmed));
         }
     }
     if let Some(doc) = &ticket.current_state_doc {
-        prompt.push_str(&format!(
-            "\n## Current-state documentation\n{}\n",
-            doc.trim()
-        ));
+        let trimmed = doc.trim();
+        let already_rendered = ticket.openspec.as_ref().is_some_and(|link| {
+            link.supplemental_docs
+                .iter()
+                .any(|supplemental| supplemental.trim() == trimmed)
+        });
+        if !already_rendered {
+            prompt.push_str(&format!("\n## Current-state documentation\n{}\n", trimmed));
+        }
     }
 }
 
@@ -514,7 +569,8 @@ fn build_document_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &s
          documents to only the pieces your context needs, and those pieces will be provided in \
          a later message.\n\n\
          ## Best practices document catalog\n{}\n\n\
-         Reply with a single line in exactly this format:\n\
+         Reply with ONLY the marker line in exactly this format — no prose, no explanations, \
+         no extra lines:\n\
          `{DOCUMENTS_PREFIX} <document-id>, <document-id>, ...`\n\
          Use `{DOCUMENTS_PREFIX} none` if no document is necessary. Do not perform the step yet \
          and do not write or edit files yet.\n",
@@ -531,7 +587,15 @@ fn build_document_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &s
 /// The piece-pruning prompt delivered after document selection: the ticket's
 /// task context and the piece catalog restricted to the selected documents,
 /// asking the role agent to prune to only the pieces needed for its context.
-fn build_piece_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &str) -> String {
+/// The prompt states the applicable character budget and asks for piece ids
+/// ordered by necessity (most necessary first) so the most necessary pieces
+/// fit within the budget.
+fn build_piece_selection_prompt(
+    ticket: &Ticket,
+    role: ActorRole,
+    catalog: &str,
+    budget_chars: usize,
+) -> String {
     let mut prompt = String::new();
     prompt.push_str(&format!(
         "You are pruning selected best practices documents for the {role} for ticket {} \
@@ -547,8 +611,14 @@ fn build_piece_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &str)
          for this agent's role and this ticket; do not include unrelated pieces from those \
          documents. The full text of the pieces you select will be provided in the next \
          message.\n\n\
+         The piece catalog shows each piece's character length and the total character length. \
+         The applicable character budget is {budget_chars} characters. Order the selected piece \
+         ids by necessity, most necessary first, so the pieces most necessary to this task fit \
+         within the character budget, and keep the combined selection within the {budget_chars} \
+         character budget.\n\n\
          ## Selected documents and pieces\n{}\n\n\
-         Reply with a single line in exactly this format:\n\
+         Reply with ONLY the marker line in exactly this format — no prose, no explanations, \
+         no extra lines:\n\
          `{PIECES_PREFIX} <piece-id>, <piece-id>, ...`\n\
          Use `{PIECES_PREFIX} none` if no piece is necessary. Do not perform the step yet \
          and do not write or edit files yet.\n",
@@ -562,6 +632,32 @@ fn build_piece_selection_prompt(ticket: &Ticket, role: ActorRole, catalog: &str)
     prompt
 }
 
+/// Applies the deterministic prefix budget (design D1) to resolved pieces in
+/// selection order: keeps pieces while their verbatim text fits the remaining
+/// character budget; at the first piece that would exceed it, that piece and
+/// all later selected pieces are omitted. An exact fit is kept. Returns
+/// `(kept, omitted, kept_chars)`.
+fn apply_piece_budget(
+    pieces: Vec<&SidecarSection>,
+    budget_chars: usize,
+) -> (Vec<&SidecarSection>, Vec<&SidecarSection>, usize) {
+    let mut kept = Vec::new();
+    let mut omitted = Vec::new();
+    let mut kept_chars = 0usize;
+    let mut full = false;
+    for piece in pieces {
+        let chars = piece.char_count();
+        if !full && chars <= budget_chars.saturating_sub(kept_chars) {
+            kept_chars += chars;
+            kept.push(piece);
+        } else {
+            full = true;
+            omitted.push(piece);
+        }
+    }
+    (kept, omitted, kept_chars)
+}
+
 /// The prompt delivered to a role's session: the ticket's proposal and
 /// documentation, the step's ask, and the verdict protocol. Bestpractices
 /// content reaches a task prompt only through pieces the agent selected as
@@ -573,11 +669,27 @@ fn build_prompt(ticket: &Ticket, role: ActorRole) -> String {
 
 /// The task prompt with the agent-selected bestpractices pieces read into
 /// context ahead of the ticket context and step ask. No fixed baseline sidecar
-/// text is prepended.
+/// text is prepended. Callers/tests without prior selection turns get the full
+/// ticket context.
 fn build_prompt_with_sections(
     ticket: &Ticket,
     role: ActorRole,
     sections: &[&SidecarSection],
+) -> String {
+    build_task_prompt(ticket, role, sections, false)
+}
+
+/// Shared task-prompt builder. With `reuse_selection_context` the ticket's
+/// intake, proposal, supplemental docs, and current-state doc were already
+/// delivered by the selection turns in this session, so the repeated intro
+/// and details are replaced by a short reuse line (design D3). Applied pieces,
+/// verifier retry context, role instructions, the step ask, verdict protocol,
+/// and operating rules are always included.
+fn build_task_prompt(
+    ticket: &Ticket,
+    role: ActorRole,
+    sections: &[&SidecarSection],
+    reuse_selection_context: bool,
 ) -> String {
     let mut prompt = String::new();
     if !sections.is_empty() {
@@ -594,8 +706,15 @@ fn build_prompt_with_sections(
         }
         prompt.push('\n');
     }
-    push_ticket_intro(&mut prompt, ticket, role);
-    push_ticket_details(&mut prompt, ticket);
+    if reuse_selection_context {
+        prompt.push_str(&format!(
+            "You are acting as the {role} for this ticket; reuse the ticket context already in \
+             this session above.\n"
+        ));
+    } else {
+        push_ticket_intro(&mut prompt, ticket, role);
+        push_ticket_details(&mut prompt, ticket);
+    }
     if role == ActorRole::Verifier
         && ticket.status == Status::Verifying
         && let Some(record) = ticket.failure_history.last()
@@ -698,6 +817,33 @@ fn build_prompt_with_sections(
             }
         ));
     }
+    prompt.push_str(
+        "\n## Operating rules\n\
+         - Honor exact versions pinned in the proposal or design; use them instead of \
+         researching latest versions.\n\
+         - When requirements already determine the choice, choose one sensible default rather \
+         than enumerating alternatives.\n\
+         - Do not re-derive facts already present in the ticket context.\n\
+         - Do not probe speculatively for environment tools; after a missing utility, fall \
+         back once to a simpler available approach.\n\
+         - Use CodeGraph for symbol lookup in non-trivial indexed codebases; read known paths \
+         directly for tiny or new workspaces, or when CodeGraph output omits the source.\n\
+         - Prefer `cmp`/`sha256sum`-style byte checks over shell-capture tricks.\n",
+    );
+    match role {
+        ActorRole::Planner => prompt.push_str(
+            "\nAs the planner, record exact pinned versions of direct dependencies, build/test \
+             plugins, and named toolchain commands in `design.md`, or the project-provided \
+             exact version-resolution rule when no pin is chosen.\n",
+        ),
+        ActorRole::Implementer | ActorRole::Verifier | ActorRole::Gatekeeper => {
+            prompt.push_str(&format!(
+                "\nAs the {role}, use the pinned versions from the design or proposal and do not \
+                 re-research latest versions unless a pin is missing or incompatible.\n"
+            ));
+        }
+        ActorRole::Human | ActorRole::System => {}
+    }
     prompt
 }
 
@@ -736,6 +882,11 @@ pub struct RunnerOptions {
     /// the pieces it needs (task-scoped-bestpractices-sections,
     /// prune-bestpractices-document-pieces). `None` skips the selection turns.
     pub library: Option<Arc<SidecarLibrary>>,
+    /// Character budget for the verbatim bestpractices pieces applied in
+    /// selection order (design D1); defaults to
+    /// [`DEFAULT_PIECE_BUDGET_CHARS`]. The server wiring resolves
+    /// `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` and overrides it.
+    pub piece_budget_chars: usize,
     /// How long to wait between polls when the queue is empty.
     pub poll_interval: Duration,
     /// Consecutive-failure threshold for the repeatedly-failing-loop case
@@ -773,6 +924,7 @@ impl Default for RunnerOptions {
     fn default() -> Self {
         Self {
             library: None,
+            piece_budget_chars: DEFAULT_PIECE_BUDGET_CHARS,
             work_gate: None,
             poll_interval: DEFAULT_RUNNER_POLL_MS,
             failure_threshold: DEFAULT_FAILURE_THRESHOLD,
@@ -799,6 +951,7 @@ pub struct RoleRunner<Q, G, R, F> {
     models: RoleModels,
     engine: EscalationEngine,
     library: Option<Arc<SidecarLibrary>>,
+    piece_budget_chars: usize,
     work_gate: Option<SharedWorkGate>,
     poll_interval: Duration,
     factory_root: Option<PathBuf>,
@@ -831,6 +984,7 @@ where
             models,
             engine,
             library: options.library,
+            piece_budget_chars: options.piece_budget_chars,
             work_gate: options.work_gate,
             poll_interval: options.poll_interval,
             factory_root: options.factory_root,
@@ -1510,7 +1664,7 @@ where
         &self,
         ticket: &Ticket,
         role: ActorRole,
-        _config_role: Role,
+        config_role: Role,
         change_snapshot: Option<HashSet<String>>,
     ) -> RoleOutcome {
         let model = match self.models.for_actor(role) {
@@ -1531,7 +1685,7 @@ where
         let request = SessionRequest {
             ticket_id: ticket.id,
             role,
-            model: Some(model),
+            model: Some(model.clone()),
             directory: self
                 .root_for(ticket)
                 .map(|root| root.to_string_lossy().into_owned()),
@@ -1547,16 +1701,36 @@ where
             }
         };
 
+        let selection_library = self
+            .library
+            .as_deref()
+            .filter(|library| !library.is_empty());
+        let selection_turns_ran = selection_library.is_some();
+        // Selection turns use the configured selection model only when they
+        // actually run; absent a selection model (or library) no switch calls
+        // occur (design D2).
+        let selection_model = selection_library
+            .and_then(|_| self.models.selection_model_for(config_role))
+            .map(str::to_string);
+        if let Some(selection_model) = selection_model.as_deref()
+            && let Err(error) = self
+                .gateway
+                .switch_model(&handle.session_id, selection_model)
+                .await
+        {
+            return RoleOutcome::failed(
+                Some(handle.session_id),
+                format!("failed to switch the {role} session to the selection model: {error}"),
+                Vec::new(),
+            );
+        }
+
         // Task-scoped bestpractices context: when the sidecar library is
         // loaded, the role agent first determines which documents it needs for
         // this ticket, then prunes those selected documents to only the pieces
         // its role/ticket context needs, and those pieces are read into the
         // task prompt.
-        let selected_sections: Vec<&SidecarSection> = match self
-            .library
-            .as_deref()
-            .filter(|library| !library.is_empty())
-        {
+        let selected_sections: Vec<&SidecarSection> = match selection_library {
             Some(library) => {
                 let document_prompt =
                     build_document_selection_prompt(ticket, role, &library.document_catalog());
@@ -1615,7 +1789,12 @@ where
                     Vec::new()
                 } else {
                     let piece_catalog = library.catalog_for_documents(&selected_document_ids);
-                    let piece_prompt = build_piece_selection_prompt(ticket, role, &piece_catalog);
+                    let piece_prompt = build_piece_selection_prompt(
+                        ticket,
+                        role,
+                        &piece_catalog,
+                        self.piece_budget_chars,
+                    );
                     if let Err(error) = self
                         .gateway
                         .send_prompt_without_tools(&handle.session_id, piece_prompt.clone())
@@ -1680,18 +1859,60 @@ where
                             "ignoring unknown or out-of-scope bestpractices piece ids"
                         );
                     }
-                    library.resolve_pieces(&selected_document_ids, &piece_ids)
+                    let resolved = library.resolve_pieces(&selected_document_ids, &piece_ids);
+                    let (kept, omitted, kept_chars) =
+                        apply_piece_budget(resolved, self.piece_budget_chars);
+                    let omitted_chars: usize = omitted.iter().map(|piece| piece.char_count()).sum();
+                    info!(
+                        ticket = %ticket.id,
+                        role = %role,
+                        budget_chars = self.piece_budget_chars,
+                        kept_pieces = kept.len(),
+                        omitted_pieces = omitted.len(),
+                        kept_chars,
+                        omitted_chars,
+                        "bestpractices piece selection applied"
+                    );
+                    if !omitted.is_empty() {
+                        let omitted_ids: Vec<&str> =
+                            omitted.iter().map(|piece| piece.id.as_str()).collect();
+                        warn!(
+                            ticket = %ticket.id,
+                            role = %role,
+                            budget_chars = self.piece_budget_chars,
+                            ?omitted_ids,
+                            omitted_count = omitted.len(),
+                            kept_chars,
+                            omitted_chars,
+                            "omitted bestpractices pieces over the character budget"
+                        );
+                    }
+                    kept
                 }
             }
             None => Vec::new(),
         };
 
-        let prompt = build_prompt_with_sections(ticket, role, &selected_sections);
-        let task_prompt_to_match = self
-            .library
-            .as_deref()
-            .filter(|library| !library.is_empty())
-            .map(|_| prompt.clone());
+        // Restore the role's task model before the task prompt whenever the
+        // selection flow ran under a configured selection model (including
+        // document `none` and piece `none` paths). A restore failure fails the
+        // step and delivers no task prompt (design D2).
+        if selection_model.is_some()
+            && let Err(error) = self.gateway.switch_model(&handle.session_id, &model).await
+        {
+            return RoleOutcome::failed(
+                Some(handle.session_id),
+                format!("failed to restore the {role} task model before the task prompt: {error}"),
+                Vec::new(),
+            );
+        }
+
+        let prompt = if selection_turns_ran {
+            build_task_prompt(ticket, role, &selected_sections, true)
+        } else {
+            build_prompt_with_sections(ticket, role, &selected_sections)
+        };
+        let task_prompt_to_match = selection_turns_ran.then(|| prompt.clone());
         if let Err(error) = self.gateway.send_prompt(&handle.session_id, prompt).await {
             return RoleOutcome::failed(
                 Some(handle.session_id),
@@ -1847,15 +2068,23 @@ mod tests {
             },
             defaults: DefaultsConfig {
                 model: Some("test-provider/test-model".into()),
+                selection_model: None,
             },
             roles: RolesConfig {
                 verifier: Some(RoleConfig {
                     model: Some("other/verifier-model".into()),
+                    selection_model: None,
                 }),
                 ..RolesConfig::default()
             },
             ..unicron_config::Config::default()
         }
+    }
+
+    fn config_with_selection_model(selection_model: Option<&str>) -> unicron_config::Config {
+        let mut config = config();
+        config.defaults.selection_model = selection_model.map(str::to_string);
+        config
     }
 
     type TestRunner = RoleRunner<
@@ -1923,6 +2152,17 @@ mod tests {
                 "# 1. Scope\n\nDependency body.\n\n## 1.1 Selection\n\nDependency child.\n"
                     .to_string(),
             ),
+        ])
+    }
+
+    /// Three headingless documents whose pieces have distinctive verbatim
+    /// text and character lengths 4, 10, and 2 (`a#document`, `b#document`,
+    /// `c#document`) for deterministic prefix-budget tests.
+    fn budget_library() -> SidecarLibrary {
+        SidecarLibrary::from_documents([
+            ("a.md".to_string(), "AAAA".to_string()),
+            ("b.md".to_string(), "BBBBBBBBBB".to_string()),
+            ("c.md".to_string(), "QQ".to_string()),
         ])
     }
 
@@ -2050,6 +2290,10 @@ mod tests {
                 }
             }
             self.inner.send_prompt(session_id, prompt).await
+        }
+
+        async fn switch_model(&self, session_id: &str, model: &str) -> Result<(), GatewayError> {
+            self.inner.switch_model(session_id, model).await
         }
 
         async fn transcript(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, GatewayError> {
@@ -4803,6 +5047,12 @@ mod tests {
             ])
         );
         assert_eq!(
+            parse_piece_selection(&[assistant_entry(
+                "Reasoning follows.\nunicron-pieces: `vol-01-code#1-1-clarity`, vol-01-code#1-1-clarity."
+            )]),
+            Ok(vec!["vol-01-code#1-1-clarity".to_string()])
+        );
+        assert_eq!(
             parse_piece_selection(&[assistant_entry("unicron-pieces: none")]),
             Ok(Vec::new())
         );
@@ -4919,6 +5169,10 @@ mod tests {
             "the document turn does not list piece ids: {prompt}"
         );
         assert!(prompt.contains("unicron-documents:"), "{prompt}");
+        assert!(prompt.contains("ONLY the marker line"), "{prompt}");
+        assert!(prompt.contains("no prose"), "{prompt}");
+        assert!(prompt.contains("no explanations"), "{prompt}");
+        assert!(prompt.contains("no extra lines"), "{prompt}");
         assert!(prompt.contains("Do not perform the step yet"), "{prompt}");
         assert!(!prompt.contains("unicron-pieces:"), "{prompt}");
         assert!(!prompt.contains("unicron-verdict:"), "{prompt}");
@@ -4935,7 +5189,7 @@ mod tests {
         let ticket = ticket_in(Status::Verifying);
         let library = two_document_library();
         let catalog = library.catalog_for_documents(&["vol-01-code".to_string()]);
-        let prompt = build_piece_selection_prompt(&ticket, ActorRole::Verifier, &catalog);
+        let prompt = build_piece_selection_prompt(&ticket, ActorRole::Verifier, &catalog, 12_000);
 
         assert!(
             prompt
@@ -4949,6 +5203,22 @@ mod tests {
             "unselected documents are not offered for pruning: {prompt}"
         );
         assert!(prompt.contains("unicron-pieces:"), "{prompt}");
+        assert!(prompt.contains("ONLY the marker line"), "{prompt}");
+        assert!(prompt.contains("no prose"), "{prompt}");
+        assert!(prompt.contains("no explanations"), "{prompt}");
+        assert!(prompt.contains("no extra lines"), "{prompt}");
+        assert!(
+            prompt.contains("applicable character budget is 12000 characters"),
+            "piece prompt states the configured character budget: {prompt}"
+        );
+        assert!(
+            prompt.contains("Order the selected piece ids by necessity, most necessary first"),
+            "piece prompt asks for necessity-ordered ids: {prompt}"
+        );
+        assert!(
+            prompt.contains("fit within the character budget"),
+            "piece prompt asks for budget adherence: {prompt}"
+        );
         assert!(prompt.contains("Do not perform the step yet"), "{prompt}");
         assert!(!prompt.contains("unicron-verdict:"), "{prompt}");
         assert!(
@@ -5016,11 +5286,212 @@ mod tests {
         );
     }
 
+    #[test]
+    fn task_prompt_reuses_selection_context_without_repeating_ticket_artifacts() {
+        let mut ticket = ticket_in(Status::Verifying);
+        ticket.intake = Intake::from_parts(
+            Some("Prove the timer actually fires".to_string()),
+            vec!["no wall-clock sleeps".to_string()],
+            vec!["test suite passes".to_string()],
+        );
+        ticket
+            .openspec
+            .as_mut()
+            .expect("fixture links a change")
+            .supplemental_docs = vec!["notes: cookies only".into()];
+        let library = section_library();
+        let child = library
+            .resolve_pieces(
+                &["vol-01-code".to_string()],
+                &["vol-01-code#1-1-clarity".to_string()],
+            )
+            .into_iter()
+            .next()
+            .expect("selected piece");
+
+        let reused = build_task_prompt(&ticket, ActorRole::Verifier, &[child], true);
+        assert!(
+            reused.contains("You are acting as the verifier for this ticket"),
+            "{reused}"
+        );
+        assert!(
+            reused.contains("reuse the ticket context already in this session above"),
+            "{reused}"
+        );
+        // Applied pieces, step ask, verdict protocol, role instructions, and
+        // operating rules remain in the reuse-mode task prompt.
+        assert!(
+            reused.contains("## Best practices pieces selected for this task"),
+            "{reused}"
+        );
+        assert!(reused.contains("Child body."), "{reused}");
+        assert!(reused.contains("## Your step"), "{reused}");
+        assert!(
+            reused.contains("End your final message with a machine-readable verdict line"),
+            "{reused}"
+        );
+        assert!(reused.contains("## Operating rules"), "{reused}");
+        assert!(
+            reused.contains("Lean verification is project-agnostic"),
+            "{reused}"
+        );
+        // Repeated ticket artifacts are omitted.
+        for omitted in [
+            "## Details and context",
+            "Prove the timer actually fires",
+            "## Proposal",
+            "notes: cookies only",
+            "## Supplemental documentation",
+            "## Current-state documentation",
+            "current state: auth is ad hoc",
+            "Ship login",
+        ] {
+            assert!(
+                !reused.contains(omitted),
+                "reuse prompt must omit {omitted:?}: {reused}"
+            );
+        }
+
+        // Without prior selection turns the full ticket context is retained.
+        let full = build_prompt_with_sections(&ticket, ActorRole::Verifier, &[child]);
+        assert!(
+            full.contains("You are acting as the verifier for ticket"),
+            "{full}"
+        );
+        assert!(
+            !full.contains("reuse the ticket context already in this session above"),
+            "{full}"
+        );
+        for present in [
+            "## Details and context",
+            "Prove the timer actually fires",
+            "## Proposal",
+            "notes: cookies only",
+            "## Supplemental documentation",
+            "## Current-state documentation",
+            "current state: auth is ad hoc",
+        ] {
+            assert!(
+                full.contains(present),
+                "full prompt keeps {present:?}: {full}"
+            );
+        }
+    }
+
+    #[test]
+    fn ticket_details_include_each_distinct_artifact_once() {
+        let mut ticket = ticket_in(Status::Verifying);
+        let current = ticket
+            .current_state_doc
+            .clone()
+            .expect("fixture writes current-state doc");
+        ticket
+            .openspec
+            .as_mut()
+            .expect("fixture links a change")
+            .supplemental_docs = vec![
+            format!("  {current}  "),
+            "notes: cookies only".into(),
+            "  notes: cookies only  ".into(),
+        ];
+
+        let full = build_prompt(&ticket, ActorRole::Verifier);
+        assert_eq!(
+            full.matches("auth is ad hoc").count(),
+            1,
+            "current-state doc duplicated in supplemental docs appears once: {full}"
+        );
+        assert_eq!(
+            full.matches("notes: cookies only").count(),
+            1,
+            "exact duplicate supplemental docs collapse: {full}"
+        );
+        assert!(
+            !full.contains("## Current-state documentation"),
+            "the duplicate current-state section is not repeated: {full}"
+        );
+
+        let selection = build_document_selection_prompt(
+            &ticket,
+            ActorRole::Verifier,
+            &two_document_library().document_catalog(),
+        );
+        assert_eq!(
+            selection.matches("auth is ad hoc").count(),
+            1,
+            "selection prompt deduplicates ticket details too: {selection}"
+        );
+        assert_eq!(
+            selection.matches("notes: cookies only").count(),
+            1,
+            "{selection}"
+        );
+    }
+
+    #[test]
+    fn task_prompts_include_operating_rules_and_version_directions() {
+        let ticket = ticket_in(Status::Verifying);
+        for role in [
+            ActorRole::Planner,
+            ActorRole::Implementer,
+            ActorRole::Verifier,
+            ActorRole::Gatekeeper,
+        ] {
+            for reuse in [false, true] {
+                let prompt = build_task_prompt(&ticket, role, &[], reuse);
+                assert!(prompt.contains("## Operating rules"), "{role}: {prompt}");
+                for rule in [
+                    "Honor exact versions pinned in the proposal or design",
+                    "researching latest versions",
+                    "choose one sensible default",
+                    "enumerating alternatives",
+                    "Do not re-derive facts already present in the ticket context",
+                    "Do not probe speculatively for environment tools",
+                    "fall back once to a simpler available approach",
+                    "Use CodeGraph for symbol lookup in non-trivial indexed codebases",
+                    "read known paths directly for tiny or new workspaces",
+                    "when CodeGraph output omits the source",
+                    "`cmp`/`sha256sum`-style byte checks over shell-capture tricks",
+                ] {
+                    assert!(
+                        prompt.contains(rule),
+                        "{role} (reuse={reuse}) missing rule {rule:?}: {prompt}"
+                    );
+                }
+                if role == ActorRole::Planner {
+                    for planner_rule in [
+                        "record exact pinned versions of direct dependencies",
+                        "build/test plugins",
+                        "named toolchain commands in `design.md`",
+                        "project-provided exact version-resolution rule when no pin is chosen",
+                    ] {
+                        assert!(
+                            prompt.contains(planner_rule),
+                            "planner prompt missing {planner_rule:?}: {prompt}"
+                        );
+                    }
+                } else {
+                    assert!(
+                        prompt.contains(&format!(
+                            "As the {role}, use the pinned versions from the design or proposal"
+                        )),
+                        "{role} prompt directs using pinned versions: {prompt}"
+                    );
+                    assert!(
+                        prompt.contains("do not re-research latest versions unless a pin is missing or incompatible"),
+                        "{role} prompt directs not re-researching latest unless missing/incompatible: {prompt}"
+                    );
+                }
+            }
+        }
+    }
+
     struct TurnScriptedGateway {
         inner: StubSessionGateway,
         selection_reply: String,
         piece_reply: Option<String>,
         task_reply: Option<String>,
+        fail_switch_to: Option<String>,
     }
 
     impl TurnScriptedGateway {
@@ -5030,6 +5501,7 @@ mod tests {
                 selection_reply: selection_reply.to_string(),
                 piece_reply: Some(selection_reply.to_string()),
                 task_reply: task_reply.map(str::to_string),
+                fail_switch_to: None,
             }
         }
 
@@ -5059,6 +5531,15 @@ mod tests {
 
         async fn send_prompt(&self, session_id: &str, prompt: String) -> Result<(), GatewayError> {
             self.inner.send_prompt(session_id, prompt).await
+        }
+
+        async fn switch_model(&self, session_id: &str, model: &str) -> Result<(), GatewayError> {
+            if self.fail_switch_to.as_deref() == Some(model) {
+                return Err(GatewayError::Backend(format!(
+                    "injected switch failure for {model}"
+                )));
+            }
+            self.inner.switch_model(session_id, model).await
         }
 
         async fn transcript(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, GatewayError> {
@@ -5124,14 +5605,31 @@ mod tests {
         selection_reply: &str,
         task_reply: Option<&str>,
     ) -> TurnScriptedRunner {
+        turn_scripted_runner_with_config(
+            library,
+            selection_reply,
+            task_reply,
+            config(),
+            DEFAULT_PIECE_BUDGET_CHARS,
+        )
+    }
+
+    fn turn_scripted_runner_with_config(
+        library: SidecarLibrary,
+        selection_reply: &str,
+        task_reply: Option<&str>,
+        config: unicron_config::Config,
+        piece_budget_chars: usize,
+    ) -> TurnScriptedRunner {
         RoleRunner::new(
             InMemoryWorkQueue::new(),
             InMemoryTicketRepository::new(),
             TurnScriptedGateway::new(selection_reply, task_reply),
             CollectorFanout::new(),
-            RoleModels::from_config(&config()).expect("models resolve"),
+            RoleModels::from_config(&config).expect("models resolve"),
             RunnerOptions {
                 library: Some(Arc::new(library)),
+                piece_budget_chars,
                 proof_verifier: Some(fake_verified_proof),
                 ..RunnerOptions::default()
             },
@@ -5199,9 +5697,35 @@ mod tests {
             prompts[2].1
         );
         assert!(
-            prompts[2].1.contains("You are acting as the verifier"),
+            prompts[2]
+                .1
+                .contains("You are acting as the verifier for this ticket"),
             "{}",
             prompts[2].1
+        );
+        assert!(
+            prompts[2]
+                .1
+                .contains("reuse the ticket context already in this session above"),
+            "{}",
+            prompts[2].1
+        );
+        for omitted in [
+            "## Proposal",
+            "## Supplemental documentation",
+            "## Current-state documentation",
+        ] {
+            assert!(
+                !prompts[2].1.contains(omitted),
+                "selection-turn task prompt omits {omitted:?}: {}",
+                prompts[2].1
+            );
+        }
+        assert!(prompts[0].1.contains("## Proposal"), "{}", prompts[0].1);
+        assert!(
+            prompts[0].1.contains("## Current-state documentation"),
+            "{}",
+            prompts[0].1
         );
     }
 
@@ -5430,6 +5954,389 @@ mod tests {
             prompts[0].1.starts_with("You are acting as the verifier"),
             "{}",
             prompts[0].1
+        );
+        assert!(prompts[0].1.contains("## Proposal"), "{}", prompts[0].1);
+        assert!(
+            prompts[0].1.contains("## Current-state documentation"),
+            "{}",
+            prompts[0].1
+        );
+        assert!(
+            !prompts[0]
+                .1
+                .contains("reuse the ticket context already in this session above"),
+            "no-selection prompt keeps full context rather than a reuse line: {}",
+            prompts[0].1
+        );
+        assert!(
+            prompts[0].1.contains("## Operating rules"),
+            "{}",
+            prompts[0].1
+        );
+    }
+
+    #[test]
+    fn piece_budget_keeps_within_budget_and_exact_fit() {
+        let library = budget_library();
+        let pieces: Vec<&SidecarSection> = library.sections().iter().collect();
+        assert_eq!(
+            pieces
+                .iter()
+                .map(|piece| piece.char_count())
+                .collect::<Vec<_>>(),
+            vec![4, 10, 2]
+        );
+
+        // Within budget: every selected piece is kept.
+        let (kept, omitted, kept_chars) = apply_piece_budget(pieces.clone(), 16);
+        assert_eq!(
+            kept.iter()
+                .map(|piece| piece.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a#document", "b#document", "c#document"]
+        );
+        assert!(omitted.is_empty());
+        assert_eq!(kept_chars, 16);
+
+        // Exact-fit boundary: the piece whose addition lands exactly on the
+        // budget is kept; the following piece is omitted.
+        let (kept, omitted, kept_chars) = apply_piece_budget(pieces.clone(), 14);
+        assert_eq!(
+            kept.iter()
+                .map(|piece| piece.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a#document", "b#document"]
+        );
+        assert_eq!(
+            omitted
+                .iter()
+                .map(|piece| piece.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c#document"]
+        );
+        assert_eq!(kept_chars, 14);
+        assert_eq!(kept_chars, 14, "exact fit is kept, not omitted");
+
+        // Exact fit for the first piece alone.
+        let (kept, omitted, kept_chars) = apply_piece_budget(pieces.clone(), 4);
+        assert_eq!(
+            kept.iter()
+                .map(|piece| piece.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a#document"]
+        );
+        assert_eq!(
+            omitted
+                .iter()
+                .map(|piece| piece.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b#document", "c#document"]
+        );
+        assert_eq!(kept_chars, 4);
+    }
+
+    #[test]
+    fn piece_budget_omits_the_offending_piece_and_all_later_ones() {
+        let library = budget_library();
+        let pieces: Vec<&SidecarSection> = library.sections().iter().collect();
+
+        // Budget 6: `a` (4 chars) fits, `b` (10 chars) is the first piece that
+        // exceeds the remaining budget, and `c` (2 chars) would fit the
+        // remaining 2 chars but is omitted because it comes after the
+        // offending piece.
+        let (kept, omitted, kept_chars) = apply_piece_budget(pieces, 6);
+        assert_eq!(
+            kept.iter()
+                .map(|piece| piece.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a#document"]
+        );
+        assert_eq!(
+            omitted
+                .iter()
+                .map(|piece| piece.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b#document", "c#document"]
+        );
+        assert_eq!(kept_chars, 4);
+    }
+
+    #[test]
+    fn piece_budget_empty_selection_yields_nothing() {
+        let (kept, omitted, kept_chars) = apply_piece_budget(Vec::new(), 100);
+        assert!(kept.is_empty());
+        assert!(omitted.is_empty());
+        assert_eq!(kept_chars, 0);
+    }
+
+    #[tokio::test]
+    async fn over_budget_piece_selection_loads_only_kept_piece_text_into_the_task_prompt() {
+        let runner = turn_scripted_runner_with_config(
+            budget_library(),
+            "unicron-documents: a, b, c\n\
+             unicron-pieces: a#document, b#document, c#document\n\
+             unicron-verdict: ok",
+            Some("task work complete\nunicron-verdict: ok"),
+            config(),
+            6,
+        );
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 3, "selection turns then task prompt");
+        assert!(
+            prompts[1]
+                .1
+                .contains("applicable character budget is 6 characters"),
+            "{}",
+            prompts[1].1
+        );
+        let task = &prompts[2].1;
+        assert!(task.contains("AAAA"), "kept piece text is loaded: {task}");
+        assert!(
+            !task.contains("BBBBBBBBBB"),
+            "the offending over-budget piece is omitted: {task}"
+        );
+        assert!(
+            !task.contains("QQ"),
+            "pieces after the offending piece are omitted too: {task}"
+        );
+        assert!(task.contains("<!-- piece a#document | a.md -->"), "{task}");
+        assert!(!task.contains("<!-- piece b#document"), "{task}");
+        assert!(!task.contains("<!-- piece c#document"), "{task}");
+    }
+
+    #[tokio::test]
+    async fn selection_model_switches_before_selection_and_restores_task_model_before_task() {
+        let runner = turn_scripted_runner_with_config(
+            section_library(),
+            "unicron-documents: vol-01-code\n\
+             unicron-pieces: vol-01-code#1-1-clarity\n\
+             unicron-verdict: ok",
+            Some("task work complete\nunicron-verdict: ok"),
+            config_with_selection_model(Some("opencode/selection-model")),
+            DEFAULT_PIECE_BUDGET_CHARS,
+        );
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 3);
+        let session_id = prompts[0].0.clone();
+        assert_eq!(
+            runner.gateway().inner.model_switches(),
+            vec![
+                (session_id.clone(), "opencode/selection-model".to_string()),
+                (session_id.clone(), "other/verifier-model".to_string()),
+            ],
+            "switch to selection model before selection, restore task model before task"
+        );
+        assert_eq!(
+            runner.gateway().inner.active_model(&session_id).as_deref(),
+            Some("other/verifier-model"),
+            "the session ends on the role task model"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_selection_model_or_empty_library_makes_no_model_switches() {
+        // No selection model configured: selection runs under the task model.
+        let runner = turn_scripted_runner(
+            section_library(),
+            "unicron-documents: vol-01-code\n\
+             unicron-pieces: vol-01-code#1-1-clarity\n\
+             unicron-verdict: ok",
+            Some("unicron-verdict: ok"),
+        );
+        let ticket = ticket_in(Status::Verifying);
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+        assert!(runner.gateway().inner.model_switches().is_empty());
+        let session_id = runner.gateway().prompts()[0].0.clone();
+        assert_eq!(
+            runner.gateway().inner.active_model(&session_id).as_deref(),
+            Some("other/verifier-model")
+        );
+
+        // Selection model configured but no library loaded: no selection turns
+        // and no switch calls.
+        let no_library_runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config_with_selection_model(Some(
+                "opencode/selection-model",
+            )))
+            .expect("models resolve"),
+            RunnerOptions {
+                library: None,
+                proof_verifier: Some(fake_verified_proof),
+                ..RunnerOptions::default()
+            },
+        );
+        let outcome = no_library_runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+        assert!(no_library_runner.gateway().model_switches().is_empty());
+        assert_eq!(no_library_runner.gateway().prompts().len(), 1);
+
+        // Selection model configured but the library is empty: same.
+        let empty_library_runner = turn_scripted_runner_with_config(
+            SidecarLibrary::default(),
+            "unicron-verdict: ok",
+            Some("unicron-verdict: ok"),
+            config_with_selection_model(Some("opencode/selection-model")),
+            DEFAULT_PIECE_BUDGET_CHARS,
+        );
+        let outcome = empty_library_runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+        assert!(
+            empty_library_runner
+                .gateway()
+                .inner
+                .model_switches()
+                .is_empty()
+        );
+        assert_eq!(empty_library_runner.gateway().prompts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn document_none_with_selection_model_still_restores_the_task_model() {
+        let runner = turn_scripted_runner_with_config(
+            section_library(),
+            "unicron-documents: none\nunicron-verdict: ok",
+            Some("unicron-verdict: ok"),
+            config_with_selection_model(Some("opencode/selection-model")),
+            DEFAULT_PIECE_BUDGET_CHARS,
+        );
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 2, "document selection then task prompt");
+        let session_id = prompts[0].0.clone();
+        assert_eq!(
+            runner.gateway().inner.model_switches(),
+            vec![
+                (session_id.clone(), "opencode/selection-model".to_string()),
+                (session_id.clone(), "other/verifier-model".to_string()),
+            ],
+            "the document-none path still restores before the task prompt"
+        );
+        assert_eq!(
+            runner.gateway().inner.active_model(&session_id).as_deref(),
+            Some("other/verifier-model")
+        );
+    }
+
+    #[tokio::test]
+    async fn selection_model_switch_failure_fails_the_step_without_prompts() {
+        let runner = turn_scripted_runner_with_config(
+            section_library(),
+            "unicron-documents: vol-01-code\nunicron-verdict: ok",
+            Some("unicron-verdict: ok"),
+            config_with_selection_model(Some("opencode/selection-model")),
+            DEFAULT_PIECE_BUDGET_CHARS,
+        );
+        runner
+            .gateway()
+            .inner
+            .fail_switch_model(GatewayError::Backend("selection switch denied".into()));
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        match outcome.kind {
+            OutcomeKind::Failed { summary, .. } => {
+                assert!(
+                    summary
+                        .contains("failed to switch the verifier session to the selection model"),
+                    "{summary}"
+                );
+                assert!(summary.contains("selection switch denied"), "{summary}");
+            }
+            other => panic!("expected a failed step, got {other:?}"),
+        }
+        assert!(
+            runner.gateway().prompts().is_empty(),
+            "no selection or task prompt is delivered after a switch failure"
+        );
+        assert!(runner.gateway().inner.model_switches().is_empty());
+    }
+
+    #[tokio::test]
+    async fn task_model_restore_failure_fails_the_step_without_a_task_prompt() {
+        let mut runner = turn_scripted_runner_with_config(
+            section_library(),
+            "unicron-documents: vol-01-code\n\
+             unicron-pieces: vol-01-code#1-1-clarity\n\
+             unicron-verdict: ok",
+            Some("unicron-verdict: ok"),
+            config_with_selection_model(Some("opencode/selection-model")),
+            DEFAULT_PIECE_BUDGET_CHARS,
+        );
+        runner.gateway.fail_switch_to = Some("other/verifier-model".to_string());
+        let ticket = ticket_in(Status::Verifying);
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        match outcome.kind {
+            OutcomeKind::Failed { summary, .. } => {
+                assert!(
+                    summary.contains(
+                        "failed to restore the verifier task model before the task prompt"
+                    ),
+                    "{summary}"
+                );
+                assert!(
+                    summary.contains("injected switch failure for other/verifier-model"),
+                    "{summary}"
+                );
+            }
+            other => panic!("expected a failed step, got {other:?}"),
+        }
+        let prompts = runner.gateway().prompts();
+        assert_eq!(
+            prompts.len(),
+            2,
+            "selection prompts were sent, but no task prompt was delivered"
+        );
+        assert_eq!(
+            runner.gateway().tool_free_prompts().len(),
+            2,
+            "both sent prompts are the tool-free selection turns"
+        );
+        assert!(
+            prompts[1]
+                .1
+                .starts_with("You are pruning selected best practices documents"),
+            "{}",
+            prompts[1].1
+        );
+        assert_eq!(
+            runner.gateway().inner.model_switches(),
+            vec![(prompts[0].0.clone(), "opencode/selection-model".to_string())],
+            "the failed restore was not recorded as a switch"
         );
     }
 }

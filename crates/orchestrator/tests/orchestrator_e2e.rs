@@ -27,6 +27,7 @@ fn models() -> unicron_orchestrator::RoleModels {
         },
         defaults: DefaultsConfig {
             model: Some("test-provider/test-model".into()),
+            selection_model: None,
         },
         roles: RolesConfig::default(),
         ..unicron_config::Config::default()

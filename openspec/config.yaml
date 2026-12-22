@@ -69,30 +69,43 @@ context: |
     plus the `unicron` CLI bin.
   - Roles: planner, implementer, verifier, gatekeeper. Per-role models in
     `unicron.toml` (`[roles.<role>] model`) with `[defaults] model` fallback;
-    env overrides beat file values. The instance default model is also an env
-    override — `UNICRON_DEFAULT_MODEL` beats `[defaults] model` (empty =
-    unset). The built-in default (`DEFAULT_MODEL`, and with it the `unicron
-    init` template) is `litellm/deepseek-ai/DeepSeek-V4-Flash`, the factory's
-    LiteLLM gateway model — instances relying on it require the `litellm`
-    provider configured in OpenCode. The Dockerfile bake keeps
-    `opencode/deepseek-v4.1-flash-free`
+    env overrides beat file values. Model references accept an optional
+    `#<variant>` suffix (OpenCode V2 model variants). Optional
+    `selection_model` on `[defaults]` and `[roles.<role>]` configures the
+    tool-free bestpractices selection turns: role override beats instance
+    default, and neither configured falls back to the role task model. The
+    instance default model is also an env override — `UNICRON_DEFAULT_MODEL`
+    beats `[defaults] model` (empty = unset). The built-in default
+    (`DEFAULT_MODEL`, and with it the `unicron init` template) is
+    `litellm/deepseek-ai/DeepSeek-V4-Flash`, the factory's LiteLLM gateway
+    model — instances relying on it require the `litellm` provider configured
+    in OpenCode. The Dockerfile bake keeps `opencode/deepseek-v4.1-flash-free`
     (a free-tier model the bundled OpenCode catalog serves without
     credentials), so the Compose stack runs the planner out of the box.
     `config check` reports the model's provenance (environment / file /
-    built-in default).
+    built-in default) and each role's selection model provenance (role
+    override / instance default / role model fallback).
   - `serve` wiring: the persisted stack is the only serve stack — Postgres +
     NATS + four role runners + the transcript mirror + a reconcile loop
     (`UNICRON_RECONCILE_MS`); the in-memory services are the test harness.
   - Runtime tuning knobs are environment-only (no file sections), following
     the `UNICRON_RECONCILE_MS` idiom: `UNICRON_PG_MAX_CONNECTIONS` (Postgres
-    connection-pool size, default 5) and `UNICRON_RUNNER_POLL_MS`
-    (role-runner poll interval in ms, default 250). Unlike the reconcile
-    knob, an unparsable value refuses startup naming the variable.
+    connection-pool size, default 5), `UNICRON_RUNNER_POLL_MS` (role-runner
+    poll interval in ms, default 250), and
+    `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` (maximum bestpractices piece
+    text per role step, positive character count, default 12000). Unlike the
+    reconcile knob, an unparsable value (or zero for the positive-integer
+    knobs) refuses startup naming the variable.
   - Orchestration retry model: triggers publish only on status change; a
     failed step is terminal for its trigger — the reconcile loop re-derives
     triggers for quiet non-terminal tickets.
   - Transcript mirror: binds sessions by title `unicron <role> for ticket
-    <id>`, mirrors `*.ended` events and execution run markers, forward-only.
+    <id>`, mirrors assistant text `*.ended` events and execution run markers,
+    forward-only. Raw reasoning streams are no longer persisted (`speaker =
+    "reasoning"` rows are skipped); live OpenCode transcripts keep showing
+    collapsible reasoning parts, and the mirrored fallback response filters
+    pre-existing reasoning rows out while retaining prompts, assistant text,
+    and run markers.
   - Creation-time drafting: the board's create form captures guided intake
     (goal, constraints, acceptance); with no change id given the server
     derives one from the title, reserves `openspec/changes/<id>/`, and the
@@ -143,8 +156,9 @@ context: |
     Lean subprocesses share a 120-second total deadline and run off Tokio
     executor threads.
   - Project toolchains (externalize-project-toolchains): the Compose app
-    image stays stack-agnostic — it carries Unicron, OpenCode, and Unicron's
-    bootstrap/verifier tooling only, never application-project SDKs such as
+    image stays stack-agnostic — it carries Unicron, OpenCode, Unicron's
+    bootstrap/verifier tooling, and basic POSIX inspection utilities (`uname`,
+    `cmp`, `od`, `base64`), never application-project SDKs such as
     JDK/Maven. Project build/test commands execute in the OpenCode server's
     environment, so the project stack lives on the host running OpenCode or
     in the project's own Docker image (or both). `docker-compose.yml`
@@ -254,6 +268,33 @@ context: |
     a valid empty piece selection, unknown/out-of-scope ids are ignored with a
     warning, malformed/missing selections fail the step, and no/empty library
     keeps the single-prompt behavior.
+  - Token-efficient agent runs (reduce-agent-token-verbosity): piece catalogs
+    show each piece's character length and the catalog total; piece-selection
+    prompts state the configured per-step character budget
+    (`UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS`, default 12000) and ask for
+    ids ordered by necessity. The runner applies selected pieces in selection
+    order while their verbatim text fits the budget, omits an over-budget
+    piece and later selections with a warning, and logs kept/omitted char
+    totals. When a selection model is configured the runner switches the same
+    session to it before the first selection prompt and restores the role task
+    model before the task prompt; switch/restore failures fail the step and
+    send no later prompt. Selection prompts ask only for the marker line.
+    When selection turns already carried the ticket's proposal/docs in the
+    session, task prompts reuse that context instead of repeating it (keeping
+    applied pieces, verifier retry context, role instructions, step ask, and
+    verdict protocol) and deduplicate identical current-state/supplemental
+    docs; the no-library path still sends full ticket context. All task
+    prompts carry concise operating rules (honor pinned versions, choose one
+    default when requirements decide, do not re-derive ticket facts, bound
+    speculative environment probing and fall back after a missing utility,
+    scope CodeGraph to non-trivial indexed lookups with direct-read fallback,
+    prefer `cmp`/`sha256sum` byte checks); the planner is directed to pin exact
+    versions of direct dependencies, build/test plugins, and named toolchain
+    commands in `design.md` (or the project-provided resolution rule), and
+    downstream roles use those pins rather than re-researching latest. Fresh
+    role agent definitions deny unused high-cost capabilities (`generate_image`,
+    `generate_video`, `browser`, `question`, `subagent`) while keeping needed
+    tools; existing definitions are preserved unless forced.
   - Scoped agent guidance (scope-agent-bestpractices): the sidecar repository's
     root `AGENTS.md` is never read or injected and no fixed baseline role
     guidance is prepended; all guidance reaches tasks only through pieces the

@@ -926,10 +926,26 @@ fn parse_opencode_config(content: &str) -> Option<serde_json::Value> {
     serde_json::from_str(&stripped).ok()
 }
 
-/// Parse a config-shaped model id `<provider>/<model>` into the OpenCode wire
-/// type.
+/// Parse a config-shaped model id `<provider>/<model>` with an optional
+/// `#<variant>` suffix into the OpenCode wire type. Only the first `/` splits
+/// the provider from the model id (nested `/` segments stay in the model id);
+/// at most one `#` separator is accepted; provider, model id, and variant
+/// (when present) must be non-empty and whitespace-free.
 pub fn parse_model_ref(model: &str) -> Result<ModelRef, String> {
-    let (provider, id) = model.split_once('/').ok_or_else(|| {
+    if model.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "model `{model}` must not contain whitespace: expected `<provider>/<model>#<variant>`"
+        ));
+    }
+    let mut parts = model.split('#');
+    let selector = parts.next().unwrap_or_default();
+    let variant = parts.next();
+    if parts.next().is_some() {
+        return Err(format!(
+            "model `{model}` contains more than one `#`: expected at most `<provider>/<model>#<variant>`"
+        ));
+    }
+    let (provider, id) = selector.split_once('/').ok_or_else(|| {
         format!("model `{model}` is missing a provider prefix: expected `<provider>/<model>`")
     })?;
     if provider.is_empty() || id.is_empty() {
@@ -937,10 +953,15 @@ pub fn parse_model_ref(model: &str) -> Result<ModelRef, String> {
             "model `{model}` must be `<provider>/<model>` with both parts non-empty"
         ));
     }
+    if variant == Some("") {
+        return Err(format!(
+            "model `{model}` has an empty `#variant`; expected `<provider>/<model>#<variant>`"
+        ));
+    }
     Ok(ModelRef {
         id: id.to_string(),
         provider_id: provider.to_string(),
-        variant: None,
+        variant: variant.map(str::to_string),
     })
 }
 
@@ -1480,9 +1501,38 @@ esac
         let parsed = parse_model_ref("litellm/deepseek-ai/DeepSeek").unwrap();
         assert_eq!(parsed.provider_id, "litellm");
         assert_eq!(parsed.id, "deepseek-ai/DeepSeek");
+        assert_eq!(parsed.variant, None);
         assert!(parse_model_ref("missing").is_err());
         assert!(parse_model_ref("/model").is_err());
         assert!(parse_model_ref("provider/").is_err());
+
+        let parsed = parse_model_ref("litellm/deepseek-ai/DeepSeek-V4-Flash#low").unwrap();
+        assert_eq!(parsed.provider_id, "litellm");
+        assert_eq!(parsed.id, "deepseek-ai/DeepSeek-V4-Flash");
+        assert_eq!(parsed.variant.as_deref(), Some("low"));
+
+        let parsed = parse_model_ref("anthropic/claude-sonnet-4#fast").unwrap();
+        assert_eq!(parsed.provider_id, "anthropic");
+        assert_eq!(parsed.id, "claude-sonnet-4");
+        assert_eq!(parsed.variant.as_deref(), Some("fast"));
+
+        for bad in [
+            "provider/model#",
+            "#low",
+            "p/m#a#b",
+            "p/m#a#",
+            " p/m",
+            "p/m ",
+            "p /m",
+            "p/ m",
+            "p/m#lo w",
+        ] {
+            let error = parse_model_ref(bad).expect_err("invalid model reference");
+            assert!(
+                error.contains(bad),
+                "the error names the offending model `{bad}`: {error}"
+            );
+        }
     }
 
     #[test]

@@ -72,7 +72,8 @@ certificates, and git for the sidecar loader). Compose selects the other
 named targets per service:
 
 - `app` — adds the OpenCode v2 CLI, Node/npm with pinned OpenSpec and
-  CodeGraph CLIs, git, SSH, and basic shell utilities for project bootstrap.
+  CodeGraph CLIs, git, SSH, and basic shell/verification utilities (`uname`,
+  `cmp`, `od`, `base64`) for project bootstrap and inspection.
 - `verifier` — adds the pruned Lean 4.37.0 runtime and `setpriv` for isolated
   intent-proof checking.
 - `stub` — the stub OpenCode server binary alone.
@@ -83,10 +84,11 @@ Build a target directly with `docker build --target <name> .`.
 ### Project toolchains
 
 The `app` image is deliberately stack-agnostic: it carries Unicron itself,
-the OpenCode CLI, and Unicron's own bootstrap tooling (`git`, `openspec`,
-`codegraph`); the Compose `verifier` image carries Lean for isolated intent
-proofs. It does not bake application-project SDKs or build tools (JDK, Maven,
-Node, Python, Go, ...). Agent shell commands
+the OpenCode CLI, Unicron's own bootstrap tooling (`git`, `openspec`,
+`codegraph`), and general-purpose POSIX verification utilities (`uname`,
+`cmp`, `od`, `base64`); the Compose `verifier` image carries Lean for isolated
+intent proofs. It does not bake application-project SDKs or build tools (JDK,
+Maven, Node, Python, Go, ...). Agent shell commands
 run inside whichever OpenCode server executes the session, so the project's
 stack belongs to that execution environment:
 
@@ -165,11 +167,15 @@ choose another binary. Bare names use `PATH`; relative paths are resolved
 against the directory where `unicron serve` starts. An already-running
 OpenCode is reused as-is.
 
-Two more knobs tune the running factory without a rebuild:
-`UNICRON_PG_MAX_CONNECTIONS` (Postgres connection-pool size, default 5) and
+More knobs tune the running factory without a rebuild:
+`UNICRON_PG_MAX_CONNECTIONS` (Postgres connection-pool size, default 5),
 `UNICRON_RUNNER_POLL_MS` (how often role runners poll for work, in
-milliseconds, default 250). Both expect a positive integer; an unparsable
-value refuses startup with an error naming the variable.
+milliseconds, default 250), and
+`UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` (maximum bestpractices piece text
+per role step, a character count defaulting to 12000; over-budget selections
+are omitted in selection order with a warning). All expect a positive
+integer; an unparsable or zero value refuses startup with an error naming the
+variable.
 `UNICRON_LEAN_VERIFIER_SOCKET` points the app to the verifier's private Unix
 socket; it is required to accept intent proofs. The worker's
 `UNICRON_LEAN_BIN` selects the Lean binary (the Compose image pins Lean 4.37.0
@@ -191,7 +197,18 @@ toolchain for Lean or try to run it itself. The instance
 default model is a third: `UNICRON_DEFAULT_MODEL` overrides `[defaults]`
 `model` in `unicron.toml` (an empty value means unset); `unicron config
 check` reports which layer — environment, file, or built-in default —
-supplied the effective model. The built-in default is
+supplied the effective model. Model references accept an optional
+`#<variant>` suffix selecting an OpenCode V2 model variant (for example
+`litellm/deepseek-ai/DeepSeek-V4-Flash#low`), applied at session creation and
+model switches. Configuration also accepts an optional `selection_model` on
+`[defaults]` and on `[roles.<role>]` for the tool-free bestpractices selection
+turns: a role override beats the instance default, and when neither is set
+selection turns keep the role's task model. When a selection model is
+configured, the runner switches the session to it before selection and
+restores the task model before the task prompt, failing the step if either
+switch fails; `unicron config check` reports every role's effective selection
+model and its provenance (role override, instance default, or role model
+fallback). The built-in default is
 `litellm/deepseek-ai/DeepSeek-V4-Flash`, the factory's LiteLLM gateway model:
 an instance that runs on it (no file or environment model configured) needs
 the `litellm` provider configured in OpenCode, while the Compose stack's baked
@@ -297,8 +314,12 @@ when its direct URL is not published on this machine, they check it
 through the dashboard's proxy instead.
 
 `unicron init` writes `unicron.toml` (project binding, per-role models,
-endpoints), installs the role agent definitions into the project's
-`.opencode/agents/`, and bootstraps the project (git, OpenSpec, CodeGraph,
+optional selection models, endpoints), installs the role agent definitions
+into the project's `.opencode/agents/` (fresh definitions deny unused media
+generation, browser control, interactive questions, and subagents while
+keeping read/search/edit/shell/skill/web/Code Mode/MCP tools; existing
+hand-tuned definitions are preserved unless `--force` is given), and
+bootstraps the project (git, OpenSpec, CodeGraph,
 the `oh-my-opencode-slim` plugin registration, and OpenCode `/init` for
 `AGENTS.md`); it therefore needs the toolchain
 (`git`, `openspec`, `codegraph` on `PATH`) and a reachable OpenCode server
@@ -343,11 +364,30 @@ unicron references read-only. Its Markdown documents are indexed into
 documents and selectable pieces; before each role step the role agent first
 chooses only the bestpractices documents needed for its role and the ticket,
 then prunes those documents to only the pieces its role and ticket context
-needs. Unicron reads only those selected pieces into the task prompt; every
-sidecar `src/` document, including the role-foundations volume, is selectable,
-and the sidecar repository's own `AGENTS.md` and any fixed baseline text are
-never injected. A spawned OpenCode server runs from a neutral empty working
-directory so a checkout's `AGENTS.md` is not ambient guidance.
+needs. The piece catalog shows each piece's character length and total, and
+the pruning prompt states the configured character budget and asks for piece
+ids ordered by necessity; the runner applies selected pieces in that order up
+to the budget and omits any over-budget selection with a warning. Selection
+prompts ask only for the marker line, and when selection turns already
+delivered the ticket's proposal and documentation in the session, the task
+prompt reuses that context instead of repeating it (current-state and
+supplemental documentation with identical content appear once). Task prompts
+carry concise operating rules (honor pinned versions, avoid speculative
+environment probing, scope CodeGraph use, prefer `cmp`/`sha256sum` byte
+checks), and the planner is directed to pin exact dependency, plugin, and
+named toolchain versions in `design.md`, or the project-provided resolution
+rule, so downstream roles do not re-research them. Unicron reads only those
+selected pieces into the task prompt; every sidecar `src/` document,
+including the role-foundations volume, is selectable, and the sidecar
+repository's own `AGENTS.md` and any fixed baseline text are never injected.
+A spawned OpenCode server runs from a neutral empty working directory so a
+checkout's `AGENTS.md` is not ambient guidance.
+
+Live transcripts read from OpenCode keep showing collapsible reasoning parts
+from the live session, but the persisted transcript mirror stores only
+assistant text and execution run markers — raw reasoning is not mirrored —
+and the mirrored fallback response omits reasoning entries (including
+pre-existing rows) while retaining prompts, assistant text, and run markers.
 
 ## Development
 

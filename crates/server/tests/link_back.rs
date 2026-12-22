@@ -175,6 +175,7 @@ fn runner_models() -> RoleModels {
         project: ProjectConfig::default(),
         defaults: DefaultsConfig {
             model: Some("test-provider/test-model".to_string()),
+            selection_model: None,
         },
         roles: RolesConfig::default(),
         ..Config::default()

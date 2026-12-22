@@ -210,6 +210,7 @@ async fn init(args: &InitArgs) -> anyhow::Result<()> {
         },
         defaults: DefaultsConfig {
             model: Some(args.model.clone()),
+            selection_model: None,
         },
         roles: RolesConfig::default(),
         endpoints: EndpointsConfig {
@@ -433,12 +434,24 @@ fn print_config_summary(config: &Config) -> Vec<String> {
     println!("models:");
     println!("{}", format_default_model(config));
     for role in ROLES {
+        let (selection_model, selection_source) = config.selection_model_with_source(role);
         match config.effective_model_with_source(role) {
             Ok((model, source)) => {
                 println!("  {role:<12} {model} ({})", source.describe());
+                let effective_selection = selection_model.unwrap_or(model);
+                println!(
+                    "  {role:<12} selection: {effective_selection} ({})",
+                    selection_source.describe()
+                );
             }
             Err(error) => {
                 println!("  {role:<12} NOT CONFIGURED");
+                if let Some(selection) = selection_model {
+                    println!(
+                        "  {role:<12} selection: {selection} ({})",
+                        selection_source.describe()
+                    );
+                }
                 failures.push(error.to_string());
             }
         }

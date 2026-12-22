@@ -6,10 +6,12 @@
 //! the two bindings is required. Environment variables override file values:
 //! `UNICRON_PROJECT_PATH`, `UNICRON_PROJECTS_ROOT`, `DATABASE_URL`, `NATS_URL`,
 //! `OPENCODE_BASE_URL`, `UNICRON_BIND`.
-//! Two deployment knobs are environment-only (there is no file section for
+//! Deployment knobs that are environment-only (there is no file section for
 //! them, like `UNICRON_RECONCILE_MS`): `UNICRON_PG_MAX_CONNECTIONS` (Postgres
-//! pool size) and `UNICRON_RUNNER_POLL_MS` (role-runner poll interval); an
-//! unparsable value for either is a startup error naming the variable.
+//! pool size), `UNICRON_RUNNER_POLL_MS` (role-runner poll interval), and
+//! `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` (per-step bestpractices piece
+//! character budget); an unparsable value for any is a startup error naming
+//! the variable.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -71,6 +73,14 @@ pub const DEFAULT_PG_MAX_CONNECTIONS: u32 = 5;
 /// in as the fallback — one owner for the number.
 pub const ENV_RUNNER_POLL_MS: &str = "UNICRON_RUNNER_POLL_MS";
 
+/// Environment knob for the maximum bestpractices piece text per role step,
+/// as a positive integer character count. Environment-only; the built-in
+/// default lives with the runner
+/// (`unicron_orchestrator::DEFAULT_PIECE_BUDGET_CHARS`), which the wiring
+/// passes in as the fallback — one owner for the number. An unparsable or
+/// zero value is a startup error naming the variable.
+pub const ENV_BESTPRACTICES_PIECE_BUDGET_CHARS: &str = "UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS";
+
 /// Where an effective value came from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ValueSource {
@@ -123,6 +133,28 @@ impl ModelSource {
             ModelSource::RoleOverride => "role override",
             ModelSource::InstanceDefault => "instance default",
             ModelSource::Builtin => "built-in default",
+        }
+    }
+}
+
+/// Where a role's effective bestpractices selection model came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionModelSource {
+    /// The role configured its own `selection_model`.
+    RoleOverride,
+    /// The role has no override; `[defaults]` `selection_model` applies.
+    InstanceDefault,
+    /// Neither configured one; selection turns use the role's task model.
+    RoleModelFallback,
+}
+
+impl SelectionModelSource {
+    /// Human-readable origin, for `config check` / `status` output.
+    pub fn describe(self) -> &'static str {
+        match self {
+            SelectionModelSource::RoleOverride => "role override",
+            SelectionModelSource::InstanceDefault => "instance default",
+            SelectionModelSource::RoleModelFallback => "role model fallback",
         }
     }
 }
@@ -205,9 +237,15 @@ pub struct ProjectsConfig {
 #[serde(deny_unknown_fields)]
 pub struct DefaultsConfig {
     /// Model every role runs with unless `[roles.<role>]` overrides it, as
-    /// `<provider>/<model>` (an OpenCode model id).
+    /// `<provider>/<model>` with an optional `#<variant>` suffix (an OpenCode
+    /// model id).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Model used for bestpractices selection turns unless `[roles.<role>]`
+    /// overrides it, in the same `<provider>/<model>#<variant>` form. When
+    /// absent, selection turns use each role's task model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_model: Option<String>,
 }
 
 /// Per-role model overrides.
@@ -228,10 +266,16 @@ pub struct RolesConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoleConfig {
-    /// Model this role runs with, as `<provider>/<model>`. When absent the
-    /// role falls back to `[defaults]` `model`.
+    /// Model this role runs with, as `<provider>/<model>` with an optional
+    /// `#<variant>` suffix. When absent the role falls back to `[defaults]`
+    /// `model`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Model this role uses for bestpractices selection turns, in the same
+    /// `<provider>/<model>#<variant>` form. When absent the role falls back to
+    /// `[defaults]` `selection_model`, then to its task model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_model: Option<String>,
 }
 
 /// Postgres, NATS, and OpenCode endpoints.
@@ -451,9 +495,17 @@ impl Config {
         if let Some(model) = &self.defaults.model {
             validate_model(model, "defaults.model")?;
         }
+        if let Some(model) = &self.defaults.selection_model {
+            validate_model(model, "defaults.selection_model")?;
+        }
         for role in ROLES {
-            if let Some(model) = self.role_config(role).and_then(|c| c.model.as_deref()) {
-                validate_model(model, &format!("roles.{role}"))?;
+            if let Some(role_config) = self.role_config(role) {
+                if let Some(model) = role_config.model.as_deref() {
+                    validate_model(model, &format!("roles.{role}"))?;
+                }
+                if let Some(model) = role_config.selection_model.as_deref() {
+                    validate_model(model, &format!("roles.{role}.selection_model"))?;
+                }
             }
         }
 
@@ -613,6 +665,29 @@ impl Config {
         }
         Ok((self.default_model(), ModelSource::Builtin))
     }
+
+    /// The explicitly configured bestpractices selection model for `role`:
+    /// the role override, else the instance default, else `None` (selection
+    /// turns use the role's task model).
+    pub fn selection_model(&self, role: Role) -> Option<&str> {
+        self.selection_model_with_source(role).0
+    }
+
+    /// [`Config::selection_model`] plus where the selection model came from.
+    /// A `None` model with [`SelectionModelSource::RoleModelFallback`] means
+    /// selection turns use the role's configured task model.
+    pub fn selection_model_with_source(&self, role: Role) -> (Option<&str>, SelectionModelSource) {
+        if let Some(model) = self
+            .role_config(role)
+            .and_then(|role_config| role_config.selection_model.as_deref())
+        {
+            return (Some(model), SelectionModelSource::RoleOverride);
+        }
+        if let Some(model) = self.defaults.selection_model.as_deref() {
+            return (Some(model), SelectionModelSource::InstanceDefault);
+        }
+        (None, SelectionModelSource::RoleModelFallback)
+    }
 }
 
 fn roles_are_default(roles: &RolesConfig) -> bool {
@@ -623,19 +698,39 @@ fn roles_are_default(roles: &RolesConfig) -> bool {
 }
 
 fn validate_model(model: &str, key: &str) -> Result<(), ConfigError> {
+    let expected = "expected `<provider>/<model>` with an optional `#<variant>` suffix";
     if model.trim().is_empty() {
         return Err(ConfigError::Invalid(format!(
-            "`{key}` must not be empty: expected `<provider>/<model>`"
+            "`{key}` must not be empty: {expected}"
         )));
     }
     if model.chars().any(char::is_whitespace) {
         return Err(ConfigError::Invalid(format!(
-            "`{key}` model `{model}` must not contain whitespace: expected `<provider>/<model>`"
+            "`{key}` model `{model}` must not contain whitespace: {expected}"
         )));
     }
-    if !model.contains('/') {
+    if model.matches('#').count() > 1 {
         return Err(ConfigError::Invalid(format!(
-            "`{key}` model `{model}` is missing a provider prefix: expected `<provider>/<model>`"
+            "`{key}` model `{model}` must contain at most one `#` variant separator: {expected}"
+        )));
+    }
+    let (base, variant) = match model.split_once('#') {
+        Some((base, variant)) => (base, Some(variant)),
+        None => (model, None),
+    };
+    if variant.is_some_and(str::is_empty) {
+        return Err(ConfigError::Invalid(format!(
+            "`{key}` model `{model}` has an empty `#<variant>`: {expected}"
+        )));
+    }
+    let Some((provider, model_id)) = base.split_once('/') else {
+        return Err(ConfigError::Invalid(format!(
+            "`{key}` model `{model}` is missing a provider prefix: {expected}"
+        )));
+    };
+    if provider.is_empty() || model_id.is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "`{key}` model `{model}` must have non-empty provider and model parts: {expected}"
         )));
     }
     Ok(())
@@ -733,6 +828,33 @@ fn invalid_env_value(name: &str, raw: &str, expected: &str) -> ConfigError {
     ConfigError::Invalid(format!(
         "`{name}` value `{raw}` is not a usable value: expected {expected}"
     ))
+}
+
+/// The bestpractices piece-budget character limit:
+/// `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` when set (and non-empty), else
+/// `default` — the runner's own `DEFAULT_PIECE_BUDGET_CHARS`, passed in by
+/// the wiring so the default has one owner. An unparsable or zero value is a
+/// startup error naming the variable: a zero-character budget would omit
+/// every selected piece.
+pub fn piece_budget_chars(env: &dyn EnvSource, default: usize) -> Result<usize, ConfigError> {
+    let Some(raw) = env.get(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS) else {
+        return Ok(default);
+    };
+    let parsed = raw.parse::<usize>().map_err(|_| {
+        invalid_env_value(
+            ENV_BESTPRACTICES_PIECE_BUDGET_CHARS,
+            &raw,
+            "a positive integer character count",
+        )
+    })?;
+    if parsed == 0 {
+        return Err(ConfigError::Invalid(format!(
+            "`{ENV_BESTPRACTICES_PIECE_BUDGET_CHARS}` must be at least 1: {expected} \
+             (a 0-character budget would omit every selected piece)",
+            expected = "expected a positive integer character count",
+        )));
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -1559,6 +1681,7 @@ source = \"/tmp/bestpractices\"
         let mut config = config;
         config.roles.planner = Some(RoleConfig {
             model: Some("example/custom".to_string()),
+            selection_model: None,
         });
         assert_eq!(
             config
@@ -1576,10 +1699,12 @@ source = \"/tmp/bestpractices\"
             },
             defaults: DefaultsConfig {
                 model: Some("opencode/deepseek-v4.1-flash-free".to_string()),
+                selection_model: None,
             },
             roles: RolesConfig {
                 verifier: Some(RoleConfig {
                     model: Some("anthropic/claude-sonnet-4".to_string()),
+                    selection_model: None,
                 }),
                 ..RolesConfig::default()
             },
@@ -1619,5 +1744,322 @@ source = \"/tmp/bestpractices\"
             "https://github.com/handbrianc/bestpractices"
         );
         assert_eq!(loaded.bind_addr(), DEFAULT_BIND);
+        // Omitted selection-model fields serialize away and reload as None.
+        assert!(!body.contains("selection_model"), "{body}");
+        for role in ROLES {
+            assert_eq!(loaded.selection_model(role), None);
+            assert_eq!(
+                loaded.selection_model_with_source(role),
+                (None, SelectionModelSource::RoleModelFallback)
+            );
+        }
+    }
+
+    #[test]
+    fn piece_budget_chars_knob_parses_or_refuses() {
+        let default = 12_000usize;
+        // Absent — and empty — resolves to the passed-in default.
+        assert_eq!(
+            piece_budget_chars(&StaticEnv(&[]), default).expect("absent"),
+            default
+        );
+        assert_eq!(
+            piece_budget_chars(
+                &StaticEnv(&[(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS, "")]),
+                default,
+            )
+            .expect("empty"),
+            default
+        );
+        // A valid positive override wins.
+        assert_eq!(
+            piece_budget_chars(
+                &StaticEnv(&[(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS, "5000")]),
+                default,
+            )
+            .expect("override"),
+            5000
+        );
+        // Unparsable: refused, naming the variable and expected format.
+        let error = piece_budget_chars(
+            &StaticEnv(&[(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS, "abc")]),
+            default,
+        )
+        .expect_err("unparsable");
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS),
+            "{message}"
+        );
+        assert!(message.contains("abc"), "{message}");
+        assert!(message.contains("positive integer"), "{message}");
+        assert!(message.contains("character"), "{message}");
+        // Zero is refused the same way.
+        let error = piece_budget_chars(
+            &StaticEnv(&[(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS, "0")]),
+            default,
+        )
+        .expect_err("zero budget");
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS),
+            "{message}"
+        );
+        assert!(message.contains("positive integer"), "{message}");
+    }
+
+    #[test]
+    fn model_variants_are_accepted_when_well_formed() {
+        for model in [
+            "opencode/deepseek-v4.1-flash-free",
+            "opencode/deepseek-v4.1-flash-free#low",
+            "litellm/deepseek-ai/DeepSeek-V4-Flash#low",
+            "provider/model#variant-with.dots_1",
+        ] {
+            assert!(
+                validate_model(model, "test.model").is_ok(),
+                "`{model}` must be a valid model"
+            );
+        }
+
+        let dir = temp_dir("variant-model");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"litellm/deepseek-ai/DeepSeek-V4-Flash#low\"
+selection_model = \"litellm/deepseek-ai/deepseek-v4-flash#minimal\"
+
+[roles.verifier]
+model = \"opencode/deepseek-v4.1-flash-free#high\"
+selection_model = \"opencode/mimo-v2.6-flash-free#low\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load variant config");
+        assert_eq!(
+            config.effective_model(Role::Verifier).expect("verifier"),
+            "opencode/deepseek-v4.1-flash-free#high"
+        );
+        assert_eq!(
+            config.selection_model(Role::Verifier),
+            Some("opencode/mimo-v2.6-flash-free#low")
+        );
+        assert_eq!(
+            config.selection_model(Role::Planner),
+            Some("litellm/deepseek-ai/deepseek-v4-flash#minimal")
+        );
+    }
+
+    #[test]
+    fn malformed_model_variants_are_rejected() {
+        for model in [
+            "opencode/model#",
+            "opencode/model#low#high",
+            "opencode/model#low high",
+            "#low",
+            "/model",
+            "provider/",
+            "provider/model#",
+        ] {
+            assert!(
+                validate_model(model, "defaults.model").is_err(),
+                "`{model}` must be rejected"
+            );
+            let dir = temp_dir("bad-variant");
+            write_config(
+                &dir,
+                &format!(
+                    "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"{model}\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+"
+                ),
+            );
+            let error = Config::load_from(&dir).expect_err(model);
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains("defaults.model"), "{message}");
+            assert!(message.contains("<provider>/<model>"), "{message}");
+        }
+    }
+
+    #[test]
+    fn selection_model_precedence_and_fallback_report_provenance() {
+        let dir = temp_dir("selection-precedence");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/task-default\"
+selection_model = \"opencode/selection-default\"
+
+[roles.verifier]
+model = \"opencode/task-verifier\"
+selection_model = \"opencode/selection-verifier\"
+
+[roles.planner]
+model = \"opencode/task-planner\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+
+        // Role override beats the instance default.
+        assert_eq!(
+            config.selection_model(Role::Verifier),
+            Some("opencode/selection-verifier")
+        );
+        assert_eq!(
+            config.selection_model_with_source(Role::Verifier),
+            (
+                Some("opencode/selection-verifier"),
+                SelectionModelSource::RoleOverride
+            )
+        );
+        // A role without an override inherits the instance default.
+        assert_eq!(
+            config.selection_model(Role::Implementer),
+            Some("opencode/selection-default")
+        );
+        assert_eq!(
+            config.selection_model_with_source(Role::Implementer),
+            (
+                Some("opencode/selection-default"),
+                SelectionModelSource::InstanceDefault
+            )
+        );
+        // Diagnostics carry the human-readable provenance.
+        assert_eq!(
+            SelectionModelSource::RoleOverride.describe(),
+            "role override"
+        );
+        assert_eq!(
+            SelectionModelSource::InstanceDefault.describe(),
+            "instance default"
+        );
+        assert_eq!(
+            SelectionModelSource::RoleModelFallback.describe(),
+            "role model fallback"
+        );
+
+        // With neither configured, selection turns fall back to the task model.
+        let dir = temp_dir("selection-fallback");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/task-default\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+        for role in ROLES {
+            assert_eq!(config.selection_model(role), None);
+            assert_eq!(
+                config.selection_model_with_source(role),
+                (None, SelectionModelSource::RoleModelFallback)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_selection_models_name_the_offending_key() {
+        for (section, expected_key) in [
+            (
+                "[defaults]\nselection_model = \"bad\"\n",
+                "defaults.selection_model",
+            ),
+            (
+                "[roles.gatekeeper]\nselection_model = \"provider/model#\"\n",
+                "roles.gatekeeper.selection_model",
+            ),
+        ] {
+            let dir = temp_dir("bad-selection-model");
+            write_config(
+                &dir,
+                &format!(
+                    "\
+[project]
+path = \"/tmp/factory\"
+
+{section}
+[sidecar]
+source = \"/tmp/bestpractices\"
+"
+                ),
+            );
+            let error = Config::load_from(&dir).expect_err(expected_key);
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(expected_key), "{message}");
+            assert!(message.contains("<provider>/<model>"), "{message}");
+        }
+    }
+
+    #[test]
+    fn selection_model_round_trips_and_omits_when_unset() {
+        let dir = temp_dir("selection-roundtrip");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/task-default\"
+selection_model = \"opencode/selection-default\"
+
+[roles.planner]
+model = \"opencode/task-planner\"
+selection_model = \"opencode/selection-planner#low\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+        let body = config.to_toml().expect("serialize");
+        assert!(body.contains("selection_model"), "{body}");
+        let dir_roundtrip = temp_dir("selection-roundtrip-reload");
+        write_config(&dir_roundtrip, &body);
+        let reloaded = Config::load_from(&dir_roundtrip).expect("reload");
+        assert_eq!(
+            reloaded.selection_model(Role::Planner),
+            Some("opencode/selection-planner#low")
+        );
+        assert_eq!(
+            reloaded.selection_model(Role::Implementer),
+            Some("opencode/selection-default")
+        );
+
+        let dir_unset = temp_dir("selection-omit");
+        write_config(&dir_unset, MINIMAL);
+        let config = Config::load_from(&dir_unset).expect("load");
+        let body = config.to_toml().expect("serialize");
+        assert!(!body.contains("selection_model"), "{body}");
     }
 }
