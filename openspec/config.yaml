@@ -193,14 +193,19 @@ context: |
     `README.md` documents setting `UNICRON_UID`/`UNICRON_GID` from
     `id -u`/`id -g`, creating `~/project` user-owned, and chowning legacy
     root-owned project trees. Non-verifier runtime stages default to UID/GID
-    1000 with a writable `/home/unicron` home (`HOME=/home/unicron`) and a
-    `unicron` passwd entry; OpenCode provider config mounts at
+    1000 with a writable `/home/unicron` home (`HOME=/home/unicron`); the
+    app, e2e, and slim entrypoints generate passwd/group entries for the
+    actual runtime identity. A one-shot `projects-init` service changes only
+    the named volume root ownership, never bind mounts or existing contents;
+    README documents the separate recursive migration for legacy volumes.
+    OpenCode provider config mounts at
     `/home/unicron/.config/opencode/opencode.json`. The Lean verifier keeps
     its root start (`setpriv` isolation) and read-only project mount, but
     chowns its private Unix socket to
     `UNICRON_LEAN_VERIFIER_SOCKET_UID`/`UNICRON_LEAN_VERIFIER_SOCKET_GID`
     (default `1000:1000`, mode `0600`, parent root-owned mode `0711`).
-    `e2e/compose-global-setup.ts` passes the test runner's UID/GID.
+    `e2e/compose-global-setup.ts` passes the test runner's UID/GID when
+    overrides are unset or empty.
   - Projects on a mounted volume (create-projects-on-volume): a projects
     root (`[projects] root`, overridden by `UNICRON_PROJECTS_ROOT`) is where
     dashboard-created projects live; the Compose `app` mounts the projects

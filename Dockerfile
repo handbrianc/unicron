@@ -86,9 +86,10 @@ RUN set -eux; \
         "$root/home/unicron/.cache" "$root/home/unicron/.cache/opencode"; \
     cp -aL /etc/ssl/certs/ca-certificates.crt "$root/etc/ssl/certs/"; \
     ln -s certs/ca-certificates.crt "$root/etc/ssl/cert.pem"; \
-    cp -a /etc/passwd /etc/group "$root/etc/"; \
-    printf 'unicron:x:1000:1000:unicron:/home/unicron:/bin/sh\n' >> "$root/etc/passwd"; \
-    printf 'unicron:x:1000:\n' >> "$root/etc/group"; \
+    cp -a /etc/passwd "$root/etc/passwd.base"; \
+    cp -a /etc/group "$root/etc/group.base"; \
+    ln -s /tmp/unicron-identity/passwd "$root/etc/passwd"; \
+    ln -s /tmp/unicron-identity/group "$root/etc/group"; \
     cp -a /etc/ssh/ssh_config "$root/etc/ssh/"; \
     install -D -m 0755 /usr/bin/git "$root/usr/bin/git"; \
     install -D -m 0755 /usr/bin/ssh "$root/usr/bin/ssh"; \
@@ -160,10 +161,12 @@ RUN set -eux; \
         "$root/home/unicron/.cache" "$root/home/unicron/.cache/opencode"; \
     cp -aL /etc/ssl/certs/ca-certificates.crt "$root/etc/ssl/certs/"; \
     ln -s certs/ca-certificates.crt "$root/etc/ssl/cert.pem"; \
-    cp -a /etc/nsswitch.conf /etc/passwd /etc/group /etc/protocols /etc/services \
+    cp -a /etc/nsswitch.conf /etc/protocols /etc/services \
         "$root/etc/"; \
-    printf 'unicron:x:1000:1000:unicron:/home/unicron:/bin/sh\n' >> "$root/etc/passwd"; \
-    printf 'unicron:x:1000:\n' >> "$root/etc/group"; \
+    cp -a /etc/passwd "$root/etc/passwd.base"; \
+    cp -a /etc/group "$root/etc/group.base"; \
+    ln -s /tmp/unicron-identity/passwd "$root/etc/passwd"; \
+    ln -s /tmp/unicron-identity/group "$root/etc/group"; \
     cp -a /etc/ssh/ssh_config "$root/etc/ssh/"; \
     cp -a /usr/local/lib/node_modules "$root/usr/local/lib/"; \
     cp -a /usr/local/bin/openspec /usr/local/bin/codegraph /usr/local/bin/opencode \
@@ -318,16 +321,19 @@ LABEL org.opencontainers.image.title="unicron-app" \
       org.opencontainers.image.created="${BUILD_CREATED:-unknown}" \
       org.opencontainers.image.licenses="MIT"
 COPY --from=app-toolchain /out/rootfs/ /
+COPY --chmod=0755 docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint
 COPY --from=cargo-builder --chmod=1777 /out/empty-tmp /tmp
 COPY --from=cargo-builder /out/bin/unicron /usr/local/bin/unicron
 COPY --from=cargo-builder /out/unicron.toml /app/unicron.toml
 COPY --from=assets-builder /build/dist /app/dist
 COPY e2e/fixtures/compose/demo-change /app/factory/openspec/changes/demo-change
+RUN ["/usr/bin/chmod", "1777", "/tmp"]
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV HOME=/home/unicron
 WORKDIR /app
 EXPOSE 8080
 USER 1000:1000
+ENTRYPOINT ["runtime-entrypoint"]
 CMD ["unicron", "serve"]
 
 # Shared full-flow e2e image: app runtime + stub server + Lean verifier, all
@@ -358,12 +364,14 @@ COPY --from=lean-toolchain /lib/x86_64-linux-gnu/libpthread.so.0 /lib/x86_64-lin
 COPY --from=lean-toolchain /lib/x86_64-linux-gnu/libdl.so.2 /lib/x86_64-linux-gnu/
 COPY --from=lean-toolchain /lib/x86_64-linux-gnu/libm.so.6 /lib/x86_64-linux-gnu/
 COPY --from=lean-toolchain /lib/x86_64-linux-gnu/librt.so.1 /lib/x86_64-linux-gnu/
+RUN ["/usr/bin/chmod", "1777", "/tmp"]
 ENV PATH=/opt/lean/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV HOME=/home/unicron
 ENV UNICRON_LEAN_BIN=/opt/lean/bin/lean
 WORKDIR /app
 EXPOSE 8080
 USER 1000:1000
+ENTRYPOINT ["runtime-entrypoint"]
 CMD ["unicron", "serve"]
 
 # ---------------------------------------------------------------------------
@@ -383,14 +391,17 @@ LABEL org.opencontainers.image.title="unicron" \
       org.opencontainers.image.created="${BUILD_CREATED:-unknown}" \
       org.opencontainers.image.licenses="MIT"
 COPY --from=git-tools /out/rootfs/ /
+COPY --chmod=0755 docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint
 COPY --from=cargo-builder --chmod=1777 /out/empty-tmp /tmp
 COPY --from=cargo-builder /out/bin/unicron /usr/local/bin/unicron
 COPY --from=cargo-builder /out/unicron.toml /app/unicron.toml
 COPY --from=assets-builder /build/dist /app/dist
 COPY e2e/fixtures/compose/demo-change /app/factory/openspec/changes/demo-change
+RUN ["/usr/bin/chmod", "1777", "/tmp"]
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV HOME=/home/unicron
 WORKDIR /app
 EXPOSE 8080
 USER 1000:1000
+ENTRYPOINT ["runtime-entrypoint"]
 CMD ["unicron", "serve"]

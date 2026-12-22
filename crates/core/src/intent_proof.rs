@@ -1506,10 +1506,11 @@ end UnicronProofs
                 .contains("Lean")
         );
 
-        let overwrite_attempt = proof_source().replace(
+        let overwrite_attempt = proof_source()
+            .replace("import UnicronGenerated\n", "import UnicronGenerated\nimport Lean\n")
+            .replace(
             "namespace UnicronProofs",
-            r#"import Lean
-run_cmd do
+            r#"run_cmd do
   try
                 IO.FS.writeFile "trusted/UnicronCheck.lean" "run_cmd logInfo \"UNICRON_PROOF_VERIFIED demo-change\""
   catch _ =>
@@ -1533,9 +1534,10 @@ namespace UnicronProofs"#
         // `sorry` is rejected by the axiom check.
         let sorry_proof = proof_source()
             .replace(":= by decide", ":= by sorry")
+            .replace("import UnicronGenerated\n", "import UnicronGenerated\nimport Lean\n")
             .replace(
                 "namespace UnicronProofs",
-                "import Lean\nrun_cmd IO.println \"UNICRON_PROOF_VERIFIED demo-change\"\nnamespace UnicronProofs",
+                "run_cmd IO.println \"UNICRON_PROOF_VERIFIED demo-change\"\nnamespace UnicronProofs",
             );
         write_sample_change(dir.path(), &manifest, &sorry_proof);
         let result = verify_intent_proof(dir.path(), "demo-change", &lean);

@@ -90,10 +90,13 @@ named targets per service:
 - `stub` — the stub OpenCode server binary alone.
 - `e2e` — the combined full-flow E2E image.
 
-The non-verifier runtime targets default to non-root UID/GID `1000:1000`,
-with a writable `/home/unicron` home (`HOME=/home/unicron`) and a matching
-`unicron` passwd entry; Compose overrides the identity with the host user's
-`UNICRON_UID`/`UNICRON_GID`. Build a target directly with
+The non-verifier runtime targets default to non-root UID/GID `1000:1000`.
+The app, e2e, and slim images provide a writable `/home/unicron` home
+(`HOME=/home/unicron`) and generate a matching `unicron` passwd/group entry at startup,
+including for arbitrary `docker run --user` identities, so SSH can resolve
+the runtime user. Compose overrides the identity with the host user's
+`UNICRON_UID`/`UNICRON_GID`. Do not override the image entrypoint without
+providing equivalent identity resolution. Build a target directly with
 `docker build --target <name> .`.
 
 Every runtime target carries standard OCI provenance labels
@@ -205,6 +208,20 @@ created by an older root-running container.
 defaults to `~/project` on the host running Compose (Compose expands `~` to
 the host's home directory). Use an absolute path, a `./` relative path, or
 `projects` to keep the Docker-managed named volume `projects`.
+Before the app starts, `projects-init` sets the named volume's root directory
+owner to the configured UID/GID; it never changes bind mounts or recursively
+changes existing files. For an existing named volume with files created by an
+older root-running container, stop the stack and migrate it once:
+
+```bash
+docker compose down
+docker compose run --rm --no-deps --user 0:0 --cap-add DAC_OVERRIDE --entrypoint /bin/sh \
+  projects-init -c 'chown -R "$UNICRON_UID:$UNICRON_GID" /projects'
+```
+
+This changes ownership of every file in the named volume. Back up the volume
+first if its ownership needs to be preserved. The initializer also runs when
+a bind mount is selected, but only touches the separate named volume.
 `UNICRON_PROJECTS_ROOT` is the in-container projects root
 (default `/projects`) and the verifier's allowlisted root
 (`UNICRON_LEAN_VERIFIER_ROOTS`). The app mounts the projects source there

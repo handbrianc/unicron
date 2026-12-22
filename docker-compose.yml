@@ -29,6 +29,29 @@ services:
       timeout: 3s
       retries: 10
 
+  projects-init:
+    image: alpine:3.22
+    user: "0:0"
+    network_mode: none
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      UNICRON_UID: ${UNICRON_UID:-1000}
+      UNICRON_GID: ${UNICRON_GID:-1000}
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        case "$$UNICRON_UID:$$UNICRON_GID" in
+          *[!0-9:]*|:*|*:|*:*:*) echo "Invalid UID/GID" >&2; exit 1 ;;
+        esac
+        chown "$$UNICRON_UID:$$UNICRON_GID" /projects
+    volumes:
+      - projects:/projects
+    restart: "no"
+
   app:
     build:
       context: .
@@ -107,6 +130,8 @@ services:
       # `127.0.0.1:4096:4096`.
       - "8080:8080"
     depends_on:
+      projects-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       nats:
@@ -265,6 +290,7 @@ services:
         BUILD_CREATED: ${UNICRON_BUILD_CREATED:-unknown}
     image: unicron-e2e:local
     command: ["intent-proof-verifier"]
+    entrypoint: []
     user: "0:0"
     environment:
       UNICRON_LEAN_VERIFIER_SOCKET: /run/lean-verifier/verify.sock
