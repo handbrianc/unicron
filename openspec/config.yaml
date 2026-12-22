@@ -166,8 +166,9 @@ context: |
     `host.docker.internal` to the host so the app can target a host or
     project-image OpenCode server; project paths must match the app's
     absolute project root because sessions address projects by path.
-    `UNICRON_PROJECTS_HOST_PATH` selects the projects volume host bind source
-    (unset or empty keeps the named volume `projects`) and
+    `UNICRON_PROJECTS_HOST_PATH` selects the projects mount host bind source
+    (default `~/project`, the host home directory's `project` folder; setting
+    it to `projects` selects the named volume `projects`) and
     `UNICRON_PROJECTS_ROOT` sets the container root (default `/projects`),
     shared by the app and the read-only Lean verifier mount and allowlist, so
     host and containers can use one absolute project path.
@@ -182,9 +183,9 @@ context: |
   - Projects on a mounted volume (create-projects-on-volume): a projects
     root (`[projects] root`, overridden by `UNICRON_PROJECTS_ROOT`) is where
     dashboard-created projects live; the Compose `app` mounts the projects
-    volume at `UNICRON_PROJECTS_ROOT` (default `/projects`; the named volume
-    `projects` by default, or a host directory bind-mounted from
-    `UNICRON_PROJECTS_HOST_PATH` when set) and no longer mounts the unicron
+    source at `UNICRON_PROJECTS_ROOT` (default `/projects`; host bind mount
+    from `~/project` by default, overridden by `UNICRON_PROJECTS_HOST_PATH`,
+    with `projects` selecting the named volume when set) and no longer mounts the unicron
     checkout, so nothing unicron-specific (markdown, specs, repo files) can
     reach a project. `UNICRON_PROJECTS_ROOT` also sets the Lean verifier's
     mount target and allowlisted root (`UNICRON_LEAN_VERIFIER_ROOTS`), so an
