@@ -381,11 +381,14 @@ delivered the ticket's proposal and documentation in the session, the task
 prompt reuses that context instead of repeating it (current-state and
 supplemental documentation with identical content appear once). Task prompts
 carry concise operating rules (honor pinned versions, avoid speculative
-environment probing, avoid redundant workflow-guide reading and duplicate
-build/test runs within a role, scope CodeGraph use, prefer `cmp`/`sha256sum`
-byte checks), and the planner is directed to pin exact dependency, plugin,
+environment probing, rely on the ticket context and change artifacts instead
+of loading workflow-guide skills unless needed, avoid duplicate build/test
+runs within a role, scope CodeGraph use, prefer `cmp`/`sha256sum` byte
+checks), and the planner is directed to pin exact dependency, plugin,
 and named toolchain versions in `design.md`, or the project-provided
-resolution rule, so downstream roles do not re-research them. Unicron reads only those
+resolution rule, so downstream roles do not re-research them. Task prompts
+require a plain final verdict line, and the parser tolerates one matching pair
+of inline-code backticks around a recognized verdict line. Unicron reads only those
 selected pieces into the task prompt; every sidecar `src/` document,
 including the role-foundations volume, is selectable, and the sidecar
 repository's own `AGENTS.md` and any fixed baseline text are never injected.

@@ -294,10 +294,14 @@ context: |
     still sends full ticket context. All task prompts carry concise operating
     rules (honor pinned versions, choose one default when requirements decide,
     do not re-derive ticket facts, bound speculative environment probing and
-    fall back after a missing utility, avoid redundant workflow-guide reads
-    and bound long output, avoid duplicate build/test runs within a role
-    unless inputs changed, scope CodeGraph to non-trivial indexed lookups with
-    direct-read fallback, prefer `cmp`/`sha256sum` byte checks); the planner
+    fall back after a missing utility, rely on ticket context/change artifacts
+    instead of loading workflow-guide skills or CLI help unless a required
+    step is unclear, prefer `openspec instructions` and bound long output,
+    avoid duplicate build/test runs within a role unless inputs changed, scope
+    CodeGraph to non-trivial indexed lookups with direct-read fallback, prefer
+    `cmp`/`sha256sum` byte checks); task prompts require the verdict on its own
+    plain final line without markup, and the verdict parser normalizes one
+    matching pair of inline-code backticks around a recognized line; the planner
     is directed to pin exact
     versions of direct dependencies, build/test plugins, and named toolchain
     commands in `design.md` (or the project-provided resolution rule), and
