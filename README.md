@@ -391,6 +391,10 @@ from the live session, but the persisted transcript mirror stores only
 assistant text and execution run markers — raw reasoning is not mirrored —
 and the mirrored fallback response omits reasoning entries (including
 pre-existing rows) while retaining prompts, assistant text, and run markers.
+The transcript pane also shows each assistant turn's model and effort level
+(the OpenCode `#variant`, or `default` when absent), and renders
+`model-switched` entries as a from → to change of model and effort. Stop
+snapshots retain this metadata so the closed-session fallback shows it too.
 
 ## Development
 

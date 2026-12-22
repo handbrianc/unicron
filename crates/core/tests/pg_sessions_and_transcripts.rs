@@ -42,6 +42,8 @@ fn entry(speaker: &str, content: &str) -> unicron_core::TranscriptEntry {
         speaker: speaker.to_string(),
         content: content.to_string(),
         at: Utc::now(),
+        model: None,
+        previous_model: None,
     }
 }
 

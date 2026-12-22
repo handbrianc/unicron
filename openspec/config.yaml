@@ -248,6 +248,15 @@ context: |
     events to the linked parent; the hydrated pane refetches over SSE and
     passively polls every 750 ms while the transcript is live. OpenCode's
     `SessionInfo.parentID` and streaming tool/job event kinds are typed.
+  - Transcript model and effort display (show-transcript-model-effort):
+    OpenCode assistant messages expose their provider/model and effort level
+    (the optional `#variant`, shown as `default` when absent) in the board
+    transcript pane, and `model-switched` transcript messages render as a
+    distinct previous → new model/effort change notice. Stop snapshots persist
+    the optional model and previous-model metadata on transcript entries (JSONB
+    payload, no migration) so the closed-session mirrored fallback retains
+    assistant model/effort and model-switch records; existing rows without the
+    fields render unchanged.
   - Task-scoped bestpractices context (task-scoped-bestpractices-sections,
     prune-bestpractices-document-pieces): the sidecar loader indexes every
     `src/**/*.md` document including the role-foundations volume into

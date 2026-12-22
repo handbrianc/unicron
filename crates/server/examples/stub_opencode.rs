@@ -101,6 +101,13 @@ struct EmitRequest {
     /// Assistant text to append to the transcript (emits `session.text.delta`).
     #[serde(default)]
     text: Option<String>,
+    /// Model reference for the emitted assistant text; defaults to the
+    /// session's recorded model, then the stub default model.
+    #[serde(default)]
+    model: Option<Value>,
+    /// Append a `model-switched` transcript message for this session.
+    #[serde(default)]
+    model_switch: Option<ModelSwitchRequest>,
     /// Session status to emit (`busy` or `idle`), as `session.status`.
     #[serde(default)]
     status: Option<String>,
@@ -126,6 +133,13 @@ struct EmitRequest {
     /// `subagent` tool part and job/lineage events.
     #[serde(default)]
     subagent_start: Option<SubagentStartRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelSwitchRequest {
+    model: Value,
+    #[serde(default)]
+    previous: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -404,6 +418,7 @@ async fn prompt(
 
     let user_id = format!("msg_u_{}", nanos());
     let assistant_id = format!("msg_a_{}", nanos());
+    let assistant_model = session_model(&state, &session_id);
     let mut messages = lock(&state.messages);
     let transcript = messages.entry(session_id.clone()).or_default();
     transcript.push(json!({
@@ -417,7 +432,7 @@ async fn prompt(
         "type": "assistant",
         "time": { "created": now_ms() },
         "agent": "stub",
-        "model": { "id": "stub-model", "providerID": "stub" },
+        "model": assistant_model,
         "content": [{ "type": "text", "text": verdict }],
     }));
     // The run's terminal marker, as real OpenCode serves it in the message
@@ -582,15 +597,32 @@ async fn switch_model(
     Path(session_id): Path<String>,
     Json(body): Json<SwitchModelBody>,
 ) -> Response {
-    let mut details = lock(&state.details);
-    let Some(info) = details.get_mut(&session_id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": format!("session {session_id} not found")})),
-        )
-            .into_response();
+    let previous = {
+        let mut details = lock(&state.details);
+        let Some(info) = details.get_mut(&session_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": format!("session {session_id} not found")})),
+            )
+                .into_response();
+        };
+        let previous = info.get("model").filter(|model| model.is_object()).cloned();
+        info["model"] = body.model.clone();
+        previous
     };
-    info["model"] = body.model;
+    let mut message = json!({
+        "id": format!("msg_switch_{}", nanos()),
+        "type": "model-switched",
+        "time": { "created": now_ms() },
+        "model": body.model,
+    });
+    if let Some(previous) = previous {
+        message["previous"] = previous;
+    }
+    lock(&state.messages)
+        .entry(session_id)
+        .or_default()
+        .push(message);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -845,6 +877,25 @@ mod tests {
         let detail: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(detail["data"]["model"], switched);
 
+        // The switch is recorded as a model-switched transcript message.
+        let messages_path = format!("/api/session/{id}/message");
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&messages_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let messages: Value = serde_json::from_slice(&body).unwrap();
+        let switched_message = &messages["data"][0];
+        assert_eq!(switched_message["type"], "model-switched");
+        assert_eq!(switched_message["model"], switched);
+        assert!(switched_message.get("previous").is_none());
+
         let missing = router
             .oneshot(switch(
                 "/api/session/ses_missing/model",
@@ -918,14 +969,46 @@ fn child_idle_job_update(details: &BTreeMap<String, Value>, session_id: &str) ->
     }))
 }
 
+fn default_stub_model() -> Value {
+    json!({ "id": "stub-model", "providerID": "stub" })
+}
+
+fn session_model(state: &StubState, session_id: &str) -> Value {
+    lock(&state.details)
+        .get(session_id)
+        .and_then(|info| info.get("model"))
+        .filter(|model| model.is_object())
+        .cloned()
+        .unwrap_or_else(default_stub_model)
+}
+
 async fn emit(State(state): State<StubState>, Json(request): Json<EmitRequest>) -> Json<Value> {
+    if let Some(spec) = &request.model_switch {
+        let mut message = json!({
+            "id": format!("msg_switch_{}", nanos()),
+            "type": "model-switched",
+            "time": { "created": now_ms() },
+            "model": spec.model,
+        });
+        if let Some(previous) = spec.previous.as_ref().filter(|value| value.is_object()) {
+            message["previous"] = previous.clone();
+        }
+        lock(&state.messages)
+            .entry(request.session_id.clone())
+            .or_default()
+            .push(message);
+    }
     if let Some(text) = &request.text {
+        let model = request
+            .model
+            .clone()
+            .unwrap_or_else(|| session_model(&state, &request.session_id));
         let message = json!({
             "id": format!("msg_{}", nanos()),
             "type": "assistant",
             "time": { "created": now_ms() },
             "agent": "stub",
-            "model": { "id": "stub-model", "providerID": "stub" },
+            "model": model,
             "content": [{ "type": "text", "text": text }],
         });
         lock(&state.messages)
