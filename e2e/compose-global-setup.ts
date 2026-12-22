@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { useVendoredBrowserLibs } from "./tests/helpers";
+import { runtimeIdentity } from "./runtime-identity";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
@@ -21,8 +22,8 @@ const e2eDatabase = "unicron_e2e";
 /**
  * Seed the bootstrap markers for the compose fixture project: the full-flow
  * e2e runs with the app image's toolchain, but the fixture starts pre-
- * bootstrapped so the shared host directory stays writable and free of
- * root-owned `.git` directories.
+ * bootstrapped so the shared host directory stays writable by the test
+ * runner (the e2e containers run as that same UID/GID, never root).
  */
 function seedBootstrapMarkers(project: string) {
   fs.mkdirSync(path.join(project, ".git"), { recursive: true });
@@ -60,6 +61,7 @@ function compose(args: string[]): void {
   execFileSync("docker", ["compose", ...args], {
     cwd: repoRoot,
     stdio: "inherit",
+    env: { ...process.env, ...runtimeIdentity(process.env) },
   });
 }
 

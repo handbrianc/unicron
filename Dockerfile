@@ -64,11 +64,16 @@ RUN set -eux; \
     root=/out/rootfs; \
     install -d -m 0755 "$root" "$root/etc" "$root/etc/ssl/certs" "$root/etc/ssh" \
         "$root/usr" "$root/usr/bin" "$root/usr/libexec" "$root/usr/share" \
-        "$root/bin" "$root/root"; \
+        "$root/bin" "$root/root" "$root/home"; \
     install -d -m 0700 "$root/root"; \
+    install -d -m 0777 "$root/home/unicron" "$root/home/unicron/.config" \
+        "$root/home/unicron/.config/opencode"; \
     cp -aL /etc/ssl/certs/ca-certificates.crt "$root/etc/ssl/certs/"; \
     ln -s certs/ca-certificates.crt "$root/etc/ssl/cert.pem"; \
-    cp -a /etc/passwd /etc/group "$root/etc/"; \
+    cp -a /etc/passwd "$root/etc/passwd.base"; \
+    cp -a /etc/group "$root/etc/group.base"; \
+    ln -s /tmp/unicron-identity/passwd "$root/etc/passwd"; \
+    ln -s /tmp/unicron-identity/group "$root/etc/group"; \
     cp -a /etc/ssh/ssh_config "$root/etc/ssh/"; \
     install -D -m 0755 /usr/bin/git "$root/usr/bin/git"; \
     install -D -m 0755 /usr/bin/ssh "$root/usr/bin/ssh"; \
@@ -129,12 +134,18 @@ RUN set -eux; \
     install -d -m 0755 "$root" "$root/etc" "$root/etc/ssl/certs" "$root/etc/ssh" \
         "$root/usr" "$root/usr/bin" "$root/usr/local/bin" "$root/usr/lib" \
         "$root/usr/local/lib" "$root/usr/libexec" "$root/usr/share" \
-        "$root/lib" "$root/lib64" "$root/bin" "$root/root"; \
+        "$root/lib" "$root/lib64" "$root/bin" "$root/root" "$root/home"; \
     install -d -m 0700 "$root/root"; \
+    install -d -m 0777 "$root/home/unicron" "$root/home/unicron/.config" \
+        "$root/home/unicron/.config/opencode"; \
     cp -aL /etc/ssl/certs/ca-certificates.crt "$root/etc/ssl/certs/"; \
     ln -s certs/ca-certificates.crt "$root/etc/ssl/cert.pem"; \
-    cp -a /etc/nsswitch.conf /etc/passwd /etc/group /etc/protocols /etc/services \
+    cp -a /etc/nsswitch.conf /etc/protocols /etc/services \
         "$root/etc/"; \
+    cp -a /etc/passwd "$root/etc/passwd.base"; \
+    cp -a /etc/group "$root/etc/group.base"; \
+    ln -s /tmp/unicron-identity/passwd "$root/etc/passwd"; \
+    ln -s /tmp/unicron-identity/group "$root/etc/group"; \
     cp -a /etc/ssh/ssh_config "$root/etc/ssh/"; \
     cp -a /usr/local/lib/node_modules "$root/usr/local/lib/"; \
     cp -a /usr/local/bin/openspec /usr/local/bin/codegraph /usr/local/bin/opencode \
@@ -227,6 +238,7 @@ RUN apt-get update \
 FROM scratch AS stub
 COPY --from=cargo-builder /out/bin/stub_opencode /usr/local/bin/stub_opencode
 ENV PATH=/usr/local/bin
+USER 1000:1000
 CMD ["stub_opencode"]
 
 # Isolated Lean verifier: static verifier binary, pruned Lean runtime,
@@ -254,17 +266,23 @@ CMD ["intent-proof-verifier"]
 
 # Full compose `app` runtime: the same scratch layout plus the bootstrap and
 # OpenCode tooling (git, Node/npm, openspec, codegraph, opencode) gathered in
-# the app-toolchain stage.
+# the app-toolchain stage. Defaults to non-root UID 1000; Compose overrides it
+# with the host runtime user (`UNICRON_UID`/`UNICRON_GID`).
 FROM scratch AS app
 COPY --from=app-toolchain /out/rootfs/ /
+COPY --chmod=0755 docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint
 COPY --from=cargo-builder --chmod=1777 /out/empty-tmp /tmp
 COPY --from=cargo-builder /out/bin/unicron /usr/local/bin/unicron
 COPY --from=cargo-builder /out/unicron.toml /app/unicron.toml
 COPY --from=assets-builder /build/dist /app/dist
 COPY e2e/fixtures/compose/demo-change /app/factory/openspec/changes/demo-change
+RUN ["/usr/bin/chmod", "1777", "/tmp"]
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV HOME=/home/unicron
 WORKDIR /app
 EXPOSE 8080
+USER 1000:1000
+ENTRYPOINT ["runtime-entrypoint"]
 CMD ["unicron", "serve"]
 
 # Shared full-flow e2e image: app runtime + stub server + Lean verifier, all
@@ -285,10 +303,14 @@ COPY --from=lean-toolchain /lib/x86_64-linux-gnu/libpthread.so.0 /lib/x86_64-lin
 COPY --from=lean-toolchain /lib/x86_64-linux-gnu/libdl.so.2 /lib/x86_64-linux-gnu/
 COPY --from=lean-toolchain /lib/x86_64-linux-gnu/libm.so.6 /lib/x86_64-linux-gnu/
 COPY --from=lean-toolchain /lib/x86_64-linux-gnu/librt.so.1 /lib/x86_64-linux-gnu/
+RUN ["/usr/bin/chmod", "1777", "/tmp"]
 ENV PATH=/opt/lean/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV HOME=/home/unicron
 ENV UNICRON_LEAN_BIN=/opt/lean/bin/lean
 WORKDIR /app
 EXPOSE 8080
+USER 1000:1000
+ENTRYPOINT ["runtime-entrypoint"]
 CMD ["unicron", "serve"]
 
 # ---------------------------------------------------------------------------
@@ -298,12 +320,17 @@ CMD ["unicron", "serve"]
 # ---------------------------------------------------------------------------
 FROM scratch AS unicron
 COPY --from=git-tools /out/rootfs/ /
+COPY --chmod=0755 docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint
 COPY --from=cargo-builder --chmod=1777 /out/empty-tmp /tmp
 COPY --from=cargo-builder /out/bin/unicron /usr/local/bin/unicron
 COPY --from=cargo-builder /out/unicron.toml /app/unicron.toml
 COPY --from=assets-builder /build/dist /app/dist
 COPY e2e/fixtures/compose/demo-change /app/factory/openspec/changes/demo-change
+RUN ["/usr/bin/chmod", "1777", "/tmp"]
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV HOME=/home/unicron
 WORKDIR /app
 EXPOSE 8080
+USER 1000:1000
+ENTRYPOINT ["runtime-entrypoint"]
 CMD ["unicron", "serve"]
