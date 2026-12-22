@@ -239,6 +239,18 @@ pub struct EscalationRecord {
     pub at: DateTime<Utc>,
 }
 
+/// A persisted session record: the session handle plus its persisted closure
+/// state (`state` and `closed_at` in the `sessions` table). The handle alone
+/// carries no state, so listing records is how a restart recovers whether a
+/// session was already closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSession {
+    pub handle: SessionHandle,
+    pub closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<DateTime<Utc>>,
+}
+
 /// Session persistence port (design D8 `sessions`): which agent session was
 /// opened for which ticket and role, with its model and state. The
 /// [`SessionGateway`] opens and drives sessions; this port records them so
@@ -261,6 +273,29 @@ pub trait SessionStore: Send + Sync {
         &self,
         ticket_id: TicketId,
     ) -> impl Future<Output = Result<Vec<SessionHandle>, StorageError>> + Send;
+
+    /// The sessions recorded for a ticket with their persisted closure state,
+    /// oldest first. The default adapts [`SessionStore::list_for_ticket`]
+    /// (all open, no `closed_at`) so existing test stores keep compiling;
+    /// the Postgres and in-memory stores override it with real persisted
+    /// state.
+    fn list_session_records_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> impl Future<Output = Result<Vec<StoredSession>, StorageError>> + Send {
+        async move {
+            Ok(self
+                .list_for_ticket(ticket_id)
+                .await?
+                .into_iter()
+                .map(|handle| StoredSession {
+                    handle,
+                    closed: false,
+                    closed_at: None,
+                })
+                .collect())
+        }
+    }
 }
 
 /// Transcript persistence port (design D8 `transcripts`): the ordered

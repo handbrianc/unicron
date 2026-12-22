@@ -234,12 +234,11 @@ impl crate::ports::SessionGateway for InMemorySessionGateway {
 
 // --- SessionStore -----------------------------------------------------------
 
-/// Keeps the recorded handles keyed by session id. `record_closed` only
-/// checks that the session exists: [`crate::ports::SessionHandle`] carries no
-/// state, so "closed" is unobservable here (the Postgres impl records it).
+/// Keeps the recorded handles keyed by session id together with their
+/// persisted closure state, mirroring the Postgres `sessions` table.
 #[derive(Default)]
 pub struct InMemorySessionStore {
-    sessions: Mutex<HashMap<String, SessionHandle>>,
+    sessions: Mutex<HashMap<String, crate::ports::StoredSession>>,
 }
 
 impl InMemorySessionStore {
@@ -257,30 +256,43 @@ impl crate::ports::SessionStore for InMemorySessionStore {
             // another ticket or another role — one contract with the
             // Postgres store (design D7).
             Some(existing)
-                if existing.ticket_id == handle.ticket_id && existing.role == handle.role => {}
+                if existing.handle.ticket_id == handle.ticket_id
+                    && existing.handle.role == handle.role => {}
             Some(existing) => {
-                if existing.ticket_id != handle.ticket_id {
+                if existing.handle.ticket_id != handle.ticket_id {
                     return Err(StorageError::Backend(format!(
                         "session {} is already bound to ticket {}, not ticket {}",
-                        handle.session_id, existing.ticket_id, handle.ticket_id
+                        handle.session_id, existing.handle.ticket_id, handle.ticket_id
                     )));
                 }
                 return Err(StorageError::Backend(format!(
                     "session {} is already bound to the {} role, not the {} role",
-                    handle.session_id, existing.role, handle.role
+                    handle.session_id, existing.handle.role, handle.role
                 )));
             }
             None => {
-                sessions.insert(handle.session_id.clone(), handle.clone());
+                sessions.insert(
+                    handle.session_id.clone(),
+                    crate::ports::StoredSession {
+                        handle: handle.clone(),
+                        closed: false,
+                        closed_at: None,
+                    },
+                );
             }
         }
         Ok(())
     }
 
     async fn record_closed(&self, session_id: &str) -> Result<(), StorageError> {
-        lock(&self.sessions)
-            .get(session_id)
+        let mut sessions = lock(&self.sessions);
+        let record = sessions
+            .get_mut(session_id)
             .ok_or_else(|| StorageError::Backend(format!("session {session_id} not found")))?;
+        record.closed = true;
+        if record.closed_at.is_none() {
+            record.closed_at = Some(crate::time::now());
+        }
         Ok(())
     }
 
@@ -290,11 +302,24 @@ impl crate::ports::SessionStore for InMemorySessionStore {
     ) -> Result<Vec<SessionHandle>, StorageError> {
         let mut handles: Vec<SessionHandle> = lock(&self.sessions)
             .values()
-            .filter(|handle| handle.ticket_id == ticket_id)
-            .cloned()
+            .filter(|record| record.handle.ticket_id == ticket_id)
+            .map(|record| record.handle.clone())
             .collect();
         handles.sort_by_key(|handle| handle.opened_at);
         Ok(handles)
+    }
+
+    async fn list_session_records_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> Result<Vec<crate::ports::StoredSession>, StorageError> {
+        let mut records: Vec<crate::ports::StoredSession> = lock(&self.sessions)
+            .values()
+            .filter(|record| record.handle.ticket_id == ticket_id)
+            .cloned()
+            .collect();
+        records.sort_by_key(|record| record.handle.opened_at);
+        Ok(records)
     }
 }
 
@@ -1020,6 +1045,54 @@ mod tests {
             store.record_closed("missing").await,
             Err(StorageError::Backend(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn session_store_records_persisted_closure_state() {
+        let store = InMemorySessionStore::new();
+        let ticket = Ticket::new("persisted state");
+        let handle = SessionHandle {
+            session_id: "s-closed".to_string(),
+            ticket_id: ticket.id,
+            role: ActorRole::Implementer,
+            model: Some("litellm/deepseek-ai/DeepSeek-V4-Flash#high".to_string()),
+            opened_at: crate::time::now(),
+        };
+        store.record_opened(&handle).await.unwrap();
+
+        let open_records = store
+            .list_session_records_for_ticket(ticket.id)
+            .await
+            .unwrap();
+        assert_eq!(open_records.len(), 1);
+        assert_eq!(open_records[0].handle, handle);
+        assert!(!open_records[0].closed);
+        assert!(open_records[0].closed_at.is_none());
+
+        store.record_closed("s-closed").await.unwrap();
+        let closed_records = store
+            .list_session_records_for_ticket(ticket.id)
+            .await
+            .unwrap();
+        assert_eq!(closed_records.len(), 1);
+        assert!(closed_records[0].closed);
+        let closed_at = closed_records[0].closed_at.expect("closed_at recorded");
+        assert!(closed_records[0].handle == handle);
+        assert!(
+            store
+                .list_session_records_for_ticket(Ticket::new("other").id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Repeated closure keeps the first closure timestamp.
+        store.record_closed("s-closed").await.unwrap();
+        let again = store
+            .list_session_records_for_ticket(ticket.id)
+            .await
+            .unwrap();
+        assert_eq!(again[0].closed_at, Some(closed_at));
     }
 
     #[tokio::test]

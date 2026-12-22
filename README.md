@@ -96,14 +96,68 @@ with a writable `/home/unicron` home (`HOME=/home/unicron`) and a matching
 `UNICRON_UID`/`UNICRON_GID`. Build a target directly with
 `docker build --target <name> .`.
 
+Every runtime target carries standard OCI provenance labels
+(`org.opencontainers.image.revision`, `org.opencontainers.image.source`,
+`org.opencontainers.image.version`, and `org.opencontainers.image.created`).
+The `Dockerfile` declares global build arguments `BUILD_REVISION` (default
+`unknown`), `BUILD_SOURCE` (default `unknown`), `BUILD_VERSION` (default
+`0.1.0`), and `BUILD_CREATED` (default `unknown`). Compose maps them from the
+optional environment variables `UNICRON_BUILD_REVISION`,
+`UNICRON_BUILD_SOURCE`, `UNICRON_BUILD_VERSION`, and `UNICRON_BUILD_CREATED`
+with the same defaults; pass `docker build --build-arg BUILD_REVISION=...`
+(and likewise for the others) when building a target directly. For example:
+
+```bash
+UNICRON_BUILD_REVISION="$(git rev-parse HEAD)" \
+UNICRON_BUILD_SOURCE="https://github.com/handbrianc/unicron" \
+UNICRON_BUILD_VERSION="0.1.0" \
+UNICRON_BUILD_CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+docker compose build app
+```
+
+or directly:
+
+```bash
+docker build --target app \
+  --build-arg BUILD_REVISION="$(git rev-parse HEAD)" \
+  --build-arg BUILD_SOURCE="https://github.com/handbrianc/unicron" \
+  --build-arg BUILD_VERSION="0.1.0" \
+  --build-arg BUILD_CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  -t unicron-app .
+```
+
+Inspect them with `docker image inspect <image> --format '{{json .Config.Labels}}'`.
+
+### OpenCode state volumes
+
+The Compose `app` service persists OpenCode sessions, messages, and database
+state in two named Docker volumes mounted at the non-root user's OpenCode
+directories: `opencode-data` at `/home/unicron/.local/share/opencode` and
+`opencode-cache` at `/home/unicron/.cache/opencode`. The volumes are created on
+first `docker compose up -d` and survive app container recreation and
+`docker compose down` (which removes containers but keeps volumes). The image
+creates those directories writable by an arbitrary non-root UID/GID, matching
+the `UNICRON_UID`/`UNICRON_GID` runtime identity. The provider config bind
+mount at `/home/unicron/.config/opencode/opencode.json` stays outside these
+volumes and is not shadowed by them. To reset OpenCode state, remove the
+volumes with `docker compose down -v` (this also removes the Compose named
+volumes `pgdata`, `natsdata`, `projects`, and the verifier sockets); plain
+`docker compose down` preserves them.
+
+The `e2e` Compose profile uses separate named volumes `e2e-opencode-data` and
+`e2e-opencode-cache` (and points `e2e-app` at the stub OpenCode server), so e2e
+runs never share or corrupt the production OpenCode state.
+
 ### Project toolchains
 
 The `app` image is deliberately stack-agnostic: it carries Unicron itself,
 the OpenCode CLI, Unicron's own bootstrap tooling (`git`, `openspec`,
-`codegraph`), and general-purpose POSIX verification utilities (`uname`,
-`cmp`, `od`, `base64`); the Compose `verifier` image carries Lean for isolated
-intent proofs. It does not bake application-project SDKs or build tools (JDK,
-Maven, Node, Python, Go, ...). Agent shell commands
+`codegraph`, with Node/npm as the runtime for the pinned bootstrap CLIs), and
+general-purpose POSIX verification utilities (`uname`, `cmp`, `od`, `base64`);
+the Compose `verifier` image carries Lean for isolated intent proofs. It does
+not bake application-project SDKs or build tools (OpenJDK, Maven, Python, Go,
+...); Node/npm is present only for the pinned bootstrap CLIs, not as a project
+toolchain guarantee. Agent shell commands
 run inside whichever OpenCode server executes the session, so the project's
 stack belongs to that execution environment:
 
@@ -361,10 +415,14 @@ the `oh-my-opencode-slim` plugin registration, and OpenCode `/init` for
 `AGENTS.md`); it therefore needs the toolchain
 (`git`, `openspec`, `codegraph` on `PATH`) and a reachable OpenCode server
 for the project-facing parts. The Compose image ships Node/npm with pinned
-`@fission-ai/openspec` and `@colbymchenry/codegraph` so project creation works
-out of the box, and OpenJDK 21 plus Maven 3.9 so Java factory projects can
-build and test inside the app container. With a server running, the CLI drives
-the same factory the board shows:
+`@fission-ai/openspec` and `@colbymchenry/codegraph`, the OpenCode v2 CLI, and
+git/CA/bootstrap/verification tools (`awk`, `cmp`, `od`, `base64`,
+`sha256sum`, and friends) so project creation works out of the box.
+Application-project SDKs and build toolchains (such as OpenJDK, Maven, Python,
+or Go) are not baked into the image: run sessions against a host or
+project-image OpenCode server that provides the project's stack (see "Project
+toolchains"). With a server running, the CLI drives the same factory the board
+shows:
 
 ```bash
 cargo run -- project create my-app   # create a project on the projects root
@@ -447,6 +505,11 @@ cargo test
 cargo fmt
 cargo clippy
 ```
+
+CI (`.github/workflows/ci.yml`) runs on pull requests targeting `main` and
+pushes to `main`: Rust formatting, workspace and hydrate clippy, workspace
+tests, strict OpenSpec validation, the Playwright dev suite, and an image
+provenance label check.
 
 The server crate's two render configurations are mutually exclusive:
 default features build the Axum server (`ssr`), and the WASM islands

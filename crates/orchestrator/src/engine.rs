@@ -18,8 +18,8 @@
 //! overridable via the `[orchestration]` `failure_threshold` config field.
 
 use unicron_core::{
-    Actor, DEFAULT_FAILURE_THRESHOLD, DomainEvent, Escalation, EscalationCase, Ticket,
-    TransitionError, escalate, failing_tests, failure_loop, record_failure,
+    Actor, BestPracticesAudit, DEFAULT_FAILURE_THRESHOLD, DomainEvent, Escalation, EscalationCase,
+    Ticket, TransitionError, escalate, failing_tests, failure_loop, record_failure,
 };
 
 /// What a role's step produced — the input to the escalation engine.
@@ -35,6 +35,10 @@ pub struct RoleOutcome {
     /// it to the ticket before the advance attempt (honest-step-completion
     /// D3/D4/D5). `None` for every other role and outcome.
     pub change_id: Option<String>,
+    /// Structured bestpractices selection/attestation audit for the step
+    /// (audit-factory-runs design D4). Existing constructors leave it `None`;
+    /// the runner attaches the completed record via [`Self::with_audit`].
+    pub audit: Option<BestPracticesAudit>,
 }
 
 /// The kind of outcome a role's step had.
@@ -66,6 +70,7 @@ impl RoleOutcome {
             session_id: Some(session_id.into()),
             kind: OutcomeKind::Completed,
             change_id: None,
+            audit: None,
         }
     }
 
@@ -76,6 +81,7 @@ impl RoleOutcome {
             session_id: Some(session_id.into()),
             kind: OutcomeKind::Completed,
             change_id: Some(change_id),
+            audit: None,
         }
     }
 
@@ -91,6 +97,7 @@ impl RoleOutcome {
                 evidence,
             },
             change_id: None,
+            audit: None,
         }
     }
 
@@ -106,6 +113,7 @@ impl RoleOutcome {
                 output_refs,
             },
             change_id: None,
+            audit: None,
         }
     }
 
@@ -121,7 +129,14 @@ impl RoleOutcome {
                 evidence,
             },
             change_id: None,
+            audit: None,
         }
+    }
+
+    /// Attach the completed bestpractices audit record to this outcome.
+    pub fn with_audit(mut self, audit: BestPracticesAudit) -> Self {
+        self.audit = Some(audit);
+        self
     }
 
     /// The session link attached to escalations as evidence (spec: "failure

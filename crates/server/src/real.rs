@@ -45,6 +45,7 @@ use std::time::Duration;
 use anyhow::Context;
 use async_nats::jetstream;
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use tracing::{debug, error, info, warn};
 use unicron_config::{
     Config, ProcessEnv, ROLES, ValueSource, load_sidecar, pg_max_connections, piece_budget_chars,
@@ -67,7 +68,7 @@ use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
     DEFAULT_PIECE_BUDGET_CHARS, DEFAULT_RUNNER_POLL_MS, NatsEventFanout, NatsWorkQueue,
     OpenCodeSessionGateway, RoleModels, RoleRunner, RunnerOptions, SessionObserver, SharedWorkGate,
-    TranscriptMirror, trigger_subject,
+    TranscriptFinalizer, TranscriptMirror, trigger_subject,
 };
 
 use crate::bootstrap::SystemProjectBootstrapper;
@@ -100,6 +101,24 @@ impl SessionObserver for SessionRegistry {
 
     fn session_closed(&self, session_id: &str) {
         self.mark_closed(session_id);
+    }
+}
+
+/// The orchestrator's transcript finalizer port backed by `AppServices`
+/// (audit-factory-runs design D3): step snapshots and terminal ticket
+/// finalization reuse the same snapshot/close/finalize operations as the
+/// board's stop action.
+struct ServerTranscriptFinalizer {
+    services: AppServices,
+}
+
+impl TranscriptFinalizer for ServerTranscriptFinalizer {
+    fn snapshot<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move { self.services.snapshot_session_transcript(session_id).await })
+    }
+
+    fn finalize_ticket<'a>(&'a self, ticket_id: TicketId) -> BoxFuture<'a, Result<u32, String>> {
+        Box::pin(async move { self.services.finalize_ticket_sessions(ticket_id).await })
     }
 }
 
@@ -298,9 +317,13 @@ pub async fn start(
 
     // One runner per factory role over its own durable queue consumer.
     let models = role_models(config)?;
+    let finalizer: Arc<dyn TranscriptFinalizer> = Arc::new(ServerTranscriptFinalizer {
+        services: services.clone(),
+    });
     let options = RunnerOptions {
         library: Some(library),
         work_gate: Some(SharedWorkGate::new(Arc::new(services.clone()))),
+        finalizer: Some(finalizer),
         poll_interval,
         piece_budget_chars: piece_budget,
         failure_threshold: config

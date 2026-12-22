@@ -1,5 +1,13 @@
 # syntax=docker/dockerfile:1
 
+# OCI provenance build arguments. Declared globally (before the first FROM)
+# and re-declared inside each runtime stage so the OCI labels below resolve to
+# deterministic non-empty defaults when the builder passes no --build-arg.
+ARG BUILD_REVISION=unknown
+ARG BUILD_SOURCE=unknown
+ARG BUILD_VERSION=0.1.0
+ARG BUILD_CREATED=unknown
+
 # ---------------------------------------------------------------------------
 # 1. Static Rust binaries (musl): the build host is Debian, the binaries are
 #    fully static so every runtime image below can be `FROM scratch` with no
@@ -38,9 +46,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # 2. WASM islands (trunk): the board's hydrate bundle into dist/pkg/.
 # ---------------------------------------------------------------------------
 FROM rust:1.97 AS assets-builder
+# Trunk release pinned by version and SHA-256 for the x86_64-unknown-linux-gnu
+# asset; the download is rejected if its digest does not match.
+ARG TRUNK_VERSION=0.22.2
+ARG TRUNK_SHA256=26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f
 RUN rustup target add wasm32-unknown-unknown
-ADD https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-unknown-linux-gnu.tar.gz /tmp/trunk.tar.gz
-RUN tar -xzf /tmp/trunk.tar.gz -C /usr/local/bin \
+ADD https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz /tmp/trunk.tar.gz
+RUN echo "${TRUNK_SHA256}  /tmp/trunk.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/trunk.tar.gz -C /usr/local/bin \
     && chmod +x /usr/local/bin/trunk \
     && rm /tmp/trunk.tar.gz
 WORKDIR /build
@@ -67,7 +80,10 @@ RUN set -eux; \
         "$root/bin" "$root/root" "$root/home"; \
     install -d -m 0700 "$root/root"; \
     install -d -m 0777 "$root/home/unicron" "$root/home/unicron/.config" \
-        "$root/home/unicron/.config/opencode"; \
+        "$root/home/unicron/.config/opencode" \
+        "$root/home/unicron/.local" "$root/home/unicron/.local/share" \
+        "$root/home/unicron/.local/share/opencode" \
+        "$root/home/unicron/.cache" "$root/home/unicron/.cache/opencode"; \
     cp -aL /etc/ssl/certs/ca-certificates.crt "$root/etc/ssl/certs/"; \
     ln -s certs/ca-certificates.crt "$root/etc/ssl/cert.pem"; \
     cp -a /etc/passwd /etc/group "$root/etc/"; \
@@ -117,6 +133,8 @@ RUN apt-get update \
 # `unicron serve` spawns `opencode serve` itself when nothing answers at the
 # configured endpoint, so the image carries the binary it would invoke.
 # x86_64 — the same platform assumption the trunk download above bakes in.
+# This URL is intentionally unpinned; promote it to a build ARG next to
+# TRUNK_VERSION if exact OpenCode provenance is required later.
 ADD https://opencode.ai/update/api/latest/cli/opencode/opencode-linux-x64.tar.gz /tmp/opencode.tar.gz
 RUN tar -xzf /tmp/opencode.tar.gz -C /usr/local/bin \
     && chmod +x /usr/local/bin/opencode \
@@ -136,7 +154,10 @@ RUN set -eux; \
         "$root/lib" "$root/lib64" "$root/bin" "$root/root" "$root/home"; \
     install -d -m 0700 "$root/root"; \
     install -d -m 0777 "$root/home/unicron" "$root/home/unicron/.config" \
-        "$root/home/unicron/.config/opencode"; \
+        "$root/home/unicron/.config/opencode" \
+        "$root/home/unicron/.local" "$root/home/unicron/.local/share" \
+        "$root/home/unicron/.local/share/opencode" \
+        "$root/home/unicron/.cache" "$root/home/unicron/.cache/opencode"; \
     cp -aL /etc/ssl/certs/ca-certificates.crt "$root/etc/ssl/certs/"; \
     ln -s certs/ca-certificates.crt "$root/etc/ssl/cert.pem"; \
     cp -a /etc/nsswitch.conf /etc/passwd /etc/group /etc/protocols /etc/services \
@@ -233,6 +254,16 @@ RUN apt-get update \
 
 # Stub OpenCode server for the e2e profile and local demos: one static binary.
 FROM scratch AS stub
+ARG BUILD_REVISION
+ARG BUILD_SOURCE
+ARG BUILD_VERSION
+ARG BUILD_CREATED
+LABEL org.opencontainers.image.title="unicron-stub" \
+      org.opencontainers.image.revision="${BUILD_REVISION:-unknown}" \
+      org.opencontainers.image.source="${BUILD_SOURCE:-unknown}" \
+      org.opencontainers.image.version="${BUILD_VERSION:-0.1.0}" \
+      org.opencontainers.image.created="${BUILD_CREATED:-unknown}" \
+      org.opencontainers.image.licenses="MIT"
 COPY --from=cargo-builder /out/bin/stub_opencode /usr/local/bin/stub_opencode
 ENV PATH=/usr/local/bin
 USER 1000:1000
@@ -242,6 +273,16 @@ CMD ["stub_opencode"]
 # setpriv (for dropping privileges before running authored Lean), and the
 # handful of glibc libraries Lean and setpriv need.
 FROM scratch AS verifier
+ARG BUILD_REVISION
+ARG BUILD_SOURCE
+ARG BUILD_VERSION
+ARG BUILD_CREATED
+LABEL org.opencontainers.image.title="unicron-verifier" \
+      org.opencontainers.image.revision="${BUILD_REVISION:-unknown}" \
+      org.opencontainers.image.source="${BUILD_SOURCE:-unknown}" \
+      org.opencontainers.image.version="${BUILD_VERSION:-0.1.0}" \
+      org.opencontainers.image.created="${BUILD_CREATED:-unknown}" \
+      org.opencontainers.image.licenses="MIT"
 COPY --from=cargo-builder /out/bin/intent-proof-verifier /usr/local/bin/intent-proof-verifier
 COPY --from=cargo-builder --chmod=1777 /out/empty-tmp /tmp
 COPY --from=git-tools /out/rootfs/bin/busybox /bin/busybox
@@ -266,6 +307,16 @@ CMD ["intent-proof-verifier"]
 # the app-toolchain stage. Defaults to non-root UID 1000; Compose overrides it
 # with the host runtime user (`UNICRON_UID`/`UNICRON_GID`).
 FROM scratch AS app
+ARG BUILD_REVISION
+ARG BUILD_SOURCE
+ARG BUILD_VERSION
+ARG BUILD_CREATED
+LABEL org.opencontainers.image.title="unicron-app" \
+      org.opencontainers.image.revision="${BUILD_REVISION:-unknown}" \
+      org.opencontainers.image.source="${BUILD_SOURCE:-unknown}" \
+      org.opencontainers.image.version="${BUILD_VERSION:-0.1.0}" \
+      org.opencontainers.image.created="${BUILD_CREATED:-unknown}" \
+      org.opencontainers.image.licenses="MIT"
 COPY --from=app-toolchain /out/rootfs/ /
 COPY --from=cargo-builder --chmod=1777 /out/empty-tmp /tmp
 COPY --from=cargo-builder /out/bin/unicron /usr/local/bin/unicron
@@ -282,6 +333,16 @@ CMD ["unicron", "serve"]
 # Shared full-flow e2e image: app runtime + stub server + Lean verifier, all
 # on one scratch filesystem so the e2e services keep sharing one image tag.
 FROM scratch AS e2e
+ARG BUILD_REVISION
+ARG BUILD_SOURCE
+ARG BUILD_VERSION
+ARG BUILD_CREATED
+LABEL org.opencontainers.image.title="unicron-e2e" \
+      org.opencontainers.image.revision="${BUILD_REVISION:-unknown}" \
+      org.opencontainers.image.source="${BUILD_SOURCE:-unknown}" \
+      org.opencontainers.image.version="${BUILD_VERSION:-0.1.0}" \
+      org.opencontainers.image.created="${BUILD_CREATED:-unknown}" \
+      org.opencontainers.image.licenses="MIT"
 COPY --from=app / /
 COPY --from=cargo-builder /out/bin/stub_opencode /usr/local/bin/stub_opencode
 COPY --from=cargo-builder /out/bin/intent-proof-verifier /usr/local/bin/intent-proof-verifier
@@ -311,6 +372,16 @@ CMD ["unicron", "serve"]
 # and project bootstrap) and CA certificates.
 # ---------------------------------------------------------------------------
 FROM scratch AS unicron
+ARG BUILD_REVISION
+ARG BUILD_SOURCE
+ARG BUILD_VERSION
+ARG BUILD_CREATED
+LABEL org.opencontainers.image.title="unicron" \
+      org.opencontainers.image.revision="${BUILD_REVISION:-unknown}" \
+      org.opencontainers.image.source="${BUILD_SOURCE:-unknown}" \
+      org.opencontainers.image.version="${BUILD_VERSION:-0.1.0}" \
+      org.opencontainers.image.created="${BUILD_CREATED:-unknown}" \
+      org.opencontainers.image.licenses="MIT"
 COPY --from=git-tools /out/rootfs/ /
 COPY --from=cargo-builder --chmod=1777 /out/empty-tmp /tmp
 COPY --from=cargo-builder /out/bin/unicron /usr/local/bin/unicron

@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use unicron_config::{
     Config, DEFAULT_OPENCODE_USERNAME, ENV_OPENCODE_PASSWORD, ENV_OPENCODE_SERVER_PASSWORD,
     ENV_OPENCODE_USERNAME,
@@ -33,9 +34,11 @@ use unicron_core::memory::{
     InMemoryEscalationStore, InMemoryFactoryStateStore, InMemorySessionGateway,
     InMemorySessionStore, InMemoryTicketRepository, InMemoryTranscriptStore,
 };
+use unicron_core::ports::StoredSession;
 use unicron_core::{
-    Actor, ActorRole, Escalation, Intake, RuleBasedGateDecider, SessionRequest, Status, Ticket,
-    TicketId, WorkTrigger, advance, escalate, resume,
+    Actor, ActorRole, Escalation, Intake, RuleBasedGateDecider, SessionHandle, SessionRequest,
+    Status, StorageError, Ticket, TicketId, TranscriptEntry, WorkTrigger, advance, escalate,
+    resume,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
@@ -45,14 +48,63 @@ use crate::bootstrap::{
 };
 use crate::dto::{
     BoardData, BoardEvent, Doc, MutationError, ProjectCreationProgress, ProjectData, SessionInfo,
-    TestResultsDto, TicketDetail, TicketSummary, TranscriptData,
+    TestResultsDto, TicketDetail, TicketSummary, TranscriptData, compare_transcript_timestamps,
 };
 use crate::events::{EventFanout, InMemoryFanout};
 use mapping::{
-    blocked_info, intake_info, intent_proof, next_free_change_id, slugify_title, store_entry,
-    stored_transcript_message, suite_result, supplemental_doc_names, transcript_is_live,
-    transcript_message, valid_change_id,
+    best_practices_audit_records, blocked_info, fallback_transcript_messages, intake_info,
+    intent_proof, next_free_change_id, slugify_title, store_entry, suite_result,
+    supplemental_doc_names, transcript_is_live, transcript_message, valid_change_id,
 };
+
+/// Object-safe session persistence mirror carrying persisted closure state
+/// (a superset of the server `ports::SessionRecords` mirror). Kept here so
+/// the server can read `closed`/`closed_at` without touching the pre-existing
+/// port mirror module; blanket-implemented over every core `SessionStore`.
+pub trait SessionLedger: Send + Sync {
+    fn record_opened<'a>(
+        &'a self,
+        handle: &'a SessionHandle,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+    fn record_closed<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), StorageError>>;
+    fn list_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> BoxFuture<'_, Result<Vec<SessionHandle>, StorageError>>;
+    fn list_session_records_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> BoxFuture<'_, Result<Vec<StoredSession>, StorageError>>;
+}
+
+impl<S: unicron_core::SessionStore> SessionLedger for S {
+    fn record_opened<'a>(
+        &'a self,
+        handle: &'a SessionHandle,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(unicron_core::SessionStore::record_opened(self, handle))
+    }
+
+    fn record_closed<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(unicron_core::SessionStore::record_closed(self, session_id))
+    }
+
+    fn list_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> BoxFuture<'_, Result<Vec<SessionHandle>, StorageError>> {
+        Box::pin(unicron_core::SessionStore::list_for_ticket(self, ticket_id))
+    }
+
+    fn list_session_records_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> BoxFuture<'_, Result<Vec<StoredSession>, StorageError>> {
+        Box::pin(unicron_core::SessionStore::list_session_records_for_ticket(
+            self, ticket_id,
+        ))
+    }
+}
 
 /// Session slots the in-memory fan-out buffers before dropping the oldest for
 /// slow subscribers — one capacity for both stacks (the in-memory wiring and
@@ -69,6 +121,10 @@ pub const RELAY_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Maximum time spent on optional transcript enrichment reads.
 const TRANSCRIPT_ENRICHMENT_BUDGET: Duration = Duration::from_secs(2);
+
+/// Pagination cap for reading an OpenCode session's message list, shared by
+/// the live transcript endpoint and the durable snapshot.
+const TRANSCRIPT_PAGINATION_CAP: usize = 50;
 
 /// The live factory-project binding: `None` until a project is bound.
 /// Shared by every holder; reads snapshot, the swap is one assignment.
@@ -121,7 +177,7 @@ impl Drop for ProjectCreationActivity<'_> {
 pub struct AppServices {
     pub tickets: Arc<dyn BoardTickets>,
     pub sessions: Arc<dyn AgentSessions>,
-    pub session_store: Arc<dyn SessionRecords>,
+    pub session_store: Arc<dyn SessionLedger>,
     pub transcripts: Arc<dyn TranscriptRecords>,
     pub escalations: Arc<dyn EscalationRecords>,
     /// The persisted active-project binding (single-row `factory_state`,
@@ -298,27 +354,34 @@ impl AppServices {
 
         // Live sessions (the registry) plus the persisted history (the
         // session store — sessions the orchestrator's runners opened are
-        // bound there by the transcript mirror), deduplicated by id.
+        // bound there by the transcript mirror), deduplicated by id and
+        // preserving persisted closed state/closed_at across restarts.
         let mut entries = self.registry.list_for_ticket(&id);
-        let known: std::collections::HashSet<String> = entries
-            .iter()
-            .map(|entry| entry.session_id.clone())
-            .collect();
-        for handle in self
+        for record in self
             .session_store
-            .list_for_ticket(id)
+            .list_session_records_for_ticket(id)
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?
         {
-            if !known.contains(&handle.session_id) {
+            if let Some(existing) = entries
+                .iter_mut()
+                .find(|entry| entry.session_id == record.handle.session_id)
+            {
+                existing.closed |= record.closed;
+                existing.active &= !existing.closed;
+                if existing.closed_at.is_none() {
+                    existing.closed_at = record.closed_at;
+                }
+            } else {
                 entries.push(SessionEntry {
-                    session_id: handle.session_id,
-                    ticket_id: handle.ticket_id,
-                    role: handle.role,
-                    model: handle.model,
-                    opened_at: handle.opened_at,
+                    session_id: record.handle.session_id,
+                    ticket_id: record.handle.ticket_id,
+                    role: record.handle.role,
+                    model: record.handle.model,
+                    opened_at: record.handle.opened_at,
                     active: false,
-                    closed: false,
+                    closed: record.closed,
+                    closed_at: record.closed_at,
                 });
             }
         }
@@ -333,6 +396,7 @@ impl AppServices {
                 opened_at: entry.opened_at.to_rfc3339(),
                 active: entry.active,
                 closed: entry.closed,
+                closed_at: entry.closed_at.map(|at| at.to_rfc3339()),
             })
             .collect();
 
@@ -390,6 +454,7 @@ impl AppServices {
                 e2e: results.e2e.as_ref().map(suite_result),
             }),
             intent_proof: ticket.intent_proof.as_ref().map(intent_proof),
+            best_practices_audit: best_practices_audit_records(&ticket),
             proposal,
             supplemental_docs,
             proposal_missing,
@@ -444,44 +509,27 @@ impl AppServices {
 
         let generating = self.registry.is_generating(session_id);
 
-        // Passive read from OpenCode; closed or unreachable sessions fall
-        // back to the mirrored transcript store.
-        let raw_messages = match self
-            .client
-            .list_messages(session_id, &Default::default())
-            .await
-        {
-            Ok(response) => response.data,
+        // Passive read from OpenCode across every message page; closed or
+        // unreachable sessions fall back to the mirrored transcript store.
+        let raw_messages = match self.fetch_all_messages(session_id).await {
+            Ok(messages) => messages,
             Err(error) => {
-                return match self.transcripts.read(session_id).await {
-                    Ok(entries) if !entries.is_empty() => Ok(TranscriptData {
-                        session_id: session_id.to_string(),
-                        messages: entries
-                            .iter()
-                            .filter(|entry| entry.speaker != "reasoning")
-                            .map(stored_transcript_message)
-                            .collect(),
-                        generating,
-                        live: generating,
-                        error: None,
-                    }),
-                    Ok(_) => Ok(TranscriptData {
-                        session_id: session_id.to_string(),
-                        messages: Vec::new(),
-                        generating,
-                        live: generating,
-                        error: Some(format!("transcript unavailable: {error}")),
-                    }),
-                    Err(e) => Ok(TranscriptData {
-                        session_id: session_id.to_string(),
-                        messages: Vec::new(),
-                        generating,
-                        live: generating,
-                        error: Some(format!("transcript unavailable: {error}; store: {e}")),
-                    }),
-                };
+                let error = format!("transcript unavailable: {error}");
+                return Ok(self
+                    .fallback_transcript(session_id, generating, Some(error))
+                    .await);
             }
         };
+
+        // A closed session can answer successfully with an empty message list
+        // while its mirrored fallback still has entries: serve the fallback
+        // rather than an empty transcript.
+        if raw_messages.is_empty() {
+            let fallback = self.fallback_transcript(session_id, generating, None).await;
+            if !fallback.messages.is_empty() || fallback.error.is_some() {
+                return Ok(fallback);
+            }
+        }
 
         // Passive enrichment reads: active sessions determine subagent status
         // and liveness; the session location supplies shell-output context.
@@ -498,11 +546,15 @@ impl AppServices {
 
             let mut messages = Vec::with_capacity(raw_messages.len());
             for message in &raw_messages {
-                messages.push(
+                let mapped =
                     transcript_message(&self.client, location.as_deref(), &active, message, 0)
-                        .await,
-                );
+                        .await;
+                if mapped.is_renderable() {
+                    messages.push(mapped);
+                }
             }
+            messages
+                .sort_by(|a, b| compare_transcript_timestamps(a.at.as_deref(), b.at.as_deref()));
             let live = generating || session_active || transcript_is_live(&messages);
             (messages, live)
         };
@@ -513,9 +565,14 @@ impl AppServices {
             Err(_) => {
                 let mut messages = Vec::with_capacity(raw_messages.len());
                 for message in &raw_messages {
-                    messages
-                        .push(mapping::transcript_message_fallback(&self.client, message).await);
+                    let mapped = mapping::transcript_message_fallback(&self.client, message).await;
+                    if mapped.is_renderable() {
+                        messages.push(mapped);
+                    }
                 }
+                messages.sort_by(|a, b| {
+                    compare_transcript_timestamps(a.at.as_deref(), b.at.as_deref())
+                });
                 let live = generating || session_active || transcript_is_live(&messages);
                 (messages, live)
             }
@@ -528,6 +585,70 @@ impl AppServices {
             live,
             error: None,
         })
+    }
+
+    /// Paginate through all OpenCode message pages with the shared cap.
+    async fn fetch_all_messages(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<unicron_opencode_client::types::message::SessionMessage>, String> {
+        let mut query = MessageListQuery::default();
+        let mut messages = Vec::new();
+        for page in 0..TRANSCRIPT_PAGINATION_CAP {
+            let response = self
+                .client
+                .list_messages(session_id, &query)
+                .await
+                .map_err(|error| error.to_string())?;
+            messages.extend(response.data);
+            match response.cursor.next {
+                Some(cursor) if page + 1 < TRANSCRIPT_PAGINATION_CAP => {
+                    query.cursor = Some(cursor);
+                }
+                Some(_) => {
+                    return Err("transcript truncated at the pagination cap".to_string());
+                }
+                None => break,
+            }
+        }
+        Ok(messages)
+    }
+
+    /// The mirrored fallback for a session: every stored entry (no row cap),
+    /// reasoning excluded, blank/unrenderable entries dropped, chronological
+    /// oldest-first.
+    async fn fallback_transcript(
+        &self,
+        session_id: &str,
+        generating: bool,
+        live_error: Option<String>,
+    ) -> TranscriptData {
+        match self.transcripts.read(session_id).await {
+            Ok(entries) if !entries.is_empty() => TranscriptData {
+                session_id: session_id.to_string(),
+                messages: fallback_transcript_messages(&entries),
+                generating,
+                live: generating,
+                error: None,
+            },
+            Ok(_) => TranscriptData {
+                session_id: session_id.to_string(),
+                messages: Vec::new(),
+                generating,
+                live: generating,
+                error: live_error,
+            },
+            Err(error) => TranscriptData {
+                session_id: session_id.to_string(),
+                messages: Vec::new(),
+                generating,
+                live: generating,
+                error: Some(match live_error {
+                    Some(live_error) => format!("{live_error}; store: {error}"),
+                    None => format!("transcript unavailable: {error}"),
+                }),
+            },
+        }
     }
 
     // --- mutations ----------------------------------------------------------
@@ -1079,28 +1200,19 @@ impl AppServices {
             opened_at: handle.opened_at.to_rfc3339(),
             active: false,
             closed: false,
+            closed_at: None,
         })
     }
 
-    /// Stop every open session linked to a blocked ticket: snapshot the
-    /// transcripts, close the sessions, keep the ticket blocked.
+    /// Stop every open session linked to a ticket: snapshot the transcripts,
+    /// close the sessions, keep the ticket's status. Reuses the same
+    /// finalization routine terminal transitions use; snapshot failures leave
+    /// the affected session open.
     pub async fn stop_sessions(&self, id: TicketId) -> Result<u32, MutationError> {
-        let open = self.registry.open_for_ticket(&id);
-        let mut closed = 0u32;
-        for entry in open {
-            // Snapshot first: closing a real OpenCode session discards it.
-            if let Err(e) = self.snapshot_transcript(&entry.session_id).await {
-                tracing::warn!(session = %entry.session_id, "saving transcript snapshot failed: {e}");
-            }
-            if let Err(e) = self.sessions.close(&entry.session_id).await {
-                tracing::warn!(session = %entry.session_id, "closing session failed: {e}");
-            }
-            if let Err(e) = self.session_store.record_closed(&entry.session_id).await {
-                tracing::warn!(session = %entry.session_id, "recording closed session failed: {e}");
-            }
-            self.registry.mark_closed(&entry.session_id);
-            closed += 1;
-        }
+        let closed = self
+            .finalize_ticket_sessions(id)
+            .await
+            .map_err(|error| MutationError::new("storage", error))?;
         if closed > 0 {
             self.fanout.publish(BoardEvent::SessionActivity {
                 ticket_id: id.to_string(),
@@ -1116,45 +1228,82 @@ impl AppServices {
         Ok(closed)
     }
 
-    async fn snapshot_transcript(&self, session_id: &str) -> Result<(), String> {
+    /// Snapshot one session's transcript into the durable fallback (audit-
+    /// factory-runs design D2/D3). Shared by the orchestrator's finalizer port
+    /// and terminal-transition finalization.
+    pub async fn snapshot_session_transcript(&self, session_id: &str) -> Result<(), String> {
         for _ in 0..3 {
             let expected = self
                 .transcripts
                 .read(session_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            let mut query = MessageListQuery::default();
-            let mut snapshot = Vec::new();
-            for page in 0..50 {
-                match self.client.list_messages(session_id, &query).await {
-                    Ok(response) => {
-                        snapshot.extend(response.data.iter().filter_map(store_entry));
-                        match response.cursor.next {
-                            Some(cursor) if page < 49 => query.cursor = Some(cursor),
-                            Some(_) => {
-                                return Err("transcript snapshot truncated at the pagination cap"
-                                    .to_string());
-                            }
-                            None => {
-                                if self
-                                    .transcripts
-                                    .replace(session_id, &expected, &snapshot)
-                                    .await
-                                    .map_err(|e| e.to_string())?
-                                {
-                                    return Ok(());
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        return Err(e.to_string());
-                    }
-                }
+            let mut snapshot: Vec<TranscriptEntry> = self
+                .fetch_all_messages(session_id)
+                .await?
+                .iter()
+                .filter_map(store_entry)
+                .collect();
+            snapshot.sort_by_key(|entry| entry.at);
+            if self
+                .transcripts
+                .replace(session_id, &expected, &snapshot)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(());
             }
         }
         Err("transcript changed during snapshot".to_string())
+    }
+
+    /// Finalize every open session linked to a ticket (audit-factory-runs
+    /// design D3): registry entries plus persisted open records, deduplicated.
+    /// Each session is snapshotted first; only a successful snapshot closes
+    /// OpenCode, records persisted closure, and marks the live registry
+    /// entry closed. A snapshot failure logs a warning and leaves that session
+    /// open for a later retry; repeated calls skip already-closed sessions.
+    pub async fn finalize_ticket_sessions(&self, id: TicketId) -> Result<u32, String> {
+        let mut open_ids: Vec<String> = self
+            .registry
+            .open_for_ticket(&id)
+            .into_iter()
+            .map(|entry| entry.session_id)
+            .collect();
+        let mut seen: HashSet<String> = open_ids.iter().cloned().collect();
+        for record in self
+            .session_store
+            .list_session_records_for_ticket(id)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if !record.closed && seen.insert(record.handle.session_id.clone()) {
+                open_ids.push(record.handle.session_id);
+            }
+        }
+
+        let mut closed = 0u32;
+        for session_id in open_ids {
+            // Snapshot first: closing a real OpenCode session discards it.
+            // A failed snapshot must not be followed by a close — the session
+            // stays open so a later retry can preserve its transcript.
+            if let Err(error) = self.snapshot_session_transcript(&session_id).await {
+                tracing::warn!(
+                    session = %session_id,
+                    "saving transcript snapshot failed; leaving session open: {error}"
+                );
+                continue;
+            }
+            if let Err(error) = self.sessions.close(&session_id).await {
+                tracing::warn!(session = %session_id, "closing session failed: {error}");
+            }
+            if let Err(error) = self.session_store.record_closed(&session_id).await {
+                tracing::warn!(session = %session_id, "recording closed session failed: {error}");
+            }
+            self.registry.mark_closed(&session_id);
+            closed += 1;
+        }
+        Ok(closed)
     }
 
     // --- helpers ------------------------------------------------------------
@@ -1188,6 +1337,15 @@ impl AppServices {
             .save(ticket)
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?;
+        let entered_terminal = prior_status.is_some_and(|prior| prior != ticket.status)
+            && matches!(ticket.status, Status::Done | Status::Blocked);
+        if entered_terminal && let Err(error) = self.finalize_ticket_sessions(ticket.id).await {
+            tracing::warn!(
+                ticket = %ticket.id,
+                status = %ticket.status,
+                "finalizing ticket sessions failed: {error}"
+            );
+        }
         self.fanout.publish(BoardEvent::TicketUpdated {
             ticket_id: ticket.id.to_string(),
             status: ticket.status.to_string(),

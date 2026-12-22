@@ -18,8 +18,10 @@ pub struct SessionEntry {
     pub opened_at: DateTime<Utc>,
     /// The session is currently generating (OpenCode reported activity).
     pub active: bool,
-    /// Closed by a human stop action.
+    /// Persisted closed state (closed by a stop/finalization action).
     pub closed: bool,
+    /// When the session was closed, when known.
+    pub closed_at: Option<DateTime<Utc>>,
 }
 
 /// Live session registry (shared mutable state, mutex-guarded).
@@ -57,6 +59,7 @@ impl SessionRegistry {
             opened_at: handle.opened_at,
             active: false,
             closed: false,
+            closed_at: None,
         });
     }
 
@@ -87,6 +90,9 @@ impl SessionRegistry {
         {
             entry.closed = true;
             entry.active = false;
+            if entry.closed_at.is_none() {
+                entry.closed_at = Some(Utc::now());
+            }
         }
     }
 
