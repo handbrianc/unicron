@@ -515,9 +515,14 @@ fn bind_handle(created: &SessionCreatedEvent) -> Option<SessionHandle> {
     })
 }
 
-/// `<provider>/<model>` — the config-shaped spelling the gateway sends.
+/// `<provider>/<model>[#<variant>]` — the config-shaped spelling the gateway sends.
 fn model_id(model: &ModelRef) -> String {
-    format!("{}/{}", model.provider_id, model.id)
+    let mut id = format!("{}/{}", model.provider_id, model.id);
+    if let Some(variant) = &model.variant {
+        id.push('#');
+        id.push_str(variant);
+    }
+    id
 }
 
 /// Maps one session-scoped event onto a persisted transcript entry,

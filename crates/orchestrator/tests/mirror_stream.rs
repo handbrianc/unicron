@@ -139,6 +139,53 @@ async fn a_scripted_stream_binds_sessions_and_mirrors_transcripts() {
 }
 
 #[tokio::test]
+async fn session_created_preserves_model_variants_in_history() {
+    let server = wiremock::MockServer::start().await;
+    let ticket = uuid::Uuid::now_v7();
+    let mut low = session_created("ses_low", format!("unicron planner for ticket {ticket}"));
+    low["data"]["model"]["variant"] = json!("low");
+    let mut high = session_created("ses_high", format!("unicron planner for ticket {ticket}"));
+    high["data"]["model"]["variant"] = json!("high");
+    mount_stream(&server, &sse_body(&[low, high]), 1).await;
+
+    let mirror = mirror(&server);
+    let (shutdown, receiver) = watch::channel(false);
+    let task = mirror.clone().spawn(receiver);
+    until(|| async {
+        mirror
+            .sessions()
+            .list_for_ticket(ticket)
+            .await
+            .unwrap()
+            .len()
+            == 2
+    })
+    .await;
+
+    let bound = mirror.sessions().list_for_ticket(ticket).await.unwrap();
+    for (session_id, model) in [
+        ("ses_low", "test-provider/test-model#low"),
+        ("ses_high", "test-provider/test-model#high"),
+    ] {
+        assert_eq!(
+            bound
+                .iter()
+                .find(|session| session.session_id == session_id)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some(model)
+        );
+    }
+
+    shutdown.send(true).unwrap();
+    tokio::time::timeout(STOP, task)
+        .await
+        .expect("mirror stops on shutdown")
+        .expect("no panic");
+}
+
+#[tokio::test]
 async fn a_failed_subscribe_is_retried_and_the_mirror_survives() {
     let server = wiremock::MockServer::start().await;
     // First subscribe attempt fails (server not ready); the next one streams.
