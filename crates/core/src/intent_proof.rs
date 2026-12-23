@@ -478,7 +478,11 @@ fn generate_evidence_module(
             module,
             "    {{ name := {}, passed := {}, summary := {} }}{comma}",
             lean_string(name),
-            if suite.passed { "true" } else { "false" },
+            if suite.satisfies_required() {
+                "true"
+            } else {
+                "false"
+            },
             lean_string(&suite.summary)
         );
     }
@@ -1121,18 +1125,19 @@ mod tests {
     }
 
     fn passing_results() -> TestResults {
+        let suite = |summary: &str| SuiteResult {
+            passed: true,
+            summary: summary.to_string(),
+            output_ref: Some("openspec/changes/demo-change/evidence/verification.log".to_string()),
+            status: crate::ticket::SuiteStatus::Executed,
+            evidence: vec!["tests/verification.rs".to_string()],
+            residual_risk: None,
+        };
         TestResults {
-            unit: Some(SuiteResult {
-                passed: true,
-                summary: "42 passed".to_string(),
-                output_ref: None,
-            }),
-            integration: Some(SuiteResult {
-                passed: true,
-                summary: "7 passed".to_string(),
-                output_ref: None,
-            }),
+            unit: Some(suite("42 passed")),
+            integration: Some(suite("7 passed")),
             e2e: None,
+            residual_risk: None,
         }
     }
 
@@ -1622,9 +1627,13 @@ end UnicronProofs
                     passed: false,
                     summary: "1 failed".to_string(),
                     output_ref: None,
+                    status: crate::ticket::SuiteStatus::Executed,
+                    evidence: Vec::new(),
+                    residual_risk: None,
                 }),
                 integration: passing_results().integration,
                 e2e: None,
+                residual_risk: None,
             })
             .unwrap(),
         )

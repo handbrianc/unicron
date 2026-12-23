@@ -14,9 +14,10 @@ use std::{
 
 use crate::dto::{
     BestPracticesAuditInfo, BoardData, COLUMNS, IntakeInfo, IntentClaimDto, IntentProofDto,
-    KeptPieceInfo, OmittedPieceInfo, PracticeAttestationInfo, ProofArtifactDto, QaAdherenceInfo,
-    SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary, TranscriptData, TranscriptMessage,
-    TranscriptModel, TranscriptPart, compare_transcript_timestamps, parse_session_model,
+    KeptPieceInfo, LifecycleDto, OmittedPieceInfo, PlannedSuiteDto, PracticeAttestationInfo,
+    ProofArtifactDto, QaAdherenceInfo, SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary,
+    TranscriptData, TranscriptMessage, TranscriptModel, TranscriptPart, VerificationPlanDto,
+    compare_transcript_timestamps, parse_session_model,
 };
 
 /// Accessible theme toggle in the topbar. Its first render is deterministic on
@@ -1420,25 +1421,72 @@ fn card_view(
     }
 }
 
-/// One recorded suite in the "Test results" section: the suite label, the
-/// pass/fail verdict (the cards' chip vocabulary; `chip warn` marks the
-/// failing case), the summary, and the muted output reference when recorded.
+/// One recorded suite in the "Test results" section: the suite label, its
+/// explicit execution status and honest verdict, the summary, evidence paths,
+/// output reference, and residual risk when recorded.
 fn suite_row(label: &'static str, suite: SuiteResultDto) -> impl IntoView {
-    let (verdict_class, verdict) = if suite.passed {
-        ("chip", "pass")
+    let SuiteResultDto {
+        passed,
+        summary,
+        output_ref,
+        status,
+        evidence,
+        residual_risk,
+    } = suite;
+    let normalized_status = if status.trim().is_empty() {
+        "unspecified".to_string()
     } else {
-        ("chip warn", "fail")
+        status
     };
+    let (verdict_class, verdict) = match normalized_status.as_str() {
+        "executed" => {
+            if passed {
+                ("chip", "pass")
+            } else {
+                ("chip warn", "fail")
+            }
+        }
+        "inapplicable" => ("chip warn", "inapplicable"),
+        "not_run" => ("chip warn", "not_run"),
+        "manual" => ("chip warn", "manual"),
+        _ => ("chip warn", "unspecified"),
+    };
+    let evidence_view = (!evidence.is_empty()).then(|| {
+        let rows: Vec<_> = evidence
+            .into_iter()
+            .map(|path| view! { <li>{path}</li> })
+            .collect();
+        view! {
+            <div class="suite-evidence">
+                <span class="muted">"Evidence: "</span>
+                <ul class="suite-evidence-list">{rows}</ul>
+            </div>
+        }
+    });
+    let residual_view = residual_risk.map(|risk| {
+        view! {
+            <div class="suite-residual-risk">
+                <strong>"Residual risk: "</strong>
+                {risk}
+            </div>
+        }
+    });
+    let output_ref_view = output_ref
+        .map(|output| view! { <span class="muted suite-output-ref">" — "{output}</span> });
+    let status_class = format!("chip suite-status suite-status-{normalized_status}");
+    let data_status = normalized_status.clone();
     view! {
-        <li>
+        <li class="suite-row" data-status=data_status>
             <span class="chip">{label}</span>
+            " "
+            <span class=status_class>{normalized_status}</span>
             " "
             <span class=verdict_class>{verdict}</span>
             " "
-            <span>{suite.summary}</span>
-            {suite
-                .output_ref
-                .map(|output| view! { <span class="muted">" — "{output}</span> })}
+            <span>{summary}</span>
+            {output_ref_view}
+            {evidence_view}
+            {residual_view}
         </li>
     }
 }
@@ -1454,12 +1502,21 @@ fn test_results_view(results: TestResultsDto) -> impl IntoView {
         unit,
         integration,
         e2e,
+        residual_risk,
     } = results;
     let rows: Vec<_> = [("unit", unit), ("integration", integration), ("e2e", e2e)]
         .into_iter()
         .filter_map(|(label, suite)| suite.map(|suite| suite_row(label, suite)))
         .collect();
     let no_rows = rows.is_empty();
+    let residual = residual_risk.map(|risk| {
+        view! {
+            <p class="test-results-residual-risk">
+                <strong>"Residual risk: "</strong>
+                {risk}
+            </p>
+        }
+    });
     view! {
         <section class="detail-section">
             <h3>"Test results"</h3>
@@ -1467,6 +1524,134 @@ fn test_results_view(results: TestResultsDto) -> impl IntoView {
                 {rows}
             </ul>
             {no_rows.then(|| view! { <p class="muted">"No suite results recorded."</p> })}
+            {residual}
+        </section>
+    }
+}
+
+/// One planned suite row in the verification-plan section.
+fn planned_suite_row(label: &'static str, suite: PlannedSuiteDto) -> impl IntoView {
+    let PlannedSuiteDto {
+        command,
+        runnable,
+        evidence,
+        test_paths,
+    } = suite;
+    let runnable_class = if runnable { "chip" } else { "chip warn" };
+    let runnable_label = if runnable { "runnable" } else { "not runnable" };
+    let paths = test_paths.join(", ");
+    let evidence_view = (!evidence.trim().is_empty()).then(|| {
+        view! { <div class="muted plan-evidence">"Evidence: "{evidence}</div> }
+    });
+    let paths_view = (!test_paths.is_empty()).then(|| {
+        view! { <div class="muted plan-test-paths">"Test paths: "{paths}</div> }
+    });
+    view! {
+        <li class="plan-suite" data-runnable=runnable.to_string()>
+            <span class="chip">{label}</span>
+            " "
+            <span class=runnable_class>{runnable_label}</span>
+            " "
+            <code class="plan-command">{command}</code>
+            {evidence_view}
+            {paths_view}
+        </li>
+    }
+}
+
+/// Compact verification-plan section: planned suite commands, runnability,
+/// capability evidence, repository test paths, and the environment summary.
+fn verification_plan_view(plan: VerificationPlanDto) -> impl IntoView {
+    let VerificationPlanDto {
+        unit,
+        integration,
+        e2e,
+        environment,
+    } = plan;
+    let rows: Vec<_> = [("unit", unit), ("integration", integration), ("e2e", e2e)]
+        .into_iter()
+        .filter_map(|(label, suite)| suite.map(|suite| planned_suite_row(label, suite)))
+        .collect();
+    let no_rows = rows.is_empty();
+    let environment_view = (!environment.trim().is_empty()).then(|| {
+        view! { <p class="muted plan-environment">"Environment: "{environment}</p> }
+    });
+    view! {
+        <section class="detail-section verification-plan">
+            <h3>"Verification plan"</h3>
+            {environment_view}
+            <ul class="sessions plan-suites">{rows}</ul>
+            {no_rows.then(|| view! { <p class="muted">"No planned suites recorded."</p> })}
+        </section>
+    }
+}
+
+/// Compact post-Done lifecycle section: completion state, archive/spec sync,
+/// commit/branch, cleaned artifacts, guidance update, and any failure reason.
+fn lifecycle_view(report: LifecycleDto) -> impl IntoView {
+    let LifecycleDto {
+        change_id,
+        completed,
+        archived,
+        archive_path,
+        specs_synced,
+        committed,
+        commit_sha,
+        branch,
+        cleaned,
+        guidance_updated,
+        error,
+        at,
+    } = report;
+    let status_class = if completed { "chip" } else { "chip warn" };
+    let status_label = if completed { "completed" } else { "failed" };
+    let archive_detail = format!(
+        "{}{}",
+        if archived { "yes" } else { "no" },
+        archive_path
+            .map(|path| format!(" ({path})"))
+            .unwrap_or_default()
+    );
+    let specs_detail = if specs_synced.is_empty() {
+        "none".to_string()
+    } else {
+        specs_synced.join(", ")
+    };
+    let commit_detail = format!(
+        "{}{}{}",
+        if committed { "yes" } else { "no" },
+        commit_sha.map(|sha| format!(" {sha}")).unwrap_or_default(),
+        branch
+            .map(|branch| format!(" on {branch}"))
+            .unwrap_or_default()
+    );
+    let cleaned_detail = if cleaned.is_empty() {
+        "nothing".to_string()
+    } else {
+        cleaned.join(", ")
+    };
+    let guidance_label = if guidance_updated { "yes" } else { "no" };
+    let error_view = error.map(|reason| {
+        view! { <p class="lifecycle-error chip warn">"Lifecycle error: "{reason}</p> }
+    });
+    view! {
+        <section class="detail-section lifecycle">
+            <h3>"Project lifecycle"</h3>
+            <div class="lifecycle-head">
+                <span class=status_class>{status_label}</span>
+                " "
+                <span class="chip">{change_id}</span>
+                " "
+                <span class="muted lifecycle-timestamp">{at}</span>
+            </div>
+            <ul class="sessions lifecycle-details">
+                <li>"Archived: "{archive_detail}</li>
+                <li>"Specs synced: "{specs_detail}</li>
+                <li>"Committed: "{commit_detail}</li>
+                <li>"Cleaned: "{cleaned_detail}</li>
+                <li>"Guidance updated: "{guidance_label}</li>
+            </ul>
+            {error_view}
         </section>
     }
 }
@@ -1734,6 +1919,7 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
         total_chars,
         budget_chars,
         selection_ran,
+        selection_reused,
         selection_skipped_reason,
         failure_stage,
         qa_adherence,
@@ -1765,6 +1951,8 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
     let omitted_rows: Vec<_> = omitted_pieces.into_iter().map(omitted_piece_row).collect();
     let selection_missing = if selection_ran {
         "Selection model not recorded"
+    } else if selection_reused {
+        "Selection reused from a previous step"
     } else {
         "Selection not run"
     };
@@ -1780,6 +1968,8 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
             <div class="audit-record-head">
                 <span class="chip audit-role">{role}</span>
                 <span class=outcome_class>{outcome}</span>
+                {selection_reused
+                    .then(|| view! { <span class="chip audit-selection-reused">"selection reused"</span> })}
                 {has_missing
                     .then(|| {
                         view! {
@@ -2108,6 +2298,10 @@ fn detail_view(
 
             {data.test_results.clone().map(test_results_view)}
 
+            {data.verification_plan.clone().map(verification_plan_view)}
+
+            {data.lifecycle.clone().map(lifecycle_view)}
+
             {data.intent_proof.clone().map(intent_proof_view)}
 
             {best_practices_audit_view(data.best_practices_audit.clone())}
@@ -2427,9 +2621,21 @@ fn part_view(part: &TranscriptPart) -> AnyView {
             input,
             output,
             error,
+            exit,
+            truncated,
+            output_ref,
             ..
         } => {
             let live = matches!(status.as_str(), "streaming" | "running");
+            let exit_view = exit
+                .clone()
+                .map(|exit| view! { <span class="part-exit">"exit "{exit}</span> });
+            let truncated_view = truncated.then(|| {
+                view! { <span class="part-truncated muted">"output truncated"</span> }
+            });
+            let output_ref_view = output_ref.clone().map(|reference| {
+                view! { <div class="part-output-ref muted">"Source: "{reference}</div> }
+            });
             view! {
                 <div class="part part-tool" data-status=status.clone()>
                     <div class="part-head">
@@ -2437,6 +2643,7 @@ fn part_view(part: &TranscriptPart) -> AnyView {
                         <span class=format!("part-status status-{status}")>
                             {status.clone()}
                         </span>
+                        {exit_view}
                     </div>
                     {input
                         .clone()
@@ -2451,9 +2658,11 @@ fn part_view(part: &TranscriptPart) -> AnyView {
                                 )>{output}</pre>
                             }
                         })}
+                    {truncated_view}
                     {error
                         .clone()
                         .map(|error| view! { <pre class="part-error">{error}</pre> })}
+                    {output_ref_view}
                 </div>
             }
             .into_any()
@@ -2796,6 +3005,7 @@ mod tests {
                 total_chars: 53,
                 budget_chars: 100,
                 selection_ran: true,
+                selection_reused: true,
                 selection_skipped_reason: None,
                 failure_stage: None,
                 qa_adherence: None,
@@ -2817,6 +3027,7 @@ mod tests {
             "Best practices audit",
             "implementer",
             "completed",
+            "selection reused",
             "litellm/deepseek-ai/DeepSeek-V4-Flash",
             "effort: high",
             "provider/selector",

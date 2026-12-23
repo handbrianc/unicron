@@ -10,7 +10,12 @@
  *  4. writes the discovered ports to e2e/.state.json for the tests.
  */
 
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import {
+  execFileSync,
+  spawn,
+  spawnSync,
+  type ChildProcess,
+} from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,9 +33,9 @@ const stateFile = path.join(here, ".state.json");
  * live stack cover the real bootstrap path.
  */
 function seedBootstrapMarkers(project: string) {
-  fs.mkdirSync(path.join(project, ".git"), { recursive: true });
   fs.mkdirSync(path.join(project, ".codegraph"), { recursive: true });
   fs.mkdirSync(path.join(project, "openspec"), { recursive: true });
+  fs.mkdirSync(path.join(project, "openspec", "specs"), { recursive: true });
   fs.writeFileSync(
     path.join(project, "openspec", "config.yaml"),
     "# Fixture OpenSpec configuration\n",
@@ -56,6 +61,23 @@ function seedBootstrapMarkers(project: string) {
     path.join(project, "AGENTS.md"),
     "# Project Agents\n\nProject-specific guidance for the board fixture.\n\n<!-- CODEGRAPH_START -->\n## CodeGraph\n<!-- CODEGRAPH_END -->\n",
   );
+  // A real git repository with an initial commit: the post-Done project
+  // lifecycle archives/refreshes/commits in the fixture project, so git must
+  // accept the add and commit commands (not merely a `.git` directory).
+  const git = (args: string[]) =>
+    execFileSync("git", args, { cwd: project, stdio: "ignore" });
+  git(["init", "-q"]);
+  git(["add", "-A"]);
+  git([
+    "-c",
+    "user.name=Unicron",
+    "-c",
+    "user.email=unicron@localhost",
+    "commit",
+    "-q",
+    "-m",
+    "fixture baseline",
+  ]);
 }
 
 function run(cmd: string, args: string[], cwd = repoRoot) {

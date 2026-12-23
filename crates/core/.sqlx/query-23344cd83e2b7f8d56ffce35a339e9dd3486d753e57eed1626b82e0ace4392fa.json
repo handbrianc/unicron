@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id, title, status, created_at, updated_at, version,\n                   openspec, openspec_change, approval, atomicity,\n                   current_state_doc, project, intake, dashboard_facing, test_results,\n                   intent_proof, blocked, blocked_case, blocked_reason,\n                   consecutive_failures, failure_history, gate_results\n            FROM tickets WHERE id = $1\n            ",
+  "query": "\n            SELECT id, title, status, created_at, updated_at, version,\n                   openspec, openspec_change, approval, atomicity,\n                   current_state_doc, project, intake, dashboard_facing, test_results,\n                   intent_proof, verification_plan, lifecycle, blocked, blocked_case,\n                   blocked_reason, consecutive_failures, failure_history, gate_results\n            FROM tickets WHERE id = $1\n            ",
   "describe": {
     "columns": [
       {
@@ -181,6 +181,28 @@
       },
       {
         "ordinal": 16,
+        "name": "verification_plan",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "verification_plan"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "lifecycle",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tickets",
+            "name": "lifecycle"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
         "name": "blocked",
         "type_info": "Jsonb",
         "origin": {
@@ -191,7 +213,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 19,
         "name": "blocked_case",
         "type_info": "Text",
         "origin": {
@@ -202,7 +224,7 @@
         }
       },
       {
-        "ordinal": 18,
+        "ordinal": 20,
         "name": "blocked_reason",
         "type_info": "Text",
         "origin": {
@@ -213,7 +235,7 @@
         }
       },
       {
-        "ordinal": 19,
+        "ordinal": 21,
         "name": "consecutive_failures",
         "type_info": "Int4",
         "origin": {
@@ -224,7 +246,7 @@
         }
       },
       {
-        "ordinal": 20,
+        "ordinal": 22,
         "name": "failure_history",
         "type_info": "Jsonb",
         "origin": {
@@ -235,7 +257,7 @@
         }
       },
       {
-        "ordinal": 21,
+        "ordinal": 23,
         "name": "gate_results",
         "type_info": "Jsonb",
         "origin": {
@@ -271,10 +293,12 @@
       true,
       true,
       true,
+      true,
+      true,
       false,
       false,
       false
     ]
   },
-  "hash": "771cefc1d397f676617a9e4edcbdba190712a4cb128503685c41b7068dcb5d88"
+  "hash": "23344cd83e2b7f8d56ffce35a339e9dd3486d753e57eed1626b82e0ace4392fa"
 }

@@ -423,6 +423,62 @@ context: |
     `npm test`), and image provenance (build `app` with explicit args and
     assert OCI labels via `docker image inspect`).
 
+  ## Factory run quality hardening (harden-factory-run-quality)
+  - Verification plan at Definition of Ready: `openspec/changes/<id>/verification-plan.json`
+    (`unit`/`integration`/required `e2e`, each planned suite with command,
+    `runnable`, capability evidence, and repository-relative test paths; plus
+    `environment`) is attached by the server's DoR derivation and by
+    `apply_change_artifacts`; the gate refuses missing plans, unrunnable suites
+    (naming the suite and recorded reason), missing evidence/test paths, and
+    dashboard-facing tickets without a browser E2E plan. Planner/gatekeeper/
+    implementer/verifier prompts direct creating/confirming the plan and
+    treating missing capability as an explicit blocked/failed outcome rather
+    than a silent pass.
+  - Honest suite/test evidence: `SuiteResult` adds explicit `status`
+    (`executed`, `inapplicable`, `not_run`, `manual`, `unspecified`),
+    repo-relative `evidence` paths, and `residual_risk`; `TestResults` adds
+    top-level `residual_risk`. Executed passes require a non-empty summary,
+    repo-relative evidence and output_ref; inapplicable suites require a
+    justification and recorded residual risk and are refused for
+    dashboard-facing E2E; not_run/manual/unspecified never satisfy Done;
+    `/tmp`, absolute, escaping, and URL-like paths are refused. Intent-proof
+    suite satisfaction uses the status-aware rule.
+  - Post-Done project lifecycle: `LifecycleReport` is a DoD gate input recorded
+    on the ticket (`tickets.lifecycle`, migration 0007) and the runner invokes
+    a `ProjectLifecycle` port before advancing to Done when every other DoD
+    input passes. The server's `SystemProjectLifecycle` idempotently cleans
+    verified ELF core dumps under the project root (skipping `.git`,
+    `node_modules`, `target`, and evidence), runs/verifies `openspec archive
+    <id> --yes --json` and synced spec directories, refreshes a managed
+    `<!-- unicron:lifecycle:start/end -->` block in project `AGENTS.md`, and
+    commits with the Unicron identity (`git add -A`; nothing-to-commit is a
+    successful no-op). Failures refuse Done and become a failed verifier step.
+  - Prompt/cache/tool-churn reduction: task prompts lead with the
+    role-invariant verdict protocol and operating rules before dynamic pieces,
+    ticket context, step asks, and role blocks; retry failure context is
+    injected for non-verifier roles too; operating rules require batching
+    related shell/build/test calls and forbid harnesses/evidence outside the
+    repo. `RoleRunner` caches successful bestpractices selections keyed by
+    ticket/role/status/change/context fingerprint/budget: a hit skips both
+    selection turns and selection switches, records `selection_reused` in the
+    audit, and builds the task prompt with full ticket context. `SidecarLibrary`
+    precomputes its document catalog at construction.
+  - Transcript tool observability: `TranscriptEntry.tools` carries
+    `TranscriptToolCall` values (id, name, status, bounded/redacted input and
+    output, output_truncated, `opencode://` output_ref, exit, error) captured
+    from assistant ToolParts and ShellMessages with credentials/tokens
+    redacted and middle-truncated (input 4000, output 8000, error 4000).
+    Gateway mapping populates them; snapshot `store_entry` records them;
+    fallback reconstructs structured `TranscriptPart::Tool` parts with
+    `exit`/`truncated`/`output_ref` and keeps tool-only entries; the board
+    renders exit/truncation/reference details. Snapshots prepend one bounded
+    `context` entry (ticket title/status/change/intake/proposal/current-state)
+    when the session's ticket carries meaningful context.
+  - Persistence/DTO/UI: migration `0007_ticket_verification_lifecycle.sql`
+    adds nullable JSONB `verification_plan` and `lifecycle`; ticket drill-down
+    DTOs/board render verification plan, lifecycle report, suite status/
+    evidence/residual risk, and selection reuse.
+
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.
   - MANDATORY change lifecycle — every change MUST have: its own branch or worktree

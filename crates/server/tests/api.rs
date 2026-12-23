@@ -269,6 +269,25 @@ fn write_project(dir: &Path) {
     )
     .unwrap();
     std::fs::write(prepared.join("design.md"), "## Design\n\nthe design\n").unwrap();
+    std::fs::write(
+        prepared.join("verification-plan.json"),
+        r#"{
+            "unit": {
+                "command": "cargo test --lib",
+                "runnable": true,
+                "evidence": "unit tests run in the execution environment",
+                "test_paths": ["tests/unit.rs"]
+            },
+            "integration": {
+                "command": "cargo test --test api",
+                "runnable": true,
+                "evidence": "integration tests run in the execution environment",
+                "test_paths": ["tests/api.rs"]
+            },
+            "environment": "execution environment probed: toolchain available"
+        }"#,
+    )
+    .unwrap();
 
     let empty = dir.join("openspec/changes/empty-change");
     std::fs::create_dir_all(&empty).unwrap();
@@ -531,6 +550,21 @@ async fn create_from_openspec_change_with_docs() {
     let docs = detail["supplemental_docs"].as_array().unwrap();
     assert_eq!(docs.len(), 1, "{detail}");
     assert_eq!(docs[0]["name"], "design.md");
+    assert_eq!(
+        detail["verification_plan"]["unit"]["command"], "cargo test --lib",
+        "{detail}"
+    );
+    assert_eq!(detail["verification_plan"]["unit"]["runnable"], true);
+    assert_eq!(
+        detail["verification_plan"]["integration"]["test_paths"],
+        json!(["tests/api.rs"])
+    );
+    assert!(
+        detail["verification_plan"]["environment"]
+            .as_str()
+            .is_some_and(|environment| !environment.is_empty()),
+        "{detail}"
+    );
 
     // A change without a proposal on disk starts `idea` with the
     // missing-proposal state.
@@ -884,6 +918,7 @@ async fn session_lifecycle_and_transcript_link_check() {
                     at: unicron_core::time::now(),
                     model: None,
                     previous_model: None,
+                    tools: Vec::new(),
                 },
             )
             .await
@@ -1174,6 +1209,7 @@ async fn stop_snapshots_the_transcript_for_the_fallback_reader() {
                 at: chrono::Utc::now(),
                 model: None,
                 previous_model: None,
+                tools: Vec::new(),
             },
         )
         .await
@@ -1856,6 +1892,7 @@ async fn stop_replaces_only_after_fetching_every_snapshot_page() {
             at: chrono::Utc::now(),
             model: None,
             previous_model: None,
+            tools: Vec::new(),
         };
         app.transcripts.append(session_id, &mirrored).await.unwrap();
         let (status, _) = post(&app, &format!("/api/tickets/{id}/stop"), json!({})).await;
@@ -1928,6 +1965,7 @@ async fn stop_retries_when_mirror_writes_during_snapshot() {
                 at: chrono::Utc::now(),
                 model: None,
                 previous_model: None,
+                tools: Vec::new(),
             },
         )
         .await
@@ -3096,6 +3134,7 @@ async fn closed_session_empty_live_list_returns_all_stored_entries_chronological
         at: base_time + chrono::Duration::milliseconds(offset_ms),
         model: None,
         previous_model: None,
+        tools: Vec::new(),
     };
     // Store in reverse chronological order, with reasoning and blank rows
     // mixed in: the fallback must return every valid row, sorted oldest-first.
@@ -3261,6 +3300,85 @@ async fn snapshot_maps_system_and_tool_summaries_and_excludes_reasoning() {
 }
 
 #[tokio::test]
+async fn ticket_detail_exposes_verification_plan_lifecycle_and_honest_suite_fields() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (status, ticket) = post(&app, "/api/tickets", json!({"title": "field proof"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    let mut stored = app.services.tickets.get(id).await.unwrap().unwrap();
+    stored.attach_verification_plan(unicron_core::test_support::passing_verification_plan(false));
+    let mut results = unicron_core::test_support::passing_results(false);
+    results.residual_risk = Some("manual visual check pending".to_string());
+    if let Some(unit) = results.unit.as_mut() {
+        unit.residual_risk = Some("unit residual risk".to_string());
+    }
+    stored.attach_test_results(results);
+    let mut lifecycle = unicron_core::test_support::passing_lifecycle("add-dashboard");
+    lifecycle.cleaned = vec!["core.123".to_string()];
+    stored.record_lifecycle(lifecycle);
+    app.services.tickets.save(&mut stored).await.unwrap();
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["verification_plan"]["unit"]["command"], "cargo test --unit",
+        "{detail}"
+    );
+    assert_eq!(detail["verification_plan"]["integration"]["runnable"], true);
+    assert_eq!(
+        detail["verification_plan"]["unit"]["test_paths"],
+        json!(["tests/unit.rs"])
+    );
+    assert_eq!(
+        detail["verification_plan"]["unit"]["evidence"],
+        "unit command dry-run confirmed in the execution environment"
+    );
+    assert!(
+        detail["verification_plan"]["environment"]
+            .as_str()
+            .is_some_and(|environment| !environment.is_empty()),
+        "{detail}"
+    );
+
+    let lifecycle = &detail["lifecycle"];
+    assert_eq!(lifecycle["change_id"], "add-dashboard", "{detail}");
+    assert_eq!(lifecycle["completed"], true);
+    assert_eq!(lifecycle["archived"], true);
+    assert_eq!(
+        lifecycle["archive_path"],
+        "openspec/changes/archive/2026-12-23-add-dashboard"
+    );
+    assert_eq!(lifecycle["specs_synced"], json!(["demo-capability"]));
+    assert_eq!(lifecycle["committed"], true);
+    assert_eq!(
+        lifecycle["commit_sha"],
+        "0123456789abcdef0123456789abcdef01234567"
+    );
+    assert_eq!(lifecycle["branch"], "main");
+    assert_eq!(lifecycle["cleaned"], json!(["core.123"]));
+    assert_eq!(lifecycle["guidance_updated"], true);
+    assert!(lifecycle["error"].is_null());
+    assert!(lifecycle["at"].as_str().is_some_and(|at| !at.is_empty()));
+
+    let results = &detail["test_results"];
+    assert_eq!(results["residual_risk"], "manual visual check pending");
+    assert_eq!(results["unit"]["status"], "executed", "{detail}");
+    assert_eq!(results["unit"]["residual_risk"], "unit residual risk");
+    assert!(
+        results["unit"]["evidence"]
+            .as_array()
+            .is_some_and(|e| !e.is_empty())
+    );
+    assert!(
+        results["integration"]["evidence"]
+            .as_array()
+            .is_some_and(|e| !e.is_empty())
+    );
+}
+
+#[tokio::test]
 async fn ticket_detail_exposes_best_practices_audit_records() {
     use unicron_core::{
         Actor, BestPracticesAudit, KeptPieceAudit, OmittedPieceAudit, PracticeAttestation,
@@ -3303,6 +3421,7 @@ async fn ticket_detail_exposes_best_practices_audit_records() {
     ];
     implementer.total_chars = 53;
     implementer.selection_ran = true;
+    implementer.selection_reused = true;
     stored.record_best_practices_audit(
         Actor::agent(ActorRole::Implementer, "impl-session"),
         implementer,
@@ -3376,6 +3495,7 @@ async fn ticket_detail_exposes_best_practices_audit_records() {
     assert_eq!(first["total_chars"], 53);
     assert_eq!(first["budget_chars"], 100);
     assert_eq!(first["selection_ran"], true);
+    assert_eq!(first["selection_reused"], true);
     assert!(first["selection_skipped_reason"].is_null());
     assert!(first["qa_adherence"].is_null());
     assert!(first["timestamp"].as_str().is_some_and(|t| !t.is_empty()));
@@ -3393,6 +3513,7 @@ async fn ticket_detail_exposes_best_practices_audit_records() {
 
     let missing = &audits[3];
     assert_eq!(missing["selection_ran"], false);
+    assert_eq!(missing["selection_reused"], false);
     assert_eq!(missing["selection_skipped_reason"], "no library configured");
     assert_eq!(missing["qa_adherence"]["status"], "missing");
     assert!(missing["qa_adherence"]["detail"].is_null());
@@ -3473,6 +3594,9 @@ async fn done_transition_finalizes_open_sessions() {
     ticket.attach_intent_proof(unicron_core::test_support::passing_intent_proof(
         unicron_core::test_support::CHANGE_ID,
     ));
+    ticket.record_lifecycle(unicron_core::test_support::passing_lifecycle(
+        unicron_core::test_support::CHANGE_ID,
+    ));
     ticket.project = Some(project.to_string_lossy().into_owned());
     app.services.tickets.save(&mut ticket).await.unwrap();
     let id = ticket.id.to_string();
@@ -3512,12 +3636,33 @@ async fn done_transition_finalizes_open_sessions() {
 
     let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
     assert_eq!(detail["sessions"][0]["closed"], true, "{detail}");
+    assert_eq!(detail["lifecycle"]["completed"], true, "{detail}");
+    assert_eq!(
+        detail["verification_plan"]["unit"]["runnable"], true,
+        "{detail}"
+    );
     assert!(app.services.registry.open_for_ticket(&ticket.id).is_empty());
     let stored = app.transcripts.read(&session_id).await.unwrap();
     assert_eq!(
         stored.len(),
-        2,
-        "done transition snapshot captured transcript"
+        3,
+        "done transition snapshot captured transcript plus ticket context"
+    );
+    assert_eq!(stored[0].speaker, "context");
+    assert!(
+        stored[0].content.contains("Ship login"),
+        "{}",
+        stored[0].content
+    );
+    assert!(
+        stored[0].content.contains("add-login"),
+        "{}",
+        stored[0].content
+    );
+    assert!(
+        stored[0].content.contains("INVEST"),
+        "{}",
+        stored[0].content
     );
 
     server.abort();
@@ -3787,6 +3932,7 @@ async fn restart_snapshot_saved_marker_accepts_typed_404_for_empty_200() {
                 at: chrono::Utc::now(),
                 model: None,
                 previous_model: None,
+                tools: Vec::new(),
             },
         )
         .await
@@ -3848,6 +3994,7 @@ async fn snapshot_refuses_to_replace_durable_rows_with_unrenderable_live_rows() 
         at: chrono::Utc::now(),
         model: None,
         previous_model: None,
+        tools: Vec::new(),
     };
     test_app
         .transcripts

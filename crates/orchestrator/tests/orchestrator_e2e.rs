@@ -49,6 +49,7 @@ fn implementing_ticket() -> Ticket {
         Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
     );
     ticket.write_current_state_doc("current state: auth is ad hoc");
+    ticket.attach_verification_plan(unicron_core::test_support::passing_verification_plan(false));
     let mut status = ticket.status;
     while status != Status::Implementing {
         let next = status.next_pipeline().expect("fixture pipeline");
@@ -71,6 +72,7 @@ fn assistant_verdict(verdict: &str) -> unicron_core::TranscriptEntry {
         at: unicron_core::time::now(),
         model: None,
         previous_model: None,
+        tools: Vec::new(),
     }
 }
 

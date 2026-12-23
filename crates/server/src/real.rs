@@ -74,6 +74,7 @@ use unicron_orchestrator::{
 use crate::bootstrap::SystemProjectBootstrapper;
 use crate::dto::BoardEvent;
 use crate::events::InMemoryFanout;
+use crate::lifecycle::SystemProjectLifecycle;
 use crate::state::{AppServices, FANOUT_CAPACITY, ProjectHandle, SessionRegistry, TriggerSink};
 
 /// The reconcile-loop interval override, in milliseconds.
@@ -324,6 +325,10 @@ pub async fn start(
         library: Some(library),
         work_gate: Some(SharedWorkGate::new(Arc::new(services.clone()))),
         finalizer: Some(finalizer),
+        // Post-Done project lifecycle (harden-factory-run-quality D3): cleanup,
+        // `openspec archive`/spec verification, AGENTS.md guidance refresh, and
+        // git commit with the installed `git`/`openspec` binaries on PATH.
+        lifecycle: Some(Arc::new(SystemProjectLifecycle::from_config(config))),
         poll_interval,
         piece_budget_chars: piece_budget,
         failure_threshold: config

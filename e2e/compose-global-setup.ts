@@ -26,9 +26,9 @@ const e2eDatabase = "unicron_e2e";
  * runner (the e2e containers run as that same UID/GID, never root).
  */
 function seedBootstrapMarkers(project: string) {
-  fs.mkdirSync(path.join(project, ".git"), { recursive: true });
   fs.mkdirSync(path.join(project, ".codegraph"), { recursive: true });
   fs.mkdirSync(path.join(project, "openspec"), { recursive: true });
+  fs.mkdirSync(path.join(project, "openspec", "specs"), { recursive: true });
   fs.writeFileSync(
     path.join(project, "openspec", "config.yaml"),
     "# Compose fixture OpenSpec configuration\n",
@@ -54,6 +54,23 @@ function seedBootstrapMarkers(project: string) {
     path.join(project, "AGENTS.md"),
     "# Project Agents\n\nProject-specific guidance for the compose fixture project.\n\n<!-- CODEGRAPH_START -->\n## CodeGraph\n<!-- CODEGRAPH_END -->\n",
   );
+  // A real git repository with an initial commit: the post-Done project
+  // lifecycle archives/refreshes/commits in the fixture project, so git must
+  // accept the add and commit commands (not merely a `.git` directory).
+  const git = (args: string[]) =>
+    execFileSync("git", args, { cwd: project, stdio: "ignore" });
+  git(["init", "-q"]);
+  git(["add", "-A"]);
+  git([
+    "-c",
+    "user.name=Unicron",
+    "-c",
+    "user.email=unicron@localhost",
+    "commit",
+    "-q",
+    "-m",
+    "fixture baseline",
+  ]);
 }
 
 /** Run a docker compose command against the repo's stack. */

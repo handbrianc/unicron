@@ -62,6 +62,7 @@ fn dor_ready_ticket(title: &str) -> Ticket {
         Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
     );
     ticket.write_current_state_doc("current state: auth is hand-rolled per page");
+    ticket.attach_verification_plan(unicron_core::test_support::passing_verification_plan(false));
     ticket
 }
 
@@ -92,22 +93,19 @@ fn verifying_ticket(title: &str) -> Ticket {
 }
 
 fn passing_results(dashboard_facing: bool) -> TestResults {
+    let suite = |summary: &str| SuiteResult {
+        passed: true,
+        summary: summary.to_string(),
+        output_ref: Some("openspec/changes/add-login/evidence/verification.log".to_string()),
+        status: unicron_core::SuiteStatus::Executed,
+        evidence: vec!["tests/verification.rs".to_string()],
+        residual_risk: None,
+    };
     TestResults {
-        unit: Some(SuiteResult {
-            passed: true,
-            summary: "12 passed".to_string(),
-            output_ref: None,
-        }),
-        integration: Some(SuiteResult {
-            passed: true,
-            summary: "5 passed".to_string(),
-            output_ref: None,
-        }),
-        e2e: dashboard_facing.then(|| SuiteResult {
-            passed: true,
-            summary: "3 scenarios passed".to_string(),
-            output_ref: None,
-        }),
+        unit: Some(suite("12 passed")),
+        integration: Some(suite("5 passed")),
+        e2e: dashboard_facing.then(|| suite("3 scenarios passed")),
+        residual_risk: None,
     }
 }
 
@@ -144,10 +142,14 @@ async fn saved_ticket_round_trips_every_field() {
         integration: Some(SuiteResult {
             passed: false,
             summary: "2 failed".to_string(),
-            output_ref: Some("run://42".to_string()),
+            output_ref: Some("openspec/changes/add-login/evidence/integration.log".to_string()),
+            status: unicron_core::SuiteStatus::Executed,
+            evidence: vec!["tests/integration.rs".to_string()],
+            residual_risk: None,
         }),
         ..passing_results(true)
     });
+    ticket.record_lifecycle(unicron_core::test_support::passing_lifecycle(CHANGE_ID));
     ticket.attach_intent_proof(failing_intent_proof(CHANGE_ID, "unit suite failed"));
     ticket.record_agent_action(
         Actor::agent(ActorRole::Verifier, "verifier-session"),
@@ -312,6 +314,7 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
         Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
     );
     ticket.write_current_state_doc("current state: auth is hand-rolled per page");
+    ticket.attach_verification_plan(unicron_core::test_support::passing_verification_plan(false));
     ticket.record_agent_action(
         Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
         "prepare definition of ready",
@@ -356,6 +359,7 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
 
     ticket.attach_test_results(passing_results(false));
     ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+    ticket.record_lifecycle(unicron_core::test_support::passing_lifecycle(CHANGE_ID));
     ticket.record_agent_action(
         Actor::agent(ActorRole::Verifier, "verifier-session"),
         "run test suites",

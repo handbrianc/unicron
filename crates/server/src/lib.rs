@@ -9,6 +9,8 @@
 //! - [`api`] — the JSON API (`/api/…`).
 //! - [`sse`] — `GET /api/events` (SSE live updates).
 //! - [`relay`] — OpenCode event relay (session activity, transcript updates).
+//! - [`lifecycle`] — post-Done project lifecycle finalizer (cleanup, archive,
+//!   guidance refresh, commit).
 //! - [`proxy`] — the OpenCode reverse proxy (the router's fallback).
 //! - [`serve`] — router construction, bind resolution, and the serve loop.
 //!
@@ -63,6 +65,8 @@ pub mod bootstrap;
 pub mod events;
 #[cfg(feature = "ssr")]
 pub mod files;
+#[cfg(feature = "ssr")]
+pub mod lifecycle;
 #[cfg(feature = "ssr")]
 pub mod proxy;
 #[cfg(feature = "ssr")]

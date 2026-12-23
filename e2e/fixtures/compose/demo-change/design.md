@@ -11,6 +11,8 @@ session store.
 The stub implementer answers every prompt; the flow exercises the escalation
 engine (three consecutive implementer failures escalate to
 `repeatedly_failing_loop`), the human approval recording, and the resume
-path. The stub verifier records passing suites, the `intent-proof.json`
-claims manifest, and `proofs/IntentProofs.lean`; the runner verifies the
-Lean proof and the ticket reaches `done`.
+path. The stub verifier records honest executed suite results (status,
+repository-relative evidence paths, output_ref logs under `evidence/`), the
+`intent-proof.json` claims manifest, and `proofs/IntentProofs.lean`; the
+runner verifies the Lean proof, runs the post-Done lifecycle (archive, synced
+specs, AGENTS.md guidance block, git commit), and the ticket reaches `done`.

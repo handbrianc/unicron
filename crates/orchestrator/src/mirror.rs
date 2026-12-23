@@ -558,6 +558,7 @@ fn transcript_entry(event: &KnownEvent) -> Option<TranscriptEntry> {
         at: epoch_millis_to_utc(created),
         model: None,
         previous_model: None,
+        tools: Vec::new(),
     })
 }
 

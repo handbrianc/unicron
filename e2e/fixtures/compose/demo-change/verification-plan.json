@@ -1,0 +1,15 @@
+{
+  "unit": {
+    "command": "cargo test --lib",
+    "runnable": true,
+    "evidence": "stub execution environment probe: cargo test --lib is available",
+    "test_paths": ["tests/unit.rs"]
+  },
+  "integration": {
+    "command": "cargo test --test integration",
+    "runnable": true,
+    "evidence": "stub execution environment probe: cargo test --test integration is available",
+    "test_paths": ["tests/integration.rs"]
+  },
+  "environment": "Compose fixture execution environment: Rust toolchain provides the planned test commands"
+}

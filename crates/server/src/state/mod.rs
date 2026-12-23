@@ -54,7 +54,8 @@ use crate::events::{EventFanout, InMemoryFanout};
 use mapping::{
     best_practices_audit_records, blocked_info, fallback_transcript_messages, intake_info,
     intent_proof, next_free_change_id, slugify_title, store_entry, suite_result,
-    supplemental_doc_names, transcript_is_live, transcript_message, valid_change_id,
+    supplemental_doc_names, ticket_context_entry, transcript_is_live, transcript_message,
+    valid_change_id,
 };
 
 /// Object-safe session persistence mirror carrying persisted closure state
@@ -483,8 +484,14 @@ impl AppServices {
                 unit: results.unit.as_ref().map(suite_result),
                 integration: results.integration.as_ref().map(suite_result),
                 e2e: results.e2e.as_ref().map(suite_result),
+                residual_risk: results.residual_risk.clone(),
             }),
             intent_proof: ticket.intent_proof.as_ref().map(intent_proof),
+            verification_plan: ticket
+                .verification_plan
+                .as_ref()
+                .map(mapping::verification_plan),
+            lifecycle: ticket.lifecycle.as_ref().map(mapping::lifecycle),
             best_practices_audit: best_practices_audit_records(&ticket),
             proposal,
             supplemental_docs,
@@ -1306,6 +1313,24 @@ impl AppServices {
                 ));
             }
             snapshot.sort_by_key(|entry| entry.at);
+            // Design D6: a ticket with meaningful context (intake, linked
+            // proposal, or current-state docs) gets one dedicated context entry
+            // ordered at the session's opened-at (or earliest message time).
+            if let Some((ticket, opened_at)) = self.session_ticket(session_id).await
+                && let Some(context) =
+                    ticket_context_entry(&ticket, opened_at, snapshot.first().map(|entry| entry.at))
+            {
+                let existing = snapshot
+                    .iter()
+                    .find(|entry| entry.speaker == "context" && entry.content == context.content)
+                    .cloned();
+                snapshot.retain(|entry| entry.speaker != "context");
+                snapshot.push(existing.unwrap_or(context));
+                snapshot.sort_by(|a, b| {
+                    a.at.cmp(&b.at)
+                        .then_with(|| (b.speaker == "context").cmp(&(a.speaker == "context")))
+                });
+            }
             if self
                 .transcripts
                 .replace(session_id, &expected, &snapshot)
@@ -1448,6 +1473,41 @@ impl AppServices {
     }
 
     // --- helpers ------------------------------------------------------------
+
+    /// Resolve a session's ticket and the session's opened-at time, using the
+    /// live registry first and the persisted session records as the fallback.
+    async fn session_ticket(
+        &self,
+        session_id: &str,
+    ) -> Option<(Ticket, Option<chrono::DateTime<chrono::Utc>>)> {
+        if let Some(ticket_id) = self.registry.ticket_of(session_id) {
+            let opened_at = self
+                .registry
+                .list_for_ticket(&ticket_id)
+                .into_iter()
+                .find(|entry| entry.session_id == session_id)
+                .map(|entry| entry.opened_at);
+            let ticket = self.tickets.get(ticket_id).await.ok().flatten()?;
+            return Some((ticket, opened_at));
+        }
+        let tickets = self.tickets.list().await.ok()?;
+        for ticket in tickets {
+            let Ok(records) = self
+                .session_store
+                .list_session_records_for_ticket(ticket.id)
+                .await
+            else {
+                continue;
+            };
+            if let Some(record) = records
+                .into_iter()
+                .find(|record| record.handle.session_id == session_id)
+            {
+                return Some((ticket, Some(record.handle.opened_at)));
+            }
+        }
+        None
+    }
 
     async fn ticket(&self, id: TicketId) -> Result<Ticket, MutationError> {
         self.tickets
@@ -1600,6 +1660,14 @@ impl AppServices {
         };
         if let Some(doc) = current_state_doc {
             ticket.write_current_state_doc(doc.content);
+        }
+        // Design D1: attach the change's verification plan when parseable; a
+        // missing/malformed file leaves any existing plan untouched and the
+        // DoR gate refuses with its unmet criterion.
+        if let Ok(raw) = tokio::fs::read_to_string(dir.join("verification-plan.json")).await
+            && let Ok(plan) = serde_json::from_str::<unicron_core::VerificationPlan>(&raw)
+        {
+            ticket.attach_verification_plan(plan);
         }
     }
 

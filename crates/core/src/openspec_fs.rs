@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::ticket::VerificationPlan;
 use crate::{Actor, TestResults, Ticket};
 
 /// Change ids that cannot escape the changes directory: non-empty, no path
@@ -37,6 +38,9 @@ pub struct ChangeArtifacts {
     /// The current-state documentation's text — `design.md`, falling back
     /// to `design-notes.md` — when the change has one.
     pub current_state_doc: Option<String>,
+    /// The planned verification capability — `verification-plan.json` — the
+    /// Definition of Ready's runnable-capability evidence.
+    pub verification_plan: Option<VerificationPlan>,
 }
 
 impl ChangeArtifacts {
@@ -64,6 +68,21 @@ pub fn read_test_results(project_root: &Path, change_id: &str) -> Option<TestRes
     let path = changes_dir(project_root)
         .join(change_id)
         .join("test-results.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// The planned verification capability a change records for the Definition
+/// of Ready (`openspec/changes/<id>/verification-plan.json`). A missing or
+/// malformed file is `None`: the DoR gate then reports the plan criterion as
+/// unmet instead of guessing.
+pub fn read_verification_plan(project_root: &Path, change_id: &str) -> Option<VerificationPlan> {
+    if !valid_change_id(change_id) {
+        return None;
+    }
+    let path = changes_dir(project_root)
+        .join(change_id)
+        .join("verification-plan.json");
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
@@ -118,11 +137,14 @@ pub fn read_change_artifacts(project_root: &Path, change_id: &str) -> ChangeArti
     // design-notes.md — the same preference order the server's
     // derive_ready_inputs implements.
     let current_state_doc = read("design.md").or_else(|| read("design-notes.md"));
+    let verification_plan = read("verification-plan.json")
+        .and_then(|raw| serde_json::from_str::<VerificationPlan>(&raw).ok());
     ChangeArtifacts {
         proposal,
         supplemental_docs,
         breakdown,
         current_state_doc,
+        verification_plan,
     }
 }
 
@@ -150,6 +172,9 @@ pub fn apply_change_artifacts(ticket: &mut Ticket, change_id: &str, artifacts: &
     }
     if let Some(doc) = &artifacts.current_state_doc {
         ticket.write_current_state_doc(doc.clone());
+    }
+    if let Some(plan) = &artifacts.verification_plan {
+        ticket.attach_verification_plan(plan.clone());
     }
 }
 
@@ -414,5 +439,53 @@ mod tests {
             Some("# Design\n\nPreferred."),
             "design.md wins when both current-state docs exist"
         );
+    }
+
+    #[test]
+    fn verification_plan_is_read_and_attached_from_the_change_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plan_json = r#"{
+            "unit": {"command": "cargo test --lib", "runnable": true,
+                     "evidence": "cargo probe ok", "test_paths": ["tests/unit.rs"]},
+            "integration": {"command": "cargo test --test integration", "runnable": true,
+                            "evidence": "dry run ok", "test_paths": ["tests/integration.rs"]},
+            "environment": "cargo 1.84 on host"
+        }"#;
+        temp_change(
+            dir.path(),
+            "draft",
+            &[
+                ("proposal.md", "INVEST: one deliverable"),
+                ("verification-plan.json", plan_json),
+            ],
+        );
+        let artifacts = read_change_artifacts(dir.path(), "draft");
+        let plan = artifacts.verification_plan.as_ref().expect("plan read");
+        assert_eq!(
+            plan.unit.as_ref().expect("unit").command,
+            "cargo test --lib"
+        );
+        assert_eq!(
+            plan.integration.as_ref().expect("integration").test_paths,
+            vec!["tests/integration.rs".to_string()]
+        );
+        assert!(plan.e2e.is_none());
+
+        let mut ticket = Ticket::new("an idea");
+        apply_change_artifacts(&mut ticket, "draft", &artifacts);
+        assert_eq!(ticket.verification_plan.as_ref(), Some(plan));
+    }
+
+    #[test]
+    fn malformed_verification_plan_reads_as_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(read_verification_plan(dir.path(), "draft").is_none());
+        temp_change(
+            dir.path(),
+            "draft",
+            &[("verification-plan.json", "{not json")],
+        );
+        assert!(read_verification_plan(dir.path(), "draft").is_none());
+        assert!(read_verification_plan(dir.path(), "..").is_none());
     }
 }

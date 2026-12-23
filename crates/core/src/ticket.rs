@@ -15,6 +15,41 @@ use crate::intent_proof::IntentProofResult;
 use crate::ports::StorageError;
 use crate::status::Status;
 
+/// Whether a path is safe to cite as repository-relative evidence or a
+/// planned test location: non-empty, relative, without backslashes, URL-like
+/// schemes, parent traversal, home-relative prefixes, or a top-level `tmp/`
+/// directory (ephemeral paths such as `/tmp` never satisfy evidence rules).
+pub fn is_repo_relative_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return false;
+    }
+    if trimmed.contains("://") || trimmed.contains('\\') || trimmed.contains('\0') {
+        return false;
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('~') {
+        return false;
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_relative() {
+        return false;
+    }
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                components.push(part.to_string_lossy().into_owned());
+            }
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    if components.is_empty() || components.first().is_some_and(|part| part == "tmp") {
+        return false;
+    }
+    true
+}
+
 /// Ticket identifiers are UUIDv7 (sortable, serde- and sqlx-friendly).
 pub type TicketId = Uuid;
 
@@ -91,14 +126,68 @@ pub struct AtomicityVerdict {
     pub decided_at: DateTime<Utc>,
 }
 
-/// The outcome of one test suite, recorded as a DoD gate input.
+/// The explicit execution status of a recorded suite. Legacy payloads without
+/// a status read as `Unspecified`, which never satisfies the DoD gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SuiteStatus {
+    /// The suite actually ran; `passed` carries its outcome.
+    Executed,
+    /// The suite genuinely does not apply; requires a justification and a
+    /// recorded residual-risk statement.
+    Inapplicable,
+    /// The suite was applicable but could not be run (honest failure state).
+    NotRun,
+    /// Verification was manual and cannot satisfy automated DoD.
+    Manual,
+    /// Legacy or omitted status; never satisfies a required suite.
+    #[default]
+    Unspecified,
+}
+
+impl SuiteStatus {
+    pub fn is_executed(self) -> bool {
+        matches!(self, SuiteStatus::Executed)
+    }
+
+    pub fn is_inapplicable(self) -> bool {
+        matches!(self, SuiteStatus::Inapplicable)
+    }
+}
+
+/// The outcome of one test suite, recorded as a DoD gate input. The explicit
+/// status, repository-relative evidence, output reference, and optional
+/// residual risk make the recorded result honest: an executed pass needs real
+/// evidence, while not-run/manual/unspecified states cannot complete a ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuiteResult {
     pub passed: bool,
     pub summary: String,
-    /// Link to the run output (e.g. the failing output attached to the
-    /// ticket by the failing-tests escalation path).
+    /// Link to the run output, repository-relative (e.g. a saved evidence log
+    /// under the change directory).
     pub output_ref: Option<String>,
+    #[serde(default)]
+    pub status: SuiteStatus,
+    /// Repository-relative evidence paths: the repeatable test files and/or
+    /// saved logs that back the recorded result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_risk: Option<String>,
+}
+
+impl SuiteResult {
+    /// True only for a suite that actually ran and passed.
+    pub fn is_executed_pass(&self) -> bool {
+        self.status.is_executed() && self.passed
+    }
+
+    /// Whether the recorded suite satisfies a required-suite claim in intent
+    /// proof evidence: an executed pass, or a justified inapplicable suite.
+    pub fn satisfies_required(&self) -> bool {
+        self.is_executed_pass()
+            || (self.status.is_inapplicable() && !self.summary.trim().is_empty())
+    }
 }
 
 /// Recorded test results for the ticket (DoD gate inputs).
@@ -108,6 +197,104 @@ pub struct TestResults {
     pub integration: Option<SuiteResult>,
     /// Required only when the ticket is dashboard-facing.
     pub e2e: Option<SuiteResult>,
+    /// What remains unverified after the recorded results (required when any
+    /// required suite is recorded as inapplicable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_risk: Option<String>,
+}
+
+/// A planned verification capability for one suite, recorded at the
+/// Definition of Ready gate. `runnable` and `evidence` are the confirmation
+/// that the command was checked against the actual execution environment;
+/// `test_paths` name where repeatable tests live in the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedSuite {
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub runnable: bool,
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_paths: Vec<String>,
+}
+
+/// The verification plan gate input (Definition of Ready): exact commands,
+/// planned repository test paths, runnability evidence, and the execution
+/// environment summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct VerificationPlan {
+    pub unit: Option<PlannedSuite>,
+    pub integration: Option<PlannedSuite>,
+    pub e2e: Option<PlannedSuite>,
+    #[serde(default)]
+    pub environment: String,
+}
+
+/// The recorded post-Done project lifecycle outcome (DoD gate input): archive
+/// and spec sync, project guidance refresh, stray artifact cleanup, and git
+/// commit state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleReport {
+    pub change_id: String,
+    pub completed: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_path: Option<String>,
+    #[serde(default)]
+    pub specs_synced: Vec<String>,
+    #[serde(default)]
+    pub committed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub cleaned: Vec<String>,
+    #[serde(default)]
+    pub guidance_updated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+impl LifecycleReport {
+    /// A completed lifecycle report shell with the change id and timestamp.
+    pub fn completed(change_id: impl Into<String>) -> Self {
+        Self {
+            change_id: change_id.into(),
+            completed: true,
+            archived: false,
+            archive_path: None,
+            specs_synced: Vec::new(),
+            committed: false,
+            commit_sha: None,
+            branch: None,
+            cleaned: Vec::new(),
+            guidance_updated: false,
+            error: None,
+            at: now(),
+        }
+    }
+
+    /// A failed lifecycle report carrying the failure reason.
+    pub fn failed(change_id: impl Into<String>, error: impl Into<String>) -> Self {
+        Self {
+            change_id: change_id.into(),
+            completed: false,
+            archived: false,
+            archive_path: None,
+            specs_synced: Vec::new(),
+            committed: false,
+            commit_sha: None,
+            branch: None,
+            cleaned: Vec::new(),
+            guidance_updated: false,
+            error: Some(error.into()),
+            at: now(),
+        }
+    }
 }
 
 /// Why and how a ticket is blocked: the escalation case, the reason, the
@@ -165,6 +352,15 @@ pub struct Ticket {
     /// payloads without the key read as no proof.
     #[serde(default)]
     pub intent_proof: Option<IntentProofResult>,
+    /// The planned verification capability derived from the linked change's
+    /// `verification-plan.json` (Definition of Ready gate input). Legacy
+    /// payloads without the key read as no plan.
+    #[serde(default)]
+    pub verification_plan: Option<VerificationPlan>,
+    /// The post-Done project lifecycle outcome (Definition of Done gate
+    /// input). Legacy payloads without the key read as no report.
+    #[serde(default)]
+    pub lifecycle: Option<LifecycleReport>,
     pub blocked: Option<BlockInfo>,
     /// Consecutive step failures; reset by a human resume.
     pub consecutive_failures: u32,
@@ -199,6 +395,8 @@ impl Ticket {
             dashboard_facing: false,
             test_results: None,
             intent_proof: None,
+            verification_plan: None,
+            lifecycle: None,
             blocked: None,
             consecutive_failures: 0,
             failure_history: Vec::new(),
@@ -303,6 +501,18 @@ impl Ticket {
         self.updated_at = now();
     }
 
+    /// Attach the planned verification capability (DoR gate input).
+    pub fn attach_verification_plan(&mut self, plan: VerificationPlan) {
+        self.verification_plan = Some(plan);
+        self.updated_at = now();
+    }
+
+    /// Record the post-Done project lifecycle outcome (DoD gate input).
+    pub fn record_lifecycle(&mut self, report: LifecycleReport) {
+        self.lifecycle = Some(report);
+        self.updated_at = now();
+    }
+
     /// Record an automated (or human) action for the audit trail: which role
     /// acted, when, and with what outcome.
     pub fn record_agent_action(
@@ -382,6 +592,8 @@ impl Ticket {
         dashboard_facing: bool,
         test_results: Option<TestResults>,
         intent_proof: Option<IntentProofResult>,
+        verification_plan: Option<VerificationPlan>,
+        lifecycle: Option<LifecycleReport>,
         blocked: Option<BlockInfo>,
         consecutive_failures: u32,
         version: u64,
@@ -412,6 +624,8 @@ impl Ticket {
             dashboard_facing,
             test_results,
             intent_proof,
+            verification_plan,
+            lifecycle,
             blocked,
             consecutive_failures,
             version,
@@ -568,6 +782,8 @@ mod tests {
             ticket.dashboard_facing,
             ticket.test_results.clone(),
             ticket.intent_proof.clone(),
+            ticket.verification_plan.clone(),
+            ticket.lifecycle.clone(),
             ticket.blocked.clone(),
             ticket.consecutive_failures,
             ticket.version,

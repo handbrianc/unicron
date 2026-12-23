@@ -61,7 +61,7 @@ pub use event::{
 };
 pub use gate::{
     GateDecider, GateKind, GateResult, GateVerdict, RuleBasedGateDecider, check_definition_of_done,
-    check_definition_of_ready, check_proposal_present,
+    check_definition_of_done_without_lifecycle, check_definition_of_ready, check_proposal_present,
 };
 pub use intent_proof::{
     ArtifactKind, ClaimArtifact, IntentClaim, IntentProofManifest, IntentProofResult,
@@ -70,15 +70,18 @@ pub use intent_proof::{
 pub use machine::{TransitionError, advance};
 pub use openspec_fs::{
     ChangeArtifacts, apply_change_artifacts, change_ids_on_disk, read_change_artifacts,
-    read_test_results, valid_change_id,
+    read_test_results, read_verification_plan, valid_change_id,
 };
 pub use ports::{
     EscalationRecord, EscalationStore, FactoryStateStore, GatewayError, QueueError, SessionGateway,
-    SessionHandle, SessionRequest, SessionStore, StorageError, TicketRepository, TranscriptEntry,
-    TranscriptModel, TranscriptStore, USER_SPEAKER, WorkQueue, WorkTrigger,
+    SessionHandle, SessionRequest, SessionStore, StorageError, TOOL_ERROR_MAX_CHARS,
+    TOOL_INPUT_MAX_CHARS, TOOL_OUTPUT_MAX_CHARS, TicketRepository, TranscriptEntry,
+    TranscriptModel, TranscriptStore, TranscriptToolCall, USER_SPEAKER, WorkQueue, WorkTrigger,
+    redact_sensitive, sanitize_tool_text,
 };
 pub use status::Status;
 pub use ticket::{
-    AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, Intake, OpenSpecLink, SuiteResult,
-    TestResults, Ticket, TicketId,
+    AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, Intake, LifecycleReport,
+    OpenSpecLink, PlannedSuite, SuiteResult, SuiteStatus, TestResults, Ticket, TicketId,
+    VerificationPlan, is_repo_relative_path,
 };

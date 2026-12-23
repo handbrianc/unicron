@@ -253,6 +253,11 @@ pub struct BestPracticesAudit {
     pub budget_chars: usize,
     #[serde(default)]
     pub selection_ran: bool,
+    /// True when this step reused a previous step's cached selection instead
+    /// of running the tool-free selection turns again (harden-factory-run-
+    /// quality D5).
+    #[serde(default)]
+    pub selection_reused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_skipped_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,6 +284,7 @@ impl Default for BestPracticesAudit {
             total_chars: 0,
             budget_chars: 0,
             selection_ran: false,
+            selection_reused: false,
             selection_skipped_reason: None,
             failure_stage: None,
             qa_adherence: None,
@@ -340,6 +346,7 @@ mod tests {
         audit.qa_adherence = Some(QaAdherence::passed(Some("guardrails satisfied".into())));
         audit.failure_stage = None;
         audit.selection_ran = true;
+        audit.selection_reused = true;
 
         let json = serde_json::to_string(&audit).unwrap();
         let back: BestPracticesAudit = serde_json::from_str(&json).unwrap();
@@ -352,6 +359,7 @@ mod tests {
         assert_eq!(legacy.outcome, StepOutcome::Completed);
         assert!(legacy.kept_pieces.is_empty());
         assert!(legacy.selection_skipped_reason.is_none());
+        assert!(!legacy.selection_reused);
         assert!(legacy.qa_adherence.is_none());
 
         let kept: KeptPieceAudit =

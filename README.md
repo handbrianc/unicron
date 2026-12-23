@@ -312,7 +312,34 @@ with a reason naming the expected bare form. The prompt also states that Lean
 verification is project-agnostic — Unicron supplies the Lean toolchain and
 embedded `Unicron.Intent` / generated `UnicronGenerated` modules for any
 project — so the agent writes the proof artifacts and does not search the
-project or toolchain for Lean or try to run it itself. The instance
+project or toolchain for Lean or try to run it itself.
+
+The Definition of Ready now also requires a verification plan
+(`openspec/changes/<id>/verification-plan.json`) naming exact unit and
+integration commands — plus browser E2E when the ticket is dashboard-facing —
+that were confirmed runnable in the execution environment with capability
+evidence and repository-relative test paths. A missing capability is refused
+explicitly at the gate and named in the planner, gatekeeper, implementer, and
+verifier prompts rather than treated as a silent pass. Recorded suite results
+carry an explicit status (`executed`, `inapplicable`, `not_run`, `manual`, or
+`unspecified`), repository-relative evidence paths, a repository-relative
+`output_ref`, and optional residual risk; `executed` passes must include real
+evidence and output references, `not_run`/`manual`/`unspecified` never satisfy
+the Definition of Done, `inapplicable` is allowed only for non-browser suites
+with a justification and recorded residual risk, and dashboard-facing browser
+E2E can never be inapplicable. The verifier prompt directs repeatable tests
+and evidence logs into repository paths (for example
+`openspec/changes/<id>/evidence/`), never `/tmp`.
+
+When a verifier's completed step satisfies every Definition-of-Done input
+except the project lifecycle, Unicron runs an idempotent post-Done lifecycle
+before advancing: it removes verified ELF core-dump files under the project
+root (never evidence), runs `openspec archive <change-id> --yes --json` and
+verifies the archived change/synced specs, refreshes a managed
+`<!-- unicron:lifecycle:start -->` block in the project `AGENTS.md`, and
+commits the result with the Unicron identity. The lifecycle report is stored
+on the ticket, shown in the drill-down, and any failure refuses Done and
+becomes a failed verifier step. The instance
 default model is a third: `UNICRON_DEFAULT_MODEL` overrides `[defaults]`
 `model` in `unicron.toml` (an empty value means unset); `unicron config
 check` reports which layer — environment, file, or built-in default —
@@ -497,8 +524,13 @@ character budget, asks for piece ids ordered by necessity, explains that the
 runner applies the ordered selection as a budget prefix without requiring
 exact-sum arithmetic, and prefers fewer genuinely necessary pieces over
 filling the budget; the runner applies selected pieces in that order up to
-the budget and omits any over-budget selection with a warning. Selection
-prompts ask only for the marker line, and when selection turns already
+the budget and omits any over-budget selection with a warning. Successful
+selections are cached per ticket, role, status, change, ticket-context
+fingerprint, and budget; a cache hit skips both selection turns and selection
+model switches, records `selection_reused` in the bestpractices audit, and
+re-resolves the cached ids into the task prompt with full ticket context.
+Document catalogs are precomputed once when the sidecar library is built.
+Selection prompts ask only for the marker line, and when selection turns already
 delivered the ticket's proposal and documentation in the session, the task
 prompt reuses that context instead of repeating it (current-state and
 supplemental documentation with identical content appear once). Task prompts
@@ -506,7 +538,8 @@ carry concise operating rules (honor pinned versions, avoid speculative
 environment probing, rely on the ticket context and change artifacts instead
 of loading workflow-guide skills unless needed, avoid duplicate build/test
 runs within a role, scope CodeGraph use, prefer `cmp`/`sha256sum` byte
-checks), and the planner is directed to pin exact dependency, plugin,
+checks, batch related shell/build/test actions into fewer tool calls, and keep
+harnesses and evidence inside the repository rather than `/tmp`), and the planner is directed to pin exact dependency, plugin,
 and named toolchain versions in `design.md`, or the project-provided
 resolution rule, so downstream roles do not re-research them. Task prompts
 require a plain final verdict line, and the parser tolerates one matching pair
@@ -519,13 +552,24 @@ checkout's `AGENTS.md` is not ambient guidance.
 
 Live transcripts read from OpenCode keep showing collapsible reasoning parts
 from the live session, but the persisted transcript mirror stores only
-assistant text and execution run markers — raw reasoning is not mirrored —
-and the mirrored fallback response omits reasoning entries (including
-pre-existing rows) while retaining prompts, assistant text, and run markers.
+assistant text, structured tool calls, and execution run markers — raw
+reasoning is not mirrored — and the mirrored fallback response omits reasoning
+entries (including pre-existing rows) while retaining prompts, assistant text,
+tool calls, and run markers. Assistant tool and shell entries are captured
+with name, status, bounded args, bounded/redacted output, exit code (when the
+tool metadata reports one), truncation flag, an `opencode://` reference to the
+full OpenCode payload, and error detail; credentials and token patterns are
+redacted before storage. Fallback responses reconstruct structured tool parts
+(with exit, truncation, and reference fields) instead of flat placeholders.
+Snapshots also add one explicit ticket-context entry (title, status, change,
+intake, proposal/current-state excerpts, bounded) when the ticket carries
+meaningful context.
 The transcript pane also shows each assistant turn's model and effort level
 (the OpenCode `#variant`, or `default` when absent), and renders
 `model-switched` entries as a from → to change of model and effort. Stop
 snapshots retain this metadata so the closed-session fallback shows it too.
+Tool parts render exit codes, truncation markers, and full-output references
+alongside bounded output.
 
 ## Development
 

@@ -254,6 +254,9 @@ mod tests {
         ticket.attach_intent_proof(crate::test_support::passing_intent_proof(
             crate::test_support::CHANGE_ID,
         ));
+        ticket.record_lifecycle(crate::test_support::passing_lifecycle(
+            crate::test_support::CHANGE_ID,
+        ));
         advance(
             &mut ticket,
             Status::Done,

@@ -1,0 +1,1125 @@
+//! Post-Done project lifecycle finalizer (harden-factory-run-quality D3): once
+//! a verifier's completed step satisfies every Definition-of-Done input except
+//! the lifecycle report, the orchestrator's [`ProjectLifecycle`] port calls
+//! [`SystemProjectLifecycle::finalize_done`] against the ticket's project root.
+//!
+//! The lifecycle is idempotent and runs four steps in order:
+//!
+//! 1. Cleanup: remove only verified ELF core dumps (`core`, `core.*`, ELF type
+//!    `ET_CORE`) under the project root, skipping `.git`, `node_modules`,
+//!    `target`, and `openspec/` (proof/evidence artifacts are never touched).
+//! 2. Archive/sync: run `openspec archive <change-id> --yes --json` in the
+//!    project root with a timeout unless an archived change directory matching
+//!    `openspec/changes/archive/*<change-id>*` already exists, then verify the
+//!    archive directory and collect spec directory names under `openspec/specs/`.
+//! 3. Guidance refresh: update the managed block in `AGENTS.md`
+//!    (`<!-- unicron:lifecycle:start -->` … `<!-- unicron:lifecycle:end -->`)
+//!    with `- <change-id>: <title>`, preserving human content outside the block
+//!    and existing bullet entries inside it.
+//! 4. Commit: verify the project root is a git work tree, stage all changes,
+//!    commit with the explicit Unicron identity and message
+//!    `unicron: complete <change-id>`, and capture the branch and commit sha.
+//!    Nothing-to-commit is a successful no-op.
+//!
+//! Operational failures are returned as a failed [`LifecycleReport`] (rather
+//! than an `Err`) so the caller records a refused lifecycle with its reason;
+//! the orchestrator converts an `Err` to the same failed-report shape.
+
+use std::path::Path;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use tokio::io::AsyncReadExt;
+use unicron_core::{LifecycleReport, Ticket};
+use unicron_orchestrator::runner::ProjectLifecycle;
+
+/// Default timeout for each lifecycle tool command (`git`, `openspec`),
+/// matching the bootstrap command timeout.
+pub const DEFAULT_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Opening marker of the managed implemented-changes block in project
+/// `AGENTS.md`.
+pub const LIFECYCLE_BLOCK_START: &str = "<!-- unicron:lifecycle:start -->";
+/// Closing marker of the managed implemented-changes block in project
+/// `AGENTS.md`.
+pub const LIFECYCLE_BLOCK_END: &str = "<!-- unicron:lifecycle:end -->";
+
+/// Cap on captured command output included in an error message.
+const OUTPUT_EXCERPT_LIMIT: usize = 2000;
+
+/// Directory names never walked by the core-dump cleanup. `openspec/` holds
+/// proof and evidence artifacts that must never be deleted.
+const CLEANUP_SKIP_DIRS: [&str; 4] = [".git", "node_modules", "target", "openspec"];
+
+/// Production lifecycle finalizer: invokes the installed `git` and `openspec`
+/// binaries with configurable paths and timeout. Tests inject fake scripts.
+#[derive(Clone, Debug)]
+pub struct SystemProjectLifecycle {
+    git_bin: String,
+    openspec_bin: String,
+    command_timeout: Duration,
+}
+
+impl SystemProjectLifecycle {
+    /// Build with the default tool names (`git`, `openspec` on `PATH`) and
+    /// timeout.
+    pub fn new() -> Self {
+        Self {
+            git_bin: "git".to_string(),
+            openspec_bin: "openspec".to_string(),
+            command_timeout: DEFAULT_LIFECYCLE_TIMEOUT,
+        }
+    }
+
+    /// Build from configuration (the lifecycle currently uses the default
+    /// `git`/`openspec` binaries on `PATH`, matching project bootstrap).
+    pub fn from_config(_config: &unicron_config::Config) -> Self {
+        Self::new()
+    }
+
+    /// Override the command timeout (used by tests).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.command_timeout = timeout;
+        self
+    }
+
+    /// Alias of [`Self::with_timeout`] matching the bootstrap builder naming.
+    pub fn with_timeouts(self, timeout: Duration) -> Self {
+        self.with_timeout(timeout)
+    }
+
+    /// Override the tool binaries (used by tests and custom installs).
+    pub fn with_binaries(mut self, git: impl Into<String>, openspec: impl Into<String>) -> Self {
+        self.git_bin = git.into();
+        self.openspec_bin = openspec.into();
+        self
+    }
+
+    async fn run_command(
+        &self,
+        program: &str,
+        args: &[&str],
+        project_root: &Path,
+    ) -> Result<std::process::Output, String> {
+        let mut command = tokio::process::Command::new(program);
+        command
+            .current_dir(project_root)
+            .args(args)
+            .kill_on_drop(true);
+        let display = format!("`{program} {}`", args.join(" "));
+        match tokio::time::timeout(self.command_timeout, command.output()).await {
+            Err(_) => Err(format!(
+                "{display} timed out after {}s",
+                self.command_timeout.as_secs()
+            )),
+            Ok(Err(error)) => Err(format!("failed to start {display}: {error}")),
+            Ok(Ok(output)) => Ok(output),
+        }
+    }
+
+    async fn git_value(&self, project_root: &Path, args: &[&str]) -> Result<String, String> {
+        let output = self.run_command(&self.git_bin, args, project_root).await?;
+        if !output.status.success() {
+            return Err(command_failure(&self.git_bin, args, &output));
+        }
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if value.is_empty() {
+            return Err(format!(
+                "`{} {}` produced no output",
+                self.git_bin,
+                args.join(" ")
+            ));
+        }
+        Ok(value)
+    }
+
+    async fn commit_project(
+        &self,
+        project_root: &Path,
+        change_id: &str,
+        report: &mut LifecycleReport,
+    ) -> Result<(), String> {
+        let repo_args = ["rev-parse", "--is-inside-work-tree"];
+        let output = self
+            .run_command(&self.git_bin, &repo_args, project_root)
+            .await
+            .map_err(|error| format!("verifying the git repository failed: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "project `{}` is not a git repository: {}",
+                project_root.display(),
+                command_failure(&self.git_bin, &repo_args, &output)
+            ));
+        }
+        let inside = String::from_utf8_lossy(&output.stdout);
+        if inside.trim() != "true" {
+            return Err(format!(
+                "project `{}` is not inside a git work tree (git reported `{}`)",
+                project_root.display(),
+                inside.trim()
+            ));
+        }
+
+        let add_args = ["add", "-A"];
+        let output = self
+            .run_command(&self.git_bin, &add_args, project_root)
+            .await
+            .map_err(|error| format!("staging repository changes failed: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "staging repository changes failed: {}",
+                command_failure(&self.git_bin, &add_args, &output)
+            ));
+        }
+
+        let diff_args = ["diff", "--cached", "--quiet"];
+        let output = self
+            .run_command(&self.git_bin, &diff_args, project_root)
+            .await
+            .map_err(|error| format!("checking staged repository changes failed: {error}"))?;
+        match output.status.code() {
+            Some(0) => {
+                // Nothing staged: a successful no-op, still recording the
+                // current branch and HEAD when the repository has them.
+                report.committed = false;
+                report.branch = self
+                    .git_value(project_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .await
+                    .ok();
+                report.commit_sha = self
+                    .git_value(project_root, &["rev-parse", "HEAD"])
+                    .await
+                    .ok();
+                return Ok(());
+            }
+            Some(1) => {}
+            _ => {
+                return Err(format!(
+                    "checking staged repository changes failed: {}",
+                    command_failure(&self.git_bin, &diff_args, &output)
+                ));
+            }
+        }
+
+        let message = format!("unicron: complete {change_id}");
+        let commit_args = [
+            "-c",
+            "user.name=Unicron",
+            "-c",
+            "user.email=unicron@localhost",
+            "commit",
+            "-m",
+            message.as_str(),
+        ];
+        let output = self
+            .run_command(&self.git_bin, &commit_args, project_root)
+            .await
+            .map_err(|error| format!("committing repository changes failed: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "committing repository changes failed: {}",
+                command_failure(&self.git_bin, &commit_args, &output)
+            ));
+        }
+
+        report.committed = true;
+        report.branch = Some(
+            self.git_value(project_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .map_err(|error| format!("reading the current git branch failed: {error}"))?,
+        );
+        report.commit_sha = Some(
+            self.git_value(project_root, &["rev-parse", "HEAD"])
+                .await
+                .map_err(|error| format!("reading the current git commit failed: {error}"))?,
+        );
+        Ok(())
+    }
+}
+
+impl Default for SystemProjectLifecycle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProjectLifecycle for SystemProjectLifecycle {
+    fn finalize_done<'a>(
+        &'a self,
+        ticket: &'a Ticket,
+        project_root: &'a Path,
+    ) -> BoxFuture<'a, Result<LifecycleReport, String>> {
+        Box::pin(async move {
+            let Some(change_id) = ticket.openspec.as_ref().map(|link| link.change_id.clone())
+            else {
+                return Ok(LifecycleReport::failed(
+                    "",
+                    "ticket has no linked OpenSpec change",
+                ));
+            };
+            if change_id.trim().is_empty() {
+                return Ok(LifecycleReport::failed(
+                    change_id,
+                    "ticket's linked OpenSpec change id is empty",
+                ));
+            }
+
+            let mut report = LifecycleReport::completed(change_id.as_str());
+            if !tokio::fs::metadata(project_root)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir())
+            {
+                return Ok(fail(
+                    report,
+                    format!(
+                        "project root `{}` is not an accessible directory",
+                        project_root.display()
+                    ),
+                ));
+            }
+
+            // Step 1: cleanup verified ELF core dumps (never `openspec/`).
+            match cleanup_core_dumps(project_root).await {
+                Ok(cleaned) => report.cleaned = cleaned,
+                Err(error) => {
+                    return Ok(fail(
+                        report,
+                        format!("cleaning stray core dumps failed: {error}"),
+                    ));
+                }
+            }
+
+            // Step 2: archive/sync. An already archived change skips the CLI
+            // (idempotent retry), but archive and spec verification still run.
+            let archived_path = match find_archived_change(project_root, &change_id).await {
+                Ok(Some(path)) => path,
+                Ok(None) => {
+                    let args = ["archive", change_id.as_str(), "--yes", "--json"];
+                    let output = match self
+                        .run_command(&self.openspec_bin, &args, project_root)
+                        .await
+                    {
+                        Ok(output) => output,
+                        Err(error) => {
+                            return Ok(fail(
+                                report,
+                                format!("running `openspec archive {change_id}` failed: {error}"),
+                            ));
+                        }
+                    };
+                    if !output.status.success() {
+                        return Ok(fail(
+                            report,
+                            format!(
+                                "running `openspec archive {change_id}` failed: {}",
+                                command_failure(&self.openspec_bin, &args, &output)
+                            ),
+                        ));
+                    }
+                    match find_archived_change(project_root, &change_id).await {
+                        Ok(Some(path)) => path,
+                        Ok(None) => {
+                            return Ok(fail(
+                                report,
+                                format!(
+                                    "`openspec archive {change_id}` succeeded but no archived \
+                                     change directory matching \
+                                     `openspec/changes/archive/*{change_id}*` exists"
+                                ),
+                            ));
+                        }
+                        Err(error) => {
+                            return Ok(fail(
+                                report,
+                                format!("verifying the archived OpenSpec change failed: {error}"),
+                            ));
+                        }
+                    }
+                }
+                Err(error) => {
+                    return Ok(fail(
+                        report,
+                        format!("checking archived OpenSpec changes failed: {error}"),
+                    ));
+                }
+            };
+            report.archived = true;
+            report.archive_path = Some(archived_path);
+
+            match collect_spec_dirs(project_root).await {
+                Ok(specs) => report.specs_synced = specs,
+                Err(error) => {
+                    return Ok(fail(
+                        report,
+                        format!("verifying synced OpenSpec specs failed: {error}"),
+                    ));
+                }
+            }
+
+            // Step 3: refresh the managed project guidance block.
+            match refresh_guidance(project_root, &change_id, &ticket.title).await {
+                Ok(updated) => report.guidance_updated = updated,
+                Err(error) => {
+                    return Ok(fail(
+                        report,
+                        format!("refreshing project guidance failed: {error}"),
+                    ));
+                }
+            }
+
+            // Step 4: commit the resulting repository state.
+            if let Err(error) = self
+                .commit_project(project_root, &change_id, &mut report)
+                .await
+            {
+                return Ok(fail(report, error));
+            }
+
+            report.completed = true;
+            report.error = None;
+            Ok(report)
+        })
+    }
+}
+
+fn fail(mut report: LifecycleReport, error: impl Into<String>) -> LifecycleReport {
+    report.completed = false;
+    report.error = Some(error.into());
+    report
+}
+
+fn command_failure(program: &str, args: &[&str], output: &std::process::Output) -> String {
+    let display = format!("`{program} {}`", args.join(" "));
+    let mut detail = String::new();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = stderr.trim();
+    let stdout = stdout.trim();
+    if !stderr.is_empty() {
+        detail.push_str(stderr);
+    }
+    if !stdout.is_empty() {
+        if !detail.is_empty() {
+            detail.push_str("; ");
+        }
+        detail.push_str(stdout);
+    }
+    if detail.is_empty() {
+        detail.push_str("no output");
+    }
+    format!(
+        "{display} exited with {}: {}",
+        output.status,
+        truncate_excerpt(&detail)
+    )
+}
+
+fn truncate_excerpt(text: &str) -> String {
+    if text.chars().count() <= OUTPUT_EXCERPT_LIMIT {
+        return text.to_string();
+    }
+    let mut excerpt: String = text.chars().take(OUTPUT_EXCERPT_LIMIT).collect();
+    excerpt.push('…');
+    excerpt
+}
+
+/// Whether a file name is a candidate core dump (`core` or `core.*`). The
+/// contents still have to be verified as an ELF `ET_CORE` file before removal.
+fn is_core_dump_filename(name: &str) -> bool {
+    name == "core" || name.starts_with("core.")
+}
+
+/// Verify that `path` is a regular ELF file whose ELF type is `ET_CORE` (4).
+async fn is_elf_core_dump(path: &Path) -> Result<bool, String> {
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("reading `{}`: {error}", path.display())),
+    };
+    let mut header = [0u8; 18];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        let read = file
+            .read(&mut header[filled..])
+            .await
+            .map_err(|error| format!("reading `{}`: {error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    if filled < header.len() {
+        return Ok(false);
+    }
+    let elf_magic = header[..4] == *b"\x7fELF";
+    // EI_DATA (byte 5): 1 = little-endian, 2 = big-endian; any other value is
+    // not a valid ELF header.
+    let e_type = match header[5] {
+        1 => u16::from_le_bytes([header[16], header[17]]),
+        2 => u16::from_be_bytes([header[16], header[17]]),
+        _ => return Ok(false),
+    };
+    Ok(elf_magic && e_type == 4)
+}
+
+fn relative_display(project_root: &Path, path: &Path) -> String {
+    path.strip_prefix(project_root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Recursively remove verified ELF core dumps from `project_root`, skipping
+/// `.git`, `node_modules`, `target`, and `openspec/` directories. Returns the
+/// sorted repository-relative paths removed.
+async fn cleanup_core_dumps(project_root: &Path) -> Result<Vec<String>, String> {
+    let mut stack = vec![project_root.to_path_buf()];
+    let mut removed = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let mut entries = tokio::fs::read_dir(&dir)
+            .await
+            .map_err(|error| format!("reading directory `{}`: {error}", dir.display()))?;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| format!("reading directory `{}`: {error}", dir.display()))?
+        {
+            let file_type = entry.file_type().await.map_err(|error| {
+                format!("reading file type of `{}`: {error}", entry.path().display())
+            })?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if file_type.is_dir() {
+                if CLEANUP_SKIP_DIRS.contains(&name.as_ref()) {
+                    continue;
+                }
+                stack.push(path);
+            } else if file_type.is_file()
+                && is_core_dump_filename(&name)
+                && is_elf_core_dump(&path).await?
+            {
+                tokio::fs::remove_file(&path)
+                    .await
+                    .map_err(|error| format!("removing core dump `{}`: {error}", path.display()))?;
+                removed.push(relative_display(project_root, &path));
+            }
+        }
+    }
+    removed.sort();
+    Ok(removed)
+}
+
+/// Find an archived change directory matching
+/// `openspec/changes/archive/*<change-id>*`, returning its repository-relative
+/// path (or `None` when no matching directory exists).
+async fn find_archived_change(
+    project_root: &Path,
+    change_id: &str,
+) -> Result<Option<String>, String> {
+    let archive_dir = project_root
+        .join("openspec")
+        .join("changes")
+        .join("archive");
+    let mut entries = match tokio::fs::read_dir(&archive_dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "reading archived changes directory `{}`: {error}",
+                archive_dir.display()
+            ));
+        }
+    };
+    let mut matches = Vec::new();
+    while let Some(entry) = entries.next_entry().await.map_err(|error| {
+        format!(
+            "reading archived changes directory `{}`: {error}",
+            archive_dir.display()
+        )
+    })? {
+        let file_type = entry.file_type().await.map_err(|error| {
+            format!(
+                "reading file type under archived changes directory `{}`: {error}",
+                archive_dir.display()
+            )
+        })?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(change_id) {
+            matches.push(name);
+        }
+    }
+    matches.sort();
+    Ok(matches
+        .into_iter()
+        .next()
+        .map(|name| relative_display(project_root, &archive_dir.join(name))))
+}
+
+/// Collect the sorted names of spec directories under `openspec/specs/`.
+async fn collect_spec_dirs(project_root: &Path) -> Result<Vec<String>, String> {
+    let specs_dir = project_root.join("openspec").join("specs");
+    let metadata = tokio::fs::metadata(&specs_dir).await.map_err(|error| {
+        format!(
+            "reading synced specs directory `{}`: {error}",
+            specs_dir.display()
+        )
+    })?;
+    if !metadata.is_dir() {
+        return Err(format!(
+            "synced specs path `{}` is not a directory",
+            specs_dir.display()
+        ));
+    }
+    let mut entries = tokio::fs::read_dir(&specs_dir).await.map_err(|error| {
+        format!(
+            "reading synced specs directory `{}`: {error}",
+            specs_dir.display()
+        )
+    })?;
+    let mut names = Vec::new();
+    while let Some(entry) = entries.next_entry().await.map_err(|error| {
+        format!(
+            "reading synced specs directory `{}`: {error}",
+            specs_dir.display()
+        )
+    })? {
+        let file_type = entry.file_type().await.map_err(|error| {
+            format!(
+                "reading file type under synced specs directory `{}`: {error}",
+                specs_dir.display()
+            )
+        })?;
+        if file_type.is_dir() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Refresh the managed lifecycle block in the project's `AGENTS.md`, returning
+/// whether the file changed.
+async fn refresh_guidance(
+    project_root: &Path,
+    change_id: &str,
+    title: &str,
+) -> Result<bool, String> {
+    let path = project_root.join("AGENTS.md");
+    let existing = match tokio::fs::read_to_string(&path).await {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("reading `{}`: {error}", path.display())),
+    };
+    let title = title.replace(['\n', '\r'], " ");
+    let bullet = format!("- {change_id}: {title}");
+    let (updated, changed) = match existing {
+        None => (
+            format!("{LIFECYCLE_BLOCK_START}\n{bullet}\n{LIFECYCLE_BLOCK_END}\n"),
+            true,
+        ),
+        Some(content) => update_guidance_content(content, change_id, &bullet)?,
+    };
+    if changed {
+        tokio::fs::write(&path, updated)
+            .await
+            .map_err(|error| format!("writing `{}`: {error}", path.display()))?;
+    }
+    Ok(changed)
+}
+
+fn update_guidance_content(
+    content: String,
+    change_id: &str,
+    bullet: &str,
+) -> Result<(String, bool), String> {
+    let start = content.find(LIFECYCLE_BLOCK_START);
+    let end = content.find(LIFECYCLE_BLOCK_END);
+    match (start, end) {
+        (None, None) => {
+            let mut updated = content;
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            if !updated.is_empty() {
+                updated.push('\n');
+            }
+            updated.push_str(LIFECYCLE_BLOCK_START);
+            updated.push('\n');
+            updated.push_str(bullet);
+            updated.push('\n');
+            updated.push_str(LIFECYCLE_BLOCK_END);
+            updated.push('\n');
+            Ok((updated, true))
+        }
+        (Some(start), Some(end)) if end > start => {
+            let inner_start = start + LIFECYCLE_BLOCK_START.len();
+            let inner = &content[inner_start..end];
+            if block_has_change_entry(inner, change_id) {
+                return Ok((content, false));
+            }
+            let mut updated = String::with_capacity(content.len() + bullet.len() + 2);
+            updated.push_str(&content[..inner_start]);
+            updated.push_str(inner);
+            if inner.is_empty() || !inner.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(bullet);
+            updated.push('\n');
+            updated.push_str(&content[end..]);
+            Ok((updated, true))
+        }
+        _ => Err(format!(
+            "`AGENTS.md` has a malformed lifecycle managed block \
+             (expected matching `{LIFECYCLE_BLOCK_START}` and \
+             `{LIFECYCLE_BLOCK_END}` markers)"
+        )),
+    }
+}
+
+fn block_has_change_entry(inner: &str, change_id: &str) -> bool {
+    inner.lines().any(|line| {
+        let Some(rest) = line.trim_start().strip_prefix("- ") else {
+            return false;
+        };
+        let rest = rest.trim_start();
+        let Some(after) = rest.strip_prefix(change_id) else {
+            return false;
+        };
+        after.is_empty()
+            || after.starts_with(':')
+            || after.chars().next().is_some_and(char::is_whitespace)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::time::Instant;
+
+    use unicron_orchestrator::runner::ProjectLifecycle;
+
+    const CHANGE_ID: &str = "add-lifecycle";
+    const TITLE: &str = "Add lifecycle";
+
+    fn write_script(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    fn init_git(project: &Path) {
+        let output = Command::new("git")
+            .arg("init")
+            .current_dir(project)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn git_output(project: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(project)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn elf_bytes(e_type: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 64];
+        bytes[0..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2; // ELFCLASS64
+        bytes[5] = 1; // little-endian
+        bytes[16..18].copy_from_slice(&e_type.to_le_bytes());
+        bytes
+    }
+
+    fn fake_archive_script(log: &Path) -> String {
+        format!(
+            r#"#!/bin/sh
+echo "openspec:$*" >> '{log}'
+mkdir -p "openspec/changes/archive/2026-12-23-$2"
+mkdir -p openspec/specs/zeta openspec/specs/alpha
+"#,
+            log = log.display()
+        )
+    }
+
+    fn ticket() -> Ticket {
+        Ticket::for_openspec_change(TITLE, CHANGE_ID, "proposal")
+    }
+
+    fn write_project_change(project: &Path) {
+        std::fs::create_dir_all(project.join("openspec").join("changes").join(CHANGE_ID)).unwrap();
+        std::fs::write(
+            project
+                .join("openspec")
+                .join("changes")
+                .join(CHANGE_ID)
+                .join("proposal.md"),
+            "# Proposal\n",
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn successful_lifecycle_archives_syncs_guidance_cleans_and_commits() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        std::fs::write(project.join("README.md"), "hello\n").unwrap();
+        std::fs::write(
+            project.join("AGENTS.md"),
+            "# Project guidance\n\nHuman rules stay.\n",
+        )
+        .unwrap();
+
+        // Verified ELF core dumps: removed.
+        std::fs::write(project.join("core"), elf_bytes(4)).unwrap();
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::fs::write(project.join("sub").join("core.1234"), elf_bytes(4)).unwrap();
+
+        // Non-core files, non-ET_CORE files, skipped trees, and openspec proof
+        // artifacts: preserved.
+        std::fs::write(project.join("core.keep"), b"not an elf").unwrap();
+        std::fs::write(project.join("core.exec"), elf_bytes(2)).unwrap();
+        std::fs::write(project.join("notes.core"), elf_bytes(4)).unwrap();
+        std::fs::create_dir_all(project.join("openspec").join("evidence")).unwrap();
+        std::fs::write(
+            project.join("openspec").join("evidence").join("core"),
+            elf_bytes(4),
+        )
+        .unwrap();
+        std::fs::create_dir_all(project.join("target")).unwrap();
+        std::fs::write(project.join("target").join("core"), elf_bytes(4)).unwrap();
+
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+
+        let lifecycle = SystemProjectLifecycle::new()
+            .with_binaries("git", openspec.display().to_string())
+            .with_timeout(Duration::from_secs(10));
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(report.completed, "{report:?}");
+        assert_eq!(report.change_id, CHANGE_ID);
+        assert!(report.archived, "{report:?}");
+        assert_eq!(
+            report.archive_path.as_deref(),
+            Some("openspec/changes/archive/2026-12-23-add-lifecycle")
+        );
+        assert_eq!(report.specs_synced, vec!["alpha", "zeta"]);
+        assert_eq!(report.cleaned, vec!["core", "sub/core.1234"]);
+        assert!(report.guidance_updated);
+        assert!(report.committed);
+        assert!(report.error.is_none(), "{report:?}");
+        assert_eq!(
+            report.commit_sha.as_deref(),
+            Some(git_output(&project, &["rev-parse", "HEAD"]).as_str())
+        );
+        assert_eq!(
+            report.branch.as_deref(),
+            Some(git_output(&project, &["rev-parse", "--abbrev-ref", "HEAD"]).as_str())
+        );
+
+        assert!(!project.join("core").exists());
+        assert!(!project.join("sub").join("core.1234").exists());
+        assert!(project.join("core.keep").exists());
+        assert!(project.join("core.exec").exists());
+        assert!(project.join("notes.core").exists());
+        assert!(
+            project
+                .join("openspec")
+                .join("evidence")
+                .join("core")
+                .exists()
+        );
+        assert!(project.join("target").join("core").exists());
+
+        let agents = std::fs::read_to_string(project.join("AGENTS.md")).unwrap();
+        assert!(agents.contains("# Project guidance"));
+        assert!(agents.contains("Human rules stay."));
+        assert!(agents.contains(LIFECYCLE_BLOCK_START));
+        assert!(agents.contains(LIFECYCLE_BLOCK_END));
+        assert!(agents.contains(&format!("- {CHANGE_ID}: {TITLE}")));
+
+        let log_contents = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log_contents.contains(&format!("openspec:archive {CHANGE_ID} --yes --json")),
+            "{log_contents}"
+        );
+        assert!(
+            git_output(&project, &["status", "--porcelain"]).is_empty(),
+            "repository should be clean after lifecycle commit"
+        );
+        assert_eq!(
+            git_output(&project, &["log", "-1", "--pretty=%s"]),
+            format!("unicron: complete {CHANGE_ID}")
+        );
+        assert_eq!(
+            git_output(&project, &["log", "-1", "--pretty=%an <%ae>"]),
+            "Unicron <unicron@localhost>"
+        );
+    }
+
+    #[tokio::test]
+    async fn second_lifecycle_run_is_an_idempotent_noop() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        std::fs::write(project.join("AGENTS.md"), "# Guidance\n\nHuman section.\n").unwrap();
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+
+        let lifecycle = SystemProjectLifecycle::new()
+            .with_binaries("git", openspec.display().to_string())
+            .with_timeout(Duration::from_secs(10));
+        let first = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("first lifecycle");
+        assert!(first.completed, "{first:?}");
+        assert!(first.committed, "{first:?}");
+        let agents_after_first = std::fs::read_to_string(project.join("AGENTS.md")).unwrap();
+        let log_after_first = std::fs::read_to_string(&log).unwrap();
+        let head_after_first = git_output(&project, &["rev-parse", "HEAD"]);
+
+        let second = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("second lifecycle");
+        assert!(second.completed, "{second:?}");
+        assert!(second.archived, "{second:?}");
+        assert_eq!(second.archive_path, first.archive_path);
+        assert_eq!(second.specs_synced, first.specs_synced);
+        assert!(second.cleaned.is_empty(), "{second:?}");
+        assert!(!second.guidance_updated, "{second:?}");
+        assert!(!second.committed, "{second:?}");
+        assert!(second.error.is_none(), "{second:?}");
+        assert_eq!(second.branch, first.branch);
+        assert_eq!(
+            second.commit_sha.as_deref(),
+            Some(head_after_first.as_str())
+        );
+
+        let agents_after_second = std::fs::read_to_string(project.join("AGENTS.md")).unwrap();
+        assert_eq!(agents_after_second, agents_after_first);
+        assert_eq!(
+            agents_after_second
+                .matches(&format!("- {CHANGE_ID}:"))
+                .count(),
+            1
+        );
+        assert!(agents_after_second.contains("Human section."));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), log_after_first);
+        assert_eq!(
+            git_output(&project, &["rev-parse", "HEAD"]),
+            head_after_first
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_git_repository_fails_the_lifecycle_report() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+
+        let lifecycle = SystemProjectLifecycle::new()
+            .with_binaries("git", openspec.display().to_string())
+            .with_timeout(Duration::from_secs(10));
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(!report.completed, "{report:?}");
+        assert!(!report.committed, "{report:?}");
+        let error = report.error.expect("failure reason");
+        assert!(error.contains("not a git repository"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn openspec_failure_fails_the_lifecycle_report() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let openspec = bin.join("openspec");
+        write_script(
+            &openspec,
+            "#!/bin/sh\necho 'archive exploded' >&2\nexit 1\n",
+        );
+
+        let lifecycle = SystemProjectLifecycle::new()
+            .with_binaries("git", openspec.display().to_string())
+            .with_timeout(Duration::from_secs(10));
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(!report.completed, "{report:?}");
+        assert!(!report.archived, "{report:?}");
+        assert!(report.archive_path.is_none());
+        assert!(!report.guidance_updated);
+        let error = report.error.expect("failure reason");
+        assert!(error.contains("archive exploded"), "{error}");
+        assert!(!project.join("AGENTS.md").exists());
+    }
+
+    #[tokio::test]
+    async fn openspec_timeout_fails_the_lifecycle_report() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let openspec = bin.join("openspec");
+        write_script(&openspec, "#!/bin/sh\nexec sleep 5\n");
+
+        let lifecycle = SystemProjectLifecycle::new()
+            .with_binaries("git", openspec.display().to_string())
+            .with_timeout(Duration::from_millis(200));
+        let started = Instant::now();
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(!report.completed, "{report:?}");
+        let error = report.error.expect("failure reason");
+        assert!(error.contains("timed out"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn openspec_success_without_archive_directory_fails_verification() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let openspec = bin.join("openspec");
+        write_script(&openspec, "#!/bin/sh\nexit 0\n");
+
+        let lifecycle = SystemProjectLifecycle::new()
+            .with_binaries("git", openspec.display().to_string())
+            .with_timeout(Duration::from_secs(10));
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(!report.completed, "{report:?}");
+        assert!(!report.archived, "{report:?}");
+        let error = report.error.expect("failure reason");
+        assert!(error.contains("archived change directory"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn ticket_without_openspec_link_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let lifecycle = SystemProjectLifecycle::new();
+        let report = lifecycle
+            .finalize_done(&Ticket::new("No linked change"), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(!report.completed, "{report:?}");
+        assert!(report.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn cleanup_removes_only_verified_elf_core_dumps() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        for dir in [
+            ".git",
+            "node_modules",
+            "target",
+            "openspec/evidence",
+            "src/deep",
+        ] {
+            std::fs::create_dir_all(project.join(dir)).unwrap();
+        }
+
+        // Removed verified core dumps.
+        std::fs::write(project.join("core"), elf_bytes(4)).unwrap();
+        std::fs::write(project.join("core.999"), elf_bytes(4)).unwrap();
+        std::fs::write(project.join("src/deep/core.1"), elf_bytes(4)).unwrap();
+
+        // Preserved: non-ELF, wrong ELF type, wrong name, skipped trees.
+        std::fs::write(project.join("core.notelf"), b"not an elf").unwrap();
+        std::fs::write(project.join("core.exec"), elf_bytes(2)).unwrap();
+        std::fs::write(project.join("notes.core"), elf_bytes(4)).unwrap();
+        std::fs::write(project.join("src/deep/evidence.log"), b"log").unwrap();
+        std::fs::write(project.join(".git/core"), elf_bytes(4)).unwrap();
+        std::fs::write(project.join("node_modules/core"), elf_bytes(4)).unwrap();
+        std::fs::write(project.join("target/core"), elf_bytes(4)).unwrap();
+        std::fs::write(project.join("openspec/evidence/core"), elf_bytes(4)).unwrap();
+
+        let cleaned = cleanup_core_dumps(&project).await.unwrap();
+        assert_eq!(cleaned, vec!["core", "core.999", "src/deep/core.1"]);
+        assert!(!project.join("core").exists());
+        assert!(!project.join("core.999").exists());
+        assert!(!project.join("src/deep/core.1").exists());
+        assert!(project.join("core.notelf").exists());
+        assert!(project.join("core.exec").exists());
+        assert!(project.join("notes.core").exists());
+        assert!(project.join("src/deep/evidence.log").exists());
+        assert!(project.join(".git/core").exists());
+        assert!(project.join("node_modules/core").exists());
+        assert!(project.join("target/core").exists());
+        assert!(project.join("openspec/evidence/core").exists());
+    }
+}

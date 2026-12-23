@@ -245,6 +245,8 @@ mod tests {
             Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
         );
         ticket.write_current_state_doc("current state: auth is ad hoc");
+        ticket
+            .attach_verification_plan(unicron_core::test_support::passing_verification_plan(false));
         advance(
             &mut ticket,
             Status::Ready,
@@ -273,7 +275,10 @@ mod tests {
         unicron_core::SuiteResult {
             passed: false,
             summary: summary.to_string(),
-            output_ref: Some("run://42".to_string()),
+            output_ref: Some("openspec/changes/add-login/evidence/failure.log".to_string()),
+            status: unicron_core::SuiteStatus::Executed,
+            evidence: vec!["tests/verification.rs".to_string()],
+            residual_risk: None,
         }
     }
 
@@ -281,7 +286,10 @@ mod tests {
         unicron_core::SuiteResult {
             passed: true,
             summary: summary.to_string(),
-            output_ref: None,
+            output_ref: Some("openspec/changes/add-login/evidence/verification.log".to_string()),
+            status: unicron_core::SuiteStatus::Executed,
+            evidence: vec!["tests/verification.rs".to_string()],
+            residual_risk: None,
         }
     }
 
@@ -390,6 +398,7 @@ mod tests {
             unit: Some(passing_suite("12 passed")),
             integration: Some(failing_suite("2 failed")),
             e2e: None,
+            residual_risk: None,
         });
         let engine = EscalationEngine::default();
         engine
@@ -408,7 +417,10 @@ mod tests {
         // the session link on the verdict paths (spec: failure evidence).
         assert_eq!(
             ticket.blocked.as_ref().expect("blocked").evidence,
-            vec!["run://42", "session:verifier-1"]
+            vec![
+                "openspec/changes/add-login/evidence/failure.log",
+                "session:verifier-1"
+            ]
         );
     }
 

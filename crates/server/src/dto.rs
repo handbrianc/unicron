@@ -122,15 +122,68 @@ mod tests {
             .collect();
         assert_eq!(super::COLUMNS.as_slice(), expected.as_slice());
     }
+
+    #[test]
+    fn legacy_suite_and_tool_payloads_default_new_fields() {
+        let suite: super::SuiteResultDto = serde_json::from_value(serde_json::json!({
+            "passed": true,
+            "summary": "old shape",
+            "output_ref": null
+        }))
+        .expect("legacy suite payload");
+        assert_eq!(suite.status, "");
+        assert!(suite.evidence.is_empty());
+        assert!(suite.residual_risk.is_none());
+
+        let results: super::TestResultsDto = serde_json::from_value(serde_json::json!({
+            "unit": {"passed": true, "summary": "old unit", "output_ref": null},
+            "integration": null,
+            "e2e": null
+        }))
+        .expect("legacy test results payload");
+        assert!(results.residual_risk.is_none());
+        assert_eq!(results.unit.expect("unit").summary, "old unit");
+
+        let part: super::TranscriptPart = serde_json::from_value(serde_json::json!({
+            "type": "tool",
+            "id": "call_1",
+            "name": "read",
+            "status": "completed"
+        }))
+        .expect("legacy tool part payload");
+        match part {
+            super::TranscriptPart::Tool {
+                exit,
+                truncated,
+                output_ref,
+                ..
+            } => {
+                assert!(exit.is_none());
+                assert!(!truncated);
+                assert!(output_ref.is_none());
+            }
+            other => panic!("expected tool part, got {other:?}"),
+        }
+    }
 }
 
 /// One recorded suite's result in the drill-down (the verifier's
-/// attestation, record-test-results D1): what ran and whether it passed.
+/// attestation, record-test-results D1): what ran, its honest execution
+/// status, evidence, and whether it passed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SuiteResultDto {
     pub passed: bool,
     pub summary: String,
     pub output_ref: Option<String>,
+    /// `executed`, `inapplicable`, `not_run`, `manual`, or `unspecified`.
+    #[serde(default)]
+    pub status: String,
+    /// Repository-relative evidence paths (test files and saved logs).
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// What remains unverified when the suite is inapplicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_risk: Option<String>,
 }
 
 /// The recorded test results the Definition-of-done gate consumed — a wire
@@ -140,6 +193,66 @@ pub struct TestResultsDto {
     pub unit: Option<SuiteResultDto>,
     pub integration: Option<SuiteResultDto>,
     pub e2e: Option<SuiteResultDto>,
+    /// What remains unverified after the recorded results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_risk: Option<String>,
+}
+
+/// One planned verification suite in the drill-down (wire mirror of
+/// `unicron_core::ticket::PlannedSuite`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PlannedSuiteDto {
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub runnable: bool,
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default)]
+    pub test_paths: Vec<String>,
+}
+
+/// The planned verification capability attached to a ticket at Definition of
+/// Ready (wire mirror of `unicron_core::ticket::VerificationPlan`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct VerificationPlanDto {
+    #[serde(default)]
+    pub unit: Option<PlannedSuiteDto>,
+    #[serde(default)]
+    pub integration: Option<PlannedSuiteDto>,
+    #[serde(default)]
+    pub e2e: Option<PlannedSuiteDto>,
+    #[serde(default)]
+    pub environment: String,
+}
+
+/// The recorded post-Done project lifecycle outcome (wire mirror of
+/// `unicron_core::ticket::LifecycleReport`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LifecycleDto {
+    #[serde(default)]
+    pub change_id: String,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub archive_path: Option<String>,
+    #[serde(default)]
+    pub specs_synced: Vec<String>,
+    #[serde(default)]
+    pub committed: bool,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub cleaned: Vec<String>,
+    #[serde(default)]
+    pub guidance_updated: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub at: String,
 }
 
 /// One artifact digest bound into an intent-proof claim (wire mirror of
@@ -247,6 +360,9 @@ pub struct BestPracticesAuditInfo {
     pub budget_chars: usize,
     #[serde(default)]
     pub selection_ran: bool,
+    /// True when the step reused a cached selection from a previous step.
+    #[serde(default)]
+    pub selection_reused: bool,
     pub selection_skipped_reason: Option<String>,
     pub failure_stage: Option<String>,
     pub qa_adherence: Option<QaAdherenceInfo>,
@@ -286,6 +402,12 @@ pub struct TicketDetail {
     /// verification failed. `None` until a verifier runs.
     #[serde(default)]
     pub intent_proof: Option<IntentProofDto>,
+    /// The planned verification capability attached at Definition of Ready.
+    #[serde(default)]
+    pub verification_plan: Option<VerificationPlanDto>,
+    /// The recorded post-Done project lifecycle outcome.
+    #[serde(default)]
+    pub lifecycle: Option<LifecycleDto>,
     /// Structured bestpractices audit records recorded on the ticket, in
     /// event order. Empty for tickets with no audit events; serde-defaulted
     /// so older fixtures without the field still decode.
@@ -390,6 +512,10 @@ pub fn compare_transcript_timestamps(a: Option<&str>, b: Option<&str>) -> Orderi
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One structured part of an assistant message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -403,7 +529,7 @@ pub enum TranscriptPart {
     Tool {
         id: String,
         name: String,
-        /// `streaming`, `running`, `completed`, or `error`.
+        /// `streaming`, `running`, `completed`, `error`, or a shell status.
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<String>,
@@ -411,6 +537,15 @@ pub enum TranscriptPart {
         output: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// Exit status when the tool or shell recorded one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit: Option<String>,
+        /// True when the stored output was truncated (or OpenCode truncated it).
+        #[serde(default, skip_serializing_if = "is_false")]
+        truncated: bool,
+        /// Stable reference to the source invocation in OpenCode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_ref: Option<String>,
     },
     Subagent {
         id: String,
