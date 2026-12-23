@@ -15,6 +15,41 @@ use crate::intent_proof::IntentProofResult;
 use crate::ports::StorageError;
 use crate::status::Status;
 
+/// Whether a path is safe to cite as repository-relative evidence or a
+/// planned test location: non-empty, relative, without backslashes, URL-like
+/// schemes, parent traversal, home-relative prefixes, or a top-level `tmp/`
+/// directory (ephemeral paths such as `/tmp` never satisfy evidence rules).
+pub fn is_repo_relative_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return false;
+    }
+    if trimmed.contains("://") || trimmed.contains('\\') || trimmed.contains('\0') {
+        return false;
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('~') {
+        return false;
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_relative() {
+        return false;
+    }
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                components.push(part.to_string_lossy().into_owned());
+            }
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    if components.is_empty() || components.first().is_some_and(|part| part == "tmp") {
+        return false;
+    }
+    true
+}
+
 /// Ticket identifiers are UUIDv7 (sortable, serde- and sqlx-friendly).
 pub type TicketId = Uuid;
 
@@ -91,14 +126,184 @@ pub struct AtomicityVerdict {
     pub decided_at: DateTime<Utc>,
 }
 
-/// The outcome of one test suite, recorded as a DoD gate input.
+/// The explicit execution status of a recorded suite. Legacy payloads without
+/// a status read as `Unspecified`, which never satisfies the DoD gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SuiteStatus {
+    /// The suite actually ran; `passed` carries its outcome.
+    Executed,
+    /// The suite genuinely does not apply; requires a justification and a
+    /// recorded residual-risk statement.
+    Inapplicable,
+    /// The suite was applicable but could not be run (honest failure state).
+    NotRun,
+    /// Verification was manual and cannot satisfy automated DoD.
+    Manual,
+    /// Legacy or omitted status; never satisfies a required suite.
+    #[default]
+    Unspecified,
+}
+
+impl SuiteStatus {
+    pub fn is_executed(self) -> bool {
+        matches!(self, SuiteStatus::Executed)
+    }
+
+    pub fn is_inapplicable(self) -> bool {
+        matches!(self, SuiteStatus::Inapplicable)
+    }
+}
+
+/// The outcome of one test suite, recorded as a DoD gate input. The explicit
+/// status, repository-relative evidence, output reference, and optional
+/// residual risk make the recorded result honest: an executed pass needs real
+/// evidence, while not-run/manual/unspecified states cannot complete a ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuiteResult {
     pub passed: bool,
     pub summary: String,
-    /// Link to the run output (e.g. the failing output attached to the
-    /// ticket by the failing-tests escalation path).
+    /// Link to the run output, repository-relative (e.g. a saved evidence log
+    /// under the change directory).
     pub output_ref: Option<String>,
+    #[serde(default)]
+    pub status: SuiteStatus,
+    /// Repository-relative evidence paths: the repeatable test files and/or
+    /// saved logs that back the recorded result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_risk: Option<String>,
+}
+
+impl SuiteResult {
+    /// True only for a suite that actually ran and passed.
+    pub fn is_executed_pass(&self) -> bool {
+        self.status.is_executed() && self.passed
+    }
+
+    /// Whether the recorded suite satisfies the complete required-suite rule
+    /// used by both the Definition of Done gate and intent-proof evidence.
+    pub fn satisfies_required(
+        &self,
+        suite_kind: &str,
+        top_level_residual_risk: Option<&str>,
+    ) -> bool {
+        match self.status {
+            SuiteStatus::Executed => {
+                self.passed
+                    && !self.summary.trim().is_empty()
+                    && !self.evidence.is_empty()
+                    && self.evidence.iter().all(|path| is_repo_relative_path(path))
+                    && self
+                        .output_ref
+                        .as_deref()
+                        .is_some_and(is_repo_relative_path)
+            }
+            SuiteStatus::Inapplicable => {
+                !matches!(suite_kind, "e2e" | "browser E2E")
+                    && !self.summary.trim().is_empty()
+                    && top_level_residual_risk.is_some_and(|risk| !risk.trim().is_empty())
+                    && self.evidence.iter().all(|path| is_repo_relative_path(path))
+                    && self.output_ref.as_deref().is_none_or(is_repo_relative_path)
+            }
+            SuiteStatus::NotRun | SuiteStatus::Manual | SuiteStatus::Unspecified => false,
+        }
+    }
+
+    /// Detailed validation for the gate, sharing the exact pass predicate used
+    /// by intent-proof evidence generation.
+    pub fn required_suite_unmet(
+        &self,
+        suite_kind: &str,
+        top_level_residual_risk: Option<&str>,
+    ) -> Vec<String> {
+        if self.satisfies_required(suite_kind, top_level_residual_risk) {
+            return Vec::new();
+        }
+        let mut unmet = Vec::new();
+        match self.status {
+            SuiteStatus::Executed => {
+                if !self.passed {
+                    unmet.push(format!("{suite_kind} tests pass"));
+                } else {
+                    if self.summary.trim().is_empty() {
+                        unmet.push(format!(
+                            "{suite_kind} test results record what ran in the summary"
+                        ));
+                    }
+                    if self.evidence.is_empty()
+                        || self
+                            .evidence
+                            .iter()
+                            .any(|path| !is_repo_relative_path(path))
+                    {
+                        unmet.push(format!(
+                            "{suite_kind} test results record repository-relative evidence paths (test files and saved logs)"
+                        ));
+                    }
+                    if self
+                        .output_ref
+                        .as_deref()
+                        .is_none_or(|output| !is_repo_relative_path(output))
+                    {
+                        unmet.push(format!(
+                            "{suite_kind} test results record a repository-relative output_ref"
+                        ));
+                    }
+                }
+            }
+            SuiteStatus::Inapplicable => {
+                if matches!(suite_kind, "e2e" | "browser E2E") {
+                    unmet.push(
+                        "browser E2E tests run for dashboard-facing tickets (an inapplicable browser \
+                         E2E suite cannot satisfy the definition of done)"
+                            .to_string(),
+                    );
+                } else {
+                    if self.summary.trim().is_empty() {
+                        unmet.push(format!(
+                            "{suite_kind} test results justify why the suite is inapplicable"
+                        ));
+                    }
+                    if top_level_residual_risk.is_none_or(|risk| risk.trim().is_empty()) {
+                        unmet.push(
+                            "test results record residual risk for suites marked inapplicable"
+                                .to_string(),
+                        );
+                    }
+                    if self
+                        .evidence
+                        .iter()
+                        .any(|path| !is_repo_relative_path(path))
+                    {
+                        unmet.push(format!(
+                            "{suite_kind} test evidence paths stay inside the repository"
+                        ));
+                    }
+                    if self
+                        .output_ref
+                        .as_deref()
+                        .is_some_and(|output| !is_repo_relative_path(output))
+                    {
+                        unmet.push(format!(
+                            "{suite_kind} test output_ref stays inside the repository"
+                        ));
+                    }
+                }
+            }
+            SuiteStatus::NotRun => unmet.push(format!(
+                "{suite_kind} tests run (a not_run suite cannot satisfy the definition of done)"
+            )),
+            SuiteStatus::Manual => unmet.push(format!(
+                "{suite_kind} tests run with automated evidence (a manual suite cannot satisfy the definition of done)"
+            )),
+            SuiteStatus::Unspecified => unmet.push(format!(
+                "{suite_kind} test results declare their execution status (executed, inapplicable, not_run, or manual)"
+            )),
+        }
+        unmet
+    }
 }
 
 /// Recorded test results for the ticket (DoD gate inputs).
@@ -108,6 +313,104 @@ pub struct TestResults {
     pub integration: Option<SuiteResult>,
     /// Required only when the ticket is dashboard-facing.
     pub e2e: Option<SuiteResult>,
+    /// What remains unverified after the recorded results (required when any
+    /// required suite is recorded as inapplicable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_risk: Option<String>,
+}
+
+/// A planned verification capability for one suite, recorded at the
+/// Definition of Ready gate. `runnable` and `evidence` are the confirmation
+/// that the command was checked against the actual execution environment;
+/// `test_paths` name where repeatable tests live in the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedSuite {
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub runnable: bool,
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_paths: Vec<String>,
+}
+
+/// The verification plan gate input (Definition of Ready): exact commands,
+/// planned repository test paths, runnability evidence, and the execution
+/// environment summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct VerificationPlan {
+    pub unit: Option<PlannedSuite>,
+    pub integration: Option<PlannedSuite>,
+    pub e2e: Option<PlannedSuite>,
+    #[serde(default)]
+    pub environment: String,
+}
+
+/// The recorded post-Done project lifecycle outcome (DoD gate input): archive
+/// and spec sync, project guidance refresh, stray artifact cleanup, and git
+/// commit state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleReport {
+    pub change_id: String,
+    pub completed: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_path: Option<String>,
+    #[serde(default)]
+    pub specs_synced: Vec<String>,
+    #[serde(default)]
+    pub committed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub cleaned: Vec<String>,
+    #[serde(default)]
+    pub guidance_updated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+impl LifecycleReport {
+    /// A completed lifecycle report shell with the change id and timestamp.
+    pub fn completed(change_id: impl Into<String>) -> Self {
+        Self {
+            change_id: change_id.into(),
+            completed: true,
+            archived: false,
+            archive_path: None,
+            specs_synced: Vec::new(),
+            committed: false,
+            commit_sha: None,
+            branch: None,
+            cleaned: Vec::new(),
+            guidance_updated: false,
+            error: None,
+            at: now(),
+        }
+    }
+
+    /// A failed lifecycle report carrying the failure reason.
+    pub fn failed(change_id: impl Into<String>, error: impl Into<String>) -> Self {
+        Self {
+            change_id: change_id.into(),
+            completed: false,
+            archived: false,
+            archive_path: None,
+            specs_synced: Vec::new(),
+            committed: false,
+            commit_sha: None,
+            branch: None,
+            cleaned: Vec::new(),
+            guidance_updated: false,
+            error: Some(error.into()),
+            at: now(),
+        }
+    }
 }
 
 /// Why and how a ticket is blocked: the escalation case, the reason, the
@@ -165,6 +468,15 @@ pub struct Ticket {
     /// payloads without the key read as no proof.
     #[serde(default)]
     pub intent_proof: Option<IntentProofResult>,
+    /// The planned verification capability derived from the linked change's
+    /// `verification-plan.json` (Definition of Ready gate input). Legacy
+    /// payloads without the key read as no plan.
+    #[serde(default)]
+    pub verification_plan: Option<VerificationPlan>,
+    /// The post-Done project lifecycle outcome (Definition of Done gate
+    /// input). Legacy payloads without the key read as no report.
+    #[serde(default)]
+    pub lifecycle: Option<LifecycleReport>,
     pub blocked: Option<BlockInfo>,
     /// Consecutive step failures; reset by a human resume.
     pub consecutive_failures: u32,
@@ -199,6 +511,8 @@ impl Ticket {
             dashboard_facing: false,
             test_results: None,
             intent_proof: None,
+            verification_plan: None,
+            lifecycle: None,
             blocked: None,
             consecutive_failures: 0,
             failure_history: Vec::new(),
@@ -303,6 +617,18 @@ impl Ticket {
         self.updated_at = now();
     }
 
+    /// Attach the planned verification capability (DoR gate input).
+    pub fn attach_verification_plan(&mut self, plan: VerificationPlan) {
+        self.verification_plan = Some(plan);
+        self.updated_at = now();
+    }
+
+    /// Record the post-Done project lifecycle outcome (DoD gate input).
+    pub fn record_lifecycle(&mut self, report: LifecycleReport) {
+        self.lifecycle = Some(report);
+        self.updated_at = now();
+    }
+
     /// Record an automated (or human) action for the audit trail: which role
     /// acted, when, and with what outcome.
     pub fn record_agent_action(
@@ -382,6 +708,8 @@ impl Ticket {
         dashboard_facing: bool,
         test_results: Option<TestResults>,
         intent_proof: Option<IntentProofResult>,
+        verification_plan: Option<VerificationPlan>,
+        lifecycle: Option<LifecycleReport>,
         blocked: Option<BlockInfo>,
         consecutive_failures: u32,
         version: u64,
@@ -412,6 +740,8 @@ impl Ticket {
             dashboard_facing,
             test_results,
             intent_proof,
+            verification_plan,
+            lifecycle,
             blocked,
             consecutive_failures,
             version,
@@ -468,6 +798,54 @@ pub(crate) fn check_event_sequences(events: &[DomainEvent]) -> Result<(), Storag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn suite(status: SuiteStatus) -> SuiteResult {
+        SuiteResult {
+            passed: true,
+            summary: "suite ran".to_string(),
+            output_ref: Some("openspec/changes/demo/evidence/unit.log".to_string()),
+            status,
+            evidence: vec!["crates/core/tests/unit.rs".to_string()],
+            residual_risk: None,
+        }
+    }
+
+    #[test]
+    fn suite_required_validation_requires_complete_evidence_and_context() {
+        let executed = suite(SuiteStatus::Executed);
+        assert!(executed.satisfies_required("unit", None));
+
+        let mut missing_summary = executed.clone();
+        missing_summary.summary.clear();
+        assert!(!missing_summary.satisfies_required("unit", None));
+
+        let mut missing_evidence = executed.clone();
+        missing_evidence.evidence.clear();
+        assert!(!missing_evidence.satisfies_required("unit", None));
+
+        let mut missing_output = executed;
+        missing_output.output_ref = None;
+        assert!(!missing_output.satisfies_required("unit", None));
+
+        let inapplicable = suite(SuiteStatus::Inapplicable);
+        assert!(!inapplicable.satisfies_required("unit", None));
+        assert!(inapplicable.satisfies_required("unit", Some("runtime surface remains untested")));
+        assert!(!inapplicable.satisfies_required("e2e", Some("runtime surface remains untested")));
+
+        let mut bad_inapplicable_evidence = inapplicable.clone();
+        bad_inapplicable_evidence.evidence = vec!["/tmp/unit.log".to_string()];
+        assert!(
+            !bad_inapplicable_evidence
+                .satisfies_required("unit", Some("runtime surface remains untested"))
+        );
+
+        let mut bad_inapplicable_output = inapplicable;
+        bad_inapplicable_output.output_ref = Some("/tmp/unit.log".to_string());
+        assert!(
+            !bad_inapplicable_output
+                .satisfies_required("integration", Some("runtime surface remains untested"))
+        );
+    }
 
     #[test]
     fn new_tickets_start_without_intake() {
@@ -568,6 +946,8 @@ mod tests {
             ticket.dashboard_facing,
             ticket.test_results.clone(),
             ticket.intent_proof.clone(),
+            ticket.verification_plan.clone(),
+            ticket.lifecycle.clone(),
             ticket.blocked.clone(),
             ticket.consecutive_failures,
             ticket.version,

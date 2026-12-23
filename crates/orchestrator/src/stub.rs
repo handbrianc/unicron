@@ -60,6 +60,7 @@ impl StubSessionGateway {
                     at: unicron_core::time::now(),
                     model: None,
                     previous_model: None,
+                    tools: Vec::new(),
                 }],
                 ..Inner::default()
             }),

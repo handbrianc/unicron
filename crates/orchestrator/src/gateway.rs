@@ -19,15 +19,18 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use tracing::warn;
 use unicron_core::{
-    ActorRole, GatewayError, SessionGateway, SessionHandle, SessionRequest, TicketId,
-    TranscriptEntry, TranscriptModel, USER_SPEAKER,
+    ActorRole, GatewayError, SessionGateway, SessionHandle, SessionRequest, TOOL_ERROR_MAX_CHARS,
+    TOOL_INPUT_MAX_CHARS, TOOL_OUTPUT_MAX_CHARS, TicketId, TranscriptEntry, TranscriptModel,
+    TranscriptToolCall, USER_SPEAKER, sanitize_tool_text,
 };
+use unicron_opencode_client::types::message::{ShellMessage, ShellStatus};
 use unicron_opencode_client::{
     AssistantContent, ClientError, CreateSessionRequest, KnownContent, KnownMessage,
     MessageListQuery, MessageOutcome, MessagesResponse, ModelRef, OpenCodeClient, PermissionRule,
-    PromptRequest, SessionInfo, SessionMessage, ToolState,
+    PromptRequest, SessionInfo, SessionMessage, ToolPart, ToolState,
 };
 
 /// Safety cap on transcript pagination so a broken cursor cannot loop
@@ -540,13 +543,154 @@ fn transcript_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
         ),
         SessionMessage::Unknown(_) => return None,
     };
+    let tools = match message {
+        SessionMessage::Known(KnownMessage::Assistant(m)) => m
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                AssistantContent::Known(KnownContent::Tool(tool)) => {
+                    Some(tool_call_from_part(&m.id, tool))
+                }
+                _ => None,
+            })
+            .collect(),
+        SessionMessage::Known(KnownMessage::Shell(shell)) => vec![tool_call_from_shell(shell)],
+        _ => Vec::new(),
+    };
     Some(TranscriptEntry {
         speaker: speaker.to_string(),
         content,
         at: epoch_millis_to_utc(Some(created)),
         model,
         previous_model,
+        tools,
     })
+}
+
+fn bounded_tool_text(value: Option<String>, max_chars: usize) -> Option<String> {
+    let value = value.filter(|text| !text.is_empty())?;
+    Some(sanitize_tool_text(&value, max_chars).0)
+}
+
+fn tool_content_text(content: &[Value]) -> Option<String> {
+    let texts: Vec<&str> = content
+        .iter()
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .collect();
+    (!texts.is_empty()).then(|| texts.join("\n"))
+}
+
+fn value_to_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+fn exit_from_metadata(metadata: Option<&Value>) -> Option<String> {
+    let map = metadata?.as_object()?;
+    for key in ["exit", "exitCode", "exit_code"] {
+        if let Some(value) = map.get(key) {
+            return Some(value_to_text(value));
+        }
+    }
+    None
+}
+
+fn tool_call_from_part(message_id: &str, tool: &ToolPart) -> TranscriptToolCall {
+    let (status, input_value, output_value, error_value, metadata) = match &tool.state {
+        ToolState::Streaming { input } => ("streaming", Some(input.clone()), None, None, None),
+        ToolState::Running { input, metadata } => (
+            "running",
+            Some(value_to_text(input)),
+            None,
+            None,
+            metadata.as_ref(),
+        ),
+        ToolState::Completed {
+            input,
+            content,
+            metadata,
+        } => (
+            "completed",
+            Some(value_to_text(input)),
+            tool_content_text(content),
+            None,
+            metadata.as_ref(),
+        ),
+        ToolState::Error {
+            input,
+            error,
+            content,
+            metadata,
+        } => (
+            "error",
+            Some(value_to_text(input)),
+            content.as_deref().and_then(tool_content_text),
+            Some(if error.message.is_empty() {
+                error.kind.clone()
+            } else {
+                error.message.clone()
+            }),
+            metadata.as_ref(),
+        ),
+    };
+    let (output, output_truncated) = match output_value {
+        Some(text) => {
+            let (bounded, truncated) = sanitize_tool_text(&text, TOOL_OUTPUT_MAX_CHARS);
+            (Some(bounded), truncated)
+        }
+        None => (None, false),
+    };
+    let error = error_value.and_then(|text| bounded_tool_text(Some(text), TOOL_ERROR_MAX_CHARS));
+    TranscriptToolCall {
+        id: tool.id.clone(),
+        name: tool.name.clone(),
+        status: status.to_string(),
+        input: bounded_tool_text(input_value, TOOL_INPUT_MAX_CHARS),
+        output,
+        output_truncated,
+        output_ref: Some(format!("opencode://message/{message_id}/tool/{}", tool.id)),
+        exit: exit_from_metadata(metadata),
+        error,
+    }
+}
+
+fn shell_status_label(status: ShellStatus) -> &'static str {
+    match status {
+        ShellStatus::Running => "running",
+        ShellStatus::Exited => "completed",
+        ShellStatus::Timeout => "timeout",
+        ShellStatus::Killed => "killed",
+    }
+}
+
+fn tool_call_from_shell(shell: &ShellMessage) -> TranscriptToolCall {
+    let raw_output = shell.output.as_ref().map(|output| output.output.clone());
+    let (output, mut truncated) = match raw_output {
+        Some(text) => {
+            let (bounded, truncated) = sanitize_tool_text(&text, TOOL_OUTPUT_MAX_CHARS);
+            (Some(bounded), truncated)
+        }
+        None => (None, false),
+    };
+    if shell.output.as_ref().is_some_and(|output| output.truncated) {
+        truncated = true;
+    }
+    TranscriptToolCall {
+        id: shell.shell_id.clone(),
+        name: "shell".to_string(),
+        status: shell_status_label(shell.status).to_string(),
+        input: bounded_tool_text(Some(shell.command.clone()), TOOL_INPUT_MAX_CHARS),
+        output,
+        output_truncated: truncated,
+        output_ref: Some(format!(
+            "opencode://message/{}/shell/{}",
+            shell.id, shell.shell_id
+        )),
+        exit: shell.exit.as_ref().map(value_to_text),
+        error: None,
+    }
 }
 
 fn core_transcript_model(model: &ModelRef) -> TranscriptModel {

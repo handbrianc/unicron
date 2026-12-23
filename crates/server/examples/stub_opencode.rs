@@ -35,7 +35,10 @@
 //! factory project (the change id comes from `OpenSpec change: <id>` in a
 //! full-context prompt, or from the verifier's `openspec/changes/<id>/...`
 //! path instructions when the task prompt reuses earlier selection context;
-//! the location directory is the root), before answering `ok`. A ticket whose
+//! the location directory is the root), before answering `ok`. The recorded
+//! suites declare `status: "executed"` with repository-relative evidence
+//! paths and output_ref logs under the change's `evidence/` directory, which
+//! the stub writes before answering. A ticket whose
 //! title carries `(no recorded results)` exercises the failure path: the verifier
 //! answers `ok` but records nothing, the Definition-of-done gate refuses,
 //! and the refusal escalates as a failed step.
@@ -1534,22 +1537,51 @@ fn verifier_records_results(binding: &SessionBinding, prompt: &str, prior_transc
     // Browser e2e when the ticket is dashboard-facing (the prompt carries
     // the parenthetical only then); the gate requires it then.
     let dashboard_facing = prompt.contains("(this ticket is dashboard-facing)");
+    let evidence_dir_rel = format!("openspec/changes/{change_id}/evidence");
+    let evidence_dir = change_dir.join("evidence");
+    if std::fs::create_dir_all(&evidence_dir).is_err() {
+        return;
+    }
+    let unit_log_rel = format!("{evidence_dir_rel}/unit.log");
+    let integration_log_rel = format!("{evidence_dir_rel}/integration.log");
+    let test_code_rel = format!("{evidence_dir_rel}/test_code.rs");
+    let built_code_rel = format!("{evidence_dir_rel}/built_code.rs");
+    let _ = std::fs::write(
+        evidence_dir.join("unit.log"),
+        format!("stub unit suite for {ticket}: 42 passed\n"),
+    );
+    let _ = std::fs::write(
+        evidence_dir.join("integration.log"),
+        "stub integration suite: 7 passed\n",
+    );
     let e2e = dashboard_facing.then(|| {
+        let e2e_log_rel = format!("{evidence_dir_rel}/e2e.log");
+        let _ = std::fs::write(evidence_dir.join("e2e.log"), "stub browser e2e: 6 passed\n");
         json!({
             "passed": true,
             "summary": "stub browser e2e: 6 passed",
+            "status": "executed",
+            "evidence": [e2e_log_rel, test_code_rel],
+            "output_ref": format!("{evidence_dir_rel}/e2e.log"),
         })
     });
     let results = json!({
         "unit": {
             "passed": true,
             "summary": format!("stub unit suite for {ticket}: 42 passed"),
+            "status": "executed",
+            "evidence": [unit_log_rel, test_code_rel],
+            "output_ref": format!("{evidence_dir_rel}/unit.log"),
         },
         "integration": {
             "passed": true,
             "summary": "stub integration suite: 7 passed",
+            "status": "executed",
+            "evidence": [integration_log_rel, built_code_rel],
+            "output_ref": format!("{evidence_dir_rel}/integration.log"),
         },
         "e2e": e2e,
+        "residual_risk": null,
     });
     let _ = std::fs::write(
         change_dir.join("test-results.json"),
@@ -1593,6 +1625,7 @@ fn verifier_records_results(binding: &SessionBinding, prompt: &str, prior_transc
     let proof = format!(
         r#"import Unicron.Intent
 import UnicronGenerated
+set_option maxRecDepth 100000
 namespace UnicronProofs
 open Unicron.Intent
 theorem {theorem} :

@@ -303,7 +303,7 @@ mod tests {
                 unmet_criteria,
             } => {
                 assert_eq!(gate, GateKind::DefinitionOfReady);
-                assert_eq!(unmet_criteria.len(), 3);
+                assert_eq!(unmet_criteria.len(), 4);
             }
             other => panic!("expected gate refusal, got {other:?}"),
         }
@@ -311,7 +311,7 @@ mod tests {
             .latest_gate_result(GateKind::DefinitionOfReady)
             .expect("recorded on the ticket");
         assert!(!recorded.approved);
-        assert_eq!(recorded.unmet_criteria.len(), 3);
+        assert_eq!(recorded.unmet_criteria.len(), 4);
         assert!(ticket.events.iter().any(|event| matches!(
             event.kind,
             EventKind::GateFailed {

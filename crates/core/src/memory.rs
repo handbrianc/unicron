@@ -198,6 +198,7 @@ impl crate::ports::SessionGateway for InMemorySessionGateway {
             at: crate::time::now(),
             model: None,
             previous_model: None,
+            tools: Vec::new(),
         });
         Ok(())
     }
@@ -578,6 +579,9 @@ mod tests {
                         Actor::agent(ActorRole::Gatekeeper, &session.session_id),
                     );
                     ticket.write_current_state_doc("current state: auth is ad hoc");
+                    ticket.attach_verification_plan(
+                        crate::test_support::passing_verification_plan(false),
+                    );
                     ticket.approve_proposal("alice");
                     ticket.record_agent_action(
                         Actor::agent(ActorRole::Gatekeeper, &session.session_id),
@@ -649,6 +653,7 @@ mod tests {
                     sessions.push(session.clone());
                     ticket.attach_test_results(passing_results(false));
                     ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+                    ticket.record_lifecycle(crate::test_support::passing_lifecycle(CHANGE_ID));
                     ticket.record_agent_action(
                         Actor::agent(ActorRole::Verifier, &session.session_id),
                         "run test suites",
@@ -741,6 +746,7 @@ mod tests {
             unit: Some(passing_suite("12 passed")),
             integration: Some(failing_suite("2 failed", Some("run://42".to_string()))),
             e2e: None,
+            residual_risk: None,
         });
         ticket.record_agent_action(
             Actor::agent(ActorRole::Verifier, "verifier-session"),
@@ -792,6 +798,7 @@ mod tests {
         // Re-verification passes and the ticket completes.
         ticket.attach_test_results(passing_results(false));
         ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        ticket.record_lifecycle(crate::test_support::passing_lifecycle(CHANGE_ID));
         advance(
             &mut ticket,
             Status::Done,
@@ -1131,6 +1138,7 @@ mod tests {
             at: crate::time::now(),
             model: None,
             previous_model: None,
+            tools: Vec::new(),
         };
         store.append("s-1", &entry("user", "first")).await.unwrap();
         store

@@ -270,7 +270,9 @@ pub fn failing_tests(ticket: &Ticket) -> Option<Escalation> {
         suites.push(("browser E2E", e2e));
     }
     for (name, suite) in suites {
-        if !suite.passed {
+        let failed_suite = matches!(suite.status, crate::ticket::SuiteStatus::NotRun)
+            || (suite.status.is_executed() && !suite.passed);
+        if failed_suite {
             failed.push(name);
             if let Some(output_ref) = &suite.output_ref {
                 output_refs.push(output_ref.clone());
@@ -423,6 +425,7 @@ mod tests {
             unit: Some(passing_suite("12 passed")),
             integration: Some(failing_suite("2 failed", Some("run://42".to_string()))),
             e2e: None,
+            residual_risk: None,
         });
         let escalation = failing_tests(&ticket).expect("detector fires");
         let events = escalate(
@@ -564,6 +567,9 @@ mod tests {
         ticket.attach_intent_proof(crate::test_support::passing_intent_proof(
             crate::test_support::CHANGE_ID,
         ));
+        ticket.record_lifecycle(crate::test_support::passing_lifecycle(
+            crate::test_support::CHANGE_ID,
+        ));
         crate::advance(
             &mut ticket,
             Status::Done,
@@ -601,6 +607,7 @@ mod tests {
             unit: Some(failing_suite("1 failed", None)),
             integration: Some(failing_suite("2 failed", Some("run://7".to_string()))),
             e2e: None,
+            residual_risk: None,
         });
         let escalation = failing_tests(&ticket).expect("failing suites");
         assert_eq!(escalation.case, EscalationCase::FailingTests);
@@ -628,6 +635,7 @@ mod tests {
             unit: Some(failing_suite("1 failed", None)),
             integration: None,
             e2e: None,
+            residual_risk: None,
         });
         assert!(failing_tests(&implementing).is_none());
     }
@@ -694,6 +702,9 @@ mod tests {
         let mut done = verifying_ticket();
         done.attach_test_results(passing_results(false));
         done.attach_intent_proof(crate::test_support::passing_intent_proof(
+            crate::test_support::CHANGE_ID,
+        ));
+        done.record_lifecycle(crate::test_support::passing_lifecycle(
             crate::test_support::CHANGE_ID,
         ));
         crate::advance(

@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::ticket::{VerificationPlan, is_repo_relative_path};
 use crate::{Actor, TestResults, Ticket};
 
 /// Change ids that cannot escape the changes directory: non-empty, no path
@@ -37,6 +38,9 @@ pub struct ChangeArtifacts {
     /// The current-state documentation's text — `design.md`, falling back
     /// to `design-notes.md` — when the change has one.
     pub current_state_doc: Option<String>,
+    /// The planned verification capability — `verification-plan.json` — the
+    /// Definition of Ready's runnable-capability evidence.
+    pub verification_plan: Option<VerificationPlan>,
 }
 
 impl ChangeArtifacts {
@@ -51,19 +55,141 @@ fn changes_dir(project_root: &Path) -> PathBuf {
     project_root.join("openspec").join("changes")
 }
 
+fn archive_name_matches(name: &str, change_id: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 12
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && name.get(11..) == Some(change_id)
+}
+
+/// Locate an active change or its uniquely matching dated archive, returning
+/// a repository-relative path. Ambiguous archives and filesystem errors must
+/// not silently select potentially unrelated evidence.
+pub fn resolve_change_dir(project_root: &Path, change_id: &str) -> Result<Option<PathBuf>, String> {
+    if !valid_change_id(change_id) {
+        return Err(format!("invalid change id `{change_id}`"));
+    }
+    let active = PathBuf::from("openspec").join("changes").join(change_id);
+    match std::fs::metadata(project_root.join(&active)) {
+        Ok(metadata) if metadata.is_dir() => return Ok(Some(active)),
+        Ok(_) => {
+            return Err(format!(
+                "change path `{}` is not a directory",
+                active.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "reading change path `{}`: {error}",
+                active.display()
+            ));
+        }
+    }
+
+    let archive = PathBuf::from("openspec").join("changes").join("archive");
+    let entries = match std::fs::read_dir(project_root.join(&archive)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("reading archive `{}`: {error}", archive.display())),
+    };
+    let mut matched = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("reading archive entry: {error}"))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !archive_name_matches(name, change_id) {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("reading archive entry `{name}`: {error}"))?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        if matched.is_some() {
+            return Err(format!("multiple archives match change `{change_id}`"));
+        }
+        matched = Some(archive.join(name));
+    }
+    Ok(matched)
+}
+
+/// Rebase a change-local repository path onto a resolved archive directory.
+/// Paths elsewhere in the project and invalid paths are left unchanged.
+pub fn rebase_change_path(change_id: &str, change_dir: &Path, raw: &str) -> String {
+    if !valid_change_id(change_id) || !is_repo_relative_path(raw) {
+        return raw.to_owned();
+    }
+    let active = PathBuf::from("openspec").join("changes").join(change_id);
+    let archive = PathBuf::from("openspec").join("changes").join("archive");
+    let Ok(name) = change_dir.strip_prefix(&archive) else {
+        return raw.to_owned();
+    };
+    let Some(name) = name.to_str() else {
+        return raw.to_owned();
+    };
+    if !archive_name_matches(name, change_id) {
+        return raw.to_owned();
+    }
+    match Path::new(raw).strip_prefix(active) {
+        Ok(suffix) => change_dir.join(suffix).to_string_lossy().into_owned(),
+        Err(_) => raw.to_owned(),
+    }
+}
+
+/// Rebase archived suite evidence so persisted references continue to resolve.
+pub fn rebase_test_results(results: &mut TestResults, change_id: &str, change_dir: &Path) {
+    for suite in [
+        &mut results.unit,
+        &mut results.integration,
+        &mut results.e2e,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for path in &mut suite.evidence {
+            *path = rebase_change_path(change_id, change_dir, path);
+        }
+        if let Some(path) = &mut suite.output_ref {
+            *path = rebase_change_path(change_id, change_dir, path);
+        }
+    }
+}
+
 /// The test results a change's verifier recorded
 /// (`openspec/changes/<id>/test-results.json`, written by the verifier's
 /// step), parsed as the ticket's `TestResults` — the Definition-of-done
-/// gate's inputs (record-test-results design D1/D2). A missing or malformed
-/// file is `None`: the reader never guesses, and an invalid change id never
-/// reaches the filesystem.
+/// gate's inputs (record-test-results design D1/D2). If archived, change-local
+/// evidence is rebased to the archive. A missing, ambiguous or malformed
+/// file is `None`: the reader never guesses.
 pub fn read_test_results(project_root: &Path, change_id: &str) -> Option<TestResults> {
     if !valid_change_id(change_id) {
         return None;
     }
-    let path = changes_dir(project_root)
-        .join(change_id)
-        .join("test-results.json");
+    let dir = resolve_change_dir(project_root, change_id).ok()??;
+    let path = project_root.join(&dir).join("test-results.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut results = serde_json::from_str(&raw).ok()?;
+    rebase_test_results(&mut results, change_id, &dir);
+    Some(results)
+}
+
+/// The planned verification capability a change records for the Definition
+/// of Ready (`openspec/changes/<id>/verification-plan.json`). A missing or
+/// malformed file is `None`: the DoR gate then reports the plan criterion as
+/// unmet instead of guessing.
+pub fn read_verification_plan(project_root: &Path, change_id: &str) -> Option<VerificationPlan> {
+    if !valid_change_id(change_id) {
+        return None;
+    }
+    let dir = resolve_change_dir(project_root, change_id).ok()??;
+    let path = project_root.join(dir).join("verification-plan.json");
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
@@ -83,14 +209,16 @@ pub fn change_ids_on_disk(project_root: &Path) -> HashSet<String> {
         .collect()
 }
 
-/// Reads one change's artifacts from `<root>/openspec/changes/<id>`. An
-/// invalid id or a missing directory yields the empty set — the caller
-/// attaches nothing.
+/// Reads one active or uniquely archived change's artifacts. An invalid id,
+/// ambiguous archive or missing directory yields the empty set.
 pub fn read_change_artifacts(project_root: &Path, change_id: &str) -> ChangeArtifacts {
     if !valid_change_id(change_id) {
         return ChangeArtifacts::default();
     }
-    let dir = changes_dir(project_root).join(change_id);
+    let Some(dir) = resolve_change_dir(project_root, change_id).ok().flatten() else {
+        return ChangeArtifacts::default();
+    };
+    let dir = project_root.join(dir);
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
     let proposal = read("proposal.md");
     let supplemental_docs = if proposal.is_some() {
@@ -118,11 +246,14 @@ pub fn read_change_artifacts(project_root: &Path, change_id: &str) -> ChangeArti
     // design-notes.md — the same preference order the server's
     // derive_ready_inputs implements.
     let current_state_doc = read("design.md").or_else(|| read("design-notes.md"));
+    let verification_plan = read("verification-plan.json")
+        .and_then(|raw| serde_json::from_str::<VerificationPlan>(&raw).ok());
     ChangeArtifacts {
         proposal,
         supplemental_docs,
         breakdown,
         current_state_doc,
+        verification_plan,
     }
 }
 
@@ -150,6 +281,9 @@ pub fn apply_change_artifacts(ticket: &mut Ticket, change_id: &str, artifacts: &
     }
     if let Some(doc) = &artifacts.current_state_doc {
         ticket.write_current_state_doc(doc.clone());
+    }
+    if let Some(plan) = &artifacts.verification_plan {
+        ticket.attach_verification_plan(plan.clone());
     }
 }
 
@@ -213,6 +347,75 @@ mod tests {
         assert!(read_test_results(dir.path(), "draft").is_none());
         // An invalid change id never reaches the filesystem.
         assert!(read_test_results(dir.path(), "..").is_none());
+    }
+
+    #[test]
+    fn resolves_only_exact_unique_dated_archives_and_prefers_active() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("openspec/changes/archive");
+        fs::create_dir_all(archive.join("2026-12-23-other-draft")).unwrap();
+        fs::create_dir_all(archive.join("not-a-date-draft")).unwrap();
+        fs::write(archive.join("2026-12-22-draft"), "not a directory").unwrap();
+        assert_eq!(resolve_change_dir(dir.path(), "draft").unwrap(), None);
+        assert!(resolve_change_dir(dir.path(), "../draft").is_err());
+
+        fs::create_dir_all(archive.join("2026-12-23-draft")).unwrap();
+        let expected = PathBuf::from("openspec/changes/archive/2026-12-23-draft");
+        assert_eq!(
+            resolve_change_dir(dir.path(), "draft").unwrap(),
+            Some(expected)
+        );
+        fs::create_dir_all(archive.join("2026-12-24-draft")).unwrap();
+        assert!(resolve_change_dir(dir.path(), "draft").is_err());
+        assert!(read_test_results(dir.path(), "draft").is_none());
+        assert!(!read_change_artifacts(dir.path(), "draft").has_proposal());
+
+        temp_change(dir.path(), "draft", &[("proposal.md", "active")]);
+        assert_eq!(
+            resolve_change_dir(dir.path(), "draft").unwrap(),
+            Some(PathBuf::from("openspec/changes/draft"))
+        );
+        assert_eq!(
+            read_change_artifacts(dir.path(), "draft")
+                .proposal
+                .as_deref(),
+            Some("active")
+        );
+    }
+
+    #[test]
+    fn archived_results_rebase_only_change_local_evidence_and_output() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("openspec/changes/archive/2026-12-23-draft");
+        fs::create_dir_all(archive.join("evidence")).unwrap();
+        fs::write(archive.join("proposal.md"), "archived").unwrap();
+        fs::write(archive.join("evidence/unit.log"), "pass").unwrap();
+        fs::write(
+            archive.join("test-results.json"),
+            r#"{"unit":{"passed":true,"summary":"pass","evidence":["tests/unit.rs","openspec/changes/draft/evidence/unit.log","openspec/changes/draft-other/evidence/no.log","openspec/changes/draft/../bad"],"output_ref":"openspec/changes/draft/evidence/unit.log"}}"#,
+        )
+        .unwrap();
+
+        let results = read_test_results(dir.path(), "draft").unwrap();
+        let unit = results.unit.unwrap();
+        assert_eq!(unit.evidence[0], "tests/unit.rs");
+        assert_eq!(
+            unit.evidence[1],
+            "openspec/changes/archive/2026-12-23-draft/evidence/unit.log"
+        );
+        assert_eq!(
+            unit.evidence[2],
+            "openspec/changes/draft-other/evidence/no.log"
+        );
+        assert_eq!(unit.evidence[3], "openspec/changes/draft/../bad");
+        assert_eq!(unit.output_ref.as_deref(), Some(unit.evidence[1].as_str()));
+        assert!(dir.path().join(unit.output_ref.unwrap()).is_file());
+        assert_eq!(
+            read_change_artifacts(dir.path(), "draft")
+                .proposal
+                .as_deref(),
+            Some("archived")
+        );
     }
 
     #[test]
@@ -414,5 +617,53 @@ mod tests {
             Some("# Design\n\nPreferred."),
             "design.md wins when both current-state docs exist"
         );
+    }
+
+    #[test]
+    fn verification_plan_is_read_and_attached_from_the_change_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plan_json = r#"{
+            "unit": {"command": "cargo test --lib", "runnable": true,
+                     "evidence": "cargo probe ok", "test_paths": ["tests/unit.rs"]},
+            "integration": {"command": "cargo test --test integration", "runnable": true,
+                            "evidence": "dry run ok", "test_paths": ["tests/integration.rs"]},
+            "environment": "cargo 1.84 on host"
+        }"#;
+        temp_change(
+            dir.path(),
+            "draft",
+            &[
+                ("proposal.md", "INVEST: one deliverable"),
+                ("verification-plan.json", plan_json),
+            ],
+        );
+        let artifacts = read_change_artifacts(dir.path(), "draft");
+        let plan = artifacts.verification_plan.as_ref().expect("plan read");
+        assert_eq!(
+            plan.unit.as_ref().expect("unit").command,
+            "cargo test --lib"
+        );
+        assert_eq!(
+            plan.integration.as_ref().expect("integration").test_paths,
+            vec!["tests/integration.rs".to_string()]
+        );
+        assert!(plan.e2e.is_none());
+
+        let mut ticket = Ticket::new("an idea");
+        apply_change_artifacts(&mut ticket, "draft", &artifacts);
+        assert_eq!(ticket.verification_plan.as_ref(), Some(plan));
+    }
+
+    #[test]
+    fn malformed_verification_plan_reads_as_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(read_verification_plan(dir.path(), "draft").is_none());
+        temp_change(
+            dir.path(),
+            "draft",
+            &[("verification-plan.json", "{not json")],
+        );
+        assert!(read_verification_plan(dir.path(), "draft").is_none());
+        assert!(read_verification_plan(dir.path(), "..").is_none());
     }
 }

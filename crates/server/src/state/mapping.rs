@@ -8,8 +8,10 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use unicron_core::{
     ActorRole, BestPracticesAudit, BlockInfo, EscalationCase, EventKind, GateKind, Intake,
-    IntentProofResult, QaAdherence, Status, StepOutcome, SuiteResult, Ticket, TranscriptEntry,
-    TranscriptModel as CoreTranscriptModel, USER_SPEAKER, VerifiedClaim,
+    IntentProofResult, LifecycleReport, PlannedSuite, QaAdherence, Status, StepOutcome,
+    SuiteResult, SuiteStatus, TOOL_ERROR_MAX_CHARS, TOOL_INPUT_MAX_CHARS, TOOL_OUTPUT_MAX_CHARS,
+    Ticket, TranscriptEntry, TranscriptModel as CoreTranscriptModel, TranscriptToolCall,
+    USER_SPEAKER, VerificationPlan, VerifiedClaim, sanitize_tool_text,
 };
 use unicron_opencode_client::types::message::{
     AgentSwitchedMessage, AssistantContent, AssistantMessage, CompactionMessage, CompactionStatus,
@@ -21,9 +23,9 @@ use unicron_opencode_client::{ActiveSessions, OpenCodeClient};
 
 use crate::dto::{
     BestPracticesAuditInfo, BlockedInfo, IntakeInfo, IntentClaimDto, IntentProofDto, KeptPieceInfo,
-    MutationError, OmittedPieceInfo, PracticeAttestationInfo, ProofArtifactDto, QaAdherenceInfo,
-    SuiteResultDto, TranscriptMessage, TranscriptModel, TranscriptPart,
-    compare_transcript_timestamps,
+    LifecycleDto, MutationError, OmittedPieceInfo, PlannedSuiteDto, PracticeAttestationInfo,
+    ProofArtifactDto, QaAdherenceInfo, SuiteResultDto, TranscriptMessage, TranscriptModel,
+    TranscriptPart, VerificationPlanDto, compare_transcript_timestamps,
 };
 
 pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
@@ -38,12 +40,63 @@ pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
 }
 
 /// One suite's wire result (record-test-results D1): the verifier's
-/// attestation, mirrored verbatim.
+/// attestation, mirrored verbatim with its honest execution status, evidence,
+/// and residual risk.
 pub(super) fn suite_result(suite: &SuiteResult) -> SuiteResultDto {
     SuiteResultDto {
         passed: suite.passed,
         summary: suite.summary.clone(),
         output_ref: suite.output_ref.clone(),
+        status: suite_status_slug(suite.status).to_string(),
+        evidence: suite.evidence.clone(),
+        residual_risk: suite.residual_risk.clone(),
+    }
+}
+
+fn suite_status_slug(status: SuiteStatus) -> &'static str {
+    match status {
+        SuiteStatus::Executed => "executed",
+        SuiteStatus::Inapplicable => "inapplicable",
+        SuiteStatus::NotRun => "not_run",
+        SuiteStatus::Manual => "manual",
+        SuiteStatus::Unspecified => "unspecified",
+    }
+}
+
+fn planned_suite_dto(suite: &PlannedSuite) -> PlannedSuiteDto {
+    PlannedSuiteDto {
+        command: suite.command.clone(),
+        runnable: suite.runnable,
+        evidence: suite.evidence.clone(),
+        test_paths: suite.test_paths.clone(),
+    }
+}
+
+/// The planned verification capability's wire mirror.
+pub(super) fn verification_plan(plan: &VerificationPlan) -> VerificationPlanDto {
+    VerificationPlanDto {
+        unit: plan.unit.as_ref().map(planned_suite_dto),
+        integration: plan.integration.as_ref().map(planned_suite_dto),
+        e2e: plan.e2e.as_ref().map(planned_suite_dto),
+        environment: plan.environment.clone(),
+    }
+}
+
+/// The post-Done project lifecycle report's wire mirror.
+pub(super) fn lifecycle(report: &LifecycleReport) -> LifecycleDto {
+    LifecycleDto {
+        change_id: report.change_id.clone(),
+        completed: report.completed,
+        archived: report.archived,
+        archive_path: report.archive_path.clone(),
+        specs_synced: report.specs_synced.clone(),
+        committed: report.committed,
+        commit_sha: report.commit_sha.clone(),
+        branch: report.branch.clone(),
+        cleaned: report.cleaned.clone(),
+        guidance_updated: report.guidance_updated,
+        error: report.error.clone(),
+        at: report.at.to_rfc3339(),
     }
 }
 
@@ -129,6 +182,7 @@ fn best_practices_audit(audit: &BestPracticesAudit) -> BestPracticesAuditInfo {
         total_chars: audit.total_chars,
         budget_chars: audit.budget_chars,
         selection_ran: audit.selection_ran,
+        selection_reused: audit.selection_reused,
         selection_skipped_reason: audit.selection_skipped_reason.clone(),
         failure_stage: audit.failure_stage.clone(),
         qa_adherence: audit.qa_adherence.as_ref().map(|qa| match qa {
@@ -368,7 +422,7 @@ fn shell_message_text(shell: &ShellMessage) -> String {
     if content.is_empty() {
         content = format!("Shell {}", shell_status_label(shell.status));
     }
-    content
+    sanitize_tool_text(&content, TOOL_OUTPUT_MAX_CHARS).0
 }
 
 fn compaction_message_text(compaction: &CompactionMessage) -> String {
@@ -620,7 +674,16 @@ async fn assistant_transcript(
             }
             AssistantContent::Known(KnownContent::Tool(tool)) => {
                 parts.push(
-                    tool_transcript_part(client, location, active, tool, depth, enrich).await,
+                    tool_transcript_part(
+                        client,
+                        location,
+                        active,
+                        &assistant.id,
+                        tool,
+                        depth,
+                        enrich,
+                    )
+                    .await,
                 );
             }
             AssistantContent::Unknown(_) => {}
@@ -683,28 +746,58 @@ fn model_switch_text(previous: Option<&TranscriptModel>, current: &TranscriptMod
     }
 }
 
+fn stored_tool_part(tool: &TranscriptToolCall) -> TranscriptPart {
+    TranscriptPart::Tool {
+        id: tool.id.clone(),
+        name: tool.name.clone(),
+        status: tool.status.clone(),
+        input: tool.input.clone(),
+        output: tool.output.clone(),
+        error: tool.error.clone(),
+        exit: tool.exit.clone(),
+        truncated: tool.output_truncated,
+        output_ref: tool.output_ref.clone(),
+    }
+}
+
 /// Map one persisted transcript entry into the fallback transcript DTO,
-/// carrying model and model-switch metadata when the snapshot captured it.
+/// carrying model and model-switch metadata when the snapshot captured it and
+/// reconstructing structured tool parts from stored tool calls.
 pub(super) fn stored_transcript_message(entry: &TranscriptEntry) -> TranscriptMessage {
+    let parts = if entry.tools.is_empty() {
+        Vec::new()
+    } else {
+        let mut parts = Vec::new();
+        if !entry.content.trim().is_empty() {
+            parts.push(TranscriptPart::Text {
+                text: entry.content.clone(),
+            });
+        }
+        parts.extend(entry.tools.iter().map(stored_tool_part));
+        parts
+    };
     TranscriptMessage {
         id: None,
         role: entry.speaker.clone(),
         text: entry.content.clone(),
         at: Some(entry.at.to_rfc3339()),
-        parts: Vec::new(),
+        parts,
         model: entry.model.as_ref().map(model_from_core),
         previous_model: entry.previous_model.as_ref().map(model_from_core),
     }
 }
 
 /// Build the mirrored fallback transcript from every stored entry: raw
-/// reasoning stays live-only, blank/unrenderable entries are dropped, and the
-/// remaining messages are sorted chronologically oldest-first.
+/// reasoning stays live-only, blank entries without tool calls are dropped, and
+/// the remaining messages are sorted chronologically oldest-first.
 pub(super) fn fallback_transcript_messages(entries: &[TranscriptEntry]) -> Vec<TranscriptMessage> {
     let mut messages: Vec<TranscriptMessage> = entries
         .iter()
         .filter(|entry| entry.speaker != "reasoning")
-        .filter(|entry| !entry.speaker.trim().is_empty() && !entry.content.trim().is_empty())
+        .filter(|entry| {
+            !entry.speaker.trim().is_empty()
+                && (!entry.content.trim().is_empty() || !entry.tools.is_empty())
+        })
         .map(stored_transcript_message)
         .filter(TranscriptMessage::is_renderable)
         .collect();
@@ -719,6 +812,7 @@ struct ToolDetails {
     input_value: Option<Value>,
     output: Option<String>,
     error: Option<String>,
+    exit: Option<String>,
     shell_id: Option<String>,
     session_id: Option<String>,
 }
@@ -731,6 +825,7 @@ fn tool_state_details(state: &ToolState) -> ToolDetails {
             input_value: None,
             output: None,
             error: None,
+            exit: None,
             shell_id: None,
             session_id: None,
         },
@@ -740,6 +835,7 @@ fn tool_state_details(state: &ToolState) -> ToolDetails {
             input_value: Some(input.clone()),
             output: None,
             error: None,
+            exit: exit_from_metadata(metadata.as_ref()),
             shell_id: metadata_string(metadata.as_ref(), "shellID"),
             session_id: metadata_string(metadata.as_ref(), "sessionID"),
         },
@@ -753,6 +849,7 @@ fn tool_state_details(state: &ToolState) -> ToolDetails {
             input_value: Some(input.clone()),
             output: content_text(content),
             error: None,
+            exit: exit_from_metadata(metadata.as_ref()),
             shell_id: metadata_string(metadata.as_ref(), "shellID"),
             session_id: metadata_string(metadata.as_ref(), "sessionID"),
         },
@@ -767,16 +864,19 @@ fn tool_state_details(state: &ToolState) -> ToolDetails {
             input_value: Some(input.clone()),
             output: content.as_deref().and_then(content_text),
             error: Some(structured_error_text(error)),
+            exit: exit_from_metadata(metadata.as_ref()),
             shell_id: metadata_string(metadata.as_ref(), "shellID"),
             session_id: metadata_string(metadata.as_ref(), "sessionID"),
         },
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn tool_transcript_part(
     client: &OpenCodeClient,
     location: Option<&str>,
     active: &ActiveSessions,
+    message_id: &str,
     tool: &ToolPart,
     depth: usize,
     enrich: bool,
@@ -800,6 +900,9 @@ async fn tool_transcript_part(
         input: details.input,
         output,
         error: details.error,
+        exit: details.exit,
+        truncated: false,
+        output_ref: Some(format!("opencode://message/{message_id}/tool/{}", tool.id)),
     }
 }
 
@@ -1083,6 +1186,250 @@ fn epoch_to_rfc3339(epoch_ms: f64) -> String {
     epoch_ms_to_datetime(epoch_ms).to_rfc3339()
 }
 
+fn value_to_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+fn exit_from_metadata(metadata: Option<&Value>) -> Option<String> {
+    let map = metadata?.as_object()?;
+    for key in ["exit", "exitCode", "exit_code"] {
+        if let Some(value) = map.get(key) {
+            return Some(value_to_text(value));
+        }
+    }
+    None
+}
+
+fn bounded_tool_text(value: Option<String>, max_chars: usize) -> Option<String> {
+    let value = value.filter(|text| !text.is_empty())?;
+    Some(sanitize_tool_text(&value, max_chars).0)
+}
+
+fn tool_input_text(input: &Value) -> Option<String> {
+    if input.is_null() {
+        return None;
+    }
+    match input {
+        Value::String(text) => non_empty(text.clone()),
+        other => Some(
+            serde_json::to_string_pretty(other)
+                .unwrap_or_else(|_| serde_json::to_string(other).unwrap_or_default()),
+        ),
+    }
+}
+
+fn tool_call_from_part(message_id: &str, tool: &ToolPart) -> TranscriptToolCall {
+    let (status, input_value, output_value, error_value, metadata) = match &tool.state {
+        ToolState::Streaming { input } => ("streaming", non_empty(input.clone()), None, None, None),
+        ToolState::Running { input, metadata } => (
+            "running",
+            tool_input_text(input),
+            None,
+            None,
+            metadata.as_ref(),
+        ),
+        ToolState::Completed {
+            input,
+            content,
+            metadata,
+        } => (
+            "completed",
+            tool_input_text(input),
+            content_text(content),
+            None,
+            metadata.as_ref(),
+        ),
+        ToolState::Error {
+            input,
+            error,
+            content,
+            metadata,
+        } => (
+            "error",
+            tool_input_text(input),
+            content.as_deref().and_then(content_text),
+            Some(structured_error_text(error)),
+            metadata.as_ref(),
+        ),
+    };
+    let (output, output_truncated) = match output_value {
+        Some(text) => {
+            let (bounded, truncated) = sanitize_tool_text(&text, TOOL_OUTPUT_MAX_CHARS);
+            (Some(bounded), truncated)
+        }
+        None => (None, false),
+    };
+    let error = error_value.and_then(|text| bounded_tool_text(Some(text), TOOL_ERROR_MAX_CHARS));
+    TranscriptToolCall {
+        id: tool.id.clone(),
+        name: tool.name.clone(),
+        status: status.to_string(),
+        input: input_value.and_then(|text| bounded_tool_text(Some(text), TOOL_INPUT_MAX_CHARS)),
+        output,
+        output_truncated,
+        output_ref: Some(format!("opencode://message/{message_id}/tool/{}", tool.id)),
+        exit: exit_from_metadata(metadata),
+        error,
+    }
+}
+
+fn shell_tool_status_label(status: ShellStatus) -> &'static str {
+    match status {
+        ShellStatus::Running => "running",
+        ShellStatus::Exited => "completed",
+        ShellStatus::Timeout => "timeout",
+        ShellStatus::Killed => "killed",
+    }
+}
+
+fn tool_call_from_shell(shell: &ShellMessage) -> TranscriptToolCall {
+    let raw_output = shell.output.as_ref().map(|output| output.output.clone());
+    let (output, mut truncated) = match raw_output {
+        Some(text) => {
+            let (bounded, truncated) = sanitize_tool_text(&text, TOOL_OUTPUT_MAX_CHARS);
+            (Some(bounded), truncated)
+        }
+        None => (None, false),
+    };
+    if shell.output.as_ref().is_some_and(|output| output.truncated) {
+        truncated = true;
+    }
+    TranscriptToolCall {
+        id: shell.shell_id.clone(),
+        name: "shell".to_string(),
+        status: shell_tool_status_label(shell.status).to_string(),
+        input: bounded_tool_text(Some(shell.command.clone()), TOOL_INPUT_MAX_CHARS),
+        output,
+        output_truncated: truncated,
+        output_ref: Some(format!(
+            "opencode://message/{}/shell/{}",
+            shell.id, shell.shell_id
+        )),
+        exit: shell.exit.as_ref().map(value_to_text),
+        error: None,
+    }
+}
+
+/// Cap on the snapshot's dedicated ticket-context entry.
+const TICKET_CONTEXT_MAX_CHARS: usize = 4_000;
+
+fn ticket_has_meaningful_context(ticket: &Ticket) -> bool {
+    ticket.intake.as_ref().is_some_and(|intake| {
+        intake
+            .goal
+            .as_deref()
+            .is_some_and(|goal| !goal.trim().is_empty())
+            || !intake.constraints.is_empty()
+            || !intake.acceptance.is_empty()
+    }) || ticket
+        .openspec
+        .as_ref()
+        .and_then(|link| link.proposal.as_deref())
+        .is_some_and(|proposal| !proposal.trim().is_empty())
+        || ticket
+            .current_state_doc
+            .as_deref()
+            .is_some_and(|doc| !doc.trim().is_empty())
+}
+
+fn bounded_excerpt(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut excerpt: String = trimmed.chars().take(max_chars).collect();
+    excerpt.push_str("\n[... excerpt truncated ...]");
+    excerpt
+}
+
+/// Bounded ticket-context summary for the saved transcript's context entry.
+pub(super) fn ticket_context_summary(ticket: &Ticket) -> Option<String> {
+    if !ticket_has_meaningful_context(ticket) {
+        return None;
+    }
+    let mut sections = vec![format!("Ticket: {} [{}]", ticket.title, ticket.status)];
+    if let Some(change_id) = ticket
+        .openspec
+        .as_ref()
+        .map(|link| link.change_id.as_str())
+        .filter(|change_id| !change_id.trim().is_empty())
+    {
+        sections.push(format!("OpenSpec change: {change_id}"));
+    }
+    if let Some(intake) = &ticket.intake {
+        let mut lines = Vec::new();
+        if let Some(goal) = intake
+            .goal
+            .as_deref()
+            .map(str::trim)
+            .filter(|goal| !goal.is_empty())
+        {
+            lines.push(format!("Goal: {goal}"));
+        }
+        if !intake.constraints.is_empty() {
+            lines.push(format!("Constraints: {}", intake.constraints.join("; ")));
+        }
+        if !intake.acceptance.is_empty() {
+            lines.push(format!("Acceptance: {}", intake.acceptance.join("; ")));
+        }
+        if !lines.is_empty() {
+            sections.push(format!("Intake:\n{}", lines.join("\n")));
+        }
+    }
+    if let Some(proposal) = ticket
+        .openspec
+        .as_ref()
+        .and_then(|link| link.proposal.as_deref())
+        .map(str::trim)
+        .filter(|proposal| !proposal.is_empty())
+    {
+        sections.push(format!(
+            "Proposal excerpt:\n{}",
+            bounded_excerpt(proposal, 1_200)
+        ));
+    }
+    if let Some(current) = ticket
+        .current_state_doc
+        .as_deref()
+        .map(str::trim)
+        .filter(|doc| !doc.is_empty())
+    {
+        sections.push(format!(
+            "Current state excerpt:\n{}",
+            bounded_excerpt(current, 1_200)
+        ));
+    }
+    let summary = sections.join("\n\n");
+    let (bounded, _) = sanitize_tool_text(&summary, TICKET_CONTEXT_MAX_CHARS);
+    Some(bounded)
+}
+
+/// The dedicated ticket-context transcript entry for a session snapshot.
+pub(super) fn ticket_context_entry(
+    ticket: &Ticket,
+    opened_at: Option<chrono::DateTime<chrono::Utc>>,
+    earliest_entry_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<TranscriptEntry> {
+    let content = ticket_context_summary(ticket)?;
+    let at = match (opened_at, earliest_entry_at) {
+        (Some(opened), Some(earliest)) => opened.min(earliest),
+        (Some(opened), None) => opened,
+        (None, Some(earliest)) => earliest,
+        (None, None) => chrono::Utc::now(),
+    };
+    Some(TranscriptEntry {
+        speaker: "context".to_string(),
+        content,
+        at,
+        model: None,
+        previous_model: None,
+        tools: Vec::new(),
+    })
+}
+
 /// Map one OpenCode message to its durable transcript mirror entry using the
 /// message's own creation timestamp. Blank/unrenderable kinds and raw
 /// reasoning are dropped; assistant tool/action summaries are retained as
@@ -1095,6 +1442,7 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
             at: epoch_ms_to_datetime(user.time.created),
             model: None,
             previous_model: None,
+            tools: Vec::new(),
         },
         SessionMessage::Known(KnownMessage::Assistant(assistant)) => {
             let mut text = assistant
@@ -1129,12 +1477,23 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
                 text.push('\n');
                 text.push_str(&tool_lines.join("\n"));
             }
+            let tools = assistant
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    AssistantContent::Known(KnownContent::Tool(tool)) => {
+                        Some(tool_call_from_part(&assistant.id, tool))
+                    }
+                    _ => None,
+                })
+                .collect();
             TranscriptEntry {
                 speaker: "assistant".to_string(),
                 content: text,
                 at: epoch_ms_to_datetime(assistant.time.created),
                 model: Some(core_transcript_model(&assistant.model)),
                 previous_model: None,
+                tools,
             }
         }
         SessionMessage::Known(KnownMessage::ModelSwitched(switched)) => {
@@ -1146,6 +1505,7 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
                 at: epoch_ms_to_datetime(switched.time.created),
                 model: Some(core_transcript_model(&switched.model)),
                 previous_model: switched.previous.as_ref().map(core_transcript_model),
+                tools: Vec::new(),
             }
         }
         SessionMessage::Known(KnownMessage::System(system)) => TranscriptEntry {
@@ -1154,6 +1514,7 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
             at: epoch_ms_to_datetime(system.time.created),
             model: None,
             previous_model: None,
+            tools: Vec::new(),
         },
         SessionMessage::Known(KnownMessage::Synthetic(synthetic)) => TranscriptEntry {
             speaker: "synthetic".to_string(),
@@ -1161,6 +1522,7 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
             at: epoch_ms_to_datetime(synthetic.time.created),
             model: None,
             previous_model: None,
+            tools: Vec::new(),
         },
         SessionMessage::Known(KnownMessage::Shell(shell)) => TranscriptEntry {
             speaker: "shell".to_string(),
@@ -1168,6 +1530,7 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
             at: epoch_ms_to_datetime(shell.time.created),
             model: None,
             previous_model: None,
+            tools: vec![tool_call_from_shell(shell)],
         },
         SessionMessage::Known(KnownMessage::Compaction(compaction)) => TranscriptEntry {
             speaker: "compaction".to_string(),
@@ -1175,6 +1538,7 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
             at: epoch_ms_to_datetime(compaction.time.created),
             model: compaction.model.as_ref().map(core_transcript_model),
             previous_model: None,
+            tools: Vec::new(),
         },
         SessionMessage::Known(KnownMessage::Skill(skill)) => TranscriptEntry {
             speaker: "skill".to_string(),
@@ -1182,6 +1546,7 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
             at: epoch_ms_to_datetime(skill.time.created),
             model: None,
             previous_model: None,
+            tools: Vec::new(),
         },
         SessionMessage::Known(KnownMessage::AgentSwitched(agent)) => TranscriptEntry {
             speaker: "agent-switched".to_string(),
@@ -1189,6 +1554,7 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
             at: epoch_ms_to_datetime(agent.time.created),
             model: None,
             previous_model: None,
+            tools: Vec::new(),
         },
         SessionMessage::Known(KnownMessage::LocationSwitched(location)) => TranscriptEntry {
             speaker: "location-switched".to_string(),
@@ -1196,6 +1562,7 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
             at: epoch_ms_to_datetime(location.time.created),
             model: None,
             previous_model: None,
+            tools: Vec::new(),
         },
         SessionMessage::Known(KnownMessage::Idle(idle)) => TranscriptEntry {
             speaker: "idle".to_string(),
@@ -1203,10 +1570,11 @@ pub(super) fn store_entry(message: &SessionMessage) -> Option<TranscriptEntry> {
             at: epoch_ms_to_datetime(idle.time.created),
             model: None,
             previous_model: None,
+            tools: Vec::new(),
         },
         _ => return None,
     };
-    if entry.content.trim().is_empty() {
+    if entry.content.trim().is_empty() && entry.tools.is_empty() {
         return None;
     }
     Some(entry)
@@ -1401,6 +1769,7 @@ mod tests {
             at: chrono::DateTime::from_timestamp_millis(epoch_ms).unwrap(),
             model: None,
             previous_model: None,
+            tools: Vec::new(),
         };
         let entries = vec![
             entry("assistant", "third", 1_700_000_003_000),
@@ -1428,6 +1797,302 @@ mod tests {
         let mut sorted = timestamps.clone();
         sorted.sort();
         assert_eq!(timestamps, sorted);
+    }
+
+    #[test]
+    fn store_entry_records_redacted_bounded_assistant_tool_calls() {
+        let secret_output = format!(
+            "head\n{}secret_token=ghp_abcdefghijklmnopqrstuvwxyz123456\n{}",
+            "a".repeat(5_000),
+            "z".repeat(5_000)
+        );
+        let assistant: SessionMessage = serde_json::from_value(json!({
+            "type": "assistant",
+            "id": "msg_tool_sec",
+            "time": {"created": 1700000002000i64},
+            "agent": "stub",
+            "model": {"providerID": "litellm", "id": "model-a"},
+            "content": [{
+                "type": "tool",
+                "id": "call_sec",
+                "name": "bash",
+                "state": {
+                    "status": "completed",
+                    "input": {
+                        "command": "curl -H 'Authorization: Bearer topsecret' https://user:pass@example.com",
+                        "api_key": "supersecret"
+                    },
+                    "content": [{"type": "text", "text": secret_output}],
+                    "metadata": {"exitCode": 0}
+                },
+                "time": {"created": 1700000002000i64}
+            }]
+        }))
+        .expect("assistant with secret tool");
+        let stored = store_entry(&assistant).expect("assistant entry");
+        assert_eq!(stored.tools.len(), 1);
+        let tool = &stored.tools[0];
+        assert_eq!(tool.id, "call_sec");
+        assert_eq!(tool.name, "bash");
+        assert_eq!(tool.status, "completed");
+        assert_eq!(tool.exit.as_deref(), Some("0"));
+        assert_eq!(
+            tool.output_ref.as_deref(),
+            Some("opencode://message/msg_tool_sec/tool/call_sec")
+        );
+        assert!(tool.output_truncated);
+        let input = tool.input.as_deref().expect("bounded input");
+        let output = tool.output.as_deref().expect("bounded output");
+        assert!(input.contains("[REDACTED]"), "{input}");
+        assert!(output.contains("characters omitted"), "{output}");
+        for secret in [
+            "topsecret",
+            "supersecret",
+            "user:pass",
+            "ghp_abcdefghijklmnopqrstuvwxyz123456",
+        ] {
+            assert!(
+                !input.contains(secret),
+                "`{secret}` leaked in input: {input}"
+            );
+            assert!(
+                !output.contains(secret),
+                "`{secret}` leaked in output: {output}"
+            );
+            assert!(!stored.content.contains(secret), "leaked in content");
+        }
+        assert!(tool.output.as_deref().unwrap().chars().count() <= TOOL_OUTPUT_MAX_CHARS + 64);
+
+        let dto = stored_transcript_message(&stored);
+        let tool_parts: Vec<_> = dto
+            .parts
+            .iter()
+            .filter(|part| matches!(part, TranscriptPart::Tool { .. }))
+            .collect();
+        assert_eq!(tool_parts.len(), 1);
+        assert!(matches!(
+            tool_parts[0],
+            TranscriptPart::Tool {
+                name,
+                status,
+                exit,
+                truncated,
+                output_ref,
+                ..
+            } if name == "bash"
+                && status == "completed"
+                && exit.as_deref() == Some("0")
+                && *truncated
+                && output_ref.as_deref()
+                    == Some("opencode://message/msg_tool_sec/tool/call_sec")
+        ));
+    }
+
+    #[test]
+    fn store_entry_records_shell_tool_call_with_exit_and_truncation() {
+        let long_output = format!("{}\n{}", "x".repeat(9_000), "tail");
+        let shell: SessionMessage = serde_json::from_value(json!({
+            "type": "shell",
+            "id": "msg_shell_1",
+            "time": {"created": 1700000004000i64},
+            "shellID": "sh_1",
+            "command": "echo MY_API_KEY=supersecretvalue",
+            "status": "exited",
+            "exit": 7,
+            "output": {
+                "output": long_output,
+                "cursor": 9004,
+                "size": 9004,
+                "truncated": false
+            }
+        }))
+        .expect("shell message");
+        let stored = store_entry(&shell).expect("shell entry");
+        assert_eq!(stored.speaker, "shell");
+        assert!(stored.content.starts_with("$ echo MY_API_KEY="));
+        assert!(
+            !stored.content.contains("supersecretvalue"),
+            "{:?}",
+            stored.content
+        );
+        assert_eq!(stored.tools.len(), 1);
+        let tool = &stored.tools[0];
+        assert_eq!(tool.id, "sh_1");
+        assert_eq!(tool.name, "shell");
+        assert_eq!(tool.status, "completed");
+        assert_eq!(tool.exit.as_deref(), Some("7"));
+        assert!(tool.output_truncated);
+        assert_eq!(
+            tool.output_ref.as_deref(),
+            Some("opencode://message/msg_shell_1/shell/sh_1")
+        );
+        let input = tool.input.as_deref().unwrap();
+        let output = tool.output.as_deref().unwrap();
+        assert!(input.contains("[REDACTED]"), "{input}");
+        assert!(!input.contains("supersecretvalue"), "{input}");
+        assert!(output.contains("characters omitted"), "{output}");
+        assert!(tool.error.is_none());
+
+        // OpenCode's own truncation flag is honored even when our cap did not
+        // truncate the output.
+        let short_truncated: SessionMessage = serde_json::from_value(json!({
+            "type": "shell",
+            "id": "msg_shell_2",
+            "time": {"created": 1700000005000i64},
+            "shellID": "sh_2",
+            "command": "echo ok",
+            "status": "timeout",
+            "exit": null,
+            "output": {"output": "partial", "cursor": 7, "size": 100, "truncated": true}
+        }))
+        .expect("truncated shell");
+        let stored = store_entry(&short_truncated).expect("shell entry");
+        let tool = &stored.tools[0];
+        assert_eq!(tool.status, "timeout");
+        assert_eq!(tool.output.as_deref(), Some("partial"));
+        assert!(tool.output_truncated);
+        assert!(tool.exit.is_none());
+    }
+
+    #[test]
+    fn fallback_keeps_blank_tool_entries_and_reconstructs_tool_parts() {
+        let entry = TranscriptEntry {
+            speaker: "assistant".to_string(),
+            content: "   ".to_string(),
+            at: chrono::DateTime::from_timestamp_millis(1_700_000_003_000).unwrap(),
+            model: None,
+            previous_model: None,
+            tools: vec![TranscriptToolCall {
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+                status: "completed".to_string(),
+                input: Some("{\"path\": \"a\"}".to_string()),
+                output: Some("file body".to_string()),
+                output_truncated: true,
+                output_ref: Some("opencode://message/msg_1/tool/call_1".to_string()),
+                exit: Some("0".to_string()),
+                error: None,
+            }],
+        };
+        let messages = fallback_transcript_messages(&[entry]);
+        assert_eq!(messages.len(), 1, "blank content with tools is kept");
+        assert!(messages[0].text.trim().is_empty());
+        let TranscriptPart::Tool {
+            id,
+            name,
+            status,
+            input,
+            output,
+            exit,
+            truncated,
+            output_ref,
+            ..
+        } = &messages[0].parts[0]
+        else {
+            panic!("expected reconstructed tool part");
+        };
+        assert_eq!(id, "call_1");
+        assert_eq!(name, "read");
+        assert_eq!(status, "completed");
+        assert!(input.as_deref().is_some_and(|input| input.contains("path")));
+        assert_eq!(output.as_deref(), Some("file body"));
+        assert_eq!(exit.as_deref(), Some("0"));
+        assert!(*truncated);
+        assert_eq!(
+            output_ref.as_deref(),
+            Some("opencode://message/msg_1/tool/call_1")
+        );
+    }
+
+    #[test]
+    fn context_entry_summarizes_meaningful_ticket_context_and_skips_raw_tickets() {
+        let raw = Ticket::new("raw ticket");
+        assert!(ticket_context_entry(&raw, None, None).is_none());
+
+        let mut ticket = Ticket::new("Ship widget");
+        ticket.intake = Intake::from_parts(
+            Some("ship the widget".to_string()),
+            vec!["keep the old route".to_string()],
+            vec!["widget persists".to_string()],
+        );
+        ticket.attach_openspec(
+            "add-widget",
+            "# Proposal\n\nINVEST: deliver the widget as one outcome",
+            Vec::new(),
+        );
+        ticket.write_current_state_doc("# Current state\n\nwidgets are manual");
+        let opened_at = chrono::DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+        let later = chrono::DateTime::from_timestamp_millis(1_700_000_009_000).unwrap();
+        let context = ticket_context_entry(&ticket, Some(opened_at), Some(later))
+            .expect("context entry for meaningful ticket");
+        assert_eq!(context.speaker, "context");
+        assert_eq!(context.at, opened_at, "context sits at opened_at");
+        assert!(context.model.is_none());
+        assert!(context.previous_model.is_none());
+        assert!(context.tools.is_empty());
+        for expected in [
+            "Ship widget",
+            "add-widget",
+            "ship the widget",
+            "keep the old route",
+            "widget persists",
+            "INVEST: deliver the widget",
+            "widgets are manual",
+        ] {
+            assert!(
+                context.content.contains(expected),
+                "missing {expected:?}: {}",
+                context.content
+            );
+        }
+        assert!(context.content.chars().count() <= TICKET_CONTEXT_MAX_CHARS + 64);
+
+        // Long excerpts stay bounded.
+        let mut long = Ticket::new("Long context");
+        long.write_current_state_doc("detail ".repeat(3_000));
+        let context = ticket_context_entry(&long, None, Some(opened_at)).expect("context");
+        assert!(context.content.chars().count() <= TICKET_CONTEXT_MAX_CHARS + 64);
+        assert!(
+            context.content.contains("excerpt truncated")
+                || context.content.contains("characters omitted")
+        );
+        assert_eq!(
+            context.at, opened_at,
+            "falls back to earliest entry timestamp"
+        );
+    }
+
+    #[test]
+    fn dto_mappers_mirror_suites_plans_lifecycle_and_audit_reuse() {
+        let suite = unicron_core::test_support::passing_suite("12 passed");
+        let dto = suite_result(&suite);
+        assert_eq!(dto.status, "executed");
+        assert_eq!(dto.evidence, suite.evidence);
+        assert_eq!(dto.residual_risk, suite.residual_risk);
+
+        let plan = unicron_core::test_support::passing_verification_plan(false);
+        let plan_dto = verification_plan(&plan);
+        assert_eq!(
+            plan_dto.unit.as_ref().map(|unit| unit.command.as_str()),
+            Some("cargo test --unit")
+        );
+        assert!(plan_dto.unit.as_ref().is_some_and(|unit| unit.runnable));
+        assert!(plan_dto.e2e.is_none());
+        assert_eq!(plan_dto.environment, plan.environment);
+
+        let report = unicron_core::test_support::passing_lifecycle("add-login");
+        let lifecycle_dto = lifecycle(&report);
+        assert_eq!(lifecycle_dto.change_id, "add-login");
+        assert!(lifecycle_dto.completed);
+        assert!(lifecycle_dto.archived);
+        assert_eq!(lifecycle_dto.specs_synced, vec!["demo-capability"]);
+        assert_eq!(lifecycle_dto.branch.as_deref(), Some("main"));
+        assert_eq!(lifecycle_dto.at, report.at.to_rfc3339());
+
+        let mut audit = BestPracticesAudit::new(ActorRole::Implementer, 10);
+        audit.selection_reused = true;
+        let audit_dto = best_practices_audit(&audit);
+        assert!(audit_dto.selection_reused);
     }
 
     #[test]

@@ -39,10 +39,52 @@ interface TicketDetail {
   approved: boolean;
   blocked: { case: string; case_label: string; reason: string; prior_status: string; evidence: string[] } | null;
   sessions: Array<{ role: string; session_id: string }>;
+  verification_plan: {
+    unit?: { command: string; runnable: boolean; evidence: string; test_paths: string[] } | null;
+    integration?: { command: string; runnable: boolean; evidence: string; test_paths: string[] } | null;
+    e2e?: { command: string; runnable: boolean; evidence: string; test_paths: string[] } | null;
+    environment: string;
+  } | null;
+  lifecycle: {
+    change_id: string;
+    completed: boolean;
+    archived: boolean;
+    archive_path: string | null;
+    specs_synced: string[];
+    committed: boolean;
+    commit_sha: string | null;
+    branch: string | null;
+    cleaned: string[];
+    guidance_updated: boolean;
+    error: string | null;
+    at: string;
+  } | null;
   test_results: {
-    unit?: { passed: boolean; summary: string };
-    integration?: { passed: boolean; summary: string };
-    e2e?: { passed: boolean; summary: string } | null;
+    unit?: {
+      passed: boolean;
+      summary: string;
+      status?: string;
+      evidence?: string[];
+      output_ref?: string | null;
+      residual_risk?: string | null;
+    };
+    integration?: {
+      passed: boolean;
+      summary: string;
+      status?: string;
+      evidence?: string[];
+      output_ref?: string | null;
+      residual_risk?: string | null;
+    };
+    e2e?: {
+      passed: boolean;
+      summary: string;
+      status?: string;
+      evidence?: string[];
+      output_ref?: string | null;
+      residual_risk?: string | null;
+    } | null;
+    residual_risk?: string | null;
   } | null;
   intent_proof: {
     verified: boolean;
@@ -219,6 +261,43 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     // The ticket is not dashboard-facing: no browser e2e is required or
     // recorded.
     expect(results?.e2e ?? null).toBeNull();
+
+    // The Definition-of-Ready verification plan was derived from the baked
+    // change's verification-plan.json and confirmed runnable.
+    const plan = doneDetail.verification_plan;
+    expect(plan).not.toBeNull();
+    expect(plan?.unit?.runnable).toBe(true);
+    expect(plan?.integration?.runnable).toBe(true);
+    expect(plan?.unit?.test_paths).toContain("tests/unit.rs");
+    expect(plan?.integration?.test_paths).toContain("tests/integration.rs");
+    expect(plan?.environment).toBeTruthy();
+
+    // Honest suite results: explicit executed status, repository-relative
+    // evidence paths, and a repository-relative output_ref under the change's
+    // evidence directory.
+    for (const suite of [results!.unit!, results!.integration!]) {
+      expect(suite.status).toBe("executed");
+      expect(suite.evidence?.length ?? 0).toBeGreaterThan(0);
+      for (const path of suite.evidence ?? []) {
+        expect(path).toMatch(/^openspec\/changes\/demo-change\/evidence\//);
+      }
+      expect(suite.output_ref).toMatch(/^openspec\/changes\/demo-change\/evidence\//);
+    }
+    expect(results?.residual_risk ?? null).toBeNull();
+
+    // The post-Done project lifecycle archived the change, refreshed the
+    // project guidance block, and committed the result.
+    const lifecycle = doneDetail.lifecycle;
+    expect(lifecycle).not.toBeNull();
+    expect(lifecycle?.change_id).toBe("demo-change");
+    expect(lifecycle?.completed).toBe(true);
+    expect(lifecycle?.archived).toBe(true);
+    expect(lifecycle?.archive_path).toMatch(/openspec\/changes\/archive\/.*demo-change/);
+    expect(lifecycle?.committed).toBe(true);
+    expect(lifecycle?.commit_sha).toMatch(/^[0-9a-f]{40}$/);
+    expect(lifecycle?.branch).toBeTruthy();
+    expect(lifecycle?.guidance_updated).toBe(true);
+    expect(lifecycle?.error ?? null).toBeNull();
 
     // The stub verifier formalized the change's intent; the runner verified
     // the Lean proof against the actual proposal/built-code/test-code bytes

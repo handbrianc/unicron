@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-23
+goal: "Harden factory run quality: verification capability in DoR, honest
+  failure reporting, repeatable in-repo verification evidence, post-Done
+  lifecycle hygiene, lower prompt/tool churn, and observable tool transcripts"

@@ -153,11 +153,51 @@ impl TranscriptModel {
     }
 }
 
+/// One structured tool invocation stored on a transcript entry: the tool
+/// name, bounded redacted arguments, status, exit status when known, bounded
+/// redacted/truncated output with a truncation flag and a stable `output_ref`
+/// identifying the source invocation, and any error text. All observability
+/// fields are optional and serde-defaulted so pre-existing persisted rows
+/// decode unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TranscriptToolCall {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub output_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Input tool arguments stored on a transcript tool call (characters).
+pub const TOOL_INPUT_MAX_CHARS: usize = 4_000;
+/// Tool output stored on a transcript tool call (characters).
+pub const TOOL_OUTPUT_MAX_CHARS: usize = 8_000;
+/// Tool error text stored on a transcript tool call (characters).
+pub const TOOL_ERROR_MAX_CHARS: usize = 4_000;
+
 /// One transcript entry, mirroring the OpenCode message stream.
 ///
 /// Model metadata is optional and defaults for pre-existing persisted rows:
 /// assistant entries carry the model they ran under, and `model-switched`
-/// entries carry the new model plus the previous one.
+/// entries carry the new model plus the previous one. Structured tool calls
+/// are optional as well; legacy rows without them render as before.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptEntry {
     pub speaker: String,
@@ -167,6 +207,385 @@ pub struct TranscriptEntry {
     pub model: Option<TranscriptModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_model: Option<TranscriptModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<TranscriptToolCall>,
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '-'
+}
+
+fn is_word_start(chars: &[char], index: usize) -> bool {
+    is_word_char(chars[index]) && (index == 0 || !is_word_char(chars[index - 1]))
+}
+
+fn find_char_subsequence(chars: &[char], needle: &str) -> Option<usize> {
+    let needle: Vec<char> = needle.chars().collect();
+    chars
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn redact_pem_line(line_chars: &[char], in_private_key: &mut bool) -> String {
+    let upper: String = line_chars.iter().collect::<String>().to_ascii_uppercase();
+    let upper_chars: Vec<char> = upper.chars().collect();
+    let mut cursor = 0usize;
+    let mut out = String::new();
+
+    if *in_private_key {
+        if let Some(end) = find_char_subsequence(&upper_chars, "-----END ") {
+            let marker_end = find_char_subsequence(&upper_chars[end..], "PRIVATE KEY-----")
+                .map(|relative| end + relative + "PRIVATE KEY-----".chars().count());
+            if let Some(marker_end) = marker_end {
+                out.push_str("[REDACTED PRIVATE KEY]");
+                cursor = marker_end;
+                *in_private_key = false;
+            } else {
+                out.push_str("[REDACTED PRIVATE KEY]");
+                return out;
+            }
+        } else {
+            out.push_str("[REDACTED PRIVATE KEY]");
+            return out;
+        }
+    }
+
+    loop {
+        if cursor >= line_chars.len() {
+            break;
+        }
+        let begin = find_char_subsequence(&upper_chars[cursor..], "-----BEGIN ")
+            .map(|relative| cursor + relative);
+        let end = find_char_subsequence(&upper_chars[cursor..], "-----END ")
+            .map(|relative| cursor + relative);
+
+        match (begin, end) {
+            (Some(begin), Some(end)) if end < begin => {
+                let marker_end = find_char_subsequence(&upper_chars[end..], "PRIVATE KEY-----")
+                    .map(|relative| end + relative + "PRIVATE KEY-----".chars().count());
+                if let Some(marker_end) = marker_end {
+                    out.push_str("[REDACTED PRIVATE KEY]");
+                    cursor = marker_end;
+                    *in_private_key = false;
+                    continue;
+                }
+                break;
+            }
+            (Some(begin), _) => {
+                let prefix: String = line_chars[cursor..begin].iter().collect();
+                out.push_str(&redact_sensitive_inner(&prefix, false));
+                let marker_end = find_char_subsequence(&upper_chars[begin..], "PRIVATE KEY-----")
+                    .map(|relative| begin + relative + "PRIVATE KEY-----".chars().count())
+                    .unwrap_or(begin);
+                let end_after_begin =
+                    find_char_subsequence(&upper_chars[marker_end..], "-----END ")
+                        .map(|relative| marker_end + relative);
+                let end_marker_end = end_after_begin.and_then(|end| {
+                    find_char_subsequence(&upper_chars[end..], "PRIVATE KEY-----")
+                        .map(|relative| end + relative + "PRIVATE KEY-----".chars().count())
+                });
+                out.push_str("[REDACTED PRIVATE KEY]");
+                if let Some(end_marker_end) = end_marker_end {
+                    cursor = end_marker_end;
+                    *in_private_key = false;
+                    continue;
+                }
+                *in_private_key = true;
+                cursor = line_chars.len();
+            }
+            (None, Some(end)) => {
+                let marker_end = find_char_subsequence(&upper_chars[end..], "PRIVATE KEY-----")
+                    .map(|relative| end + relative + "PRIVATE KEY-----".chars().count());
+                if let Some(marker_end) = marker_end {
+                    out.push_str("[REDACTED PRIVATE KEY]");
+                    cursor = marker_end;
+                    *in_private_key = false;
+                    continue;
+                }
+                break;
+            }
+            _ => {
+                let suffix: String = line_chars[cursor..].iter().collect();
+                out.push_str(&redact_sensitive_inner(&suffix, false));
+                cursor = line_chars.len();
+            }
+        }
+    }
+
+    out
+}
+
+fn is_sensitive_key(lower: &str) -> bool {
+    const FRAGMENTS: [&str; 8] = [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "access_key",
+        "credential",
+    ];
+    lower == "auth"
+        || lower == "key"
+        || lower.ends_with("_key")
+        || lower.ends_with("_auth")
+        || FRAGMENTS.iter().any(|fragment| lower.contains(fragment))
+}
+
+fn is_sensitive_token(word: &str) -> bool {
+    const PREFIXES: [&str; 8] = [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+    ];
+    PREFIXES.iter().any(|prefix| {
+        word.starts_with(prefix) && word.len() >= prefix.len() + 8 // minimum token body
+    })
+}
+
+/// Redacts secrets from tool arguments, output, or error text before it is
+/// stored: authorization headers, bearer/basic tokens, URL userinfo,
+/// credential-like key/value assignments, private key blocks, and common API
+/// token prefixes. The surrounding diagnostic text is retained.
+pub fn redact_sensitive(input: &str) -> String {
+    redact_sensitive_inner(input, true)
+}
+
+fn redact_sensitive_inner(input: &str, scan_pem: bool) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut in_private_key = false;
+
+    while i < len {
+        // Private-key PEM blocks: replace lines between BEGIN/END markers.
+        if scan_pem && (i == 0 || chars[i - 1] == '\n') {
+            let line_start = i;
+            let mut line_end = line_start;
+            while line_end < len && chars[line_end] != '\n' {
+                line_end += 1;
+            }
+            if line_start < len {
+                let line: String = chars[line_start..line_end].iter().collect();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains("PRIVATE KEY-----") {
+                    let line_chars: Vec<char> = chars[line_start..line_end].to_vec();
+                    out.push_str(&redact_pem_line(&line_chars, &mut in_private_key));
+                    if line_end < len && chars[line_end] == '\n' {
+                        out.push('\n');
+                    }
+                    i = if line_end < len {
+                        line_end + 1
+                    } else {
+                        line_end
+                    };
+                    continue;
+                }
+            }
+            if in_private_key {
+                out.push_str("[REDACTED PRIVATE KEY]");
+                if line_end < len && chars[line_end] == '\n' {
+                    out.push('\n');
+                }
+                i = if line_end < len {
+                    line_end + 1
+                } else {
+                    line_end
+                };
+                continue;
+            }
+        }
+
+        if is_word_start(&chars, i) {
+            let start = i;
+            let mut end = i;
+            while end < len && is_word_char(chars[end]) {
+                end += 1;
+            }
+            let word: String = chars[start..end].iter().collect();
+            let lower = word.to_ascii_lowercase();
+
+            // URL userinfo (`scheme://user:pass@host/...`).
+            if end + 2 < len && chars[end] == ':' && chars[end + 1] == '/' && chars[end + 2] == '/'
+            {
+                let mut token_end = end;
+                while token_end < len
+                    && !chars[token_end].is_whitespace()
+                    && !matches!(chars[token_end], '"' | '\'' | '<' | '>')
+                {
+                    token_end += 1;
+                }
+                let token: String = chars[start..token_end].iter().collect();
+                let scheme_end = token.find("://").map(|idx| idx + 3).unwrap_or(0);
+                let path_start = token[scheme_end..]
+                    .find('/')
+                    .map(|idx| scheme_end + idx)
+                    .unwrap_or(token.len());
+                if let Some(at) = token.find('@')
+                    && at >= scheme_end
+                    && at < path_start
+                {
+                    out.push_str(&token[..scheme_end]);
+                    out.push_str("[REDACTED]@");
+                    let at_char = token[..at].chars().count();
+                    i = start + at_char + 1;
+                    continue;
+                }
+                out.push_str(&token[..scheme_end]);
+                let scheme_end_char = token[..scheme_end].chars().count();
+                i = start + scheme_end_char;
+                continue;
+            }
+
+            if lower == "bearer" || lower == "basic" {
+                out.push_str(&word);
+                let mut j = end;
+                while j < len && (chars[j] == ' ' || chars[j] == '\t') {
+                    out.push(chars[j]);
+                    j += 1;
+                }
+                let value_start = j;
+                while j < len
+                    && !chars[j].is_whitespace()
+                    && !matches!(chars[j], '"' | '\'' | ',' | ';')
+                {
+                    j += 1;
+                }
+                if j > value_start {
+                    out.push_str("[REDACTED]");
+                }
+                i = j;
+                continue;
+            }
+
+            if lower == "authorization" {
+                let mut j = end;
+                if j < len && (chars[j] == '"' || chars[j] == '\'') {
+                    j += 1;
+                }
+                let mut saw_colon = false;
+                while j < len && (chars[j] == ' ' || chars[j] == '\t') {
+                    j += 1;
+                }
+                if j < len && chars[j] == ':' {
+                    saw_colon = true;
+                    j += 1;
+                }
+                if saw_colon {
+                    out.push_str(&word);
+                    out.push(':');
+                    let mut k = j;
+                    while k < len && chars[k] != '\n' && chars[k] != '\r' {
+                        k += 1;
+                    }
+                    out.push_str(" [REDACTED]");
+                    i = k;
+                    continue;
+                }
+            }
+
+            if is_sensitive_key(&lower) {
+                let mut j = end;
+                if j < len && (chars[j] == '"' || chars[j] == '\'') {
+                    j += 1;
+                }
+                while j < len && (chars[j] == ' ' || chars[j] == '\t') {
+                    j += 1;
+                }
+                if j < len && (chars[j] == '=' || chars[j] == ':') {
+                    out.push_str(&word);
+                    // Preserve any closing quote before the separator.
+                    let sep_end = j;
+                    out.extend(chars[end..sep_end].iter());
+                    out.push(chars[sep_end]);
+                    let mut k = sep_end + 1;
+                    while k < len && (chars[k] == ' ' || chars[k] == '\t') {
+                        out.push(chars[k]);
+                        k += 1;
+                    }
+                    if k < len && (chars[k] == '"' || chars[k] == '\'') {
+                        let quote = chars[k];
+                        let value_start = k + 1;
+                        let mut m = value_start;
+                        while m < len && chars[m] != quote && chars[m] != '\n' {
+                            m += 1;
+                        }
+                        out.push(quote);
+                        out.push_str("[REDACTED]");
+                        if m < len && chars[m] == quote {
+                            out.push(quote);
+                            m += 1;
+                        }
+                        i = m;
+                    } else {
+                        let value_start = k;
+                        while k < len
+                            && !chars[k].is_whitespace()
+                            && !matches!(chars[k], ',' | ';' | '}' | ')' | ']' | '&' | '#')
+                        {
+                            k += 1;
+                        }
+                        if k > value_start {
+                            out.push_str("[REDACTED]");
+                        }
+                        i = k;
+                    }
+                    continue;
+                }
+            }
+
+            if is_sensitive_token(&word) {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+
+            out.push_str(&word);
+            i = end;
+            continue;
+        }
+
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Redacts sensitive text and bounds it to `max_chars` characters by keeping
+/// a head and tail excerpt with an explicit omission marker. Returns the
+/// bounded text and whether truncation occurred.
+pub fn sanitize_tool_text(text: &str, max_chars: usize) -> (String, bool) {
+    let redacted = redact_sensitive(text);
+    let total = redacted.chars().count();
+    if total <= max_chars {
+        return (redacted, false);
+    }
+    let marker_budget = 64usize.min(max_chars.saturating_sub(1));
+    let keep_budget = max_chars.saturating_sub(marker_budget);
+    let head_budget = keep_budget.saturating_mul(2) / 3;
+    let tail_budget = keep_budget.saturating_sub(head_budget);
+    let omitted = total.saturating_sub(head_budget + tail_budget);
+    let head: String = redacted.chars().take(head_budget).collect();
+    let tail: String = redacted
+        .chars()
+        .rev()
+        .take(tail_budget)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let mut bounded = String::with_capacity(max_chars);
+    bounded.push_str(&head);
+    bounded.push_str(&format!("\n[... {omitted} characters omitted ...]\n"));
+    bounded.push_str(&tail);
+    (bounded, true)
 }
 
 /// The speaker name of the entries the factory itself produces when it sends
@@ -376,4 +795,145 @@ pub trait FactoryStateStore: Send + Sync {
         &self,
         path: Option<&str>,
     ) -> impl Future<Output = Result<(), StorageError>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_entry_without_tools_decodes_legacy_payloads() {
+        let legacy = r#"{
+            "speaker": "assistant",
+            "content": "hello",
+            "at": "2026-01-01T00:00:00Z"
+        }"#;
+        let entry: TranscriptEntry = serde_json::from_str(legacy).expect("legacy entry");
+        assert_eq!(entry.content, "hello");
+        assert!(entry.tools.is_empty());
+        let encoded = serde_json::to_string(&entry).unwrap();
+        assert!(!encoded.contains("\"tools\""), "empty tools stay omitted");
+    }
+
+    #[test]
+    fn redact_sensitive_removes_tokens_and_credentials() {
+        let input = "Authorization: Bearer abc123\n\
+                     export MY_API_KEY=supersecretvalue\n\
+                     token=\"quoted-secret-value\"\n\
+                     curl https://user:pa55@example.com/path\n\
+                     key ghp_abcdefghijklmnopqrstuvwxyz123456\n\
+                     -----BEGIN RSA PRIVATE KEY-----\nMIIsecret\n-----END RSA PRIVATE KEY-----";
+        let redacted = redact_sensitive(input);
+        assert!(redacted.contains("Authorization: [REDACTED]"), "{redacted}");
+        assert!(redacted.contains("MY_API_KEY=[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("token=\"[REDACTED]\""), "{redacted}");
+        assert!(
+            redacted.contains("https://[REDACTED]@example.com/path"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("ghp_[REDACTED]") || redacted.contains("[REDACTED]"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("[REDACTED PRIVATE KEY]"), "{redacted}");
+        for secret in [
+            "abc123",
+            "supersecretvalue",
+            "quoted-secret-value",
+            "pa55",
+            "ghp_abcdefghijklmnopqrstuvwxyz123456",
+            "MIIsecret",
+        ] {
+            assert!(!redacted.contains(secret), "`{secret}` leaked: {redacted}");
+        }
+    }
+
+    #[test]
+    fn redact_sensitive_leaves_ordinary_text_alone() {
+        let input = "cargo test --workspace && echo done\nstatus: success\ntoken count: 12";
+        let redacted = redact_sensitive(input);
+        assert_eq!(redacted, input);
+    }
+
+    #[test]
+    fn redact_sensitive_handles_embedded_and_escaped_pem() {
+        let escaped = r#"{"key":"-----BEGIN RSA PRIVATE KEY-----\\nMIIsecret\\n-----END RSA PRIVATE KEY-----"}"#;
+        let redacted = redact_sensitive(escaped);
+        assert!(redacted.contains("[REDACTED PRIVATE KEY]"), "{redacted}");
+        assert!(!redacted.contains("MIIsecret"), "{redacted}");
+
+        let embedded = "api_key=prefix-secret prefix -----BEGIN EC PRIVATE KEY----- payload -----END EC PRIVATE KEY----- token=suffix-secret";
+        let redacted = redact_sensitive(embedded);
+        assert!(
+            redacted.contains("api_key=[REDACTED]") && redacted.contains("token=[REDACTED]"),
+            "{redacted}"
+        );
+        assert!(!redacted.contains("payload"), "{redacted}");
+        assert!(!redacted.contains("prefix-secret"), "{redacted}");
+        assert!(!redacted.contains("suffix-secret"), "{redacted}");
+
+        let multiline_end =
+            "-----END RSA PRIVATE KEY----- Authorization: ****** api_key=another-secret";
+        let redacted = redact_sensitive(multiline_end);
+        assert!(redacted.contains("[REDACTED PRIVATE KEY]"), "{redacted}");
+        assert!(!redacted.contains("another-secret"), "{redacted}");
+
+        let multiline_begin = "prefix -----BEGIN EC PRIVATE KEY----- payload-token=should-not-leak";
+        let redacted = redact_sensitive(multiline_begin);
+        assert!(
+            redacted.contains("prefix [REDACTED PRIVATE KEY]"),
+            "{redacted}"
+        );
+        assert!(!redacted.contains("payload-token"), "{redacted}");
+        assert!(!redacted.contains("should-not-leak"), "{redacted}");
+
+        let two_blocks = "-----BEGIN RSA PRIVATE KEY----- first-secret -----END RSA PRIVATE KEY----- \
+             -----BEGIN EC PRIVATE KEY----- second-secret -----END EC PRIVATE KEY-----";
+        let redacted = redact_sensitive(two_blocks);
+        assert_eq!(
+            redacted.matches("[REDACTED PRIVATE KEY]").count(),
+            2,
+            "{redacted}"
+        );
+        assert!(!redacted.contains("first-secret"), "{redacted}");
+        assert!(!redacted.contains("second-secret"), "{redacted}");
+
+        let nested_multiline = "-----BEGIN RSA PRIVATE KEY-----\nnested-secret=payload\n-----BEGIN EC PRIVATE KEY-----\nfinal-secret=payload\n-----END EC PRIVATE KEY-----\napi_key=suffix-secret";
+        let redacted = redact_sensitive(nested_multiline);
+        assert!(!redacted.contains("nested-secret"), "{redacted}");
+        assert!(!redacted.contains("final-secret"), "{redacted}");
+        assert!(redacted.contains("api_key=[REDACTED]"), "{redacted}");
+    }
+
+    #[test]
+    fn redact_sensitive_scans_url_paths_and_queries() {
+        let input = "curl https://example.test/?api_key=secret-value&mode=fast and https://example.test/tokens/ghp_abcdefghijklmnopqrstuvwxyz123456";
+        let redacted = redact_sensitive(input);
+        assert!(!redacted.contains("secret-value"), "{redacted}");
+        assert!(
+            !redacted.contains("ghp_abcdefghijklmnopqrstuvwxyz123456"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("api_key=[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
+    }
+
+    #[test]
+    fn sanitize_tool_text_truncates_with_marker_and_flag() {
+        let input = format!("{}\n{}", "a".repeat(500), "z".repeat(500));
+        let (bounded, truncated) = sanitize_tool_text(&input, 200);
+        assert!(truncated);
+        assert!(
+            bounded.chars().count() <= 220,
+            "{}",
+            bounded.chars().count()
+        );
+        assert!(bounded.contains("characters omitted"), "{bounded}");
+        assert!(bounded.starts_with("aaa"));
+        assert!(bounded.ends_with("zzz"));
+
+        let (kept, truncated) = sanitize_tool_text("short", 200);
+        assert_eq!(kept, "short");
+        assert!(!truncated);
+    }
 }

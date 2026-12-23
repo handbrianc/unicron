@@ -33,6 +33,7 @@ use crate::ticket::{
     AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, Intake, OpenSpecLink, TestResults,
     Ticket, TicketId, check_event_sequences,
 };
+use crate::ticket::{LifecycleReport, VerificationPlan};
 
 /// The ticket aggregate repository over `tickets` + `ticket_events`.
 #[derive(Debug, Clone)]
@@ -79,6 +80,9 @@ impl TicketRepository for PgTicketRepository {
         let intake = optional_json(ticket.intake.as_ref(), "intake")?;
         let test_results = optional_json(ticket.test_results.as_ref(), "test_results")?;
         let intent_proof = optional_json(ticket.intent_proof.as_ref(), "intent_proof")?;
+        let verification_plan =
+            optional_json(ticket.verification_plan.as_ref(), "verification_plan")?;
+        let lifecycle = optional_json(ticket.lifecycle.as_ref(), "lifecycle")?;
         let (blocked, blocked_case, blocked_reason) = match &ticket.blocked {
             Some(info) => (
                 Some(to_json(info, "blocked")?),
@@ -101,8 +105,9 @@ impl TicketRepository for PgTicketRepository {
         // The binds follow the column list: $6 is the expected version (the
         // WHERE clause) and $21 the bumped version (the VALUES list) — they
         // sit out of line so every other bind matches its column position.
-        // `project` and `intent_proof` are the last columns ($22, $23),
-        // appended so the pre-existing binds keep their positions.
+        // `project`, `intent_proof`, `verification_plan`, and `lifecycle` are
+        // the last columns ($22–$25), appended so the pre-existing binds keep
+        // their positions.
         let result = sqlx::query!(
             r#"
             INSERT INTO tickets (
@@ -110,8 +115,9 @@ impl TicketRepository for PgTicketRepository {
                 openspec, openspec_change, approval, atomicity,
                 current_state_doc, intake, dashboard_facing, test_results,
                 blocked, blocked_case, blocked_reason, consecutive_failures,
-                failure_history, gate_results, project, intent_proof
-            ) VALUES ($1, $2, $3, $4, $5, $21, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $22, $23)
+                failure_history, gate_results, project, intent_proof,
+                verification_plan, lifecycle
+            ) VALUES ($1, $2, $3, $4, $5, $21, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $22, $23, $24, $25)
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 status = EXCLUDED.status,
@@ -132,6 +138,8 @@ impl TicketRepository for PgTicketRepository {
                 gate_results = EXCLUDED.gate_results,
                 project = EXCLUDED.project,
                 intent_proof = EXCLUDED.intent_proof,
+                verification_plan = EXCLUDED.verification_plan,
+                lifecycle = EXCLUDED.lifecycle,
                 version = tickets.version + 1
             WHERE tickets.version = $6
             "#,
@@ -158,6 +166,8 @@ impl TicketRepository for PgTicketRepository {
             next_version,
             ticket.project,
             intent_proof,
+            verification_plan,
+            lifecycle,
         )
         .execute(&mut *tx)
         .await
@@ -257,8 +267,8 @@ impl TicketRepository for PgTicketRepository {
             SELECT id, title, status, created_at, updated_at, version,
                    openspec, openspec_change, approval, atomicity,
                    current_state_doc, project, intake, dashboard_facing, test_results,
-                   intent_proof, blocked, blocked_case, blocked_reason,
-                   consecutive_failures, failure_history, gate_results
+                   intent_proof, verification_plan, lifecycle, blocked, blocked_case,
+                   blocked_reason, consecutive_failures, failure_history, gate_results
             FROM tickets WHERE id = $1
             "#,
             id,
@@ -281,8 +291,8 @@ impl TicketRepository for PgTicketRepository {
             SELECT id, title, status, created_at, updated_at, version,
                    openspec, openspec_change, approval, atomicity,
                    current_state_doc, project, intake, dashboard_facing, test_results,
-                   intent_proof, blocked, blocked_case, blocked_reason,
-                   consecutive_failures, failure_history, gate_results
+                   intent_proof, verification_plan, lifecycle, blocked, blocked_case,
+                   blocked_reason, consecutive_failures, failure_history, gate_results
             FROM tickets ORDER BY id
             "#,
         )
@@ -355,6 +365,8 @@ struct TicketRow {
     dashboard_facing: bool,
     test_results: Option<Value>,
     intent_proof: Option<Value>,
+    verification_plan: Option<Value>,
+    lifecycle: Option<Value>,
     blocked: Option<Value>,
     blocked_case: Option<String>,
     blocked_reason: Option<String>,
@@ -383,6 +395,9 @@ impl TicketRow {
             from_optional_json(self.test_results, "test_results")?;
         let intent_proof: Option<IntentProofResult> =
             from_optional_json(self.intent_proof, "intent_proof")?;
+        let verification_plan: Option<VerificationPlan> =
+            from_optional_json(self.verification_plan, "verification_plan")?;
+        let lifecycle: Option<LifecycleReport> = from_optional_json(self.lifecycle, "lifecycle")?;
         let blocked: Option<BlockInfo> = from_optional_json(self.blocked, "blocked")?;
         let blocked_case_reason = blocked
             .as_ref()
@@ -420,6 +435,8 @@ impl TicketRow {
             self.dashboard_facing,
             test_results,
             intent_proof,
+            verification_plan,
+            lifecycle,
             blocked,
             u32::try_from(self.consecutive_failures).map_err(|_| {
                 StorageError::Backend(format!(

@@ -10,7 +10,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ticket::Ticket;
+use crate::ticket::{PlannedSuite, SuiteResult, Ticket, is_repo_relative_path};
 
 /// Which gate is being evaluated on a pipeline transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -171,11 +171,87 @@ pub fn check_definition_of_ready(ticket: &Ticket) -> GateVerdict {
     {
         unmet.push("current-state documentation is written".to_string());
     }
+    push_verification_plan_unmet(ticket, &mut unmet);
 
     if unmet.is_empty() {
         GateVerdict::approved()
     } else {
         GateVerdict::refused(unmet)
+    }
+}
+
+/// The Definition of Ready verification-capability criterion: the change's
+/// verification plan must name runnable commands (unit + integration, plus
+/// browser E2E for dashboard-facing tickets), repository-relative planned
+/// test paths, confirmation evidence for runnability, and the environment.
+fn push_verification_plan_unmet(ticket: &Ticket, unmet: &mut Vec<String>) {
+    let Some(plan) = ticket.verification_plan.as_ref() else {
+        unmet.push(
+            "a verification plan names runnable unit and integration commands with capability \
+             evidence and repository-relative test paths"
+                .to_string(),
+        );
+        if ticket.dashboard_facing {
+            unmet.push("the verification plan names a runnable browser E2E command".to_string());
+        }
+        return;
+    };
+    if plan.environment.trim().is_empty() {
+        unmet.push("the verification plan records the execution environment".to_string());
+    }
+    validate_planned_suite("unit", plan.unit.as_ref(), true, unmet);
+    validate_planned_suite("integration", plan.integration.as_ref(), true, unmet);
+    validate_planned_suite(
+        "browser E2E",
+        plan.e2e.as_ref(),
+        ticket.dashboard_facing,
+        unmet,
+    );
+}
+
+fn validate_planned_suite(
+    label: &str,
+    suite: Option<&PlannedSuite>,
+    required: bool,
+    unmet: &mut Vec<String>,
+) {
+    let Some(suite) = suite else {
+        if required {
+            unmet.push(format!(
+                "the verification plan records the {label} verification command"
+            ));
+        }
+        return;
+    };
+    if suite.command.trim().is_empty() {
+        unmet.push(format!(
+            "the verification plan records the {label} verification command"
+        ));
+    }
+    if suite.test_paths.is_empty()
+        || suite
+            .test_paths
+            .iter()
+            .any(|path| !is_repo_relative_path(path))
+    {
+        unmet.push(format!(
+            "the verification plan names repository-relative test paths for {label}"
+        ));
+    }
+    if !suite.runnable {
+        let detail = suite.evidence.trim();
+        let suffix = if detail.is_empty() {
+            " (no capability evidence recorded)".to_string()
+        } else {
+            format!(" (recorded: {detail})")
+        };
+        unmet.push(format!(
+            "the {label} verification command is confirmed runnable in the execution environment{suffix}"
+        ));
+    } else if suite.evidence.trim().is_empty() {
+        unmet.push(format!(
+            "the {label} verification capability records how runnability was confirmed"
+        ));
     }
 }
 
@@ -186,28 +262,109 @@ pub fn check_definition_of_ready(ticket: &Ticket) -> GateVerdict {
 /// and recorded suites. Test outcomes and the proof result are gate inputs
 /// recorded on the ticket, not test-runner logic.
 pub fn check_definition_of_done(ticket: &Ticket) -> GateVerdict {
+    let mut unmet = definition_of_done_unmet_without_lifecycle(ticket);
+    match &ticket.lifecycle {
+        None => unmet.push(
+            "the project lifecycle is completed (OpenSpec change archived, guidance refreshed, \
+             stray artifacts cleaned, repository committed)"
+                .to_string(),
+        ),
+        Some(report) if !report.completed => {
+            let reason = report
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("the lifecycle did not report a reason");
+            unmet.push(format!("the project lifecycle completes ({reason})"));
+        }
+        Some(_) => {}
+    }
+
+    if unmet.is_empty() {
+        GateVerdict::approved()
+    } else {
+        GateVerdict::refused(unmet)
+    }
+}
+
+/// The Definition of Done inputs that are evaluated before the runner runs
+/// the project lifecycle finalizer: honest recorded suites, residual risk,
+/// and the verified Lean intent proof. The runner uses this to decide whether
+/// a verifier completion is ready for lifecycle finalization; the real gate
+/// adds the lifecycle criterion on top.
+pub fn check_definition_of_done_without_lifecycle(ticket: &Ticket) -> GateVerdict {
+    let unmet = definition_of_done_unmet_without_lifecycle(ticket);
+    if unmet.is_empty() {
+        GateVerdict::approved()
+    } else {
+        GateVerdict::refused(unmet)
+    }
+}
+
+fn definition_of_done_unmet_without_lifecycle(ticket: &Ticket) -> Vec<String> {
     let mut unmet = Vec::new();
     let results = ticket.test_results.as_ref();
+    let mut inapplicable_required = false;
 
-    match results.and_then(|r| r.unit.as_ref()) {
-        None => unmet.push("unit test results are recorded".to_string()),
-        Some(suite) if !suite.passed => unmet.push("unit tests pass".to_string()),
-        Some(_) => {}
-    }
-    match results.and_then(|r| r.integration.as_ref()) {
-        None => unmet.push("integration test results are recorded".to_string()),
-        Some(suite) if !suite.passed => unmet.push("integration tests pass".to_string()),
-        Some(_) => {}
-    }
+    push_suite_unmet(
+        "unit",
+        results.and_then(|r| r.unit.as_ref()),
+        false,
+        results.and_then(|r| r.residual_risk.as_deref()),
+        &mut unmet,
+        &mut inapplicable_required,
+    );
+    push_suite_unmet(
+        "integration",
+        results.and_then(|r| r.integration.as_ref()),
+        false,
+        results.and_then(|r| r.residual_risk.as_deref()),
+        &mut unmet,
+        &mut inapplicable_required,
+    );
     if ticket.dashboard_facing {
-        match results.and_then(|r| r.e2e.as_ref()) {
-            None => unmet.push(
-                "browser E2E test results are recorded (dashboard-facing ticket)".to_string(),
-            ),
-            Some(suite) if !suite.passed => unmet.push("browser E2E tests pass".to_string()),
-            Some(_) => {}
+        push_suite_unmet(
+            "browser E2E",
+            results.and_then(|r| r.e2e.as_ref()),
+            true,
+            results.and_then(|r| r.residual_risk.as_deref()),
+            &mut unmet,
+            &mut inapplicable_required,
+        );
+    }
+    if let Some(results) = results {
+        if let Some(risk) = results.residual_risk.as_deref()
+            && risk.trim().is_empty()
+        {
+            unmet.push("recorded residual risk must not be empty".to_string());
+        }
+        // Any evidence references that are present must stay repository-relative.
+        for (label, suite) in [
+            ("unit", results.unit.as_ref()),
+            ("integration", results.integration.as_ref()),
+            ("browser E2E", results.e2e.as_ref()),
+        ] {
+            let Some(suite) = suite else { continue };
+            if suite
+                .evidence
+                .iter()
+                .any(|path| !is_repo_relative_path(path))
+            {
+                unmet.push(format!(
+                    "{label} test evidence paths stay inside the repository (no absolute, URL-like, escaping, or tmp paths)"
+                ));
+            }
+            if let Some(output) = suite.output_ref.as_deref()
+                && !is_repo_relative_path(output)
+            {
+                unmet.push(format!(
+                    "{label} test output_ref stays inside the repository (no absolute, URL-like, escaping, or tmp paths)"
+                ));
+            }
         }
     }
+
     match &ticket.intent_proof {
         None => unmet.push("the Lean intent proof is verified".to_string()),
         Some(proof) if !proof.verified => {
@@ -222,10 +379,28 @@ pub fn check_definition_of_done(ticket: &Ticket) -> GateVerdict {
         Some(_) => {}
     }
 
-    if unmet.is_empty() {
-        GateVerdict::approved()
-    } else {
-        GateVerdict::refused(unmet)
+    unmet
+}
+
+fn push_suite_unmet(
+    label: &str,
+    suite: Option<&SuiteResult>,
+    dashboard_e2e: bool,
+    top_level_residual_risk: Option<&str>,
+    unmet: &mut Vec<String>,
+    inapplicable_required: &mut bool,
+) {
+    let Some(suite) = suite else {
+        unmet.push(format!("{label} test results are recorded"));
+        return;
+    };
+    unmet.extend(suite.required_suite_unmet(label, top_level_residual_risk));
+    if suite.status.is_inapplicable() && !dashboard_e2e && !suite.summary.trim().is_empty() {
+        *inapplicable_required = true;
+    }
+    if suite.status.is_executed() && !suite.passed {
+        // Failing execution is already named above; evidence validation still
+        // applies to honest failing output references when present.
     }
 }
 
@@ -234,10 +409,12 @@ mod tests {
     use super::*;
     use crate::event::{Actor, ActorRole};
     use crate::test_support::{
-        CHANGE_ID, dor_ready_ticket, failing_intent_proof, passing_intent_proof, passing_results,
-        proposed_ticket, verifying_ticket,
+        CHANGE_ID, dor_ready_ticket, failing_intent_proof, passing_intent_proof, passing_lifecycle,
+        passing_results, passing_verification_plan, planned_suite, proposed_ticket,
+        verifying_ticket,
     };
-    use crate::ticket::{OpenSpecLink, SuiteResult, TestResults};
+    use crate::ticket::SuiteStatus;
+    use crate::ticket::{OpenSpecLink, SuiteResult, TestResults, VerificationPlan};
 
     #[test]
     fn proposal_gate_refused_without_a_linked_change() {
@@ -268,15 +445,84 @@ mod tests {
     }
 
     #[test]
-    fn dor_refusal_lists_all_three_unmet_criteria() {
+    fn dor_refusal_lists_all_unmet_criteria() {
         let ticket = proposed_ticket();
         let verdict = check_definition_of_ready(&ticket);
         assert!(!verdict.approved);
-        assert_eq!(verdict.unmet_criteria.len(), 3);
+        assert_eq!(verdict.unmet_criteria.len(), 4);
         let joined = verdict.unmet_criteria.join("; ");
         assert!(joined.contains("approved by a human"));
         assert!(joined.contains("broken down atomically"));
         assert!(joined.contains("current-state documentation"));
+        assert!(joined.contains("verification plan"));
+    }
+
+    #[test]
+    fn dor_requires_a_runnable_verification_plan() {
+        let mut ticket = dor_ready_ticket();
+        ticket.verification_plan = None;
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(!verdict.approved);
+        assert_eq!(verdict.unmet_criteria.len(), 1);
+        assert!(verdict.unmet_criteria[0].contains("verification plan"));
+    }
+
+    #[test]
+    fn dor_refuses_an_unrunnable_planned_suite_with_its_reason() {
+        let mut ticket = dor_ready_ticket();
+        let mut plan = passing_verification_plan(false);
+        let mut unit = planned_suite("unit");
+        unit.runnable = false;
+        unit.evidence = "cargo unavailable in the execution environment".to_string();
+        plan.unit = Some(unit);
+        ticket.attach_verification_plan(plan);
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(!verdict.approved);
+        assert_eq!(verdict.unmet_criteria.len(), 1);
+        assert!(verdict.unmet_criteria[0].contains("unit verification command"));
+        assert!(verdict.unmet_criteria[0].contains("cargo unavailable"));
+    }
+
+    #[test]
+    fn dor_dashboard_facing_ticket_requires_planned_browser_e2e() {
+        let mut ticket = dor_ready_ticket();
+        ticket.dashboard_facing = true;
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(!verdict.approved);
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("browser E2E"))
+        );
+        ticket.attach_verification_plan(passing_verification_plan(true));
+        assert!(check_definition_of_ready(&ticket).approved);
+    }
+
+    #[test]
+    fn dor_rejects_ephemeral_or_escaping_planned_test_paths() {
+        for bad in [
+            "/tmp/e2e.py",
+            "../outside.rs",
+            "tmp/e2e.py",
+            "https://example.invalid/x",
+        ] {
+            let mut ticket = dor_ready_ticket();
+            let mut plan: VerificationPlan = passing_verification_plan(false);
+            let mut e2e = planned_suite("e2e");
+            e2e.test_paths = vec![bad.to_string()];
+            plan.e2e = Some(e2e);
+            ticket.attach_verification_plan(plan);
+            let verdict = check_definition_of_ready(&ticket);
+            assert!(!verdict.approved, "`{bad}` must be refused");
+            assert!(
+                verdict
+                    .unmet_criteria
+                    .iter()
+                    .any(|criterion| criterion.contains("repository-relative test paths")),
+                "{verdict:?}"
+            );
+        }
     }
 
     #[test]
@@ -315,6 +561,7 @@ mod tests {
     fn dod_refusal_lists_missing_test_results() {
         let mut ticket = verifying_ticket();
         ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
         let verdict = check_definition_of_done(&ticket);
         assert!(!verdict.approved);
         assert_eq!(verdict.unmet_criteria.len(), 2);
@@ -328,11 +575,15 @@ mod tests {
         let mut ticket = verifying_ticket();
         let results = passing_results(false);
         ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
         ticket.attach_test_results(TestResults {
             integration: Some(SuiteResult {
                 passed: false,
                 summary: "2 failed".to_string(),
-                output_ref: Some("nats://runs/run-42".to_string()),
+                output_ref: Some("openspec/changes/add-login/evidence/integration.log".to_string()),
+                status: SuiteStatus::Executed,
+                evidence: vec!["tests/integration.rs".to_string()],
+                residual_risk: None,
             }),
             ..results
         });
@@ -349,6 +600,7 @@ mod tests {
         let mut dashboard_ticket = verifying_ticket();
         dashboard_ticket.dashboard_facing = true;
         dashboard_ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        dashboard_ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
         dashboard_ticket.attach_test_results(passing_results(true));
         assert!(check_definition_of_done(&dashboard_ticket).approved);
 
@@ -360,6 +612,7 @@ mod tests {
 
         let mut plain_ticket = verifying_ticket();
         plain_ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        plain_ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
         plain_ticket.attach_test_results(passing_results(false));
         assert!(check_definition_of_done(&plain_ticket).approved);
     }
@@ -367,6 +620,7 @@ mod tests {
     #[test]
     fn dod_requires_a_verified_intent_proof() {
         let mut ticket = verifying_ticket();
+        ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
         ticket.attach_test_results(passing_results(false));
         let verdict = check_definition_of_done(&ticket);
         assert!(!verdict.approved);
@@ -384,5 +638,141 @@ mod tests {
 
         ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
         assert!(check_definition_of_done(&ticket).approved);
+    }
+
+    #[test]
+    fn dod_refuses_legacy_unspecified_status_results() {
+        let mut ticket = verifying_ticket();
+        ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
+        let mut results = passing_results(false);
+        results.unit.as_mut().unwrap().status = SuiteStatus::Unspecified;
+        ticket.attach_test_results(results);
+        let verdict = check_definition_of_done(&ticket);
+        assert!(!verdict.approved);
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion
+                    .contains("unit test results declare their execution status")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn dod_refuses_not_run_and_manual_suites() {
+        for status in [SuiteStatus::NotRun, SuiteStatus::Manual] {
+            let mut ticket = verifying_ticket();
+            ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+            ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
+            let mut results = passing_results(false);
+            results.unit.as_mut().unwrap().status = status;
+            ticket.attach_test_results(results);
+            let verdict = check_definition_of_done(&ticket);
+            assert!(!verdict.approved, "{status:?} must refuse");
+            assert!(
+                verdict
+                    .unmet_criteria
+                    .iter()
+                    .any(|criterion| criterion.contains("unit tests run")),
+                "{verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dod_executed_pass_requires_repository_evidence_and_output_ref() {
+        let mut ticket = verifying_ticket();
+        ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
+        let mut results = passing_results(false);
+        let unit = results.unit.as_mut().unwrap();
+        unit.evidence = vec!["/tmp/unit.log".to_string()];
+        unit.output_ref = Some("tmp/unit.log".to_string());
+        ticket.attach_test_results(results);
+        let verdict = check_definition_of_done(&ticket);
+        assert!(!verdict.approved);
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(
+            joined.contains("repository-relative evidence paths"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("repository-relative output_ref"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn dod_inapplicable_requires_justification_and_residual_risk() {
+        let mut ticket = verifying_ticket();
+        ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
+        let mut results = passing_results(false);
+        let unit = results.unit.as_mut().unwrap();
+        unit.status = SuiteStatus::Inapplicable;
+        unit.summary = "docs-only change; no executable unit surface".to_string();
+        unit.output_ref = None;
+        unit.evidence.clear();
+        results.residual_risk = None;
+        ticket.attach_test_results(results.clone());
+        let verdict = check_definition_of_done(&ticket);
+        assert!(!verdict.approved);
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("residual risk")),
+            "{verdict:?}"
+        );
+
+        results.residual_risk = Some("Only documentation changed; no runtime proof".to_string());
+        ticket.attach_test_results(results);
+        assert!(check_definition_of_done(&ticket).approved);
+    }
+
+    #[test]
+    fn dod_dashboard_facing_e2e_cannot_be_inapplicable() {
+        let mut ticket = verifying_ticket();
+        ticket.dashboard_facing = true;
+        ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
+        let mut results = passing_results(true);
+        let e2e = results.e2e.as_mut().unwrap();
+        e2e.status = SuiteStatus::Inapplicable;
+        e2e.summary = "browser tool unavailable".to_string();
+        results.residual_risk = Some("GUI acceptance unverified".to_string());
+        ticket.attach_test_results(results);
+        let verdict = check_definition_of_done(&ticket);
+        assert!(!verdict.approved);
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("browser E2E tests run")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn dod_requires_completed_project_lifecycle() {
+        let mut ticket = verifying_ticket();
+        ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        ticket.attach_test_results(passing_results(false));
+        let verdict = check_definition_of_done(&ticket);
+        assert!(!verdict.approved);
+        assert_eq!(verdict.unmet_criteria.len(), 1);
+        assert!(verdict.unmet_criteria[0].contains("project lifecycle"));
+
+        ticket.record_lifecycle(crate::ticket::LifecycleReport::failed(
+            CHANGE_ID,
+            "openspec archive exited 1",
+        ));
+        let verdict = check_definition_of_done(&ticket);
+        assert!(!verdict.approved);
+        assert!(verdict.unmet_criteria[0].contains("openspec archive exited 1"));
+        // The pre-lifecycle helper is satisfied by the other gate inputs.
+        assert!(check_definition_of_done_without_lifecycle(&ticket).approved);
     }
 }

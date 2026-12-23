@@ -183,6 +183,30 @@ fn runner_models() -> RoleModels {
     RoleModels::from_config(&config).expect("models resolve")
 }
 
+/// Write a runnable unit+integration verification plan into a change
+/// directory (the Definition of Ready's verification-plan artifact).
+fn write_verification_plan(change_dir: &Path) {
+    std::fs::write(
+        change_dir.join("verification-plan.json"),
+        r#"{
+            "unit": {
+                "command": "cargo test --lib",
+                "runnable": true,
+                "evidence": "cargo test --lib dry-run succeeded in the execution environment",
+                "test_paths": ["tests/unit.rs"]
+            },
+            "integration": {
+                "command": "cargo test --test integration",
+                "runnable": true,
+                "evidence": "integration harness runs in the execution environment",
+                "test_paths": ["tests/integration.rs"]
+            },
+            "environment": "execution environment probed: cargo and test harness available"
+        }"#,
+    )
+    .expect("verification plan");
+}
+
 /// The stub planner transcript: the step completed (the verdict line the
 /// runner parses at the end of the last assistant message).
 fn planner_transcript() -> Vec<TranscriptEntry> {
@@ -192,6 +216,7 @@ fn planner_transcript() -> Vec<TranscriptEntry> {
         at: unicron_core::time::now(),
         model: None,
         previous_model: None,
+        tools: Vec::new(),
     }]
 }
 
@@ -454,6 +479,7 @@ async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_the_gatekeeper
         "Design\n",
     )
     .expect("design");
+    write_verification_plan(&dir.path().join("openspec/changes/draft-me"));
 
     // One reconcile tick: the drafted ticket links back and advances; the
     // control keeps waiting for human input (design D6).
@@ -481,6 +507,15 @@ async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_the_gatekeeper
             .rationale
             .contains("tasks.md")
     );
+    let plan = drafted
+        .verification_plan
+        .as_ref()
+        .expect("the change's verification plan attached");
+    assert_eq!(
+        plan.unit.as_ref().map(|unit| unit.command.as_str()),
+        Some("cargo test --lib")
+    );
+    assert!(plan.unit.as_ref().is_some_and(|unit| unit.runnable));
     let control = services
         .tickets
         .get(control_id)
@@ -651,6 +686,7 @@ async fn design_notes_md_seeds_current_state_and_advances_to_implementing() {
         "# Design notes\n\nCurrent state.\n",
     )
     .unwrap();
+    write_verification_plan(&change);
 
     let services = services_with(
         dir.path(),
@@ -712,6 +748,56 @@ async fn design_md_is_preferred_over_design_notes_when_both_exist() {
         ticket.current_state_doc.as_deref(),
         Some("# Design\n\nPreferred.\n"),
         "design.md wins when both current-state docs exist"
+    );
+}
+
+#[tokio::test]
+async fn malformed_verification_plan_is_not_attached_and_keeps_other_ready_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let change = dir.path().join("openspec/changes/bad-plan");
+    std::fs::create_dir_all(&change).unwrap();
+    std::fs::write(change.join("proposal.md"), DRAFTED_PROPOSAL).unwrap();
+    std::fs::write(change.join("tasks.md"), "- [ ] Task\n").unwrap();
+    std::fs::write(change.join("design.md"), "Design\n").unwrap();
+    std::fs::write(change.join("verification-plan.json"), "{not json").unwrap();
+
+    let services = services_with(
+        dir.path(),
+        SharedRepo(Arc::new(InMemoryTicketRepository::new())),
+        None,
+    );
+    let summary = services
+        .create_ticket("bad plan", Some("bad-plan"), None, vec![], vec![])
+        .await
+        .unwrap();
+    let ticket = services
+        .tickets
+        .get(summary.id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ticket.verification_plan.is_none());
+    assert!(ticket.atomicity.is_some());
+    assert_eq!(ticket.current_state_doc.as_deref(), Some("Design\n"));
+    services
+        .advance(summary.id.parse().unwrap(), Status::Ready)
+        .await
+        .unwrap();
+    services
+        .approve(summary.id.parse().unwrap(), "reviewer")
+        .await
+        .unwrap();
+    let refusal = services
+        .advance(summary.id.parse().unwrap(), Status::Implementing)
+        .await
+        .expect_err("missing plan refuses ready");
+    assert_eq!(refusal.code, "gate_refused");
+    assert!(
+        refusal
+            .unmet_criteria
+            .iter()
+            .any(|criterion| criterion.contains("verification plan")),
+        "{refusal:?}"
     );
 }
 

@@ -70,6 +70,31 @@ pub type SidecarSection = SidecarPiece;
 pub struct SidecarLibrary {
     documents: Vec<SidecarDocument>,
     sections: Vec<SidecarPiece>,
+    /// Precomputed document catalog shown to the role agent for document
+    /// selection (harden-factory-run-quality D5): the library is immutable
+    /// after construction, so the catalog is rendered once.
+    document_catalog: String,
+}
+
+/// Renders the deterministic document catalog: document id, title, path,
+/// and a bounded summary excerpt (see [`compact_summary`]).
+fn render_document_catalog(documents: &[SidecarDocument]) -> String {
+    let mut out = String::new();
+    for document in documents {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!(
+            "### [{}] {} ({})",
+            document.id, document.title, document.path
+        ));
+        let summary = compact_summary(&document.summary, DOCUMENT_CATALOG_SUMMARY_MAX_CHARS);
+        if !summary.is_empty() {
+            out.push('\n');
+            out.push_str(&summary);
+        }
+    }
+    out.trim_end().to_string()
 }
 
 impl SidecarLibrary {
@@ -94,9 +119,11 @@ impl SidecarLibrary {
                 &mut sections,
             );
         }
+        let document_catalog = render_document_catalog(&parsed_documents);
         Self {
             documents: parsed_documents,
             sections,
+            document_catalog,
         }
     }
 
@@ -119,22 +146,7 @@ impl SidecarLibrary {
     /// document selection: document id, title, path, and a bounded summary
     /// excerpt (see [`compact_summary`]).
     pub fn document_catalog(&self) -> String {
-        let mut out = String::new();
-        for document in &self.documents {
-            if !out.is_empty() {
-                out.push_str("\n\n");
-            }
-            out.push_str(&format!(
-                "### [{}] {} ({})",
-                document.id, document.title, document.path
-            ));
-            let summary = compact_summary(&document.summary, DOCUMENT_CATALOG_SUMMARY_MAX_CHARS);
-            if !summary.is_empty() {
-                out.push('\n');
-                out.push_str(&summary);
-            }
-        }
-        out.trim_end().to_string()
+        self.document_catalog.clone()
     }
 
     /// Renders the deterministic piece catalog for the whole library:
