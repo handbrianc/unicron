@@ -10,8 +10,11 @@
 //!    `target`, and `openspec/` (proof/evidence artifacts are never touched).
 //! 2. Archive/sync: run `openspec archive <change-id> --yes --json` in the
 //!    project root with a timeout unless an archived change directory matching
-//!    `openspec/changes/archive/*<change-id>*` already exists, then verify the
-//!    archive directory and collect spec directory names under `openspec/specs/`.
+//!    `openspec/changes/archive/YYYY-MM-DD-<change-id>` already exists, then
+//!    verify the archive directory and validate that each archived delta's
+//!    canonical spec contains the delta's ADDED/MODIFIED requirements,
+//!    excludes REMOVED requirements, and handles RENAMED requirements.
+//!    Spec-free changes are allowed.
 //! 3. Guidance refresh: update the managed block in `AGENTS.md`
 //!    (`<!-- unicron:lifecycle:start -->` … `<!-- unicron:lifecycle:end -->`)
 //!    with `- <change-id>: <title>`, preserving human content outside the block
@@ -343,11 +346,12 @@ impl ProjectLifecycle for SystemProjectLifecycle {
                     ));
                 }
             };
-            report.archived = true;
-            report.archive_path = Some(archived_path);
-
-            match collect_spec_dirs(project_root).await {
-                Ok(specs) => report.specs_synced = specs,
+            match collect_synced_specs(project_root, &archived_path).await {
+                Ok(specs) => {
+                    report.archived = true;
+                    report.archive_path = Some(archived_path);
+                    report.specs_synced = specs;
+                }
                 Err(error) => {
                     return Ok(fail(
                         report,
@@ -510,9 +514,9 @@ async fn cleanup_core_dumps(project_root: &Path) -> Result<Vec<String>, String> 
     Ok(removed)
 }
 
-/// Find an archived change directory matching
-/// `openspec/changes/archive/*<change-id>*`, returning its repository-relative
-/// path (or `None` when no matching directory exists).
+/// Find an archived change directory whose date-prefixed name ends in exactly
+/// `<change-id>`, returning its repository-relative path (or `None` when no
+/// matching directory exists).
 async fn find_archived_change(
     project_root: &Path,
     change_id: &str,
@@ -548,57 +552,290 @@ async fn find_archived_change(
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.contains(change_id) {
+        if archive_name_matches_change_id(&name, change_id) {
             matches.push(name);
         }
     }
     matches.sort();
+    if matches.len() > 1 {
+        return Err(format!(
+            "multiple exact dated archives match change `{change_id}`"
+        ));
+    }
     Ok(matches
         .into_iter()
         .next()
         .map(|name| relative_display(project_root, &archive_dir.join(name))))
 }
 
-/// Collect the sorted names of spec directories under `openspec/specs/`.
-async fn collect_spec_dirs(project_root: &Path) -> Result<Vec<String>, String> {
-    let specs_dir = project_root.join("openspec").join("specs");
-    let metadata = tokio::fs::metadata(&specs_dir).await.map_err(|error| {
-        format!(
-            "reading synced specs directory `{}`: {error}",
-            specs_dir.display()
-        )
-    })?;
-    if !metadata.is_dir() {
-        return Err(format!(
-            "synced specs path `{}` is not a directory",
-            specs_dir.display()
-        ));
+fn archive_name_matches_change_id(name: &str, change_id: &str) -> bool {
+    if change_id.is_empty() || name.len() < 12 {
+        return false;
     }
-    let mut entries = tokio::fs::read_dir(&specs_dir).await.map_err(|error| {
-        format!(
-            "reading synced specs directory `{}`: {error}",
-            specs_dir.display()
-        )
-    })?;
-    let mut names = Vec::new();
-    while let Some(entry) = entries.next_entry().await.map_err(|error| {
-        format!(
-            "reading synced specs directory `{}`: {error}",
-            specs_dir.display()
-        )
-    })? {
-        let file_type = entry.file_type().await.map_err(|error| {
-            format!(
-                "reading file type under synced specs directory `{}`: {error}",
-                specs_dir.display()
-            )
-        })?;
-        if file_type.is_dir() {
-            names.push(entry.file_name().to_string_lossy().into_owned());
+
+    let bytes = name.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+
+    name.get(11..) == Some(change_id)
+}
+
+/// Collect capabilities affected by an archived change and verify each has a
+/// canonical `openspec/specs/<capability>/spec.md`. Missing or empty delta
+/// specs are valid for genuinely spec-free changes.
+async fn collect_synced_specs(
+    project_root: &Path,
+    archive_path: &str,
+) -> Result<Vec<String>, String> {
+    let delta_specs_dir = project_root.join(archive_path).join("specs");
+    let mut affected = Vec::new();
+    match tokio::fs::metadata(&delta_specs_dir).await {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "archived change specs path `{}` is not a directory",
+                delta_specs_dir.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(affected),
+        Err(error) => {
+            return Err(format!(
+                "reading archived change specs directory `{}`: {error}",
+                delta_specs_dir.display()
+            ));
         }
     }
-    names.sort();
-    Ok(names)
+
+    let mut entries = tokio::fs::read_dir(&delta_specs_dir)
+        .await
+        .map_err(|error| {
+            format!(
+                "reading archived change specs directory `{}`: {error}",
+                delta_specs_dir.display()
+            )
+        })?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|error| format!("reading archived change spec entries: {error}"))?
+    {
+        let file_type = entry
+            .file_type()
+            .await
+            .map_err(|error| format!("reading archived change spec entry: {error}"))?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let capability = entry.file_name().to_string_lossy().into_owned();
+        let delta_spec = entry.path().join("spec.md");
+        let metadata = tokio::fs::metadata(&delta_spec).await.map_err(|error| {
+            format!(
+                "reading archived delta spec `{}`: {error}",
+                delta_spec.display()
+            )
+        })?;
+        if !metadata.is_file() {
+            return Err(format!(
+                "archived delta spec `{}` is not a file",
+                delta_spec.display()
+            ));
+        }
+        affected.push(capability);
+    }
+    affected.sort();
+    affected.dedup();
+
+    let specs_dir = project_root.join("openspec").join("specs");
+    for capability in &affected {
+        let canonical_spec = specs_dir.join(capability).join("spec.md");
+        let metadata = tokio::fs::metadata(&canonical_spec).await.map_err(|error| {
+            format!(
+                "canonical spec for affected capability `{capability}` is missing at `{}`: {error}",
+                canonical_spec.display()
+            )
+        })?;
+        if !metadata.is_file() {
+            return Err(format!(
+                "canonical spec for affected capability `{capability}` is not a file: `{}`",
+                canonical_spec.display()
+            ));
+        }
+        let delta_spec = delta_specs_dir.join(capability).join("spec.md");
+        validate_synced_delta(
+            capability,
+            &tokio::fs::read_to_string(&delta_spec)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "reading archived delta spec `{}`: {error}",
+                        delta_spec.display()
+                    )
+                })?,
+            &tokio::fs::read_to_string(&canonical_spec)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "reading canonical spec `{}`: {error}",
+                        canonical_spec.display()
+                    )
+                })?,
+        )?;
+    }
+
+    Ok(affected)
+}
+
+fn validate_synced_delta(
+    capability: &str,
+    delta_spec: &str,
+    canonical_spec: &str,
+) -> Result<(), String> {
+    if delta_spec.trim().is_empty() {
+        return Err(format!(
+            "affected capability `{capability}` has an empty archived delta spec"
+        ));
+    }
+
+    let recognized = requirement_names(delta_spec, "ADDED").len()
+        + requirement_names(delta_spec, "MODIFIED").len()
+        + requirement_names(delta_spec, "REMOVED").len()
+        + renamed_requirements(delta_spec).len();
+    if recognized == 0 {
+        return Err(format!(
+            "affected capability `{capability}` has an unrecognized archived delta spec"
+        ));
+    }
+
+    for name in requirement_names(delta_spec, "ADDED")
+        .into_iter()
+        .chain(requirement_names(delta_spec, "MODIFIED"))
+    {
+        let Some(delta_block) = requirement_block(delta_spec, &name) else {
+            continue;
+        };
+        let Some(canonical_block) = requirement_block(canonical_spec, &name) else {
+            return Err(format!(
+                "affected capability `{capability}` is missing synchronized requirement `{name}`"
+            ));
+        };
+        if normalize_markdown(&delta_block) != normalize_markdown(&canonical_block) {
+            return Err(format!(
+                "affected capability `{capability}` has stale canonical requirement `{name}`"
+            ));
+        }
+    }
+
+    for name in requirement_names(delta_spec, "REMOVED") {
+        if requirement_block(canonical_spec, &name).is_some() {
+            return Err(format!(
+                "affected capability `{capability}` still contains removed requirement `{name}`"
+            ));
+        }
+    }
+
+    for (old_name, new_name) in renamed_requirements(delta_spec) {
+        if requirement_block(canonical_spec, &old_name).is_some() {
+            return Err(format!(
+                "affected capability `{capability}` still contains renamed requirement `{old_name}`"
+            ));
+        }
+        if requirement_block(canonical_spec, &new_name).is_none() {
+            return Err(format!(
+                "affected capability `{capability}` is missing renamed requirement `{new_name}`"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn section_text<'a>(spec: &'a str, section: &str) -> &'a str {
+    let marker = format!("## {section} Requirements");
+    let Some(start) = spec.find(&marker) else {
+        return "";
+    };
+    let start = start + marker.len();
+    let rest = &spec[start..];
+    rest.find("\n## ").map(|end| &rest[..end]).unwrap_or(rest)
+}
+
+fn requirement_names(spec: &str, section: &str) -> Vec<String> {
+    section_text(spec, section)
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("### Requirement:")
+                .map(str::trim)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn requirement_block(spec: &str, name: &str) -> Option<String> {
+    let mut headings = Vec::new();
+    let mut offset = 0usize;
+    for line in spec.lines() {
+        if line.starts_with("## ") || line.starts_with("### ") {
+            headings.push((offset, line));
+        }
+        offset += line.len() + 1;
+    }
+
+    for (index, (start, line)) in headings.iter().enumerate() {
+        let Some(heading) = line.strip_prefix("### Requirement:") else {
+            continue;
+        };
+        if heading.trim() != name {
+            continue;
+        }
+        let end = headings
+            .get(index + 1)
+            .map(|(next_offset, _)| *next_offset)
+            .unwrap_or(spec.len());
+        return Some(spec[*start..end].trim().to_string());
+    }
+    None
+}
+
+fn renamed_requirements(delta_spec: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut old_name = None;
+    for line in section_text(delta_spec, "RENAMED").lines() {
+        let line = line.trim().trim_start_matches("- ").trim();
+        if let Some(rest) = line
+            .strip_prefix("FROM:")
+            .or_else(|| line.strip_prefix("From:"))
+        {
+            old_name = renamed_name(rest);
+        } else if let Some(rest) = line
+            .strip_prefix("TO:")
+            .or_else(|| line.strip_prefix("To:"))
+        {
+            if let (Some(old), Some(new)) = (old_name.take(), renamed_name(rest)) {
+                pairs.push((old, new));
+            }
+        }
+    }
+    pairs
+}
+
+fn renamed_name(raw: &str) -> Option<String> {
+    let value = raw
+        .trim()
+        .trim_matches('`')
+        .trim_start_matches("### Requirement:")
+        .trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn normalize_markdown(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Refresh the managed lifecycle block in the project's `AGENTS.md`, returning
@@ -756,7 +993,13 @@ mod tests {
             r#"#!/bin/sh
 echo "openspec:$*" >> '{log}'
 mkdir -p "openspec/changes/archive/2026-12-23-$2"
-mkdir -p openspec/specs/zeta openspec/specs/alpha
+mkdir -p "openspec/changes/archive/2026-12-23-$2/specs/zeta" "openspec/changes/archive/2026-12-23-$2/specs/alpha"
+printf '## ADDED Requirements\n\n### Requirement: Zeta capability\n\nZeta SHALL remain synchronized.\n' > "openspec/changes/archive/2026-12-23-$2/specs/zeta/spec.md"
+printf '## ADDED Requirements\n\n### Requirement: Alpha capability\n\nAlpha SHALL remain synchronized.\n' > "openspec/changes/archive/2026-12-23-$2/specs/alpha/spec.md"
+mkdir -p openspec/specs/zeta openspec/specs/alpha openspec/specs/unrelated
+printf '## Requirements\n\n### Requirement: Zeta capability\n\nZeta SHALL remain synchronized.\n' > openspec/specs/zeta/spec.md
+printf '## Requirements\n\n### Requirement: Alpha capability\n\nAlpha SHALL remain synchronized.\n' > openspec/specs/alpha/spec.md
+touch openspec/specs/unrelated/spec.md
 "#,
             log = log.display()
         )
@@ -885,6 +1128,166 @@ mkdir -p openspec/specs/zeta openspec/specs/alpha
             git_output(&project, &["log", "-1", "--pretty=%an <%ae>"]),
             "Unicron <unicron@localhost>"
         );
+    }
+
+    #[tokio::test]
+    async fn archived_change_match_requires_exact_date_prefix_change_id() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let archive_dir = project.join("openspec").join("changes").join("archive");
+        std::fs::create_dir_all(archive_dir.join("2026-12-01-add-login-tests")).unwrap();
+        std::fs::create_dir_all(archive_dir.join("2026-12-02-add-login")).unwrap();
+
+        let exact = find_archived_change(&project, "add-login")
+            .await
+            .expect("archive lookup");
+        assert_eq!(
+            exact.as_deref(),
+            Some("openspec/changes/archive/2026-12-02-add-login")
+        );
+
+        let mismatch = find_archived_change(&project, "login")
+            .await
+            .expect("archive lookup");
+        assert!(mismatch.is_none());
+
+        std::fs::create_dir_all(archive_dir.join("2026-12-03-add-login")).unwrap();
+        let ambiguous = find_archived_change(&project, "add-login")
+            .await
+            .expect_err("ambiguous archives must fail closed");
+        assert!(
+            ambiguous.contains("multiple exact dated archives"),
+            "{ambiguous}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spec_free_archived_change_is_allowed() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let openspec = bin.join("openspec");
+        write_script(
+            &openspec,
+            "#!/bin/sh\nmkdir -p \"openspec/changes/archive/2026-12-23-$2\"\n",
+        );
+
+        let lifecycle = SystemProjectLifecycle::new()
+            .with_binaries("git", openspec.display().to_string())
+            .with_timeout(Duration::from_secs(10));
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(report.completed, "{report:?}");
+        assert!(report.archived, "{report:?}");
+        assert!(report.specs_synced.is_empty(), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn affected_delta_requires_canonical_spec() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let openspec = bin.join("openspec");
+        write_script(
+            &openspec,
+            r#"#!/bin/sh
+mkdir -p "openspec/changes/archive/2026-12-23-$2/specs/missing-capability"
+touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
+"#,
+        );
+
+        let lifecycle = SystemProjectLifecycle::new()
+            .with_binaries("git", openspec.display().to_string())
+            .with_timeout(Duration::from_secs(10));
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(!report.completed, "{report:?}");
+        let error = report.error.expect("failure reason");
+        assert!(
+            error.contains("canonical spec") && error.contains("missing-capability"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_canonical_requirement_fails_sync_validation() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        init_git(&project);
+        let archive = project
+            .join("openspec")
+            .join("changes")
+            .join("archive")
+            .join("2026-12-23-add-lifecycle");
+        let delta = archive.join("specs").join("lifecycle");
+        std::fs::create_dir_all(&delta).unwrap();
+        std::fs::write(
+            delta.join("spec.md"),
+            "## MODIFIED Requirements\n\n### Requirement: Lifecycle is exact\n\nThe lifecycle SHALL use exact synchronization.\n",
+        )
+        .unwrap();
+        let canonical = project.join("openspec").join("specs").join("lifecycle");
+        std::fs::create_dir_all(&canonical).unwrap();
+        std::fs::write(
+            canonical.join("spec.md"),
+            "## Requirements\n\n### Requirement: Lifecycle is exact\n\nThe lifecycle SHALL use stale behavior.\n",
+        )
+        .unwrap();
+
+        let report = collect_synced_specs(
+            &project,
+            "openspec/changes/archive/2026-12-23-add-lifecycle",
+        )
+        .await
+        .expect_err("stale canonical spec must fail");
+
+        assert!(report.contains("stale canonical requirement"), "{report}");
+    }
+
+    #[test]
+    fn synchronization_requires_exact_requirement_heading() {
+        let delta = "## ADDED Requirements\n\n### Requirement: Login\n\nA login SHALL exist.\n";
+        let canonical = "## Requirements\n\n### Requirement: Login Extra\n\nA login SHALL exist.\n";
+        let error = validate_synced_delta("auth", delta, canonical).unwrap_err();
+        assert!(
+            error.contains("missing synchronized requirement `Login`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unrecognized_nonempty_delta_fails_closed() {
+        let error = validate_synced_delta(
+            "auth",
+            "## Notes\n\nThis is not an OpenSpec delta.",
+            "## Requirements\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("unrecognized archived delta spec"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn malformed_empty_delta_fails_closed() {
+        let error = validate_synced_delta("auth", "  \n", "## Requirements\n").unwrap_err();
+        assert!(error.contains("empty archived delta spec"), "{error}");
     }
 
     #[tokio::test]

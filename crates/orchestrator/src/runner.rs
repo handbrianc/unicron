@@ -84,7 +84,7 @@ use unicron_core::{
     Ticket, TicketId, TicketRepository, TranscriptEntry, TransitionError, WorkQueue, WorkTrigger,
     apply_change_artifacts, change_ids_on_disk, check_definition_of_done_without_lifecycle,
     escalate, machine, proposal_awaiting_approval, read_change_artifacts, read_test_results,
-    valid_change_id,
+    read_verification_plan, valid_change_id,
 };
 
 use crate::engine::{EscalationEngine, OutcomeKind, RoleOutcome};
@@ -599,6 +599,13 @@ enum Persisted {
     /// decisions could apply. Its flow stops; nothing was recorded, or only
     /// the step's audit events (design D2).
     Stale,
+}
+
+#[derive(Clone)]
+struct LifecycleCheckpoint {
+    root: PathBuf,
+    previous: Option<LifecycleReport>,
+    report: LifecycleReport,
 }
 
 /// What the role is asked to do for the ticket's current status. The idea
@@ -1704,7 +1711,7 @@ where
                 Ok(_) => {
                     let events = ticket.events[gate_events..].to_vec();
                     match self
-                        .persist(&mut ticket, &trigger, &events, Step::Gate, false)
+                        .persist(&mut ticket, &trigger, &events, Step::Gate, false, None)
                         .await?
                     {
                         Persisted::Applied { events, .. } => {
@@ -1728,7 +1735,14 @@ where
                     self.record_gate_refusal(&mut ticket);
                     let events = ticket.events[gate_events..].to_vec();
                     match self
-                        .persist(&mut ticket, &trigger, &events, Step::GateRefusal, false)
+                        .persist(
+                            &mut ticket,
+                            &trigger,
+                            &events,
+                            Step::GateRefusal,
+                            false,
+                            None,
+                        )
                         .await?
                     {
                         Persisted::Applied { events, .. } => {
@@ -1777,7 +1791,10 @@ where
 
         // Audit, escalation engine, pipeline advance — then persist with
         // conflict re-apply (design D2). The step itself is never re-run.
-        let delegated = self.apply_step_outcome(&mut ticket, role, &outcome).await;
+        let mut lifecycle_checkpoint = None;
+        let delegated = self
+            .apply_step_outcome_inner(&mut ticket, role, &outcome, &mut lifecycle_checkpoint)
+            .await;
         let step_events: Vec<DomainEvent> = ticket.events[before..].to_vec();
         match self
             .persist(
@@ -1790,6 +1807,7 @@ where
                     step_start_status,
                 },
                 delegated,
+                lifecycle_checkpoint,
             )
             .await?
         {
@@ -1847,6 +1865,7 @@ where
         pending_events: &[DomainEvent],
         step: Step<'_>,
         delegated: bool,
+        mut lifecycle_checkpoint: Option<LifecycleCheckpoint>,
     ) -> Result<Persisted, OrchestrationError> {
         let mut delegated = delegated;
         let mut persisted_events = pending_events.to_vec();
@@ -1868,7 +1887,10 @@ where
                     );
                 }
                 Err(error @ StorageError::Conflict(_)) => {
-                    if attempt >= STEP_REAPPLIES && matches!(step, Step::Outcome { .. }) {
+                    if attempt >= STEP_REAPPLIES
+                        && matches!(step, Step::Outcome { .. })
+                        && lifecycle_checkpoint.is_none()
+                    {
                         return self
                             .persist_contention_failure(
                                 ticket,
@@ -1952,7 +1974,14 @@ where
                             Err(error) => return Err(error.into()),
                         },
                         Step::Outcome { role, outcome, .. } => {
-                            delegated = self.apply_step_outcome(ticket, role, outcome).await;
+                            delegated = self
+                                .apply_step_outcome_inner(
+                                    ticket,
+                                    role,
+                                    outcome,
+                                    &mut lifecycle_checkpoint,
+                                )
+                                .await;
                         }
                     }
                     persisted_events = ticket.events[event_start..].to_vec();
@@ -2069,6 +2098,17 @@ where
         role: ActorRole,
         outcome: &RoleOutcome,
     ) -> bool {
+        self.apply_step_outcome_inner(ticket, role, outcome, &mut None)
+            .await
+    }
+
+    async fn apply_step_outcome_inner(
+        &self,
+        ticket: &mut Ticket,
+        role: ActorRole,
+        outcome: &RoleOutcome,
+        lifecycle_checkpoint: &mut Option<LifecycleCheckpoint>,
+    ) -> bool {
         let completed = matches!(outcome.kind, OutcomeKind::Completed);
 
         // Audit: which role acted, when, and with what result (spec).
@@ -2138,6 +2178,28 @@ where
             }
         }
 
+        let reused_lifecycle_checkpoint =
+            if completed && role == ActorRole::Verifier && ticket.status == Status::Verifying {
+                let root = self.root_for(ticket);
+                let reusable = lifecycle_checkpoint.as_ref().filter(|checkpoint| {
+                    root.as_deref() == Some(checkpoint.root.as_path())
+                        && ticket
+                            .openspec
+                            .as_ref()
+                            .is_some_and(|link| link.change_id == checkpoint.report.change_id)
+                        && (ticket.lifecycle == checkpoint.previous
+                            || ticket.lifecycle.as_ref() == Some(&checkpoint.report))
+                });
+                if let Some(checkpoint) = reusable {
+                    ticket.record_lifecycle(checkpoint.report.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
         // Escalation engine: failures, failing tests, and contradictions move
         // the ticket to blocked through the core state machine.
         if let Err(error) = self.engine.apply(ticket, outcome, actor.clone()) {
@@ -2145,6 +2207,18 @@ where
                 ticket = %ticket.id,
                 "escalation engine could not apply the outcome (continuing): {error}"
             );
+        }
+
+        // The gatekeeper may update the linked change's verification plan
+        // during review. Reload it before the Definition-of-Ready advance so
+        // the gate sees the reviewed plan, not the planner's stale snapshot.
+        // A missing or malformed file (or unavailable link/root) clears the
+        // old input rather than allowing stale evidence through the gate.
+        if role == ActorRole::Gatekeeper {
+            ticket.verification_plan = ticket.openspec.as_ref().and_then(|link| {
+                self.root_for(ticket)
+                    .and_then(|root| read_verification_plan(&root, &link.change_id))
+            });
         }
 
         // The planner's draft attach (design D5): link the resolved change
@@ -2175,10 +2249,15 @@ where
                 .lifecycle
                 .as_ref()
                 .is_some_and(|report| report.completed && report.change_id == change_id);
-            if !already_completed && check_definition_of_done_without_lifecycle(ticket).approved {
-                let report = match (self.lifecycle.as_ref(), self.root_for(ticket)) {
+            if !already_completed
+                && !reused_lifecycle_checkpoint
+                && check_definition_of_done_without_lifecycle(ticket).approved
+            {
+                let root = self.root_for(ticket);
+                let previous = ticket.lifecycle.clone();
+                let report = match (self.lifecycle.as_ref(), root.as_ref()) {
                     (Some(lifecycle), Some(root)) => {
-                        match lifecycle.finalize_done(ticket, &root).await {
+                        match lifecycle.finalize_done(ticket, root).await {
                             Ok(report) => report,
                             Err(error) => LifecycleReport::failed(change_id.clone(), error),
                         }
@@ -2192,7 +2271,24 @@ where
                         "no project lifecycle port is configured",
                     ),
                 };
+                if let Some(root) = root.as_ref() {
+                    *lifecycle_checkpoint = Some(LifecycleCheckpoint {
+                        root: root.clone(),
+                        previous,
+                        report: report.clone(),
+                    });
+                }
                 ticket.record_lifecycle(report);
+            }
+            // Finalization can archive even if a later lifecycle step fails.
+            // Keep the ticket's suite references in sync with the move before
+            // either the successful or failed report is persisted.
+            if let Some(root) = self.root_for(ticket)
+                && let Ok(Some(dir)) =
+                    unicron_core::openspec_fs::resolve_change_dir(&root, &change_id)
+                && let Some(results) = &mut ticket.test_results
+            {
+                unicron_core::openspec_fs::rebase_test_results(results, &change_id, &dir);
             }
         }
 
@@ -3738,7 +3834,14 @@ mod tests {
         let trigger = WorkTrigger::for_status(ticket.id, Status::Ready);
 
         let result = runner
-            .persist(&mut ticket, &trigger, &pending, Step::GateRefusal, false)
+            .persist(
+                &mut ticket,
+                &trigger,
+                &pending,
+                Step::GateRefusal,
+                false,
+                None,
+            )
             .await
             .unwrap();
         let Persisted::Refused(events) = result else {
@@ -3825,7 +3928,7 @@ mod tests {
             let pending = ticket.events[before..].to_vec();
             let persisted = tokio::time::timeout(
                 Duration::from_secs(2),
-                runner.persist(&mut ticket, &trigger, &pending, step, false),
+                runner.persist(&mut ticket, &trigger, &pending, step, false, None),
             )
             .await
             .expect("gate retries eventually succeed")
@@ -3915,6 +4018,7 @@ mod tests {
                     step_start_status: Status::Verifying,
                 },
                 delegated,
+                None,
             )
             .await
             .unwrap();
@@ -3998,6 +4102,112 @@ mod tests {
                 to: Status::Verifying,
             }
         )));
+    }
+
+    #[tokio::test]
+    async fn gatekeeper_reload_uses_the_reviewed_verification_plan_before_ready_gate() {
+        let root = std::env::current_dir()
+            .expect("project directory")
+            .join("target")
+            .join("gatekeeper-verification-plan-tests")
+            .join(Ticket::new("gatekeeper test").id.to_string());
+        let change_dir = root.join("openspec/changes/add-login");
+        std::fs::create_dir_all(&change_dir).expect("change directory");
+
+        let runner = test_runner_with_factory_root(Some(root.clone()));
+        let mut ticket = ticket_in(Status::Proposed);
+        let mut reviewed_plan = unicron_core::test_support::passing_verification_plan(false);
+        reviewed_plan.environment = "reviewed environment probe".to_string();
+        std::fs::write(
+            change_dir.join("verification-plan.json"),
+            serde_json::to_vec(&reviewed_plan).expect("serialize reviewed plan"),
+        )
+        .expect("write reviewed plan");
+
+        let delegated = runner
+            .apply_step_outcome(
+                &mut ticket,
+                ActorRole::Gatekeeper,
+                &RoleOutcome::completed("gatekeeper-session"),
+            )
+            .await;
+
+        assert!(
+            delegated,
+            "gatekeeper completion delegates to the implementer"
+        );
+        assert_eq!(ticket.status, Status::Ready);
+        assert_eq!(ticket.verification_plan.as_ref(), Some(&reviewed_plan));
+        machine::advance(
+            &mut ticket,
+            Status::Implementing,
+            Actor::system(),
+            &RuleBasedGateDecider,
+        )
+        .expect("the next step's readiness gate sees the reviewed plan");
+        std::fs::remove_dir_all(root).expect("remove gatekeeper test root");
+    }
+
+    #[tokio::test]
+    async fn gatekeeper_reload_clears_missing_or_malformed_verification_plans() {
+        for malformed in [false, true] {
+            let root = std::env::current_dir()
+                .expect("project directory")
+                .join("target")
+                .join("gatekeeper-verification-plan-tests")
+                .join(Ticket::new("gatekeeper test").id.to_string());
+            let change_dir = root.join("openspec/changes/add-login");
+            std::fs::create_dir_all(&change_dir).expect("change directory");
+            if malformed {
+                std::fs::write(change_dir.join("verification-plan.json"), "{not json")
+                    .expect("write malformed plan");
+            }
+
+            let runner = test_runner_with_factory_root(Some(root.clone()));
+            let mut ticket = ticket_in(Status::Proposed);
+            assert!(
+                ticket.verification_plan.is_some(),
+                "fixture starts with a plan"
+            );
+
+            let delegated = runner
+                .apply_step_outcome(
+                    &mut ticket,
+                    ActorRole::Gatekeeper,
+                    &RoleOutcome::completed("gatekeeper-session"),
+                )
+                .await;
+
+            assert!(
+                delegated,
+                "gatekeeper completion delegates to the implementer"
+            );
+            assert_eq!(ticket.status, Status::Ready);
+            assert!(ticket.verification_plan.is_none());
+            assert!(matches!(
+                machine::advance(
+                    &mut ticket,
+                    Status::Implementing,
+                    Actor::system(),
+                    &RuleBasedGateDecider
+                ),
+                Err(TransitionError::GateRefused {
+                    gate: GateKind::DefinitionOfReady,
+                    ..
+                })
+            ));
+            let refusal = ticket
+                .latest_gate_result(GateKind::DefinitionOfReady)
+                .expect("readiness gate evaluated");
+            assert!(!refusal.approved);
+            assert!(
+                refusal
+                    .unmet_criteria
+                    .iter()
+                    .any(|criterion| criterion.contains("verification plan"))
+            );
+            std::fs::remove_dir_all(root).expect("remove gatekeeper test root");
+        }
     }
 
     #[tokio::test]
@@ -7979,6 +8189,7 @@ mod tests {
                     step_start_status: Status::Implementing,
                 },
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -8094,6 +8305,191 @@ mod tests {
                 ..RunnerOptions::default()
             },
         )
+    }
+
+    struct ArchivingLifecycle {
+        calls: Arc<Mutex<usize>>,
+        fail_first: bool,
+    }
+
+    impl ProjectLifecycle for ArchivingLifecycle {
+        fn finalize_done<'a>(
+            &'a self,
+            _ticket: &'a Ticket,
+            root: &'a Path,
+        ) -> BoxFuture<'a, Result<LifecycleReport, String>> {
+            Box::pin(async move {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                let active = root.join("openspec/changes/add-login");
+                let archive = root.join("openspec/changes/archive/2026-12-23-add-login");
+                if active.exists() {
+                    std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+                    std::fs::rename(active, archive).unwrap();
+                }
+                let mut report = unicron_core::test_support::passing_lifecycle("add-login");
+                if self.fail_first && *calls == 1 {
+                    report.completed = false;
+                    report.error = Some("guidance failed".into());
+                }
+                Ok(report)
+            })
+        }
+    }
+
+    fn write_archivable_results(root: &Path) {
+        let change = root.join("openspec/changes/add-login");
+        std::fs::create_dir_all(change.join("evidence")).unwrap();
+        std::fs::write(change.join("test-results.json"), honest_results_pass()).unwrap();
+        std::fs::write(change.join("evidence/unit.log"), "unit").unwrap();
+        std::fs::write(change.join("evidence/integration.log"), "integration").unwrap();
+    }
+
+    fn assert_archived_suite_refs(ticket: &Ticket, root: &Path) {
+        let results = ticket.test_results.as_ref().unwrap();
+        for suite in [
+            results.unit.as_ref().unwrap(),
+            results.integration.as_ref().unwrap(),
+        ] {
+            let output = suite.output_ref.as_ref().unwrap();
+            assert!(output.starts_with("openspec/changes/archive/2026-12-23-add-login/"));
+            assert!(root.join(output).is_file());
+            assert!(suite.evidence.contains(output));
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_failure_checkpoint_rebases_evidence_and_retry_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        write_archivable_results(dir.path());
+        let calls = Arc::new(Mutex::new(0));
+        let runner = drafting_runner_with_lifecycle(
+            dir.path(),
+            Vec::new(),
+            Arc::new(ArchivingLifecycle {
+                calls: calls.clone(),
+                fail_first: true,
+            }),
+        );
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        let mut ticket = ticket_in(Status::Verifying);
+        let id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(id, Status::Verifying))
+            .await
+            .unwrap();
+        runner.run_once().await.unwrap();
+
+        let failed = runner.repo().get(id).await.unwrap().unwrap();
+        assert_eq!(failed.status, Status::Verifying);
+        assert_eq!(
+            failed.lifecycle.as_ref().unwrap().error.as_deref(),
+            Some("guidance failed")
+        );
+        assert_archived_suite_refs(&failed, dir.path());
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(id, Status::Verifying))
+            .await
+            .unwrap();
+        runner.run_once().await.unwrap();
+        let done = runner.repo().get(id).await.unwrap().unwrap();
+        assert_eq!(done.status, Status::Done);
+        assert!(done.lifecycle.as_ref().unwrap().completed);
+        assert_eq!(*calls.lock().unwrap(), 2);
+        assert_archived_suite_refs(&done, dir.path());
+    }
+
+    struct ArchiveConflictRepo {
+        inner: InMemoryTicketRepository,
+        remaining: Mutex<u32>,
+    }
+
+    impl TicketRepository for ArchiveConflictRepo {
+        async fn save(&self, ticket: &mut Ticket) -> Result<(), StorageError> {
+            let conflict = {
+                let mut remaining = self.remaining.lock().unwrap();
+                if ticket.lifecycle.is_some() && *remaining > 0 {
+                    *remaining -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if conflict {
+                return Err(StorageError::Conflict(
+                    "archive checkpoint contention".into(),
+                ));
+            }
+            self.inner.save(ticket).await
+        }
+        async fn get(&self, id: TicketId) -> Result<Option<Ticket>, StorageError> {
+            self.inner.get(id).await
+        }
+        async fn list(&self) -> Result<Vec<Ticket>, StorageError> {
+            self.inner.list().await
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_checkpoint_survives_save_conflicts_without_replaying_lifecycle() {
+        for fail_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            write_archivable_results(dir.path());
+            let calls = Arc::new(Mutex::new(0));
+            let repo = ArchiveConflictRepo {
+                inner: InMemoryTicketRepository::new(),
+                remaining: Mutex::new(STEP_REAPPLIES + 2),
+            };
+            let runner = RoleRunner::new(
+                InMemoryWorkQueue::new(),
+                repo,
+                StubSessionGateway::new(),
+                CollectorFanout::new(),
+                RoleModels::from_config(&config()).unwrap(),
+                RunnerOptions {
+                    factory_root: Some(dir.path().to_path_buf()),
+                    proof_verifier: Some(fake_verified_proof),
+                    lifecycle: Some(Arc::new(ArchivingLifecycle {
+                        calls: calls.clone(),
+                        fail_first,
+                    })),
+                    poll_interval: Duration::from_millis(10),
+                    ..RunnerOptions::default()
+                },
+            );
+            runner
+                .gateway()
+                .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+            let mut ticket = ticket_in(Status::Verifying);
+            let id = ticket.id;
+            runner.repo().save(&mut ticket).await.unwrap();
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(id, Status::Verifying))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), runner.run_once())
+                .await
+                .unwrap()
+                .unwrap();
+            let saved = runner.repo().get(id).await.unwrap().unwrap();
+            assert_eq!(
+                saved.status,
+                if fail_first {
+                    Status::Verifying
+                } else {
+                    Status::Done
+                }
+            );
+            assert_eq!(saved.lifecycle.as_ref().unwrap().completed, !fail_first);
+            assert_eq!(*calls.lock().unwrap(), 1);
+            assert_archived_suite_refs(&saved, dir.path());
+        }
     }
 
     #[tokio::test]

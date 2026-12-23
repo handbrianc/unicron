@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::openspec_fs::{read_test_results, valid_change_id};
+use crate::openspec_fs::{
+    read_test_results, rebase_change_path, resolve_change_dir, valid_change_id,
+};
 use crate::ticket::TestResults;
 
 /// The manifest filename inside `openspec/changes/<change-id>/`.
@@ -450,6 +452,7 @@ fn generate_evidence_module(
     bindings: &[(ClaimArtifact, String)],
     claims: &[IntentClaim],
     suites: &[(String, crate::ticket::SuiteResult)],
+    top_level_residual_risk: Option<&str>,
 ) -> String {
     let mut module = String::new();
     module.push_str("import Unicron.Intent\n\nnamespace UnicronGenerated\nopen Unicron.Intent\n\n");
@@ -478,7 +481,7 @@ fn generate_evidence_module(
             module,
             "    {{ name := {}, passed := {}, summary := {} }}{comma}",
             lean_string(name),
-            if suite.satisfies_required() {
+            if suite.satisfies_required(name, top_level_residual_risk) {
                 "true"
             } else {
                 "false"
@@ -969,11 +972,19 @@ pub fn verify_intent_proof(
             format!("invalid OpenSpec change id `{change_id}`"),
         );
     }
-    let change_dir = project_root
-        .join("openspec")
-        .join("changes")
-        .join(change_id);
-    let manifest_path = change_dir.join(INTENT_PROOF_MANIFEST);
+    let change_dir = match resolve_change_dir(project_root, change_id) {
+        Ok(Some(relative)) => relative,
+        Ok(None) => {
+            return IntentProofResult::failed(
+                change_id,
+                format!(
+                    "intent-proof manifest `openspec/changes/{change_id}/{INTENT_PROOF_MANIFEST}` is missing or unreadable: OpenSpec change is missing"
+                ),
+            );
+        }
+        Err(error) => return IntentProofResult::failed(change_id, error),
+    };
+    let manifest_path = project_root.join(&change_dir).join(INTENT_PROOF_MANIFEST);
     let manifest_raw = match std::fs::read_to_string(&manifest_path) {
         Ok(raw) => raw,
         Err(error) => {
@@ -1019,7 +1030,11 @@ pub fn verify_intent_proof(
     };
     let suites = suites_from_results(&test_results);
 
-    let proposal_path = format!("openspec/changes/{change_id}/proposal.md");
+    let proposal_path = rebase_change_path(
+        change_id,
+        &change_dir,
+        &format!("openspec/changes/{change_id}/proposal.md"),
+    );
     let proposal_bytes = match read_project_artifact(project_root, &proposal_path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1039,12 +1054,19 @@ pub fn verify_intent_proof(
         for artifact in &claim.artifacts {
             let key = (artifact.path.clone(), artifact.kind);
             if !digests.contains_key(&key) {
-                match read_project_artifact(project_root, &artifact.path) {
+                let resolved_artifact = rebase_change_path(change_id, &change_dir, &artifact.path);
+                match read_project_artifact(project_root, &resolved_artifact) {
                     Ok(bytes) => {
                         let digest = sha256_hex(&bytes);
                         digests.insert(key.clone(), digest.clone());
                         if seen.insert(key) {
-                            bindings.push((artifact.clone(), digest));
+                            bindings.push((
+                                ClaimArtifact {
+                                    path: artifact.path.clone(),
+                                    kind: artifact.kind,
+                                },
+                                digest,
+                            ));
                         }
                     }
                     Err(error) => {
@@ -1065,7 +1087,8 @@ pub fn verify_intent_proof(
         }
     }
 
-    let proof_path = change_dir
+    let proof_path = project_root
+        .join(&change_dir)
         .join(INTENT_PROOF_DIR)
         .join(INTENT_PROOF_LEAN_FILE);
     let proof_source = match std::fs::read_to_string(&proof_path) {
@@ -1090,6 +1113,7 @@ pub fn verify_intent_proof(
         &bindings,
         &manifest.claims,
         &suites,
+        test_results.residual_risk.as_deref(),
     );
     let check_source = generate_check_module(change_id, &manifest.claims);
     match execute_lean_check(
@@ -1459,19 +1483,140 @@ end UnicronProofs
             .cloned()
             .map(|artifact| (artifact, "digest".to_string()))
             .collect();
-        let evidence =
-            generate_evidence_module("demo-change", "digest", &bindings, &manifest.claims, &[]);
+        let evidence = generate_evidence_module(
+            "demo-change",
+            "digest",
+            &bindings,
+            &manifest.claims,
+            &[],
+            None,
+        );
         let checker = generate_check_module("demo-change", &manifest.claims);
         assert!(evidence.contains("id := \"demo-outcome\""));
         assert!(checker.contains("(UnicronGenerated.claim_demo_outcome).id = \"demo-outcome\" ∧"));
 
         let mut renamed = manifest.clone();
         renamed.claims[0].id = "demo_outcome".to_string();
-        let evidence =
-            generate_evidence_module("demo-change", "digest", &bindings, &renamed.claims, &[]);
+        let evidence = generate_evidence_module(
+            "demo-change",
+            "digest",
+            &bindings,
+            &renamed.claims,
+            &[],
+            None,
+        );
         let checker = generate_check_module("demo-change", &renamed.claims);
         assert!(evidence.contains("id := \"demo_outcome\""));
         assert!(checker.contains("(UnicronGenerated.claim_demo_outcome).id = \"demo_outcome\" ∧"));
+    }
+
+    #[test]
+    fn generated_evidence_uses_complete_suite_gate_validation() {
+        let manifest = sample_manifest();
+        let bindings: Vec<_> = manifest.claims[0]
+            .artifacts
+            .iter()
+            .cloned()
+            .map(|artifact| (artifact, "digest".to_string()))
+            .collect();
+
+        let mut incomplete = SuiteResult {
+            passed: true,
+            summary: "suite ran".to_string(),
+            output_ref: None,
+            status: crate::ticket::SuiteStatus::Executed,
+            evidence: Vec::new(),
+            residual_risk: None,
+        };
+        let mut suites = vec![("unit".to_string(), incomplete.clone())];
+        let evidence = generate_evidence_module(
+            "demo-change",
+            "digest",
+            &bindings,
+            &manifest.claims,
+            &suites,
+            None,
+        );
+        assert!(evidence.contains("{ name := \"unit\", passed := false"));
+
+        incomplete.status = crate::ticket::SuiteStatus::Inapplicable;
+        incomplete.summary = "docs-only unit surface".to_string();
+        suites = vec![("unit".to_string(), incomplete.clone())];
+        let evidence = generate_evidence_module(
+            "demo-change",
+            "digest",
+            &bindings,
+            &manifest.claims,
+            &suites,
+            None,
+        );
+        assert!(evidence.contains("{ name := \"unit\", passed := false"));
+
+        let evidence = generate_evidence_module(
+            "demo-change",
+            "digest",
+            &bindings,
+            &manifest.claims,
+            &suites,
+            Some("No runtime unit surface"),
+        );
+        assert!(evidence.contains("{ name := \"unit\", passed := true"));
+
+        suites = vec![("e2e".to_string(), incomplete)];
+        let evidence = generate_evidence_module(
+            "demo-change",
+            "digest",
+            &bindings,
+            &manifest.claims,
+            &suites,
+            Some("GUI acceptance unverified"),
+        );
+        assert!(evidence.contains("{ name := \"e2e\", passed := false"));
+    }
+
+    #[test]
+    fn archived_change_claim_bindings_and_paths_stay_consistent() {
+        let manifest = sample_manifest();
+        let change_id = "demo-change";
+        let change_dir = Path::new("openspec/changes/archive/2026-12-23-demo-change");
+
+        let bindings: Vec<_> = manifest.claims[0]
+            .artifacts
+            .iter()
+            .cloned()
+            .map(|artifact| (artifact, "digest".to_string()))
+            .collect();
+
+        let evidence = generate_evidence_module(
+            change_id,
+            "proposal-digest",
+            &bindings,
+            &manifest.claims,
+            &[],
+            None,
+        );
+        assert!(
+            evidence.contains("openspec/changes/demo-change/proposal.md"),
+            "logical active proposal binding must remain stable"
+        );
+        assert!(
+            evidence.contains("e.hasBinding \"openspec/changes/demo-change/proposal.md\""),
+            "claim proposition must preserve the authored logical path"
+        );
+        assert!(
+            !evidence.contains("openspec/changes/archive/2026-12-23-demo-change/proposal.md"),
+            "archive rebasing must not change Lean claim paths"
+        );
+
+        let resolved = rebase_change_path(
+            change_id,
+            change_dir,
+            "openspec/changes/demo-change/evidence/built_code.rs",
+        );
+        assert_eq!(
+            resolved, "openspec/changes/archive/2026-12-23-demo-change/evidence/built_code.rs",
+            "filesystem reads may be rebased separately"
+        );
     }
 
     #[test]
@@ -1509,6 +1654,55 @@ end UnicronProofs
                 .as_deref()
                 .unwrap_or_default()
                 .contains("Lean")
+        );
+
+        // Proof evidence must use the complete suite gate rule, not just
+        // passed=true or a summary for inapplicable suites.
+        let incomplete_results = TestResults {
+            unit: Some(SuiteResult {
+                passed: true,
+                summary: "suite ran".to_string(),
+                output_ref: None,
+                status: crate::ticket::SuiteStatus::Executed,
+                evidence: Vec::new(),
+                residual_risk: None,
+            }),
+            integration: passing_results().integration,
+            e2e: None,
+            residual_risk: None,
+        };
+        fs::write(
+            dir.path()
+                .join("openspec/changes/demo-change/test-results.json"),
+            serde_json::to_vec_pretty(&incomplete_results).unwrap(),
+        )
+        .unwrap();
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(
+            !result.verified,
+            "executed suite without evidence/output_ref must not verify"
+        );
+
+        let mut inapplicable_results = passing_results();
+        inapplicable_results.unit = Some(SuiteResult {
+            passed: true,
+            summary: "docs-only unit surface".to_string(),
+            output_ref: Some("/tmp/unit.log".to_string()),
+            status: crate::ticket::SuiteStatus::Inapplicable,
+            evidence: vec!["/tmp/unit-test.rs".to_string()],
+            residual_risk: None,
+        });
+        inapplicable_results.residual_risk = Some("No runtime unit surface".to_string());
+        fs::write(
+            dir.path()
+                .join("openspec/changes/demo-change/test-results.json"),
+            serde_json::to_vec_pretty(&inapplicable_results).unwrap(),
+        )
+        .unwrap();
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(
+            !result.verified,
+            "inapplicable suite with invalid evidence/output_ref must not verify"
         );
 
         let overwrite_attempt = proof_source()

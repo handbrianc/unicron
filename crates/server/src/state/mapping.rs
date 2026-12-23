@@ -422,7 +422,7 @@ fn shell_message_text(shell: &ShellMessage) -> String {
     if content.is_empty() {
         content = format!("Shell {}", shell_status_label(shell.status));
     }
-    content
+    sanitize_tool_text(&content, TOOL_OUTPUT_MAX_CHARS).0
 }
 
 fn compaction_message_text(compaction: &CompactionMessage) -> String {
@@ -1910,6 +1910,11 @@ mod tests {
         let stored = store_entry(&shell).expect("shell entry");
         assert_eq!(stored.speaker, "shell");
         assert!(stored.content.starts_with("$ echo MY_API_KEY="));
+        assert!(
+            !stored.content.contains("supersecretvalue"),
+            "{:?}",
+            stored.content
+        );
         assert_eq!(stored.tools.len(), 1);
         let tool = &stored.tools[0];
         assert_eq!(tool.id, "sh_1");

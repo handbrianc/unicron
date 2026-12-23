@@ -182,11 +182,127 @@ impl SuiteResult {
         self.status.is_executed() && self.passed
     }
 
-    /// Whether the recorded suite satisfies a required-suite claim in intent
-    /// proof evidence: an executed pass, or a justified inapplicable suite.
-    pub fn satisfies_required(&self) -> bool {
-        self.is_executed_pass()
-            || (self.status.is_inapplicable() && !self.summary.trim().is_empty())
+    /// Whether the recorded suite satisfies the complete required-suite rule
+    /// used by both the Definition of Done gate and intent-proof evidence.
+    pub fn satisfies_required(
+        &self,
+        suite_kind: &str,
+        top_level_residual_risk: Option<&str>,
+    ) -> bool {
+        match self.status {
+            SuiteStatus::Executed => {
+                self.passed
+                    && !self.summary.trim().is_empty()
+                    && !self.evidence.is_empty()
+                    && self.evidence.iter().all(|path| is_repo_relative_path(path))
+                    && self
+                        .output_ref
+                        .as_deref()
+                        .is_some_and(is_repo_relative_path)
+            }
+            SuiteStatus::Inapplicable => {
+                !matches!(suite_kind, "e2e" | "browser E2E")
+                    && !self.summary.trim().is_empty()
+                    && top_level_residual_risk.is_some_and(|risk| !risk.trim().is_empty())
+                    && self.evidence.iter().all(|path| is_repo_relative_path(path))
+                    && self.output_ref.as_deref().is_none_or(is_repo_relative_path)
+            }
+            SuiteStatus::NotRun | SuiteStatus::Manual | SuiteStatus::Unspecified => false,
+        }
+    }
+
+    /// Detailed validation for the gate, sharing the exact pass predicate used
+    /// by intent-proof evidence generation.
+    pub fn required_suite_unmet(
+        &self,
+        suite_kind: &str,
+        top_level_residual_risk: Option<&str>,
+    ) -> Vec<String> {
+        if self.satisfies_required(suite_kind, top_level_residual_risk) {
+            return Vec::new();
+        }
+        let mut unmet = Vec::new();
+        match self.status {
+            SuiteStatus::Executed => {
+                if !self.passed {
+                    unmet.push(format!("{suite_kind} tests pass"));
+                } else {
+                    if self.summary.trim().is_empty() {
+                        unmet.push(format!(
+                            "{suite_kind} test results record what ran in the summary"
+                        ));
+                    }
+                    if self.evidence.is_empty()
+                        || self
+                            .evidence
+                            .iter()
+                            .any(|path| !is_repo_relative_path(path))
+                    {
+                        unmet.push(format!(
+                            "{suite_kind} test results record repository-relative evidence paths (test files and saved logs)"
+                        ));
+                    }
+                    if self
+                        .output_ref
+                        .as_deref()
+                        .is_none_or(|output| !is_repo_relative_path(output))
+                    {
+                        unmet.push(format!(
+                            "{suite_kind} test results record a repository-relative output_ref"
+                        ));
+                    }
+                }
+            }
+            SuiteStatus::Inapplicable => {
+                if matches!(suite_kind, "e2e" | "browser E2E") {
+                    unmet.push(
+                        "browser E2E tests run for dashboard-facing tickets (an inapplicable browser \
+                         E2E suite cannot satisfy the definition of done)"
+                            .to_string(),
+                    );
+                } else {
+                    if self.summary.trim().is_empty() {
+                        unmet.push(format!(
+                            "{suite_kind} test results justify why the suite is inapplicable"
+                        ));
+                    }
+                    if top_level_residual_risk.is_none_or(|risk| risk.trim().is_empty()) {
+                        unmet.push(
+                            "test results record residual risk for suites marked inapplicable"
+                                .to_string(),
+                        );
+                    }
+                    if self
+                        .evidence
+                        .iter()
+                        .any(|path| !is_repo_relative_path(path))
+                    {
+                        unmet.push(format!(
+                            "{suite_kind} test evidence paths stay inside the repository"
+                        ));
+                    }
+                    if self
+                        .output_ref
+                        .as_deref()
+                        .is_some_and(|output| !is_repo_relative_path(output))
+                    {
+                        unmet.push(format!(
+                            "{suite_kind} test output_ref stays inside the repository"
+                        ));
+                    }
+                }
+            }
+            SuiteStatus::NotRun => unmet.push(format!(
+                "{suite_kind} tests run (a not_run suite cannot satisfy the definition of done)"
+            )),
+            SuiteStatus::Manual => unmet.push(format!(
+                "{suite_kind} tests run with automated evidence (a manual suite cannot satisfy the definition of done)"
+            )),
+            SuiteStatus::Unspecified => unmet.push(format!(
+                "{suite_kind} test results declare their execution status (executed, inapplicable, not_run, or manual)"
+            )),
+        }
+        unmet
     }
 }
 
@@ -682,6 +798,54 @@ pub(crate) fn check_event_sequences(events: &[DomainEvent]) -> Result<(), Storag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn suite(status: SuiteStatus) -> SuiteResult {
+        SuiteResult {
+            passed: true,
+            summary: "suite ran".to_string(),
+            output_ref: Some("openspec/changes/demo/evidence/unit.log".to_string()),
+            status,
+            evidence: vec!["crates/core/tests/unit.rs".to_string()],
+            residual_risk: None,
+        }
+    }
+
+    #[test]
+    fn suite_required_validation_requires_complete_evidence_and_context() {
+        let executed = suite(SuiteStatus::Executed);
+        assert!(executed.satisfies_required("unit", None));
+
+        let mut missing_summary = executed.clone();
+        missing_summary.summary.clear();
+        assert!(!missing_summary.satisfies_required("unit", None));
+
+        let mut missing_evidence = executed.clone();
+        missing_evidence.evidence.clear();
+        assert!(!missing_evidence.satisfies_required("unit", None));
+
+        let mut missing_output = executed;
+        missing_output.output_ref = None;
+        assert!(!missing_output.satisfies_required("unit", None));
+
+        let inapplicable = suite(SuiteStatus::Inapplicable);
+        assert!(!inapplicable.satisfies_required("unit", None));
+        assert!(inapplicable.satisfies_required("unit", Some("runtime surface remains untested")));
+        assert!(!inapplicable.satisfies_required("e2e", Some("runtime surface remains untested")));
+
+        let mut bad_inapplicable_evidence = inapplicable.clone();
+        bad_inapplicable_evidence.evidence = vec!["/tmp/unit.log".to_string()];
+        assert!(
+            !bad_inapplicable_evidence
+                .satisfies_required("unit", Some("runtime surface remains untested"))
+        );
+
+        let mut bad_inapplicable_output = inapplicable;
+        bad_inapplicable_output.output_ref = Some("/tmp/unit.log".to_string());
+        assert!(
+            !bad_inapplicable_output
+                .satisfies_required("integration", Some("runtime surface remains untested"))
+        );
+    }
 
     #[test]
     fn new_tickets_start_without_intake() {

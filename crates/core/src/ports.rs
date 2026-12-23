@@ -219,6 +219,102 @@ fn is_word_start(chars: &[char], index: usize) -> bool {
     is_word_char(chars[index]) && (index == 0 || !is_word_char(chars[index - 1]))
 }
 
+fn find_char_subsequence(chars: &[char], needle: &str) -> Option<usize> {
+    let needle: Vec<char> = needle.chars().collect();
+    chars
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn redact_pem_line(line_chars: &[char], in_private_key: &mut bool) -> String {
+    let upper: String = line_chars.iter().collect::<String>().to_ascii_uppercase();
+    let upper_chars: Vec<char> = upper.chars().collect();
+    let mut cursor = 0usize;
+    let mut out = String::new();
+
+    if *in_private_key {
+        if let Some(end) = find_char_subsequence(&upper_chars, "-----END ") {
+            let marker_end = find_char_subsequence(&upper_chars[end..], "PRIVATE KEY-----")
+                .map(|relative| end + relative + "PRIVATE KEY-----".chars().count());
+            if let Some(marker_end) = marker_end {
+                out.push_str("[REDACTED PRIVATE KEY]");
+                cursor = marker_end;
+                *in_private_key = false;
+            } else {
+                out.push_str("[REDACTED PRIVATE KEY]");
+                return out;
+            }
+        } else {
+            out.push_str("[REDACTED PRIVATE KEY]");
+            return out;
+        }
+    }
+
+    loop {
+        if cursor >= line_chars.len() {
+            break;
+        }
+        let begin = find_char_subsequence(&upper_chars[cursor..], "-----BEGIN ")
+            .map(|relative| cursor + relative);
+        let end = find_char_subsequence(&upper_chars[cursor..], "-----END ")
+            .map(|relative| cursor + relative);
+
+        match (begin, end) {
+            (Some(begin), Some(end)) if end < begin => {
+                let marker_end = find_char_subsequence(&upper_chars[end..], "PRIVATE KEY-----")
+                    .map(|relative| end + relative + "PRIVATE KEY-----".chars().count());
+                if let Some(marker_end) = marker_end {
+                    out.push_str("[REDACTED PRIVATE KEY]");
+                    cursor = marker_end;
+                    *in_private_key = false;
+                    continue;
+                }
+                break;
+            }
+            (Some(begin), _) => {
+                let prefix: String = line_chars[cursor..begin].iter().collect();
+                out.push_str(&redact_sensitive_inner(&prefix, false));
+                let marker_end = find_char_subsequence(&upper_chars[begin..], "PRIVATE KEY-----")
+                    .map(|relative| begin + relative + "PRIVATE KEY-----".chars().count())
+                    .unwrap_or(begin);
+                let end_after_begin =
+                    find_char_subsequence(&upper_chars[marker_end..], "-----END ")
+                        .map(|relative| marker_end + relative);
+                let end_marker_end = end_after_begin.and_then(|end| {
+                    find_char_subsequence(&upper_chars[end..], "PRIVATE KEY-----")
+                        .map(|relative| end + relative + "PRIVATE KEY-----".chars().count())
+                });
+                out.push_str("[REDACTED PRIVATE KEY]");
+                if let Some(end_marker_end) = end_marker_end {
+                    cursor = end_marker_end;
+                    *in_private_key = false;
+                    continue;
+                }
+                *in_private_key = true;
+                cursor = line_chars.len();
+            }
+            (None, Some(end)) => {
+                let marker_end = find_char_subsequence(&upper_chars[end..], "PRIVATE KEY-----")
+                    .map(|relative| end + relative + "PRIVATE KEY-----".chars().count());
+                if let Some(marker_end) = marker_end {
+                    out.push_str("[REDACTED PRIVATE KEY]");
+                    cursor = marker_end;
+                    *in_private_key = false;
+                    continue;
+                }
+                break;
+            }
+            _ => {
+                let suffix: String = line_chars[cursor..].iter().collect();
+                out.push_str(&redact_sensitive_inner(&suffix, false));
+                cursor = line_chars.len();
+            }
+        }
+    }
+
+    out
+}
+
 fn is_sensitive_key(lower: &str) -> bool {
     const FRAGMENTS: [&str; 8] = [
         "password",
@@ -258,6 +354,10 @@ fn is_sensitive_token(word: &str) -> bool {
 /// credential-like key/value assignments, private key blocks, and common API
 /// token prefixes. The surrounding diagnostic text is retained.
 pub fn redact_sensitive(input: &str) -> String {
+    redact_sensitive_inner(input, true)
+}
+
+fn redact_sensitive_inner(input: &str, scan_pem: bool) -> String {
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();
     let mut out = String::new();
@@ -266,7 +366,7 @@ pub fn redact_sensitive(input: &str) -> String {
 
     while i < len {
         // Private-key PEM blocks: replace lines between BEGIN/END markers.
-        if i == 0 || chars[i - 1] == '\n' {
+        if scan_pem && (i == 0 || chars[i - 1] == '\n') {
             let line_start = i;
             let mut line_end = line_start;
             while line_end < len && chars[line_end] != '\n' {
@@ -276,31 +376,17 @@ pub fn redact_sensitive(input: &str) -> String {
                 let line: String = chars[line_start..line_end].iter().collect();
                 let upper = line.to_ascii_uppercase();
                 if upper.contains("PRIVATE KEY-----") {
-                    if upper.contains("BEGIN") {
-                        in_private_key = true;
-                        out.push_str(&line);
-                        if line_end < len && chars[line_end] == '\n' {
-                            out.push('\n');
-                        }
-                        i = if line_end < len {
-                            line_end + 1
-                        } else {
-                            line_end
-                        };
-                        continue;
-                    } else if upper.contains("END") {
-                        in_private_key = false;
-                        out.push_str(&line);
-                        if line_end < len && chars[line_end] == '\n' {
-                            out.push('\n');
-                        }
-                        i = if line_end < len {
-                            line_end + 1
-                        } else {
-                            line_end
-                        };
-                        continue;
+                    let line_chars: Vec<char> = chars[line_start..line_end].to_vec();
+                    out.push_str(&redact_pem_line(&line_chars, &mut in_private_key));
+                    if line_end < len && chars[line_end] == '\n' {
+                        out.push('\n');
                     }
+                    i = if line_end < len {
+                        line_end + 1
+                    } else {
+                        line_end
+                    };
+                    continue;
                 }
             }
             if in_private_key {
@@ -348,12 +434,13 @@ pub fn redact_sensitive(input: &str) -> String {
                 {
                     out.push_str(&token[..scheme_end]);
                     out.push_str("[REDACTED]@");
-                    out.push_str(&token[at + 1..]);
-                    i = token_end;
+                    let at_char = token[..at].chars().count();
+                    i = start + at_char + 1;
                     continue;
                 }
-                out.push_str(&token);
-                i = token_end;
+                out.push_str(&token[..scheme_end]);
+                let scheme_end_char = token[..scheme_end].chars().count();
+                i = start + scheme_end_char;
                 continue;
             }
 
@@ -441,7 +528,7 @@ pub fn redact_sensitive(input: &str) -> String {
                         let value_start = k;
                         while k < len
                             && !chars[k].is_whitespace()
-                            && !matches!(chars[k], ',' | ';' | '}' | ')' | ']')
+                            && !matches!(chars[k], ',' | ';' | '}' | ')' | ']' | '&' | '#')
                         {
                             k += 1;
                         }
@@ -766,6 +853,69 @@ mod tests {
         let input = "cargo test --workspace && echo done\nstatus: success\ntoken count: 12";
         let redacted = redact_sensitive(input);
         assert_eq!(redacted, input);
+    }
+
+    #[test]
+    fn redact_sensitive_handles_embedded_and_escaped_pem() {
+        let escaped = r#"{"key":"-----BEGIN RSA PRIVATE KEY-----\\nMIIsecret\\n-----END RSA PRIVATE KEY-----"}"#;
+        let redacted = redact_sensitive(escaped);
+        assert!(redacted.contains("[REDACTED PRIVATE KEY]"), "{redacted}");
+        assert!(!redacted.contains("MIIsecret"), "{redacted}");
+
+        let embedded = "api_key=prefix-secret prefix -----BEGIN EC PRIVATE KEY----- payload -----END EC PRIVATE KEY----- token=suffix-secret";
+        let redacted = redact_sensitive(embedded);
+        assert!(
+            redacted.contains("api_key=[REDACTED]") && redacted.contains("token=[REDACTED]"),
+            "{redacted}"
+        );
+        assert!(!redacted.contains("payload"), "{redacted}");
+        assert!(!redacted.contains("prefix-secret"), "{redacted}");
+        assert!(!redacted.contains("suffix-secret"), "{redacted}");
+
+        let multiline_end =
+            "-----END RSA PRIVATE KEY----- Authorization: ****** api_key=another-secret";
+        let redacted = redact_sensitive(multiline_end);
+        assert!(redacted.contains("[REDACTED PRIVATE KEY]"), "{redacted}");
+        assert!(!redacted.contains("another-secret"), "{redacted}");
+
+        let multiline_begin = "prefix -----BEGIN EC PRIVATE KEY----- payload-token=should-not-leak";
+        let redacted = redact_sensitive(multiline_begin);
+        assert!(
+            redacted.contains("prefix [REDACTED PRIVATE KEY]"),
+            "{redacted}"
+        );
+        assert!(!redacted.contains("payload-token"), "{redacted}");
+        assert!(!redacted.contains("should-not-leak"), "{redacted}");
+
+        let two_blocks = "-----BEGIN RSA PRIVATE KEY----- first-secret -----END RSA PRIVATE KEY----- \
+             -----BEGIN EC PRIVATE KEY----- second-secret -----END EC PRIVATE KEY-----";
+        let redacted = redact_sensitive(two_blocks);
+        assert_eq!(
+            redacted.matches("[REDACTED PRIVATE KEY]").count(),
+            2,
+            "{redacted}"
+        );
+        assert!(!redacted.contains("first-secret"), "{redacted}");
+        assert!(!redacted.contains("second-secret"), "{redacted}");
+
+        let nested_multiline = "-----BEGIN RSA PRIVATE KEY-----\nnested-secret=payload\n-----BEGIN EC PRIVATE KEY-----\nfinal-secret=payload\n-----END EC PRIVATE KEY-----\napi_key=suffix-secret";
+        let redacted = redact_sensitive(nested_multiline);
+        assert!(!redacted.contains("nested-secret"), "{redacted}");
+        assert!(!redacted.contains("final-secret"), "{redacted}");
+        assert!(redacted.contains("api_key=[REDACTED]"), "{redacted}");
+    }
+
+    #[test]
+    fn redact_sensitive_scans_url_paths_and_queries() {
+        let input = "curl https://example.test/?api_key=secret-value&mode=fast and https://example.test/tokens/ghp_abcdefghijklmnopqrstuvwxyz123456";
+        let redacted = redact_sensitive(input);
+        assert!(!redacted.contains("secret-value"), "{redacted}");
+        assert!(
+            !redacted.contains("ghp_abcdefghijklmnopqrstuvwxyz123456"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("api_key=[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
     }
 
     #[test]

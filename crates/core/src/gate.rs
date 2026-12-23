@@ -10,7 +10,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ticket::{PlannedSuite, SuiteResult, SuiteStatus, Ticket, is_repo_relative_path};
+use crate::ticket::{PlannedSuite, SuiteResult, Ticket, is_repo_relative_path};
 
 /// Which gate is being evaluated on a pipeline transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -311,6 +311,7 @@ fn definition_of_done_unmet_without_lifecycle(ticket: &Ticket) -> Vec<String> {
         "unit",
         results.and_then(|r| r.unit.as_ref()),
         false,
+        results.and_then(|r| r.residual_risk.as_deref()),
         &mut unmet,
         &mut inapplicable_required,
     );
@@ -318,6 +319,7 @@ fn definition_of_done_unmet_without_lifecycle(ticket: &Ticket) -> Vec<String> {
         "integration",
         results.and_then(|r| r.integration.as_ref()),
         false,
+        results.and_then(|r| r.residual_risk.as_deref()),
         &mut unmet,
         &mut inapplicable_required,
     );
@@ -326,16 +328,10 @@ fn definition_of_done_unmet_without_lifecycle(ticket: &Ticket) -> Vec<String> {
             "browser E2E",
             results.and_then(|r| r.e2e.as_ref()),
             true,
+            results.and_then(|r| r.residual_risk.as_deref()),
             &mut unmet,
             &mut inapplicable_required,
         );
-    }
-    if inapplicable_required
-        && results
-            .and_then(|r| r.residual_risk.as_deref())
-            .is_none_or(|risk| risk.trim().is_empty())
-    {
-        unmet.push("test results record residual risk for suites marked inapplicable".to_string());
     }
     if let Some(results) = results {
         if let Some(risk) = results.residual_risk.as_deref()
@@ -390,6 +386,7 @@ fn push_suite_unmet(
     label: &str,
     suite: Option<&SuiteResult>,
     dashboard_e2e: bool,
+    top_level_residual_risk: Option<&str>,
     unmet: &mut Vec<String>,
     inapplicable_required: &mut bool,
 ) {
@@ -397,58 +394,9 @@ fn push_suite_unmet(
         unmet.push(format!("{label} test results are recorded"));
         return;
     };
-    match suite.status {
-        SuiteStatus::Executed => {
-            if !suite.passed {
-                unmet.push(format!("{label} tests pass"));
-            } else {
-                if suite.summary.trim().is_empty() {
-                    unmet.push(format!(
-                        "{label} test results record what ran in the summary"
-                    ));
-                }
-                if suite.evidence.is_empty()
-                    || suite.evidence.iter().any(|path| !is_repo_relative_path(path))
-                {
-                    unmet.push(format!(
-                        "{label} test results record repository-relative evidence paths (test files and saved logs)"
-                    ));
-                }
-                if suite
-                    .output_ref
-                    .as_deref()
-                    .is_none_or(|output| !is_repo_relative_path(output))
-                {
-                    unmet.push(format!(
-                        "{label} test results record a repository-relative output_ref"
-                    ));
-                }
-            }
-        }
-        SuiteStatus::Inapplicable => {
-            if dashboard_e2e {
-                unmet.push(
-                    "browser E2E tests run for dashboard-facing tickets (an inapplicable browser \
-                     E2E suite cannot satisfy the definition of done)"
-                        .to_string(),
-                );
-            } else if suite.summary.trim().is_empty() {
-                unmet.push(format!(
-                    "{label} test results justify why the suite is inapplicable"
-                ));
-            } else {
-                *inapplicable_required = true;
-            }
-        }
-        SuiteStatus::NotRun => unmet.push(format!(
-            "{label} tests run (a not_run suite cannot satisfy the definition of done)"
-        )),
-        SuiteStatus::Manual => unmet.push(format!(
-            "{label} tests run with automated evidence (a manual suite cannot satisfy the definition of done)"
-        )),
-        SuiteStatus::Unspecified => unmet.push(format!(
-            "{label} test results declare their execution status (executed, inapplicable, not_run, or manual)"
-        )),
+    unmet.extend(suite.required_suite_unmet(label, top_level_residual_risk));
+    if suite.status.is_inapplicable() && !dashboard_e2e && !suite.summary.trim().is_empty() {
+        *inapplicable_required = true;
     }
     if suite.status.is_executed() && !suite.passed {
         // Failing execution is already named above; evidence validation still
@@ -465,6 +413,7 @@ mod tests {
         passing_results, passing_verification_plan, planned_suite, proposed_ticket,
         verifying_ticket,
     };
+    use crate::ticket::SuiteStatus;
     use crate::ticket::{OpenSpecLink, SuiteResult, TestResults, VerificationPlan};
 
     #[test]
