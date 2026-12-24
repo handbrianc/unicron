@@ -349,24 +349,26 @@ pub struct PlannedSuite {
 /// A verification-plan field that agents may write as either a plain string
 /// or a list of strings (for example `capabilityEvidence` entries): join list
 /// items into the canonical string summary.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StringOrList {
+    String(String),
+    List(Vec<String>),
+}
+
 fn deserialize_string_or_list<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = serde_json::Value::deserialize(deserializer)?;
+    let value = Option::<StringOrList>::deserialize(deserializer)?;
     Ok(match value {
-        serde_json::Value::Null => String::new(),
-        serde_json::Value::String(text) => text,
-        serde_json::Value::Array(items) => items
+        None => String::new(),
+        Some(StringOrList::String(text)) => text,
+        Some(StringOrList::List(items)) => items
             .into_iter()
-            .filter_map(|item| match item {
-                serde_json::Value::String(text) if !text.trim().is_empty() => Some(text),
-                serde_json::Value::String(_) | serde_json::Value::Null => None,
-                other => Some(environment_summary(&other)),
-            })
+            .filter(|text| !text.trim().is_empty())
             .collect::<Vec<_>>()
             .join("; "),
-        other => environment_summary(&other),
     })
 }
 
@@ -375,20 +377,15 @@ fn deserialize_paths<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = serde_json::Value::deserialize(deserializer)?;
+    let value = Option::<StringOrList>::deserialize(deserializer)?;
     Ok(match value {
-        serde_json::Value::Null => Vec::new(),
-        serde_json::Value::String(path) if path.trim().is_empty() => Vec::new(),
-        serde_json::Value::String(path) => vec![path],
-        serde_json::Value::Array(items) => items
+        None => Vec::new(),
+        Some(StringOrList::String(path)) if path.trim().is_empty() => Vec::new(),
+        Some(StringOrList::String(path)) => vec![path],
+        Some(StringOrList::List(items)) => items
             .into_iter()
-            .filter_map(|item| match item {
-                serde_json::Value::String(path) if !path.trim().is_empty() => Some(path),
-                serde_json::Value::String(_) | serde_json::Value::Null => None,
-                other => Some(environment_summary(&other)),
-            })
+            .filter(|path| !path.trim().is_empty())
             .collect(),
-        other => vec![environment_summary(&other)],
     })
 }
 

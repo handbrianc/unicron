@@ -730,6 +730,57 @@ mod tests {
     }
 
     #[test]
+    fn verification_plan_rejects_non_string_evidence_and_test_paths() {
+        for field in ["evidence", "capabilityEvidence", "test_paths", "testPaths"] {
+            for value in [
+                serde_json::json!(false),
+                serde_json::json!(42),
+                serde_json::json!({}),
+                serde_json::json!([{}]),
+                serde_json::json!(["valid", 42]),
+                serde_json::json!(["valid", null]),
+            ] {
+                let mut suite = serde_json::json!({
+                    "command": "cargo test",
+                    "runnable": true,
+                });
+                suite[field] = value.clone();
+                let plan = serde_json::json!({"unit": suite});
+                assert!(
+                    serde_json::from_value::<VerificationPlan>(plan).is_err(),
+                    "{field}: {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verification_plan_accepts_string_lists_and_null_defaults() {
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!("tests/unit.rs"),
+            serde_json::json!(["tests/unit.rs", ""]),
+        ] {
+            let plan = serde_json::json!({
+                "unit": { "evidence": value, "test_paths": value }
+            });
+            let plan: VerificationPlan = serde_json::from_value(plan).expect("valid suite");
+            let suite = plan.unit.expect("unit");
+            if value.is_null() {
+                assert!(suite.evidence.is_empty());
+                assert!(suite.test_paths.is_empty());
+            } else {
+                assert_eq!(suite.evidence, "tests/unit.rs");
+                assert_eq!(suite.test_paths, ["tests/unit.rs"]);
+            }
+        }
+        let plan: VerificationPlan = serde_json::from_str(r#"{"unit": {}}"#).unwrap();
+        let suite = plan.unit.unwrap();
+        assert!(suite.evidence.is_empty());
+        assert!(suite.test_paths.is_empty());
+    }
+
+    #[test]
     fn malformed_verification_plan_reads_as_none() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(read_verification_plan(dir.path(), "draft").is_none());

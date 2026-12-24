@@ -1686,7 +1686,12 @@ impl AppServices {
                 .atomicity
                 .as_ref()
                 .is_some_and(|verdict| verdict.atomic && verdict.rationale == rationale);
-            if !unchanged {
+            if !unchanged
+                && ticket
+                    .atomicity
+                    .as_ref()
+                    .is_none_or(|verdict| verdict.decided_by.role == ActorRole::System)
+            {
                 ticket.record_atomicity(true, rationale, Actor::system());
             }
         }
