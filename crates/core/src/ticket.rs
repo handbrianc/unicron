@@ -44,10 +44,7 @@ pub fn is_repo_relative_path(raw: &str) -> bool {
             _ => return false,
         }
     }
-    if components.is_empty() || components.first().is_some_and(|part| part == "tmp") {
-        return false;
-    }
-    true
+    !(components.is_empty() || components.first().is_some_and(|part| part == "tmp"))
 }
 
 /// Ticket identifiers are UUIDv7 (sortable, serde- and sqlx-friendly).
