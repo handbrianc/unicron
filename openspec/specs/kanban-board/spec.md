@@ -209,9 +209,11 @@ An open ticket drill-down SHALL reflect live changes to that ticket — includin
 
 The ticket drill-down's session list SHALL show each session's task model and
 effort level next to its role and session id, and SHALL label closed sessions
-as closed based on persisted state. The existing model and effort display
-SHALL preserve the documented transcript selectors (`.msg-model`,
-`.msg-effort`, `.msg-model-switched`).
+as closed based on persisted state. A non-closed session SHALL show its
+OpenCode deep link, while a closed session SHALL NOT show a dead OpenCode deep
+link. The existing model and effort display SHALL preserve the documented
+transcript selectors (`.msg-model`, `.msg-effort`,
+`.msg-model-switched`).
 
 #### Scenario: Session row shows model and effort badges
 - **WHEN** a user opens a ticket drill-down containing a session with a recorded model and variant
@@ -219,7 +221,7 @@ SHALL preserve the documented transcript selectors (`.msg-model`,
 
 #### Scenario: Closed session stays closed after reload
 - **WHEN** a user reloads a ticket drill-down whose session was closed before the server restarted
-- **THEN** the session row still shows the closed state
+- **THEN** the session row still shows the closed state and no longer offers an OpenCode deep link
 
 ### Requirement: Transcript renders normalized chronological messages
 

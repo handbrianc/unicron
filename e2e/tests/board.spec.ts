@@ -592,15 +592,17 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
     await expect(rows.nth(1).locator(".session-effort")).toHaveText("effort: default");
     await expect(rows.nth(2).locator(".session-model-unknown")).toHaveText("model unknown");
     await expect(rows.nth(0).locator(".session-state")).toHaveText("idle");
+    await expect(rows.locator("a.link")).toHaveCount(3);
 
     const stopped = await api("POST", `/api/tickets/${id}/stop`, {});
     expect(stopped.status).toBe(200);
     await expect(rows.nth(0).locator(".session-state")).toHaveText("closed");
     await expect(rows.nth(1).locator(".session-state")).toHaveText("closed");
     await expect(rows.nth(2).locator(".session-state")).toHaveText("closed");
+    await expect(rows.locator("a.link")).toHaveCount(0);
 
     // Reload the board and reopen the drill-down: persisted closure and the
-    // recorded model/effort still render.
+    // recorded model/effort still render, without dead OpenCode deep links.
     await page.reload();
     await card(page, id).locator(".card-title").click();
     const reloaded = page.locator(".detail .session");
@@ -610,6 +612,7 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
       "litellm/deepseek-ai/DeepSeek-V4-Flash",
     );
     await expect(reloaded.nth(0).locator(".session-effort")).toHaveText("effort: high");
+    await expect(reloaded.locator("a.link")).toHaveCount(0);
   });
 
   test("tool and subagent output stream into the transcript pane", async ({ page }) => {

@@ -250,12 +250,17 @@ context: |
     browser origin is the only published port).
   - The dashboard is the browser's single origin for the factory: its router
     fallback serves static assets, then reverse-proxies everything else to the
-    OpenCode server (path preserved, credentials injected from what the
-    dashboard holds, SSE streams through; WebSocket tunneling refused with
-    501, unreachable upstream 502). Deep links are same-origin at the SPA's
-    `/server/{key}/session/{id}` route (the key is the base64url of the
-    board's own origin). The factory
-    project's
+    OpenCode server (path and `/opencode` mount preserved, credentials
+    injected from what the dashboard holds, SSE streams through). WebSocket
+    upgrades tunnel through to OpenCode (the interactive terminal works from
+    any dashboard host/IP because proxied HTTP requests and WebSocket
+    upgrades translate a same-origin browser `Origin` to the upstream origin
+    while cross-origin origins stay untranslated; non-WebSocket upgrades
+    answer 501, unreachable upstream 502). Live sessions offer same-origin
+    deep links at
+    `/opencode/?session=<id>`; closed sessions keep their durable transcript
+    but omit the dead deep link because OpenCode deletes them at close. The
+    factory project's
     OpenSpec documents are served read-only at `/api/files/openspec/{path}`
     (traversal-proof). The CLI's OpenCode health check (`init`, `status`)
     falls back to probing through the dashboard's proxy when the direct URL

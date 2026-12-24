@@ -116,6 +116,56 @@ fn websocket_base(base: &str) -> String {
     }
 }
 
+/// The configured upstream origin (`scheme://authority`) derived from the
+/// OpenCode base URL, used to rewrite same-origin browser `Origin` headers on
+/// proxied HTTP requests and WebSocket upgrades.
+fn upstream_origin(base: &str) -> Option<String> {
+    let base = reqwest::Url::parse(base).ok()?;
+    Some(base.origin().ascii_serialization())
+}
+
+/// True when a browser `Origin` is same-origin with the dashboard request's
+/// `Host` authority. Both are normalized through the Origin's scheme so
+/// default ports compare equal and host casing is ignored.
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let Ok(origin_url) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    let Ok(host_url) = reqwest::Url::parse(&format!("{}://{host}", origin_url.scheme())) else {
+        return false;
+    };
+    origin_url.host_str() == host_url.host_str()
+        && origin_url.port_or_known_default() == host_url.port_or_known_default()
+}
+
+/// Rewrites a browser `Origin` that is same-origin with the dashboard request
+/// (`host` is the stripped `Host` header) to the configured OpenCode upstream
+/// origin. OpenCode validates `Origin` against its own origin on sensitive
+/// endpoints and WebSocket handshakes; a dashboard-reached browser has the
+/// dashboard's Host/Origin pair, which differs from the upstream authority.
+/// Cross-origin Origins stay untouched for the upstream to reject.
+fn translate_same_origin_origin(headers: &mut HeaderMap, host: Option<&HeaderValue>, base: &str) {
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let Some(host) = host.and_then(|value| value.to_str().ok()) else {
+        return;
+    };
+    if !origin_matches_host(&origin, host) {
+        return;
+    }
+    let Some(upstream) = upstream_origin(base) else {
+        return;
+    };
+    if let Ok(value) = HeaderValue::from_str(&upstream) {
+        headers.insert(header::ORIGIN, value);
+    }
+}
+
 /// The OpenCode reverse proxy as a tower service — the router's fallback
 /// behind the static-file service.
 #[derive(Clone)]
@@ -174,6 +224,7 @@ impl OpenCodeProxy {
         // forwarded as the standard proxy hint instead.
         let forwarded_host = headers.remove(header::HOST);
         headers.remove(header::CONTENT_LENGTH);
+        translate_same_origin_origin(&mut headers, forwarded_host.as_ref(), &self.base);
         if let Some(host) = forwarded_host {
             headers.insert(header::HeaderName::from_static("x-forwarded-host"), host);
         }
@@ -241,6 +292,7 @@ impl OpenCodeProxy {
         // is forwarded as the standard proxy hint instead.
         let forwarded_host = headers.remove(header::HOST);
         headers.remove(header::CONTENT_LENGTH);
+        translate_same_origin_origin(&mut headers, forwarded_host.as_ref(), &self.base);
         // Tungstenite generates its own handshake headers; strip the
         // browser's copies so they are never replayed on the upstream leg.
         for name in [
@@ -449,4 +501,42 @@ fn bad_gateway(base: &str, detail: impl std::fmt::Display) -> Response<Body> {
         format!("opencode proxy: the OpenCode server at {base} is unreachable: {detail}"),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{origin_matches_host, upstream_origin};
+
+    #[test]
+    fn upstream_origin_is_scheme_and_authority() {
+        assert_eq!(
+            upstream_origin("http://0.0.0.0:4096/ignored/path").as_deref(),
+            Some("http://0.0.0.0:4096")
+        );
+        assert_eq!(
+            upstream_origin("https://opencode.example.com:8443").as_deref(),
+            Some("https://opencode.example.com:8443")
+        );
+        assert_eq!(upstream_origin("not a url"), None);
+    }
+
+    #[test]
+    fn same_origin_authority_matches_host_with_default_port_normalization() {
+        assert!(origin_matches_host(
+            "http://192.168.0.26:8080",
+            "192.168.0.26:8080"
+        ));
+        assert!(origin_matches_host("http://example.com", "example.com:80"));
+        assert!(origin_matches_host("https://EXAMPLE.com", "example.com"));
+        assert!(origin_matches_host("http://[::1]:8080", "[::1]:8080"));
+        assert!(!origin_matches_host(
+            "http://evil.example",
+            "192.168.0.26:8080"
+        ));
+        assert!(!origin_matches_host(
+            "http://192.168.0.26:8081",
+            "192.168.0.26:8080"
+        ));
+        assert!(!origin_matches_host("null", "192.168.0.26:8080"));
+    }
 }

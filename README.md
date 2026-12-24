@@ -450,18 +450,22 @@ yourself? Set `OPENCODE_PASSWORD` (and `OPENCODE_USERNAME` if it is not
 `opencode`) to what that server expects — unicron needs them for its API
 calls and passes them to the proxy the same way.
 
-The dashboard is the browser's single origin for the factory: a session's
-"open in OpenCode" link is a same-origin URL (`/opencode/?session={id}`),
-and the dashboard reverse-proxies every request it does not claim itself to
-the OpenCode server — the web UI, its API, and its SSE event feed all work
-through it, from any machine that can reach the board, with OpenCode's port
-left unpublished. The `/opencode/` mount's trailing slash keeps OpenCode's
-relative UI assets under that prefix; the proxy strips the prefix before
-forwarding so the session page and its scripts/WASM load fully. WebSocket
-upgrades are tunneled too, with the same mount-prefix and credential handling,
-so OpenCode's interactive terminal works through the dashboard origin;
-non-WebSocket upgrades are refused with an explicit 501, and an unreachable
-OpenCode answers 502. The factory project's
+The dashboard is the browser's single origin for the factory: a live
+session's "open in OpenCode" link is a same-origin URL
+(`/opencode/?session={id}`), and the dashboard reverse-proxies every request
+it does not claim itself to the OpenCode server — the web UI, its API, and
+its SSE event feed all work through it, from any machine that can reach the
+board, with OpenCode's port left unpublished. Closed sessions remain in the
+drill-down with their durable transcript but no longer show the dead deep
+link, because OpenCode deletes them when the ticket finishes. The `/opencode/`
+mount's trailing slash keeps OpenCode's relative UI assets under that prefix;
+the proxy strips the prefix before forwarding so the session page and its
+scripts/WASM load fully. Proxied HTTP requests and WebSocket upgrades translate
+a same-origin browser `Origin` to the upstream OpenCode origin, so OpenCode's
+terminal ticket endpoints and interactive terminal WebSockets work through the
+dashboard origin from any dashboard host or IP; cross-origin Origins stay
+untranslated. Non-WebSocket upgrades are refused with an explicit 501, and an
+unreachable OpenCode answers 502. The factory project's
 OpenSpec documents are served too, read-only and confined to `openspec/`,
 at `/api/files/openspec/{path}` — where the board's factory-rule links
 point. `unicron init` and `unicron status` report OpenCode the same way:
