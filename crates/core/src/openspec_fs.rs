@@ -655,6 +655,81 @@ mod tests {
     }
 
     #[test]
+    fn verification_plan_accepts_agent_camel_case_aliases_and_nested_environment() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plan_json = r#"{
+            "changeId": "draft",
+            "overallRunnable": true,
+            "environment": {
+                "platform": "Linux x86_64",
+                "capabilities": {"rust_toolchain": {"available": true}}
+            },
+            "unit": {
+                "command": "cargo test --lib",
+                "runnable": true,
+                "capabilityEvidence": ["probe rustc 1.100.1", "probe cargo test exit=0"],
+                "testPaths": ["crates/core/src/lib.rs", "crates/core/src/gate.rs"]
+            },
+            "integration": {
+                "command": "cargo test --test integration",
+                "runnable": true,
+                "capabilityEvidence": "probe integration harness ran",
+                "testPaths": "tests/integration.rs"
+            },
+            "browser_e2e": {
+                "command": "npm --prefix web run test:e2e",
+                "runnable": true,
+                "capabilityEvidence": ["playwright probe passed"],
+                "testPaths": ["web/tests/e2e/pong.spec.js"]
+            }
+        }"#;
+        temp_change(
+            dir.path(),
+            "draft",
+            &[
+                ("proposal.md", "INVEST: one deliverable"),
+                ("verification-plan.json", plan_json),
+            ],
+        );
+        let plan = read_verification_plan(dir.path(), "draft").expect("aliased plan parses");
+        let unit = plan.unit.as_ref().expect("unit");
+        assert_eq!(
+            unit.test_paths,
+            vec![
+                "crates/core/src/lib.rs".to_string(),
+                "crates/core/src/gate.rs".to_string()
+            ]
+        );
+        assert!(unit.evidence.contains("rustc 1.100.1"));
+        assert!(unit.evidence.contains("exit=0"));
+        let integration = plan.integration.as_ref().expect("integration");
+        assert_eq!(integration.test_paths, vec!["tests/integration.rs"]);
+        assert_eq!(integration.evidence, "probe integration harness ran");
+        let e2e = plan.e2e.as_ref().expect("browser_e2e maps to e2e");
+        assert_eq!(e2e.test_paths, vec!["web/tests/e2e/pong.spec.js"]);
+        assert!(plan.environment.contains("Linux x86_64"));
+        assert!(!plan.environment.is_empty());
+    }
+
+    #[test]
+    fn verification_plan_missing_environment_parses_with_empty_summary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plan_json = r#"{
+            "unit": {"command": "cargo test --lib", "runnable": true,
+                     "evidence": "probe ok", "test_paths": ["tests/unit.rs"]},
+            "integration": {"command": "cargo test --test integration", "runnable": true,
+                            "evidence": "probe ok", "test_paths": ["tests/integration.rs"]}
+        }"#;
+        temp_change(
+            dir.path(),
+            "draft",
+            &[("verification-plan.json", plan_json)],
+        );
+        let plan = read_verification_plan(dir.path(), "draft").expect("plan parses");
+        assert!(plan.environment.is_empty());
+    }
+
+    #[test]
     fn malformed_verification_plan_reads_as_none() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(read_verification_plan(dir.path(), "draft").is_none());

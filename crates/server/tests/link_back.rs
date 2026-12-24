@@ -801,6 +801,100 @@ async fn malformed_verification_plan_is_not_attached_and_keeps_other_ready_input
     );
 }
 
+/// A ready ticket whose Definition of Ready was refused recovers when the
+/// change's verification plan is corrected on disk: reconcile refreshes the
+/// ready inputs and re-derives the ready work trigger.
+#[tokio::test]
+async fn reconcile_refreshes_ready_inputs_and_triggers_when_plan_is_corrected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let change = dir.path().join("openspec/changes/stuck-ready");
+    std::fs::create_dir_all(&change).expect("change dir");
+    std::fs::write(change.join("proposal.md"), DRAFTED_PROPOSAL).expect("proposal");
+    std::fs::write(change.join("tasks.md"), "- [ ] Task\n").expect("tasks");
+    std::fs::write(change.join("design.md"), "# Design\n").expect("design");
+
+    let sink = Arc::new(RecordingSink::default());
+    let services = services_with(
+        dir.path(),
+        SharedRepo(Arc::new(InMemoryTicketRepository::new())),
+        Some(sink.clone()),
+    );
+    let summary = services
+        .create_ticket("stuck ready", Some("stuck-ready"), None, vec![], vec![])
+        .await
+        .expect("create");
+    let id: TicketId = summary.id.parse().expect("id");
+    services.advance(id, Status::Ready).await.expect("ready");
+    services.approve(id, "reviewer").await.expect("approve");
+    let refusal = services
+        .advance(id, Status::Implementing)
+        .await
+        .expect_err("missing plan refuses ready");
+    assert_eq!(refusal.code, "gate_refused");
+    let before = services.tickets.get(id).await.unwrap().unwrap();
+    assert!(before.verification_plan.is_none());
+
+    // The corrected plan uses the agent's camelCase aliases and nested
+    // environment object, which the tolerant reader parses.
+    std::fs::write(
+        change.join("verification-plan.json"),
+        r#"{
+            "unit": {"command": "cargo test --lib", "runnable": true,
+                     "capabilityEvidence": ["probe ok"], "testPaths": ["tests/unit.rs"]},
+            "integration": {"command": "cargo test --test integration", "runnable": true,
+                            "capabilityEvidence": "probe ok", "testPaths": ["tests/integration.rs"]},
+            "environment": {"platform": "test-host", "probed": true}
+        }"#,
+    )
+    .expect("write corrected plan");
+
+    let triggers_before = sink.triggers().len();
+    // First tick refreshes the ready inputs from disk (saving bumps
+    // updated_at); the trigger lands on the following tick.
+    reconcile_once(&services, std::time::Duration::from_secs(0))
+        .await
+        .expect("reconcile refresh");
+
+    let after = services.tickets.get(id).await.unwrap().unwrap();
+    assert_eq!(after.status, Status::Ready);
+    let plan = after
+        .verification_plan
+        .as_ref()
+        .expect("the corrected plan is attached");
+    assert_eq!(
+        plan.unit.as_ref().map(|suite| suite.command.as_str()),
+        Some("cargo test --lib")
+    );
+    assert!(
+        plan.environment.contains("test-host"),
+        "{}",
+        plan.environment
+    );
+
+    reconcile_once(&services, std::time::Duration::from_secs(0))
+        .await
+        .expect("reconcile trigger");
+    let triggers = sink.triggers();
+    assert_eq!(triggers.len(), triggers_before + 1, "{triggers:?}");
+    let trigger = triggers.last().expect("new trigger");
+    assert_eq!(trigger.ticket_id, id);
+    assert_eq!(trigger.status, Status::Ready);
+    assert_eq!(trigger.role, Some(ActorRole::Implementer));
+
+    // Repeating reconcile with unchanged on-disk inputs does not churn the
+    // ticket or republish a duplicate trigger.
+    let version_before = services.tickets.get(id).await.unwrap().unwrap().version;
+    reconcile_once(&services, std::time::Duration::from_secs(60))
+        .await
+        .expect("third reconcile");
+    let stored = services.tickets.get(id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.version, version_before,
+        "unchanged inputs do not save"
+    );
+    assert_eq!(sink.triggers().len(), triggers.len());
+}
+
 #[tokio::test]
 async fn concurrent_generated_ids_claim_distinct_directories() {
     let dir = tempfile::tempdir().unwrap();

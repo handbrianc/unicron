@@ -608,6 +608,15 @@ struct LifecycleCheckpoint {
     report: LifecycleReport,
 }
 
+/// The exact `verification-plan.json` shape the runner parses (core
+/// `VerificationPlan`): snake_case suite fields plus a plain-string
+/// environment summary. Agents otherwise guess camelCase keys and an object
+/// environment, which fail-closed parsing turns into a stuck Definition of
+/// Ready refusal.
+const VERIFICATION_PLAN_SHAPE: &str = r#"Write verification-plan.json in exactly this snake_case shape (all suite evidence values are strings, test_paths contain repository-relative paths, and environment is a plain string summary):
+{"unit":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"integration":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"e2e":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"environment":"<plain-string execution environment summary>"}
+Include the e2e suite when the ticket is dashboard-facing; use snake_case keys (test_paths, evidence, e2e, environment), never camelCase aliases such as testPaths/capabilityEvidence/browser_e2e, and never an object environment."#;
+
 /// What the role is asked to do for the ticket's current status. The idea
 /// ask names the ticket's linked OpenSpec change as the write target when
 /// one is linked (design D4); without a link it stays path-independent.
@@ -624,22 +633,24 @@ fn step_ask(status: Status, role: ActorRole, change_id: Option<&str>) -> String 
                  integration commands (plus browser E2E when dashboard-facing), confirmed \
                  runnable in this environment with capability evidence and repository-relative \
                  test paths; if a required capability is missing, record runnable:false with \
-                 the reason honestly instead of claiming it."
+                 the reason honestly instead of claiming it. {VERIFICATION_PLAN_SHAPE}"
             ),
-            None => "Draft the OpenSpec proposal for this idea in INVEST format and break it down \
-                     atomically so the Definition of Ready can be met. Also plan repeatable \
-                     verification in verification-plan.json: runnable test commands, capability \
-                     evidence, and repository-relative test paths."
-                .to_string(),
+            None => format!(
+                "Draft the OpenSpec proposal for this idea in INVEST format and break it down \
+                 atomically so the Definition of Ready can be met. Also plan repeatable \
+                 verification in verification-plan.json: runnable test commands, capability \
+                 evidence, and repository-relative test paths. {VERIFICATION_PLAN_SHAPE}"
+            ),
         },
         (Status::Proposed, ActorRole::Gatekeeper) => {
-            "Review the proposal: assess atomicity, prepare the Definition of Ready inputs, \
-             confirm or correct the change's verification-plan.json so every required suite is \
-             runnable in this environment with evidence and repository-relative test paths, \
-             and flag any contradiction with current or past requirements. If a required \
-             capability cannot be established, end with failed naming the blocker instead of \
-             passing silently."
-                .to_string()
+            format!(
+                "Review the proposal: assess atomicity, prepare the Definition of Ready inputs, \
+                 confirm or correct the change's verification-plan.json so every required suite \
+                 is runnable in this environment with evidence and repository-relative test \
+                 paths, and flag any contradiction with current or past requirements. If a \
+                 required capability cannot be established, end with failed naming the blocker \
+                 instead of passing silently. {VERIFICATION_PLAN_SHAPE}"
+            )
         }
         (Status::Ready, ActorRole::Implementer) => {
             "Confirm the Definition of Ready is met — including the runnable verification \
@@ -8741,6 +8752,26 @@ mod tests {
         let proposed = step_ask(Status::Proposed, ActorRole::Gatekeeper, Some("add-login"));
         assert!(proposed.contains("verification-plan.json"), "{proposed}");
         assert!(proposed.contains("failed naming the blocker"), "{proposed}");
+        assert!(
+            proposed.contains("\"unit\""),
+            "exact schema in gatekeeper ask: {proposed}"
+        );
+        assert!(
+            proposed.contains("\"test_paths\""),
+            "snake_case test_paths: {proposed}"
+        );
+        assert!(
+            proposed.contains("\"evidence\""),
+            "string evidence: {proposed}"
+        );
+        assert!(
+            proposed.contains("\"environment\":\"<plain-string"),
+            "string environment: {proposed}"
+        );
+        assert!(
+            proposed.contains("testPaths/capabilityEvidence"),
+            "alias warning: {proposed}"
+        );
 
         let idea = step_ask(Status::Idea, ActorRole::Planner, Some("add-login"));
         assert!(
@@ -8749,9 +8780,15 @@ mod tests {
         );
         assert!(idea.contains("runnable"), "{idea}");
         assert!(idea.contains("repository-relative test paths"), "{idea}");
+        assert!(
+            idea.contains("\"integration\""),
+            "exact schema in planner ask: {idea}"
+        );
+        assert!(idea.contains("\"environment\":\"<plain-string"), "{idea}");
         let no_change = step_ask(Status::Idea, ActorRole::Planner, None);
         assert!(no_change.contains("verification-plan.json"), "{no_change}");
         assert!(!no_change.contains("openspec/changes/"), "{no_change}");
+        assert!(no_change.contains("\"test_paths\""), "{no_change}");
 
         let ready = step_ask(Status::Ready, ActorRole::Implementer, Some("add-login"));
         assert!(ready.contains("verification plan"), "{ready}");
