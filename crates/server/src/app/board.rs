@@ -2313,7 +2313,8 @@ fn detail_view(
                         .sessions
                         .iter()
                         .map(|session| {
-                            let link = opencode_session_link(&session.session_id);
+                            let link = (!session.closed)
+                                .then(|| opencode_session_link(&session.session_id));
                             let ticket = data.id.clone();
                             let sid = session.session_id.clone();
                             let refresh = transcript_refresh.clone();
@@ -2363,9 +2364,14 @@ fn detail_view(
                                         .active
                                         .then(|| view! { <span class="dot active" title="generating"></span> })}
                                     <span class=state_class>{state}</span>
-                                    <a class="link" href=link target="_blank" rel="noopener">
-                                        "open in OpenCode"
-                                    </a>
+                                    {link
+                                        .map(|link| {
+                                            view! {
+                                                <a class="link" href=link target="_blank" rel="noopener">
+                                                    "open in OpenCode"
+                                                </a>
+                                            }
+                                        })}
                                     <button
                                         class="button"
                                         on:click=move |_| {

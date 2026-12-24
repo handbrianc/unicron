@@ -57,6 +57,7 @@ struct Seen {
     query: String,
     authorization: Option<String>,
     content_type: Option<String>,
+    origin: Option<String>,
     body: String,
 }
 
@@ -96,6 +97,7 @@ async fn spawn_upstream() -> (SocketAddr, SeenLog) {
                         query: String::new(),
                         authorization: None,
                         content_type: None,
+                        origin: None,
                         body: String::new(),
                     });
                     stream_two_chunks()
@@ -162,6 +164,9 @@ async fn pty_echo(
             .map(|v| v.to_str().unwrap().to_string()),
         content_type: headers
             .get("content-type")
+            .map(|v| v.to_str().unwrap().to_string()),
+        origin: headers
+            .get("origin")
             .map(|v| v.to_str().unwrap().to_string()),
         body: String::new(),
     };
@@ -231,6 +236,9 @@ async fn record(
             .map(|v| v.to_str().unwrap().to_string()),
         content_type: headers
             .get("content-type")
+            .map(|v| v.to_str().unwrap().to_string()),
+        origin: headers
+            .get("origin")
             .map(|v| v.to_str().unwrap().to_string()),
         body: String::from_utf8_lossy(&body).into_owned(),
     };
@@ -416,6 +424,58 @@ async fn post_bodies_are_forwarded() {
         "end-to-end headers are forwarded"
     );
     assert!(seen.body.contains("unicron planner"));
+}
+
+#[tokio::test]
+async fn http_same_origin_browser_origin_translates_to_upstream_origin() {
+    let (addr, _seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), Some("pw"));
+
+    let (status, body) = send(
+        &router,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/opencode/api/pty/pty_x/connect-token")
+            .header("host", "192.168.0.26:8080")
+            .header("origin", "http://192.168.0.26:8080")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let seen: Seen = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        seen.origin.as_deref(),
+        Some(format!("http://{addr}").as_str()),
+        "a same-origin dashboard Origin becomes the configured upstream origin"
+    );
+}
+
+#[tokio::test]
+async fn http_cross_origin_browser_origin_is_left_untouched() {
+    let (addr, _seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), Some("pw"));
+
+    let (status, body) = send(
+        &router,
+        Request::builder()
+            .uri("/api/session")
+            .header("host", "192.168.0.26:8080")
+            .header("origin", "http://evil.example")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let seen: Seen = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        seen.origin.as_deref(),
+        Some("http://evil.example"),
+        "a cross-origin browser Origin is not translated"
+    );
 }
 
 #[tokio::test]
@@ -643,6 +703,72 @@ async fn websocket_terminal_tunnels_through_proxy() {
     let echoed_binary = socket.next().await.unwrap().unwrap();
     assert_eq!(echoed_binary, TsMessage::Binary(vec![1u8, 2, 3].into()));
 
+    socket.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_same_origin_browser_origin_translates_to_upstream_origin() {
+    let (addr, seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), Some("pw"));
+    let dashboard = spawn_dashboard(router).await;
+    let browser_origin = format!("http://{dashboard}");
+
+    let mut request = format!("ws://{dashboard}/opencode/pty/echo")
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "origin",
+        browser_origin.parse().expect("a valid Origin header"),
+    );
+    let (mut socket, _response) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("the proxy translates the dashboard Origin and tunnels the upgrade");
+
+    {
+        let log = seen.lock().unwrap();
+        let entry = log
+            .last()
+            .expect("the WebSocket upgrade reached the upstream");
+        assert_eq!(
+            entry.origin.as_deref(),
+            Some(format!("http://{addr}").as_str()),
+            "a same-origin dashboard Origin becomes the configured upstream origin"
+        );
+    }
+
+    let _ = socket.next().await;
+    socket.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_cross_origin_browser_origin_is_left_untouched() {
+    let (addr, seen) = spawn_upstream().await;
+    let router = app_with_client(&format!("http://{addr}"), Some("pw"));
+    let dashboard = spawn_dashboard(router).await;
+
+    let mut request = format!("ws://{dashboard}/opencode/pty/echo")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("origin", "http://evil.example".parse().unwrap());
+    let (mut socket, _response) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("the stub accepts the upgrade");
+
+    {
+        let log = seen.lock().unwrap();
+        let entry = log
+            .last()
+            .expect("the WebSocket upgrade reached the upstream");
+        assert_eq!(
+            entry.origin.as_deref(),
+            Some("http://evil.example"),
+            "a cross-origin browser Origin is not translated"
+        );
+    }
+
+    let _ = socket.next().await;
     socket.close(None).await.unwrap();
 }
 
