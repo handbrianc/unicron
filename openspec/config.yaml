@@ -433,7 +433,13 @@ context: |
     dashboard-facing tickets without a browser E2E plan. Planner/gatekeeper/
     implementer/verifier prompts direct creating/confirming the plan and
     treating missing capability as an explicit blocked/failed outcome rather
-    than a silent pass.
+    than a silent pass. Prompts state the exact snake_case JSON shape
+    (`test_paths`, string `evidence`, plain-string `environment`), the reader
+    tolerates common agent aliases (`testPaths`, `capabilityEvidence`,
+    `browser_e2e`, list evidence/paths, object environment rendered as a
+    summary), and reconcile refreshes on-disk ready inputs for refused `ready`
+    tickets so a corrected plan re-derives the ready trigger instead of
+    stalling.
   - Honest suite/test evidence: `SuiteResult` adds explicit `status`
     (`executed`, `inapplicable`, `not_run`, `manual`, `unspecified`),
     repo-relative `evidence` paths, and `residual_risk`; `TestResults` adds

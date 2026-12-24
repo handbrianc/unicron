@@ -575,9 +575,29 @@ pub async fn reconcile_once(
     let interval =
         chrono::Duration::from_std(interval).unwrap_or_else(|_| chrono::Duration::seconds(1));
     let now = chrono::Utc::now();
-    for ticket in tickets {
+    for mut ticket in tickets {
         if matches!(ticket.status, Status::Done | Status::Blocked) {
             continue;
+        }
+        // A refused ready gate can recover when the linked change's on-disk
+        // ready inputs are corrected (for example a fixed verification plan):
+        // refresh from disk before the refused-gate wait check so the
+        // refreshed ticket is judged on its current inputs.
+        if ticket.status == Status::Ready
+            && ticket
+                .latest_gate_result(GateKind::DefinitionOfReady)
+                .is_some_and(|result| !result.approved)
+        {
+            match services.refresh_ready_inputs(ticket.id).await {
+                Ok(Some(refreshed)) => ticket = refreshed,
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(
+                        ticket = %ticket.id,
+                        "refreshing the ticket's ready inputs failed: {error}"
+                    );
+                }
+            }
         }
         if let Some(next) = ticket.status.next_pipeline()
             && let Some(gate) = machine::gate_for(ticket.status, next)

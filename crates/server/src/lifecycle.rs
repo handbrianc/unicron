@@ -816,10 +816,9 @@ fn renamed_requirements(delta_spec: &str) -> Vec<(String, String)> {
         } else if let Some(rest) = line
             .strip_prefix("TO:")
             .or_else(|| line.strip_prefix("To:"))
+            && let (Some(old), Some(new)) = (old_name.take(), renamed_name(rest))
         {
-            if let (Some(old), Some(new)) = (old_name.take(), renamed_name(rest)) {
-                pairs.push((old, new));
-            }
+            pairs.push((old, new));
         }
     }
     pairs

@@ -44,10 +44,7 @@ pub fn is_repo_relative_path(raw: &str) -> bool {
             _ => return false,
         }
     }
-    if components.is_empty() || components.first().is_some_and(|part| part == "tmp") {
-        return false;
-    }
-    true
+    !(components.is_empty() || components.first().is_some_and(|part| part == "tmp"))
 }
 
 /// Ticket identifiers are UUIDv7 (sortable, serde- and sqlx-friendly).
@@ -329,10 +326,86 @@ pub struct PlannedSuite {
     pub command: String,
     #[serde(default)]
     pub runnable: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "capabilityEvidence",
+        alias = "capability_evidence",
+        alias = "capability-evidence",
+        deserialize_with = "deserialize_string_or_list"
+    )]
     pub evidence: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        alias = "testPaths",
+        alias = "test-paths",
+        deserialize_with = "deserialize_paths"
+    )]
     pub test_paths: Vec<String>,
+}
+
+/// A verification-plan field that agents may write as either a plain string
+/// or a list of strings (for example `capabilityEvidence` entries): join list
+/// items into the canonical string summary.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StringOrList {
+    String(String),
+    List(Vec<String>),
+}
+
+fn deserialize_string_or_list<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<StringOrList>::deserialize(deserializer)?;
+    Ok(match value {
+        None => String::new(),
+        Some(StringOrList::String(text)) => text,
+        Some(StringOrList::List(items)) => items
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("; "),
+    })
+}
+
+/// Planned test paths accept one path string or a list of strings.
+fn deserialize_paths<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<StringOrList>::deserialize(deserializer)?;
+    Ok(match value {
+        None => Vec::new(),
+        Some(StringOrList::String(path)) if path.trim().is_empty() => Vec::new(),
+        Some(StringOrList::String(path)) => vec![path],
+        Some(StringOrList::List(items)) => items
+            .into_iter()
+            .filter(|path| !path.trim().is_empty())
+            .collect(),
+    })
+}
+
+/// The plan's environment summary: canonical plans write a string; a richer
+/// agent-written object is rendered as a compact non-empty summary.
+fn deserialize_environment<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(text) => text,
+        other => environment_summary(&other),
+    })
+}
+
+fn environment_summary(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Null => String::new(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+    }
 }
 
 /// The verification plan gate input (Definition of Ready): exact commands,
@@ -342,8 +415,14 @@ pub struct PlannedSuite {
 pub struct VerificationPlan {
     pub unit: Option<PlannedSuite>,
     pub integration: Option<PlannedSuite>,
+    #[serde(
+        default,
+        alias = "browser_e2e",
+        alias = "browserE2e",
+        alias = "browser-e2e"
+    )]
     pub e2e: Option<PlannedSuite>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_environment")]
     pub environment: String,
 }
 

@@ -961,6 +961,37 @@ impl AppServices {
         Ok(true)
     }
 
+    /// Re-derive the Definition-of-Ready inputs from the linked change's
+    /// on-disk artifacts for a `ready` ticket whose gate was refused, saving
+    /// only when an input actually changed. The reconcile loop uses this so a
+    /// corrected `verification-plan.json` (or other ready input) unblocks a
+    /// ticket that otherwise waits in `ready` forever.
+    pub async fn refresh_ready_inputs(
+        &self,
+        id: TicketId,
+    ) -> Result<Option<Ticket>, MutationError> {
+        let mut ticket = self.ticket(id).await?;
+        if ticket.status != Status::Ready {
+            return Ok(None);
+        }
+        let before = (
+            ticket.atomicity.clone(),
+            ticket.current_state_doc.clone(),
+            ticket.verification_plan.clone(),
+        );
+        self.derive_ready_inputs(&mut ticket).await;
+        let after = (
+            ticket.atomicity.clone(),
+            ticket.current_state_doc.clone(),
+            ticket.verification_plan.clone(),
+        );
+        if before == after {
+            return Ok(None);
+        }
+        self.save_and_publish(&mut ticket).await?;
+        Ok(Some(ticket))
+    }
+
     /// Advance a ticket along the pipeline. Gate refusals are recorded on the
     /// ticket and returned as errors (the API maps them to 409 payloads).
     pub async fn advance(&self, id: TicketId, to: Status) -> Result<TicketSummary, MutationError> {
@@ -1645,29 +1676,57 @@ impl AppServices {
         };
         if let Some(breakdown) = breakdown {
             let lines = breakdown.content.lines().count();
-            ticket.record_atomicity(
-                true,
-                format!(
-                    "the change's {} is present ({lines} lines of task breakdown)",
-                    breakdown.name
-                ),
-                Actor::system(),
+            let rationale = format!(
+                "the change's {} is present ({lines} lines of task breakdown)",
+                breakdown.name
             );
+            // Idempotent re-derivation (reconcile refresh): unchanged inputs
+            // must not churn timestamps or bump the ticket version.
+            let unchanged = ticket
+                .atomicity
+                .as_ref()
+                .is_some_and(|verdict| verdict.atomic && verdict.rationale == rationale);
+            if !unchanged
+                && ticket
+                    .atomicity
+                    .as_ref()
+                    .is_none_or(|verdict| verdict.decided_by.role == ActorRole::System)
+            {
+                ticket.record_atomicity(true, rationale, Actor::system());
+            }
         }
         let current_state_doc = match self.read_change_doc(&dir, "design.md").await {
             Some(design) => Some(design),
             None => self.read_change_doc(&dir, "design-notes.md").await,
         };
-        if let Some(doc) = current_state_doc {
+        if let Some(doc) = current_state_doc
+            && ticket.current_state_doc.as_deref() != Some(doc.content.as_str())
+        {
             ticket.write_current_state_doc(doc.content);
         }
         // Design D1: attach the change's verification plan when parseable; a
-        // missing/malformed file leaves any existing plan untouched and the
-        // DoR gate refuses with its unmet criterion.
-        if let Ok(raw) = tokio::fs::read_to_string(dir.join("verification-plan.json")).await
-            && let Ok(plan) = serde_json::from_str::<unicron_core::VerificationPlan>(&raw)
-        {
-            ticket.attach_verification_plan(plan);
+        // missing/malformed file clears a stale plan so the DoR gate refuses
+        // with its unmet criterion instead of letting stale evidence through.
+        match tokio::fs::read_to_string(dir.join("verification-plan.json")).await {
+            Ok(raw) => match serde_json::from_str::<unicron_core::VerificationPlan>(&raw) {
+                Ok(plan) => {
+                    if ticket.verification_plan.as_ref() != Some(&plan) {
+                        ticket.attach_verification_plan(plan);
+                    }
+                }
+                Err(_) => {
+                    if ticket.verification_plan.is_some() {
+                        ticket.verification_plan = None;
+                        ticket.updated_at = chrono::Utc::now();
+                    }
+                }
+            },
+            Err(_) => {
+                if ticket.verification_plan.is_some() {
+                    ticket.verification_plan = None;
+                    ticket.updated_at = chrono::Utc::now();
+                }
+            }
         }
     }
 

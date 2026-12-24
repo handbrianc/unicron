@@ -318,7 +318,14 @@ The Definition of Ready now also requires a verification plan
 (`openspec/changes/<id>/verification-plan.json`) naming exact unit and
 integration commands — plus browser E2E when the ticket is dashboard-facing —
 that were confirmed runnable in the execution environment with capability
-evidence and repository-relative test paths. A missing capability is refused
+evidence and repository-relative test paths. Planner and gatekeeper prompts
+state the exact snake_case JSON shape (`unit`/`integration`/`e2e` suites with
+`command`, `runnable`, string `evidence`, repository-relative `test_paths`, and
+a plain-string `environment` summary), and the reader still accepts common
+agent aliases (`testPaths`, `capabilityEvidence`, `browser_e2e`, list-valued
+evidence/paths, and an object environment rendered as a summary). A corrected
+plan on disk is re-derived on reconcile for a refused `ready` ticket, so it
+unblocks instead of waiting forever. A missing capability is refused
 explicitly at the gate and named in the planner, gatekeeper, implementer, and
 verifier prompts rather than treated as a silent pass. Recorded suite results
 carry an explicit status (`executed`, `inapplicable`, `not_run`, `manual`, or
