@@ -83,6 +83,13 @@ pub async fn create_project(name: String) -> Result<ProjectData, MutationError> 
     services()?.create_project(&name).await
 }
 
+/// Activate an existing project under the configured projects root (design
+/// D6) — the board refetches after the call to show its own stories.
+#[server(prefix = "/fn", endpoint = "activate_project")]
+pub async fn activate_project(name: String) -> Result<ProjectData, MutationError> {
+    services()?.activate_project(&name).await
+}
+
 /// Advance a ticket to the next pipeline column (gate refusals come back as
 /// structured errors).
 #[server(prefix = "/fn", endpoint = "advance_ticket")]

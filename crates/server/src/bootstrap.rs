@@ -998,7 +998,8 @@ fn truncate_excerpt(text: &str) -> String {
 
 /// Adapter making the server's project bootstrapper the orchestrator's
 /// work gate: a role step never runs against a project whose bootstrap
-/// failed.
+/// failed, and — through `ensure_ticket_project_bootstrapped`'s active-project
+/// check — never for a ticket outside the active project binding.
 #[cfg(feature = "ssr")]
 impl unicron_orchestrator::WorkGate for crate::state::AppServices {
     fn ensure_ready<'a>(

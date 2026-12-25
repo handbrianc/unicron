@@ -316,36 +316,109 @@ impl AppServices {
             })
     }
 
+    /// The effective project a ticket belongs to (design D1): its own project
+    /// stamp when present, else the boot binding for legacy rows. `None` when
+    /// neither exists.
+    pub fn ticket_project(&self, ticket: &Ticket) -> Option<PathBuf> {
+        ticket
+            .project
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| self.boot_binding.clone())
+    }
+
+    /// Whether `ticket`'s effective project equals `project` (exact binding
+    /// path equality — both sides originate from the same config/root
+    /// resolution, matching the existing stamp semantics).
+    pub fn ticket_in_project(&self, ticket: &Ticket, project: &Path) -> bool {
+        self.ticket_project(ticket).as_deref() == Some(project)
+    }
+
+    /// The live active project, or `no_project` when the instance is unbound
+    /// (design D1).
+    pub fn active_project_or_refuse(&self) -> Result<PathBuf, MutationError> {
+        self.project.get().ok_or_else(|| {
+            MutationError::new(
+                "no_project",
+                "no factory project bound — create a project first",
+            )
+        })
+    }
+
+    /// Refuse a ticket whose effective project differs from the live active
+    /// binding (`wrong_project`, design D1), naming both projects. Returns the
+    /// active project path when the ticket belongs to it.
+    pub fn ensure_ticket_in_active_project(
+        &self,
+        ticket: &Ticket,
+    ) -> Result<PathBuf, MutationError> {
+        let active = self.active_project_or_refuse()?;
+        let Some(project) = self.ticket_project(ticket) else {
+            return Err(MutationError::new(
+                "wrong_project",
+                format!(
+                    "ticket {} belongs to no project; active project is `{}`",
+                    ticket.id,
+                    active.display()
+                ),
+            ));
+        };
+        if project != active {
+            return Err(MutationError::new(
+                "wrong_project",
+                format!(
+                    "ticket {} belongs to project `{}` but the active project is `{}`",
+                    ticket.id,
+                    project.display(),
+                    active.display()
+                ),
+            ));
+        }
+        Ok(active)
+    }
+
     /// Ensures the project a ticket addresses is bootstrapped (its own
-    /// project stamp, falling back to the boot binding for legacy rows).
+    /// project stamp, falling back to the boot binding for legacy rows). This
+    /// is the shared work gate: it refuses any ticket outside the active
+    /// project before bootstrapping (design D1), so role steps, trigger
+    /// preparation, and reconcile never touch another project.
     pub async fn ensure_ticket_project_bootstrapped(
         &self,
         ticket: &Ticket,
     ) -> Result<BootstrapReport, MutationError> {
-        let project = self.project_dir_for(ticket)?;
+        let project = self.ensure_ticket_in_active_project(ticket)?;
         self.ensure_project_bootstrapped(&project).await
     }
 
     // --- reads --------------------------------------------------------------
 
-    /// The whole board.
+    /// The whole board: only the active project's tickets (design D2). An
+    /// unbound instance shows no tickets (the create-project screen appears).
     pub async fn board(&self) -> Result<BoardData, MutationError> {
+        let active = self.project.get();
         let tickets = self
             .tickets
             .list()
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?;
-        let mut summaries: Vec<TicketSummary> =
-            tickets.iter().map(|ticket| self.summary(ticket)).collect();
+        let mut summaries: Vec<TicketSummary> = tickets
+            .iter()
+            .filter(|ticket| {
+                active
+                    .as_deref()
+                    .is_some_and(|project| self.ticket_in_project(ticket, project))
+            })
+            .map(|ticket| self.summary(ticket))
+            .collect();
         summaries.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)));
-        let active = self
+        let creation_active = self
             .binding_lock
             .active
             .read()
             .expect("creation state poisoned")
             .clone();
         let project_creation = self.projects_root.as_deref().and_then(|root| {
-            if let Some(name) = active {
+            if let Some(name) = creation_active {
                 let step = project_creation_step(&root.join(&name)).to_string();
                 Some(ProjectCreationProgress {
                     name,
@@ -360,15 +433,14 @@ impl AppServices {
                 })
             }
         });
+        let projects = self.available_projects().await?;
         Ok(BoardData {
             // The active binding's path; `None` while unbound — the board
             // renders the create-project form then (design D7).
-            project: self
-                .project
-                .get()
-                .map(|project| project.to_string_lossy().into_owned()),
+            project: active.map(|project| project.to_string_lossy().into_owned()),
             tickets: summaries,
             project_creation,
+            projects,
         })
     }
 
@@ -384,6 +456,7 @@ impl AppServices {
             .ok_or_else(|| {
                 MutationError::new("ticket_not_found", format!("ticket {id} not found"))
             })?;
+        self.ensure_ticket_in_active_project(&ticket)?;
 
         // Live sessions (the registry) plus the persisted history (the
         // session store — sessions the orchestrator's runners opened are
@@ -536,6 +609,10 @@ impl AppServices {
         ticket_id: TicketId,
         session_id: &str,
     ) -> Result<TranscriptData, MutationError> {
+        // The ticket must belong to the active project before any session or
+        // transcript data is served (design D3).
+        let ticket = self.ticket(ticket_id).await?;
+        self.ensure_ticket_in_active_project(&ticket)?;
         // The session must be linked to the ticket (passive viewing only).
         let linked = self
             .registry
@@ -846,7 +923,7 @@ impl AppServices {
     /// unbound instance first, so the binding is always present here.
     async fn derive_change_id(&self, project: &Path, title: &str) -> Result<String, MutationError> {
         let base = slugify_title(title);
-        let mut taken = self.linked_change_ids().await?;
+        let mut taken = self.linked_change_ids(project).await?;
         let changes = project.join("openspec").join("changes");
         tokio::fs::create_dir_all(&changes)
             .await
@@ -863,16 +940,18 @@ impl AppServices {
         }
     }
 
-    /// The change ids tickets already link — the storage half of the
-    /// derivation's de-collision set (the disk half is claimed atomically
-    /// in [`Self::derive_change_id`]).
-    async fn linked_change_ids(&self) -> Result<HashSet<String>, MutationError> {
+    /// The change ids tickets in `project` already link — the storage half of
+    /// the derivation's de-collision set (the disk half is claimed atomically
+    /// in [`Self::derive_change_id`]). Scoped to the target project's own
+    /// tickets (design D4), so another project's stories never de-collide it.
+    async fn linked_change_ids(&self, project: &Path) -> Result<HashSet<String>, MutationError> {
         Ok(self
             .tickets
             .list()
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?
             .into_iter()
+            .filter(|ticket| self.ticket_in_project(ticket, project))
             .filter_map(|ticket| ticket.openspec.map(|link| link.change_id))
             .collect())
     }
@@ -1007,6 +1086,7 @@ impl AppServices {
     /// ticket and returned as errors (the API maps them to 409 payloads).
     pub async fn advance(&self, id: TicketId, to: Status) -> Result<TicketSummary, MutationError> {
         let mut ticket = self.ticket(id).await?;
+        self.ensure_ticket_in_active_project(&ticket)?;
         match advance(
             &mut ticket,
             to,
@@ -1054,6 +1134,7 @@ impl AppServices {
         escalation: Escalation,
     ) -> Result<TicketSummary, MutationError> {
         let mut ticket = self.ticket(id).await?;
+        self.ensure_ticket_in_active_project(&ticket)?;
         match escalate(
             &mut ticket,
             escalation.clone(),
@@ -1076,6 +1157,7 @@ impl AppServices {
     /// Resume a blocked ticket back to its prior pipeline status.
     pub async fn resume(&self, id: TicketId) -> Result<TicketSummary, MutationError> {
         let mut ticket = self.ticket(id).await?;
+        self.ensure_ticket_in_active_project(&ticket)?;
         match resume(&mut ticket, Actor::human(DASHBOARD_ACTOR)) {
             Ok(_) => {}
             Err(unicron_core::TransitionError::InvalidState(message)) => {
@@ -1097,9 +1179,109 @@ impl AppServices {
         approved_by: &str,
     ) -> Result<TicketSummary, MutationError> {
         let mut ticket = self.ticket(id).await?;
+        self.ensure_ticket_in_active_project(&ticket)?;
         ticket.approve_proposal(approved_by);
         self.save_and_publish(&mut ticket).await?;
         Ok(self.summary(&ticket))
+    }
+
+    /// Lists the projects available under the configured projects root
+    /// (design D6): directories with valid project names, excluding
+    /// incomplete/pending folders carrying a sibling pending marker, sorted
+    /// by name. With no configured root the list is empty.
+    pub async fn available_projects(&self) -> Result<Vec<ProjectData>, MutationError> {
+        let Some(root) = self.projects_root.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut entries = match tokio::fs::read_dir(root).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(MutationError::new("storage", error.to_string())),
+        };
+        let mut projects = Vec::new();
+        loop {
+            let entry = entries
+                .next_entry()
+                .await
+                .map_err(|error| MutationError::new("storage", error.to_string()))?;
+            let Some(entry) = entry else {
+                break;
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !valid_project_name(name) {
+                continue;
+            }
+            let path = entry.path();
+            let is_dir = tokio::fs::symlink_metadata(&path)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir());
+            if !is_dir {
+                continue;
+            }
+            let marker = root.join(pending_project_marker_name(name));
+            if tokio::fs::symlink_metadata(&marker)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+            {
+                continue;
+            }
+            projects.push(ProjectData {
+                name: name.to_string(),
+                path: path.to_string_lossy().into_owned(),
+            });
+        }
+        projects.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(projects)
+    }
+
+    /// Activates an existing project under the configured projects root
+    /// (design D6): validates the name, verifies the folder exists, performs
+    /// any missing bootstrap pieces before persisting (a failure leaves the
+    /// binding unchanged), persists the active project, swaps the live
+    /// binding, and publishes a refresh. Runs under [`Self::binding_lock`]
+    /// so it serializes with [`Self::create_project`].
+    pub async fn activate_project(&self, name: &str) -> Result<ProjectData, MutationError> {
+        if !valid_project_name(name) {
+            return Err(MutationError::new(
+                "invalid_name",
+                "project names are 1..=64 characters: they start with an ASCII letter or digit \
+                 and continue with letters, digits, `.`, `_`, or `-`",
+            ));
+        }
+        let root = self.projects_root.as_ref().ok_or_else(|| {
+            MutationError::new(
+                "no_projects_root",
+                "no projects root configured — set UNICRON_PROJECTS_ROOT or [projects] root in unicron.toml",
+            )
+        })?;
+        let target = root.join(name);
+        let _guard = self.binding_lock.lock.lock().await;
+        let exists = tokio::fs::symlink_metadata(&target)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir());
+        if !exists {
+            return Err(MutationError::new(
+                "project_not_found",
+                format!("no project named `{name}` exists under the projects root"),
+            ));
+        }
+        unicron_config::install_agent_definitions(&target, false)
+            .map_err(|error| MutationError::new("storage", error.to_string()))?;
+        self.ensure_project_bootstrapped(&target).await?;
+        self.factory_state
+            .set_active(Some(target.to_string_lossy().as_ref()))
+            .await
+            .map_err(|e| MutationError::new("storage", e.to_string()))?;
+        self.project.set(Some(target.clone()));
+        drop(_guard);
+        self.fanout.publish(BoardEvent::Refresh);
+        Ok(ProjectData {
+            name: name.to_string(),
+            path: target.to_string_lossy().into_owned(),
+        })
     }
 
     /// Create a factory project under the configured projects root (design
@@ -1255,6 +1437,7 @@ impl AppServices {
         model: Option<String>,
     ) -> Result<SessionInfo, MutationError> {
         let ticket = self.ticket(id).await?;
+        self.ensure_ticket_in_active_project(&ticket)?;
         let role = role.or_else(|| ticket.status.default_role());
         let Some(role) = role else {
             return Err(MutationError::new(
@@ -1263,7 +1446,8 @@ impl AppServices {
             ));
         };
         // An existing project missing bootstrap pieces is backfilled before
-        // the session opens; failure refuses the session.
+        // the session opens; failure refuses the session. The ticket's own
+        // project (already verified active) is the session directory.
         let project = self.project_dir_for(&ticket)?;
         self.ensure_project_bootstrapped(&project).await?;
         let handle = self
@@ -1304,6 +1488,8 @@ impl AppServices {
     /// finalization routine terminal transitions use; snapshot failures leave
     /// the affected session open.
     pub async fn stop_sessions(&self, id: TicketId) -> Result<u32, MutationError> {
+        let ticket = self.ticket(id).await?;
+        self.ensure_ticket_in_active_project(&ticket)?;
         let closed = self
             .finalize_ticket_sessions(id)
             .await

@@ -580,11 +580,20 @@ pub async fn reconcile_once(
     services: &AppServices,
     interval: Duration,
 ) -> Result<(), unicron_core::StorageError> {
+    // Scope every reconcile pass to the live active project (design D5): an
+    // unbound instance reconciles nothing, and tickets belonging to another
+    // project are skipped before any refresh, draft attach, or trigger work.
+    let Some(active) = services.project.get() else {
+        return Ok(());
+    };
     let tickets = services.tickets.list().await?;
     let interval =
         chrono::Duration::from_std(interval).unwrap_or_else(|_| chrono::Duration::seconds(1));
     let now = chrono::Utc::now();
     for mut ticket in tickets {
+        if !services.ticket_in_project(&ticket, &active) {
+            continue;
+        }
         if matches!(ticket.status, Status::Done | Status::Blocked) {
             continue;
         }

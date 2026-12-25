@@ -154,6 +154,7 @@ body {
 .button:focus-visible,
 .input:focus-visible,
 .card:focus-visible,
+.project-switch:focus-visible,
 .link:focus-visible,
 .doc-details summary:focus-visible,
 .part-reasoning summary:focus-visible,
@@ -303,6 +304,79 @@ summary:focus-visible {
   flex: 0 0 auto;
   padding: 3px 10px;
   font-size: 0.85rem;
+}
+
+/* Available projects (design D7): a wrapping row of switch chips under the
+   active-project topbar. The active project carries aria-current and keeps
+   its accent emphasis even while disabled; hover and focus follow the same
+   tokens as the rest of the board. */
+.project-switcher {
+  margin-top: var(--space-2);
+  min-width: 0;
+}
+
+.project-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.project-switch {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: min(260px, 100%);
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.82rem;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+.project-switch:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.project-switch.active,
+.project-switch[aria-current="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+
+.project-switch:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
+.project-switch[aria-current="true"]:disabled {
+  opacity: 1;
+}
+
+.project-switch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-switch-hint {
+  margin: var(--space-1) 0 0;
+  font-size: 0.78rem;
+}
+
+@media (max-width: 520px) {
+  .project-topbar {
+    flex-wrap: wrap;
+  }
+
+  .project-switch {
+    max-width: 100%;
+  }
 }
 
 /* One static form node shared by the unbound panel and the bound reveal —
