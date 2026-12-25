@@ -1,0 +1,542 @@
+//! Integration tests for PRD discovery: multipart uploads, extraction and
+//! atomic idea drafting, the proof gate, proof-gated promotion into `idea`
+//! tickets with guided intake and reserved change ids, stored manifests,
+//! retrieval, and bounded/unsafe refusals.
+
+#![cfg(feature = "ssr")]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use futures_util::future::BoxFuture;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use unicron_core::memory::{
+    InMemoryEscalationStore, InMemoryFactoryStateStore, InMemorySessionGateway,
+    InMemorySessionStore, InMemoryTicketRepository, InMemoryTranscriptStore,
+};
+use unicron_core::{ActorRole, PrdDiscoveryManifest, Status, WorkTrigger, sha256_bytes};
+use unicron_opencode_client::OpenCodeClient;
+use unicron_server::bootstrap::{BootstrapError, BootstrapReport, ProjectBootstrapper};
+use unicron_server::prd::{PrdProofVerifier, StructuralPrdProofVerifier};
+use unicron_server::state::{AppServices, ProjectHandle, SessionRegistry, TriggerSink};
+use unicron_server::{events::InMemoryFanout, serve::build_router};
+
+#[derive(Default)]
+struct TestBootstrap;
+
+impl ProjectBootstrapper for TestBootstrap {
+    fn ensure<'a>(
+        &'a self,
+        _project: &'a Path,
+    ) -> BoxFuture<'a, Result<BootstrapReport, BootstrapError>> {
+        Box::pin(async { Ok(BootstrapReport::default()) })
+    }
+}
+
+#[derive(Default)]
+struct RecordingSink(Mutex<Vec<WorkTrigger>>);
+
+impl TriggerSink for RecordingSink {
+    fn publish_trigger(&self, trigger: WorkTrigger) {
+        self.0.lock().unwrap().push(trigger);
+    }
+}
+
+struct TestApp {
+    router: axum::Router,
+    services: AppServices,
+    triggers: Arc<RecordingSink>,
+}
+
+fn test_app(project: &Path) -> TestApp {
+    test_app_with_verifier(
+        Some(project.to_path_buf()),
+        Some(Arc::new(StructuralPrdProofVerifier)),
+    )
+}
+
+fn test_app_with_verifier(
+    project: Option<PathBuf>,
+    verifier: Option<Arc<dyn PrdProofVerifier>>,
+) -> TestApp {
+    let handle = ProjectHandle::new(project.clone());
+    test_app_with_handle(project, handle, verifier)
+}
+
+fn test_app_with_handle(
+    project: Option<PathBuf>,
+    handle: ProjectHandle,
+    verifier: Option<Arc<dyn PrdProofVerifier>>,
+) -> TestApp {
+    let triggers = Arc::new(RecordingSink::default());
+    let services = AppServices {
+        tickets: Arc::new(InMemoryTicketRepository::new()),
+        sessions: Arc::new(InMemorySessionGateway::new()),
+        session_store: Arc::new(InMemorySessionStore::new()),
+        transcripts: Arc::new(InMemoryTranscriptStore::new()),
+        escalations: Arc::new(InMemoryEscalationStore::new()),
+        factory_state: Arc::new(InMemoryFactoryStateStore::new()),
+        fanout: InMemoryFanout::shared(64),
+        client: Arc::new(
+            OpenCodeClient::new("http://127.0.0.1:1").expect("client with unreachable endpoint"),
+        ),
+        registry: SessionRegistry::new(),
+        project: handle,
+        boot_binding: project,
+        binding_lock: Default::default(),
+        projects_root: None,
+        triggers: Some(triggers.clone()),
+        project_bootstrapper: Arc::new(TestBootstrap),
+        bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+        prd_proof_verifier: verifier,
+        best_practices_library: None,
+        terminal_enabled: false,
+        terminal_allowed_hosts: Vec::new(),
+    };
+    let router = build_router(services.clone());
+    TestApp {
+        router,
+        services,
+        triggers,
+    }
+}
+
+fn multipart(files: &[(&str, &str, &[u8])]) -> (String, Vec<u8>) {
+    let boundary = "----unicronprdtestboundary";
+    let mut body = Vec::new();
+    for (field_name, filename, bytes) in files {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(b"Content-Type: application/octet-stream\r\n\r\n");
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+async fn post_multipart(app: &TestApp, files: &[(&str, &str, &[u8])]) -> (StatusCode, Value) {
+    let (content_type, body) = multipart(files);
+    post_raw_multipart(app, &content_type, body).await
+}
+
+async fn post_raw_multipart(
+    app: &TestApp,
+    content_type: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Value) {
+    let response = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/prd/discovery")
+                .header("content-type", content_type)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, value)
+}
+
+async fn get(app: &TestApp, uri: &str) -> (StatusCode, Value) {
+    let response = app
+        .router
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, value)
+}
+
+fn project() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    (dir, path)
+}
+
+fn read_manifest(project: &Path, discovery_id: &str) -> PrdDiscoveryManifest {
+    let path = project
+        .join("openspec/prd-discovery")
+        .join(discovery_id)
+        .join("manifest.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn verified_discovery_creates_idea_tickets_and_persists_manifest() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md =
+        b"# PRD\n\nThe system SHALL accept Markdown uploads.\n\n- Users MUST see a proof result.\n";
+    let xml = b"<prd><requirement>The system SHALL accept XML documents.</requirement></prd>";
+
+    let (status, record) = post_multipart(
+        &app,
+        &[
+            ("files", "prd.md", md.as_slice()),
+            ("files", "prd.xml", xml.as_slice()),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{record}");
+    assert_eq!(record["proof"]["verified"], true);
+    assert_eq!(record["document_intents"].as_array().unwrap().len(), 3);
+    assert_eq!(record["ideas"].as_array().unwrap().len(), 3);
+    assert_eq!(record["created_tickets"].as_array().unwrap().len(), 3);
+    let discovery_id = record["discovery_id"].as_str().unwrap().to_string();
+    assert_eq!(record["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(record["sources"][0]["sha256"], sha256_bytes(md));
+    assert_eq!(record["sources"][1]["sha256"], sha256_bytes(xml));
+    assert_eq!(record["sources"][0]["format"], "markdown");
+    assert_eq!(record["sources"][1]["format"], "xml");
+    let guidelines: Vec<&str> = record["guideline_documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert!(guidelines.contains(&"vol-16-requirements-to-epics"));
+    assert!(guidelines.contains(&"vol-17-story-mapping"));
+    let theorems: Vec<&str> = record["proof"]["theorems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert!(theorems.contains(&"coverage_complete"));
+    assert!(theorems.contains(&"all_idea_intents_match_documents"));
+
+    // Manifest and raw bytes are stored under the project discovery directory.
+    let manifest = read_manifest(&project, &discovery_id);
+    assert!(manifest.proof.as_ref().unwrap().verified);
+    assert_eq!(manifest.created_tickets.len(), 3);
+    let dir = project.join("openspec/prd-discovery").join(&discovery_id);
+    assert_eq!(
+        std::fs::read(dir.join(&manifest.sources[0].stored_path)).unwrap(),
+        md
+    );
+    assert_eq!(
+        std::fs::read(dir.join(&manifest.sources[1].stored_path)).unwrap(),
+        xml
+    );
+
+    // Promoted tickets are `idea` tickets carrying intake and reserved change ids.
+    let tickets = app.services.tickets.list().await.unwrap();
+    assert_eq!(tickets.len(), 3);
+    for ticket in &tickets {
+        assert_eq!(ticket.status, Status::Idea);
+        let intake = ticket.intake.as_ref().expect("promoted ticket intake");
+        assert!(intake.goal.as_deref().is_some_and(|goal| !goal.is_empty()));
+        assert!(!intake.constraints.is_empty(), "covered source references");
+        assert!(!intake.acceptance.is_empty(), "acceptance criteria");
+        let link = ticket.openspec.as_ref().expect("reserved change link");
+        assert!(link.proposal.is_none());
+        let change_dir = project.join("openspec/changes").join(&link.change_id);
+        assert!(change_dir.is_dir(), "reserved change directory exists");
+    }
+    assert_eq!(app.triggers.0.lock().unwrap().len(), 3);
+    for trigger in app.triggers.0.lock().unwrap().iter() {
+        assert_eq!(trigger.status, Status::Idea);
+        assert_eq!(trigger.role, Some(ActorRole::Planner));
+    }
+
+    // Stored discovery retrieval returns the same record.
+    let (status, fetched) = get(&app, &format!("/api/prd/discovery/{discovery_id}")).await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched, record);
+
+    // Unknown discovery ids are 404; unsafe ids are refused as invalid input.
+    let (status, error) = get(&app, "/api/prd/discovery/prd-missing").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    assert_eq!(error["code"], "not_found");
+    for bad in ["..", "prd..escape", ".hidden"] {
+        let (status, error) = get(&app, &format!("/api/prd/discovery/{bad}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {error}");
+        assert_eq!(error["code"], "invalid_input");
+    }
+}
+
+#[tokio::test]
+async fn refused_proof_creates_no_tickets_and_returns_gate_refusal() {
+    let (_dir, project) = project();
+    let app = test_app_with_verifier(Some(project.clone()), None);
+    let md = b"The system SHALL accept Markdown uploads.";
+    let (status, error) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "gate_refused");
+    assert_eq!(error["gate"], "prd_discovery");
+    assert!(
+        error["unmet_criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|criterion| criterion
+                .as_str()
+                .unwrap_or_default()
+                .contains("verifier is unavailable")),
+        "gate refusal names the unavailable verifier: {error}"
+    );
+
+    let tickets = app.services.tickets.list().await.unwrap();
+    assert!(tickets.is_empty(), "refused proof creates no tickets");
+    assert!(app.triggers.0.lock().unwrap().is_empty());
+
+    // The refused discovery still persists its manifest with the failed proof.
+    let root = project.join("openspec/prd-discovery");
+    let entries: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let manifest_path = entries[0].path().join("manifest.json");
+    let manifest: PrdDiscoveryManifest =
+        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+    assert!(!manifest.proof.as_ref().unwrap().verified);
+    assert!(manifest.created_tickets.is_empty());
+}
+
+struct RefusingVerifier;
+
+impl PrdProofVerifier for RefusingVerifier {
+    fn verify(
+        &self,
+        _project_root: &Path,
+        discovery_id: &str,
+    ) -> unicron_core::PrdDiscoveryProofResult {
+        unicron_core::PrdDiscoveryProofResult::failed(
+            discovery_id,
+            "PRD discovery coverage proof failed: document intent `src-01-i1` is not covered by any idea",
+        )
+    }
+}
+
+#[tokio::test]
+async fn refused_coverage_proof_names_unmet_criteria_and_creates_no_tickets() {
+    let (_dir, project) = project();
+    let app = test_app_with_verifier(Some(project.clone()), Some(Arc::new(RefusingVerifier)));
+    let md = b"The system SHALL accept Markdown uploads.";
+    let (status, error) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "gate_refused");
+    assert_eq!(error["gate"], "prd_discovery");
+    let unmet = error["unmet_criteria"].as_array().unwrap();
+    assert!(
+        unmet
+            .iter()
+            .any(|criterion| criterion.as_str().unwrap_or_default().contains("src-01-i1"))
+    );
+    assert!(app.services.tickets.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unsupported_corrupt_empty_and_oversize_uploads_refuse_without_artifacts() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+
+    let (status, error) = post_multipart(&app, &[("files", "malware.exe", b"MZ".as_slice())]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], "invalid_input");
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(message.contains("unsupported PRD document"), "{message}");
+    assert!(message.contains("Markdown"), "{message}");
+    assert!(message.contains("XML"), "{message}");
+
+    let (status, error) =
+        post_multipart(&app, &[("files", "bad.pdf", b"not a pdf".as_slice())]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], "invalid_input");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("could not extract PRD document"),
+        "{error}"
+    );
+
+    let (status, error) = post_multipart(&app, &[("files", "empty.md", b"".as_slice())]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], "invalid_input");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("empty"),
+        "{error}"
+    );
+
+    let oversize = vec![b'a'; unicron_core::prd_discovery::MAX_PRD_FILE_BYTES + 1];
+    let (status, error) = post_multipart(&app, &[("files", "huge.md", oversize.as_slice())]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], "invalid_input");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("too large"),
+        "{error}"
+    );
+
+    // No manifest directory or ticket was created by any refused upload.
+    assert!(!project.join("openspec/prd-discovery").exists());
+    assert!(app.services.tickets.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn prd_discovery_requires_a_bound_project() {
+    let app = test_app_with_verifier(None, Some(Arc::new(StructuralPrdProofVerifier)));
+    let (status, error) = post_multipart(
+        &app,
+        &[("files", "prd.md", b"The system SHALL work.".as_slice())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "no_project");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no factory project bound"),
+        "{error}"
+    );
+    let (status, error) = get(&app, "/api/prd/discovery/prd-1").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "no_project");
+}
+
+#[tokio::test]
+async fn duplicate_requirement_statements_share_one_atomic_idea_and_ticket() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md_a = b"The system SHALL accept Markdown uploads.";
+    let md_b = b"The system SHALL accept Markdown uploads.";
+    let (status, record) = post_multipart(
+        &app,
+        &[
+            ("files", "a.md", md_a.as_slice()),
+            ("files", "b.md", md_b.as_slice()),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{record}");
+    assert_eq!(record["document_intents"].as_array().unwrap().len(), 2);
+    let ideas = record["ideas"].as_array().unwrap();
+    assert_eq!(ideas.len(), 1);
+    assert_eq!(ideas[0]["covers"].as_array().unwrap().len(), 2);
+    assert_eq!(record["created_tickets"].as_array().unwrap().len(), 1);
+    let tickets = app.services.tickets.list().await.unwrap();
+    assert_eq!(tickets.len(), 1);
+    let intake = tickets[0].intake.as_ref().unwrap();
+    assert_eq!(intake.constraints.len(), 2);
+    let _: Value = json!({"ok": true});
+}
+
+#[tokio::test]
+async fn non_file_multipart_parts_are_rejected_without_artifacts() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let boundary = "----unicronprdtestboundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(b"Content-Disposition: form-data; name=\"ignored\"\r\n\r\n");
+    body.extend_from_slice(b"some non-file content\r\n");
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"files\"; filename=\"prd.md\"\r\n",
+    );
+    body.extend_from_slice(b"Content-Type: application/octet-stream\r\n\r\n");
+    body.extend_from_slice(b"The system SHALL be uploaded.");
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let (status, error) = post_raw_multipart(
+        &app,
+        &format!("multipart/form-data; boundary={boundary}"),
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], "invalid_input");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no filename"),
+        "{error}"
+    );
+    assert!(!project.join("openspec/prd-discovery").exists());
+    assert!(app.services.tickets.list().await.unwrap().is_empty());
+}
+
+struct RebindingVerifier {
+    handle: ProjectHandle,
+    rebound: PathBuf,
+}
+
+impl PrdProofVerifier for RebindingVerifier {
+    fn verify(
+        &self,
+        project_root: &Path,
+        discovery_id: &str,
+    ) -> unicron_core::PrdDiscoveryProofResult {
+        let result = unicron_core::verify_prd_discovery_structure(project_root, discovery_id);
+        self.handle.set(Some(self.rebound.clone()));
+        result
+    }
+}
+
+#[tokio::test]
+async fn promoted_tickets_and_changes_stay_in_the_verified_project_binding() {
+    let (_dir_a, project_a) = project();
+    let (_dir_b, project_b) = project();
+    let handle = ProjectHandle::new(Some(project_a.clone()));
+    let verifier = Arc::new(RebindingVerifier {
+        handle: handle.clone(),
+        rebound: project_b.clone(),
+    });
+    let app = test_app_with_handle(Some(project_a.clone()), handle, Some(verifier));
+    let md = b"The system SHALL stay in the verified project.";
+    let (status, record) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{record}");
+    assert_eq!(app.services.project.get(), Some(project_b.clone()));
+
+    let tickets = app.services.tickets.list().await.unwrap();
+    assert_eq!(tickets.len(), 1);
+    assert_eq!(tickets[0].project.as_deref(), project_a.to_str());
+    let change_id = tickets[0]
+        .openspec
+        .as_ref()
+        .expect("reserved change link")
+        .change_id
+        .clone();
+    assert!(
+        project_a.join("openspec/changes").join(&change_id).is_dir(),
+        "reserved change lives in the verified project"
+    );
+    assert!(!project_b.join("openspec/changes").exists());
+}

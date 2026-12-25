@@ -341,6 +341,8 @@ fn project_app(
         triggers: None,
         project_bootstrapper,
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+        prd_proof_verifier: Some(Arc::new(unicron_server::prd::StructuralPrdProofVerifier)),
+        best_practices_library: None,
         terminal_enabled: false,
         terminal_allowed_hosts: Vec::new(),
     };
@@ -2148,6 +2150,8 @@ async fn a_storage_failure_between_read_and_publish_emits_no_trigger() {
         triggers: Some(sink.clone()),
         project_bootstrapper: Arc::new(TestBootstrap::default()),
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+        prd_proof_verifier: Some(Arc::new(unicron_server::prd::StructuralPrdProofVerifier)),
+        best_practices_library: None,
         terminal_enabled: false,
         terminal_allowed_hosts: Vec::new(),
     };
@@ -3670,6 +3674,8 @@ async fn a_failed_persistence_can_be_retried_even_if_it_committed() {
             triggers: None,
             project_bootstrapper: Arc::new(TestBootstrap::default()),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            prd_proof_verifier: Some(Arc::new(unicron_server::prd::StructuralPrdProofVerifier)),
+            best_practices_library: None,
             terminal_enabled: false,
             terminal_allowed_hosts: Vec::new(),
         };
@@ -3752,6 +3758,8 @@ async fn a_resumed_create_preserves_the_folder_when_bootstrap_fails() {
             triggers: None,
             project_bootstrapper: bootstrap.clone(),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            prd_proof_verifier: Some(Arc::new(unicron_server::prd::StructuralPrdProofVerifier)),
+            best_practices_library: None,
             terminal_enabled: false,
             terminal_allowed_hosts: Vec::new(),
         };
@@ -3827,6 +3835,8 @@ fn restarted_services(app: &TestApp) -> AppServices {
         triggers: app.services.triggers.clone(),
         project_bootstrapper: app.services.project_bootstrapper.clone(),
         bootstrap_lock: app.services.bootstrap_lock.clone(),
+        prd_proof_verifier: app.services.prd_proof_verifier.clone(),
+        best_practices_library: app.services.best_practices_library.clone(),
         terminal_enabled: app.services.terminal_enabled,
         terminal_allowed_hosts: app.services.terminal_allowed_hosts.clone(),
     }

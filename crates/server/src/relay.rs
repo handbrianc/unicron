@@ -235,6 +235,8 @@ mod tests {
             triggers: None,
             project_bootstrapper: Arc::new(ReadyBootstrapper),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            prd_proof_verifier: Some(Arc::new(crate::prd::StructuralPrdProofVerifier)),
+            best_practices_library: None,
             terminal_enabled: false,
             terminal_allowed_hosts: Vec::new(),
         }

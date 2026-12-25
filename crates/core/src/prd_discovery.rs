@@ -1,0 +1,3564 @@
+//! PRD discovery: deterministic document extraction, atomic idea drafting,
+//! and Lean 4 coverage proof verification.
+//!
+//! The discovery pipeline accepts the provided PRD documents, extracts stable
+//! requirement intent atoms from the actual bytes, drafts atomic idea
+//! candidates under the bestpractices requirements-to-epics/story-mapping
+//! guidance, and proves in Lean that the ideas completely meet the document
+//! intents. A verified proof is the quality gate that promotes candidates to
+//! `idea` tickets.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::{Cursor, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use base64::Engine as _;
+use flate2::read::DeflateDecoder;
+use quick_xml::Reader;
+use quick_xml::XmlVersion;
+use quick_xml::events::Event;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::intent_proof::{
+    ALLOWED_LEAN_AXIOMS, LEAN_CHECK_TIMEOUT, isolated_runtime_available, lean_string,
+    prepare_untrusted_proof_directory, truncate_output,
+};
+
+/// Project-relative root holding discovery directories.
+pub const PRD_DISCOVERY_ROOT: &str = "openspec/prd-discovery";
+/// Manifest filename inside one discovery directory.
+pub const PRD_DISCOVERY_MANIFEST: &str = "manifest.json";
+/// Generated proof module filename inside the discovery directory.
+pub const PRD_DISCOVERY_PROOF_FILE: &str = "proofs/PrdDiscoveryProofs.lean";
+/// Canonical bestpractices guideline documents for discovery.
+pub const GUIDELINE_DOCUMENTS: [&str; 2] = ["vol-16-requirements-to-epics", "vol-17-story-mapping"];
+
+/// Upload-set bounds (fail closed before any manifest/ticket is committed).
+pub const MAX_PRD_FILES: usize = 20;
+pub const MAX_PRD_FILE_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_PRD_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_PRD_DOCUMENT_INTENTS: usize = 500;
+const MAX_EXTRACTED_PART_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EXTRACTED_TOTAL_BYTES: usize = MAX_EXTRACTED_PART_BYTES;
+const MAX_EXTRACTED_PARTS: usize = 1024;
+
+/// The embedded Lean library shared with the dedicated verifier.
+const PRD_LEAN_LIBRARY_SOURCE: &str = include_str!("../lean/Unicron/PrdDiscovery.lean");
+
+static PRD_VERIFICATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static DISCOVERY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The supported PRD source formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceFormat {
+    Markdown,
+    Pdf,
+    Word,
+    Powerpoint,
+    Excel,
+    Drawio,
+    Web,
+    Xml,
+}
+
+impl SourceFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceFormat::Markdown => "markdown",
+            SourceFormat::Pdf => "pdf",
+            SourceFormat::Word => "word",
+            SourceFormat::Powerpoint => "powerpoint",
+            SourceFormat::Excel => "excel",
+            SourceFormat::Drawio => "drawio",
+            SourceFormat::Web => "web",
+            SourceFormat::Xml => "xml",
+        }
+    }
+
+    pub fn lean_constructor(self) -> &'static str {
+        match self {
+            SourceFormat::Markdown => ".markdown",
+            SourceFormat::Pdf => ".pdf",
+            SourceFormat::Word => ".word",
+            SourceFormat::Powerpoint => ".powerpoint",
+            SourceFormat::Excel => ".excel",
+            SourceFormat::Drawio => ".drawio",
+            SourceFormat::Web => ".web",
+            SourceFormat::Xml => ".xml",
+        }
+    }
+
+    /// Detect the format from a filename extension.
+    pub fn from_filename(filename: &str) -> Option<Self> {
+        let extension = Path::new(filename)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)?;
+        match extension.as_str() {
+            "md" | "markdown" => Some(SourceFormat::Markdown),
+            "pdf" => Some(SourceFormat::Pdf),
+            "docx" => Some(SourceFormat::Word),
+            "pptx" => Some(SourceFormat::Powerpoint),
+            "xlsx" => Some(SourceFormat::Excel),
+            "drawio" => Some(SourceFormat::Drawio),
+            "html" | "htm" | "xhtml" => Some(SourceFormat::Web),
+            "xml" => Some(SourceFormat::Xml),
+            _ => None,
+        }
+    }
+}
+
+/// Named PRD discovery failures (fail closed with an actionable reason).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PrdError {
+    #[error(
+        "no PRD documents were uploaded; provide at least one of Markdown, PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx), draw.io (.drawio), web (.html/.htm/.xhtml), or XML (.xml)"
+    )]
+    NoFiles,
+    #[error(
+        "unsupported PRD document `{filename}` (extension `{extension}`); supported formats: Markdown (.md/.markdown), PDF (.pdf), Word (.docx), PowerPoint (.pptx), Excel (.xlsx), draw.io (.drawio), web (.html/.htm/.xhtml), and XML (.xml)"
+    )]
+    UnsupportedFormat { filename: String, extension: String },
+    #[error("PRD upload has too many files: {count} exceeds the limit of {MAX_PRD_FILES}")]
+    TooManyFiles { count: usize },
+    #[error("PRD document `{filename}` is empty")]
+    EmptyFile { filename: String },
+    #[error(
+        "PRD document `{filename}` is too large: {bytes} bytes exceeds the {MAX_PRD_FILE_BYTES}-byte per-file limit"
+    )]
+    FileTooLarge { filename: String, bytes: usize },
+    #[error(
+        "PRD upload is too large: {bytes} total bytes exceeds the {MAX_PRD_TOTAL_BYTES}-byte total limit"
+    )]
+    TotalTooLarge { bytes: usize },
+    #[error(
+        "PRD discovery extracted too many document intents: {count} exceeds the limit of {MAX_PRD_DOCUMENT_INTENTS}"
+    )]
+    TooManyIntents { count: usize },
+    #[error("could not extract PRD document `{filename}`: {reason}")]
+    Extraction { filename: String, reason: String },
+    #[error("invalid PRD discovery id `{id}`")]
+    InvalidDiscoveryId { id: String },
+    #[error("PRD discovery `{discovery_id}` failed: {reason}")]
+    InvalidManifest {
+        discovery_id: String,
+        reason: String,
+    },
+    #[error("PRD discovery storage failure: {0}")]
+    Storage(String),
+}
+
+/// One uploaded PRD file before extraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrdFile {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+}
+
+/// One source document recorded in the discovery manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDocument {
+    pub id: String,
+    pub filename: String,
+    /// Discovery-dir-relative path of the stored raw bytes (e.g. `sources/01-prd.md`).
+    pub stored_path: String,
+    pub format: SourceFormat,
+    pub sha256: String,
+    pub byte_len: usize,
+}
+
+/// One atomic requirement intent extracted from a source document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentIntent {
+    pub id: String,
+    pub source_id: String,
+    pub locator: String,
+    pub statement: String,
+}
+
+/// One atomic idea candidate covering one or more equivalent document intents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaCandidate {
+    pub id: String,
+    pub title: String,
+    pub intent: String,
+    pub covers: Vec<String>,
+    #[serde(default)]
+    pub acceptance: Vec<String>,
+}
+
+/// A discovered source file to persist by the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSourceFile {
+    pub stored_path: String,
+    pub bytes: Vec<u8>,
+}
+
+/// The discovery manifest persisted under
+/// `openspec/prd-discovery/<discovery-id>/manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrdDiscoveryManifest {
+    pub discovery_id: String,
+    pub sources: Vec<SourceDocument>,
+    #[serde(default)]
+    pub guideline_documents: Vec<String>,
+    pub document_intents: Vec<DocumentIntent>,
+    pub ideas: Vec<IdeaCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<PrdDiscoveryProofResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_tickets: Vec<CreatedDiscoveryTicket>,
+}
+
+/// One idea ticket promoted after proof success.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedDiscoveryTicket {
+    pub id: String,
+    pub title: String,
+    pub idea_id: String,
+}
+
+/// The declaration that one source digest was bound into the verified proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrdSourceBinding {
+    pub id: String,
+    pub filename: String,
+    pub format: SourceFormat,
+    pub sha256: String,
+}
+
+/// The deterministic Lean (or structural test-harness) proof result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PrdDiscoveryProofResult {
+    pub verified: bool,
+    pub discovery_id: String,
+    #[serde(default)]
+    pub theorems: Vec<String>,
+    #[serde(default)]
+    pub sources: Vec<PrdSourceBinding>,
+    #[serde(default)]
+    pub document_intents: usize,
+    #[serde(default)]
+    pub ideas: usize,
+    pub error: Option<String>,
+    pub lean_version: Option<String>,
+    pub output: Option<String>,
+}
+
+impl PrdDiscoveryProofResult {
+    pub fn failed(discovery_id: impl Into<String>, error: impl Into<String>) -> Self {
+        Self {
+            verified: false,
+            discovery_id: discovery_id.into(),
+            theorems: Vec::new(),
+            sources: Vec::new(),
+            document_intents: 0,
+            ideas: 0,
+            error: Some(error.into()),
+            lean_version: None,
+            output: None,
+        }
+    }
+
+    pub fn verified(
+        discovery_id: impl Into<String>,
+        theorems: Vec<String>,
+        sources: Vec<PrdSourceBinding>,
+        document_intents: usize,
+        ideas: usize,
+        lean_version: Option<String>,
+        output: Option<String>,
+    ) -> Self {
+        Self {
+            verified: true,
+            discovery_id: discovery_id.into(),
+            theorems,
+            sources,
+            document_intents,
+            ideas,
+            error: None,
+            lean_version,
+            output,
+        }
+    }
+}
+
+/// One extracted block with its source locator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedBlock {
+    pub locator: String,
+    pub text: String,
+    pub explicit_requirement: bool,
+    pub heading: bool,
+}
+
+/// Deterministic extraction result for one document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedDocument {
+    pub text: String,
+    pub blocks: Vec<ExtractedBlock>,
+}
+
+/// A prepared discovery ready to be written to disk and proven.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedDiscovery {
+    pub manifest: PrdDiscoveryManifest,
+    pub source_files: Vec<StoredSourceFile>,
+}
+
+/// A new discovery id (`prd-<uuid>`); globally unique and filesystem-safe.
+pub fn new_discovery_id() -> String {
+    let counter = DISCOVERY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("prd-{}-{counter}", Uuid::now_v7().simple())
+}
+
+/// Validates a discovery id used as a single directory name.
+pub fn valid_discovery_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !id.contains("..")
+}
+
+fn invalid_discovery_id(id: &str) -> PrdError {
+    PrdError::InvalidDiscoveryId { id: id.to_string() }
+}
+
+/// The absolute project-local discovery directory.
+pub fn discovery_dir(project_root: &Path, discovery_id: &str) -> Result<PathBuf, PrdError> {
+    if !valid_discovery_id(discovery_id) {
+        return Err(invalid_discovery_id(discovery_id));
+    }
+    Ok(project_root.join(PRD_DISCOVERY_ROOT).join(discovery_id))
+}
+
+/// Sanitises an uploaded filename into one safe stored basename (no path
+/// separators or traversal), preserving its extension.
+pub fn safe_stored_name(index: usize, filename: &str) -> String {
+    let base = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
+    let path = Path::new(base);
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .filter(|ext| !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()));
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("document");
+    let mut safe_stem = String::new();
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            safe_stem.push(ch);
+        } else {
+            safe_stem.push('_');
+        }
+    }
+    while safe_stem.contains("..") {
+        safe_stem = safe_stem.replace("..", "_");
+    }
+    let safe_stem = safe_stem.trim_matches('.').trim_matches('-');
+    let safe_stem = if safe_stem.is_empty() {
+        "document"
+    } else {
+        safe_stem
+    };
+    match extension {
+        Some(extension) => format!("sources/{:02.}-{safe_stem}.{extension}", index + 1),
+        None => format!("sources/{:02.}-{safe_stem}", index + 1),
+    }
+}
+
+/// SHA-256 hex digest of raw bytes.
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn source_id_for(index: usize) -> String {
+    format!("src-{:02}", index + 1)
+}
+
+fn normalize_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn decode_entity(entity: &str) -> String {
+    match entity {
+        "amp" => "&".to_string(),
+        "lt" => "<".to_string(),
+        "gt" => ">".to_string(),
+        "quot" => "\"".to_string(),
+        "apos" => "'".to_string(),
+        "nbsp" => " ".to_string(),
+        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+            u32::from_str_radix(&entity[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| format!("&{entity};"))
+        }
+        _ if entity.starts_with('#') => entity[1..]
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| format!("&{entity};")),
+        _ => format!("&{entity};"),
+    }
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            let mut entity = String::new();
+            while let Some(&next) = chars.peek() {
+                chars.next();
+                if next == ';' {
+                    out.push_str(&decode_entity(&entity));
+                    entity.clear();
+                    break;
+                }
+                if entity.len() > 16 || next.is_whitespace() || next == '&' {
+                    out.push('&');
+                    out.push_str(&entity);
+                    if next == '&' {
+                        // Re-process this ampersand by pushing it and dropping it.
+                        out.pop();
+                        out.push('&');
+                    } else {
+                        out.push(next);
+                    }
+                    entity.clear();
+                    break;
+                }
+                entity.push(next);
+            }
+            if !entity.is_empty() {
+                out.push('&');
+                out.push_str(&entity);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    decode_html_entities(&out)
+}
+
+fn starts_with_ascii_ignore_case(input: &str, prefix: &str) -> bool {
+    let bytes = input.as_bytes();
+    let prefix = prefix.as_bytes();
+    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn html_to_text(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut skip_until: Option<&'static str> = None;
+    while i < bytes.len() {
+        if let Some(tag) = skip_until {
+            let needle = format!("</{tag}");
+            if let Some(pos) = find_ascii_ignore_case(&input[i..], &needle)
+                && let Some(end) = input[i + pos..].find('>')
+            {
+                i += pos + end + 1;
+                skip_until = None;
+                continue;
+            }
+            break;
+        }
+        if bytes[i] == b'<' {
+            let rest = &input[i..];
+            if rest.starts_with("<!--") {
+                if let Some(end) = rest.find("-->") {
+                    i += end + 3;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if starts_with_ascii_ignore_case(rest, "<script") {
+                skip_until = Some("script");
+                if let Some(end) = rest.find('>') {
+                    i += end + 1;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if starts_with_ascii_ignore_case(rest, "<style") {
+                skip_until = Some("style");
+                if let Some(end) = rest.find('>') {
+                    i += end + 1;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if starts_with_ascii_ignore_case(rest, "<noscript") {
+                skip_until = Some("noscript");
+                if let Some(end) = rest.find('>') {
+                    i += end + 1;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if let Some(end) = rest.find('>') {
+                let tag_content = &rest[1..end];
+                let trimmed = tag_content.trim_start();
+                let closing = trimmed.starts_with('/');
+                let tag_name = trimmed
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if tag_name == "li" {
+                    if closing {
+                        out.push('\n');
+                    } else {
+                        out.push_str("\n- ");
+                    }
+                } else if matches!(
+                    tag_name.as_str(),
+                    "br" | "p"
+                        | "div"
+                        | "tr"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "section"
+                        | "article"
+                        | "header"
+                        | "footer"
+                        | "table"
+                        | "ul"
+                        | "ol"
+                        | "blockquote"
+                        | "pre"
+                        | "td"
+                        | "th"
+                ) {
+                    out.push('\n');
+                }
+                i += end + 1;
+                continue;
+            }
+        }
+        // Decode entities incrementally when encountering '&'.
+        if bytes[i] == b'&'
+            && let Some(end) = input[i..].find(';')
+            && end <= 16
+        {
+            let entity = &input[i + 1..i + end];
+            out.push_str(&decode_entity(entity));
+            i += end + 1;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn line_blocks(text: &str, locator_prefix: &str, markdown_headings: bool) -> Vec<ExtractedBlock> {
+    let mut blocks = Vec::new();
+    for (line_index, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let heading = markdown_headings && line.starts_with('#');
+        blocks.push(ExtractedBlock {
+            locator: format!("{locator_prefix}:L{}", line_index + 1),
+            text: line.to_string(),
+            explicit_requirement: false,
+            heading,
+        });
+    }
+    blocks
+}
+
+fn parse_utf8(bytes: &[u8], filename: &str) -> Result<String, PrdError> {
+    String::from_utf8(bytes.to_vec()).map_err(|error| PrdError::Extraction {
+        filename: filename.to_string(),
+        reason: format!("document is not valid UTF-8: {error}"),
+    })
+}
+
+fn local_name(name: &str) -> String {
+    name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase()
+}
+
+#[derive(Default)]
+struct ExtractionBudget {
+    decoded_bytes: usize,
+    parts: usize,
+}
+
+fn read_zip_entry_limited(
+    filename: &str,
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    name: &str,
+    budget: &mut ExtractionBudget,
+) -> Result<Option<String>, PrdError> {
+    let mut entry = match archive.by_name(name) {
+        Ok(entry) => entry,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(error) => {
+            return Err(PrdError::Extraction {
+                filename: filename.to_string(),
+                reason: format!("could not open archive part `{name}`: {error}"),
+            });
+        }
+    };
+    if budget.parts >= MAX_EXTRACTED_PARTS {
+        return Err(PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!("archive carries more than {MAX_EXTRACTED_PARTS} extractable parts"),
+        });
+    }
+    budget.parts += 1;
+    let remaining_total = MAX_EXTRACTED_TOTAL_BYTES.saturating_sub(budget.decoded_bytes);
+    let limit = MAX_EXTRACTED_PART_BYTES.min(remaining_total);
+    let mut bytes = Vec::new();
+    let mut take = Read::take(&mut entry, (limit as u64).saturating_add(1));
+    take.read_to_end(&mut bytes)
+        .map_err(|error| PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!("could not read archive part `{name}`: {error}"),
+        })?;
+    if bytes.len() > MAX_EXTRACTED_PART_BYTES {
+        return Err(PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!(
+                "archive part `{name}` exceeds the {MAX_EXTRACTED_PART_BYTES}-byte extraction limit"
+            ),
+        });
+    }
+    if budget.decoded_bytes.saturating_add(bytes.len()) > MAX_EXTRACTED_TOTAL_BYTES {
+        return Err(PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!(
+                "archive decoded parts exceed the {MAX_EXTRACTED_TOTAL_BYTES}-byte extraction budget"
+            ),
+        });
+    }
+    budget.decoded_bytes += bytes.len();
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!("archive part `{name}` is not valid UTF-8: {error}"),
+        })
+}
+
+fn zip_entry_names(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, prefix: &str) -> Vec<String> {
+    let mut names: Vec<String> = archive
+        .file_names()
+        .filter(|name| name.starts_with(prefix) && name.ends_with(".xml"))
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names
+}
+
+fn parse_docx_part(
+    filename: &str,
+    part: &str,
+    xml: &str,
+    blocks: &mut Vec<ExtractedBlock>,
+    all_text: &mut String,
+) -> Result<(), PrdError> {
+    let mut reader = Reader::from_str(xml);
+    let mut in_paragraph = false;
+    let mut paragraph_index = 0usize;
+    let mut current = String::new();
+    let mut in_text = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                let local = local_name(event.name().as_ref());
+                if local == "p" {
+                    in_paragraph = true;
+                    paragraph_index += 1;
+                    current.clear();
+                } else if local == "t" && in_paragraph {
+                    in_text = true;
+                } else if local == "tab" && in_paragraph {
+                    current.push('\t');
+                } else if local == "br" && in_paragraph {
+                    current.push('\n');
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                let local = local_name(event.name().as_ref());
+                if local == "tab" && in_paragraph {
+                    current.push('\t');
+                } else if local == "br" && in_paragraph {
+                    current.push('\n');
+                }
+            }
+            Ok(Event::Text(event)) if in_text => {
+                let text = event.xml10_content().into_owned();
+                current.push_str(&text);
+            }
+            Ok(Event::End(event)) => {
+                let local = local_name(event.name().as_ref());
+                if local == "t" {
+                    in_text = false;
+                } else if local == "p" {
+                    in_paragraph = false;
+                    let text = normalize_ws(&current);
+                    if !text.is_empty() {
+                        all_text.push_str(&text);
+                        all_text.push('\n');
+                        blocks.push(ExtractedBlock {
+                            locator: format!("{part}#p{paragraph_index}"),
+                            text,
+                            explicit_requirement: false,
+                            heading: false,
+                        });
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(error) => {
+                return Err(PrdError::Extraction {
+                    filename: filename.to_string(),
+                    reason: format!("malformed Word XML `{part}`: {error}"),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn extract_docx(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdError> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!("invalid Word archive: {error}"),
+        })?;
+    let header_footer_names: Vec<String> = zip_entry_names(&mut archive, "word/header")
+        .into_iter()
+        .chain(zip_entry_names(&mut archive, "word/footer"))
+        .collect();
+    let mut budget = ExtractionBudget::default();
+    let document_xml =
+        read_zip_entry_limited(filename, &mut archive, "word/document.xml", &mut budget)?
+            .ok_or_else(|| PrdError::Extraction {
+                filename: filename.to_string(),
+                reason: "Word archive carries no word/document.xml".to_string(),
+            })?;
+    let mut blocks = Vec::new();
+    let mut all_text = String::new();
+    parse_docx_part(
+        filename,
+        "word/document.xml",
+        &document_xml,
+        &mut blocks,
+        &mut all_text,
+    )?;
+    drop(document_xml);
+    for name in header_footer_names {
+        if let Some(xml) = read_zip_entry_limited(filename, &mut archive, &name, &mut budget)? {
+            parse_docx_part(filename, &name, &xml, &mut blocks, &mut all_text)?;
+        }
+    }
+    Ok(ExtractedDocument {
+        text: all_text.trim().to_string(),
+        blocks,
+    })
+}
+
+fn numbered_entries(names: &[String]) -> Vec<String> {
+    let mut entries: Vec<(usize, String)> = names
+        .iter()
+        .cloned()
+        .map(|name| {
+            let number = name
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<usize>()
+                .unwrap_or(0);
+            (number, name)
+        })
+        .collect();
+    entries.sort_by_key(|(number, _)| *number);
+    entries.into_iter().map(|(_, name)| name).collect()
+}
+
+fn extract_pptx(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdError> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!("invalid PowerPoint archive: {error}"),
+        })?;
+    let slides = numbered_entries(&zip_entry_names(&mut archive, "ppt/slides/slide"));
+    let notes = numbered_entries(&zip_entry_names(&mut archive, "ppt/notesSlides/notesSlide"));
+    if slides.is_empty() && notes.is_empty() {
+        return Err(PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: "PowerPoint archive carries no slides".to_string(),
+        });
+    }
+    let mut blocks = Vec::new();
+    let mut all_text = String::new();
+    let mut process = |part: String, xml: String| -> Result<(), PrdError> {
+        let mut reader = Reader::from_str(&xml);
+        let mut in_paragraph = false;
+        let mut in_text = false;
+        let mut paragraph_index = 0usize;
+        let mut current = String::new();
+        let flush = |paragraph_index: usize,
+                     current: &mut String,
+                     blocks: &mut Vec<ExtractedBlock>,
+                     all_text: &mut String| {
+            let text = normalize_ws(current);
+            current.clear();
+            if !text.is_empty() {
+                let locator = format!("{part}#p{paragraph_index}");
+                all_text.push_str(&text);
+                all_text.push('\n');
+                blocks.push(ExtractedBlock {
+                    locator,
+                    text,
+                    explicit_requirement: false,
+                    heading: false,
+                });
+            }
+        };
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(event)) => {
+                    let local = local_name(event.name().as_ref());
+                    if local == "p" {
+                        in_paragraph = true;
+                        paragraph_index += 1;
+                        current.clear();
+                    } else if local == "t" && in_paragraph {
+                        in_text = true;
+                    }
+                }
+                Ok(Event::Text(event)) if in_text => {
+                    current.push_str(&event.xml10_content());
+                }
+                Ok(Event::End(event)) => {
+                    let local = local_name(event.name().as_ref());
+                    if local == "t" {
+                        in_text = false;
+                    } else if local == "p" {
+                        in_paragraph = false;
+                        flush(paragraph_index, &mut current, &mut blocks, &mut all_text);
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Err(error) => {
+                    return Err(PrdError::Extraction {
+                        filename: filename.to_string(),
+                        reason: format!("malformed PowerPoint XML `{part}`: {error}"),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    let mut budget = ExtractionBudget::default();
+    for part in slides {
+        if let Some(xml) = read_zip_entry_limited(filename, &mut archive, &part, &mut budget)? {
+            process(part, xml)?;
+        }
+    }
+    for part in notes {
+        if let Some(xml) = read_zip_entry_limited(filename, &mut archive, &part, &mut budget)? {
+            process(part, xml)?;
+        }
+    }
+    Ok(ExtractedDocument {
+        text: all_text.trim().to_string(),
+        blocks,
+    })
+}
+
+fn extract_xlsx(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdError> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!("invalid Excel archive: {error}"),
+        })?;
+    let mut budget = ExtractionBudget::default();
+    let mut shared_strings: Vec<String> = Vec::new();
+    if let Some(xml) =
+        read_zip_entry_limited(filename, &mut archive, "xl/sharedStrings.xml", &mut budget)?
+    {
+        let mut reader = Reader::from_str(&xml);
+        let mut current = String::new();
+        let mut in_text = false;
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(event)) => {
+                    let local = local_name(event.name().as_ref());
+                    if local == "si" {
+                        current.clear();
+                    } else if local == "t" {
+                        in_text = true;
+                    }
+                }
+                Ok(Event::Text(event)) if in_text => {
+                    current.push_str(&event.xml10_content());
+                }
+                Ok(Event::End(event)) => {
+                    let local = local_name(event.name().as_ref());
+                    if local == "t" {
+                        in_text = false;
+                    } else if local == "si" {
+                        shared_strings.push(normalize_ws(&current));
+                        current.clear();
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Err(error) => {
+                    return Err(PrdError::Extraction {
+                        filename: filename.to_string(),
+                        reason: format!("malformed Excel shared strings: {error}"),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    let sheets = numbered_entries(&zip_entry_names(&mut archive, "xl/worksheets/sheet"));
+    if sheets.is_empty() {
+        return Err(PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: "Excel archive carries no worksheets".to_string(),
+        });
+    }
+    let mut blocks = Vec::new();
+    let mut all_text = String::new();
+    for (sheet_number, part) in sheets.iter().enumerate() {
+        let Some(xml) = read_zip_entry_limited(filename, &mut archive, part, &mut budget)? else {
+            continue;
+        };
+        let mut reader = Reader::from_str(&xml);
+        let mut in_row = false;
+        let mut in_cell = false;
+        let mut in_value = false;
+        let mut in_inline_text = false;
+        let mut cell_type = String::new();
+        let mut cell_ref = String::new();
+        let mut cell_value = String::new();
+        let mut row_values: Vec<String> = Vec::new();
+        let mut row_ref = String::new();
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(event)) => {
+                    let local = local_name(event.name().as_ref());
+                    if local == "row" {
+                        in_row = true;
+                        row_values.clear();
+                        row_ref = "row".to_string();
+                        for attr in event.attributes().flatten() {
+                            if attr.key.as_ref() == "r"
+                                && let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
+                            {
+                                row_ref = value.trim().to_string();
+                            }
+                        }
+                    } else if local == "c" && in_row {
+                        in_cell = true;
+                        cell_type.clear();
+                        cell_ref.clear();
+                        cell_value.clear();
+                        for attr in event.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                "r" => {
+                                    if let Ok(value) =
+                                        attr.normalized_value(XmlVersion::Implicit1_0)
+                                    {
+                                        cell_ref = value.trim().to_string();
+                                    }
+                                }
+                                "t" => {
+                                    if let Ok(value) =
+                                        attr.normalized_value(XmlVersion::Implicit1_0)
+                                    {
+                                        cell_type = value.trim().to_string();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if local == "v" && in_cell {
+                        in_value = true;
+                    } else if local == "is" && in_cell {
+                        in_inline_text = true;
+                    } else if local == "t" && (in_inline_text || in_cell) {
+                        in_value = true;
+                    }
+                }
+                Ok(Event::Empty(event)) if in_row => {
+                    let local = local_name(event.name().as_ref());
+                    if local == "c" {
+                        let mut reference = String::new();
+                        let mut kind = String::new();
+                        for attr in event.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                "r" => {
+                                    if let Ok(value) =
+                                        attr.normalized_value(XmlVersion::Implicit1_0)
+                                    {
+                                        reference = value.trim().to_string();
+                                    }
+                                }
+                                "t" => {
+                                    if let Ok(value) =
+                                        attr.normalized_value(XmlVersion::Implicit1_0)
+                                    {
+                                        kind = value.trim().to_string();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let _ = (reference, kind);
+                    }
+                }
+                Ok(Event::Text(event)) if in_value => {
+                    cell_value.push_str(&event.xml10_content());
+                }
+                Ok(Event::End(event)) => {
+                    let local = local_name(event.name().as_ref());
+                    if (local == "v" || local == "t") && in_value {
+                        in_value = false;
+                    } else if local == "is" {
+                        in_inline_text = false;
+                    } else if local == "c" && in_cell {
+                        in_cell = false;
+                        let mut value = normalize_ws(&cell_value);
+                        if cell_type == "s"
+                            && let Ok(index) = value.parse::<usize>()
+                            && let Some(shared) = shared_strings.get(index)
+                        {
+                            value = shared.clone();
+                        }
+                        if !value.is_empty() {
+                            let label = if cell_ref.is_empty() {
+                                "cell".to_string()
+                            } else {
+                                cell_ref.clone()
+                            };
+                            row_values.push(format!("{label}={value}"));
+                        }
+                    } else if local == "row" && in_row {
+                        in_row = false;
+                        if !row_values.is_empty() {
+                            let text = row_values.join(" | ");
+                            let locator = format!("sheet{}!{}", sheet_number + 1, row_ref);
+                            all_text.push_str(&text);
+                            all_text.push('\n');
+                            blocks.push(ExtractedBlock {
+                                locator,
+                                text,
+                                explicit_requirement: false,
+                                heading: false,
+                            });
+                        }
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Err(error) => {
+                    return Err(PrdError::Extraction {
+                        filename: filename.to_string(),
+                        reason: format!("malformed Excel worksheet `{part}`: {error}"),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(ExtractedDocument {
+        text: all_text.trim().to_string(),
+        blocks,
+    })
+}
+
+fn extract_xml_requirements(
+    filename: &str,
+    xml: &str,
+    locator_prefix: &str,
+) -> Result<ExtractedDocument, PrdError> {
+    let requirement_names = [
+        "requirement",
+        "intent",
+        "story",
+        "userstory",
+        "user-story",
+        "feature",
+        "capability",
+        "acceptancecriterion",
+        "acceptance-criterion",
+    ];
+    let mut explicit_blocks = Vec::new();
+    let mut fallback_blocks = Vec::new();
+    let mut reader = Reader::from_str(xml);
+    let mut path: Vec<String> = Vec::new();
+    let mut occurrences: HashMap<String, usize> = HashMap::new();
+    let mut requirement_stack: Vec<(String, usize, String, bool)> = Vec::new();
+    let mut current_text = String::new();
+    let mut all_text = String::new();
+    let mut element_text = String::new();
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                depth += 1;
+                let local = local_name(event.name().as_ref());
+                let count = occurrences.entry(local.clone()).or_insert(0);
+                *count += 1;
+                let locator_segment = if *count > 1 {
+                    format!("{local}[{}]", *count)
+                } else {
+                    local.clone()
+                };
+                path.push(locator_segment);
+                let locator = format!("{locator_prefix}/{}", path.join("/"));
+                let is_requirement = requirement_names.contains(&local.as_str());
+                let mut attr_text = String::new();
+                for attr in event.attributes().flatten() {
+                    let key = local_name(attr.key.as_ref());
+                    if matches!(
+                        key.as_str(),
+                        "text" | "statement" | "description" | "title" | "name" | "summary"
+                    ) && let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
+                    {
+                        let value = normalize_ws(&value);
+                        if !value.is_empty() {
+                            if !attr_text.is_empty() {
+                                attr_text.push(' ');
+                            }
+                            attr_text.push_str(&value);
+                        }
+                    }
+                }
+                if is_requirement || !requirement_stack.is_empty() {
+                    requirement_stack.push((locator.clone(), depth, attr_text, is_requirement));
+                } else if !attr_text.is_empty() {
+                    fallback_blocks.push(ExtractedBlock {
+                        locator: locator.clone(),
+                        text: attr_text,
+                        explicit_requirement: false,
+                        heading: false,
+                    });
+                }
+                element_text.clear();
+            }
+            Ok(Event::Empty(event)) => {
+                let local = local_name(event.name().as_ref());
+                let count = occurrences.entry(local.clone()).or_insert(0);
+                *count += 1;
+                let locator_segment = if *count > 1 {
+                    format!("{local}[{}]", *count)
+                } else {
+                    local.clone()
+                };
+                let mut temp_path = path.clone();
+                temp_path.push(locator_segment);
+                let locator = format!("{locator_prefix}/{}", temp_path.join("/"));
+                let mut attr_text = String::new();
+                for attr in event.attributes().flatten() {
+                    let key = local_name(attr.key.as_ref());
+                    if matches!(
+                        key.as_str(),
+                        "text"
+                            | "statement"
+                            | "description"
+                            | "title"
+                            | "name"
+                            | "summary"
+                            | "value"
+                            | "label"
+                    ) && let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
+                    {
+                        let value = normalize_ws(&value);
+                        if !value.is_empty() {
+                            if !attr_text.is_empty() {
+                                attr_text.push(' ');
+                            }
+                            attr_text.push_str(&value);
+                        }
+                    }
+                }
+                if !attr_text.is_empty() {
+                    explicit_blocks.push(ExtractedBlock {
+                        locator,
+                        text: attr_text,
+                        explicit_requirement: requirement_names.contains(&local.as_str()),
+                        heading: false,
+                    });
+                }
+            }
+            Ok(Event::Text(event)) => {
+                let text = event.xml10_content().into_owned();
+                let text = normalize_ws(&text);
+                if !text.is_empty() {
+                    all_text.push_str(&text);
+                    all_text.push('\n');
+                    if !requirement_stack.is_empty() {
+                        current_text.push(' ');
+                        current_text.push_str(&text);
+                    } else {
+                        element_text = text;
+                    }
+                }
+            }
+            Ok(Event::End(event)) => {
+                let end_local = local_name(event.name().as_ref());
+                if let Some((locator, start_depth, attr_text, is_requirement)) =
+                    requirement_stack.last().cloned()
+                {
+                    if start_depth == depth {
+                        requirement_stack.pop();
+                        let mut statement = normalize_ws(&current_text);
+                        current_text.clear();
+                        if statement.is_empty() {
+                            statement = attr_text;
+                        }
+                        if requirement_stack.is_empty()
+                            && requirement_names.contains(&end_local.as_str())
+                            && !statement.is_empty()
+                        {
+                            explicit_blocks.push(ExtractedBlock {
+                                locator,
+                                text: statement,
+                                explicit_requirement: is_requirement,
+                                heading: false,
+                            });
+                        } else if !requirement_stack.is_empty() && !statement.is_empty() {
+                            current_text = statement;
+                        }
+                    }
+                } else if !element_text.is_empty() {
+                    let locator = format!("{locator_prefix}/{}", path.join("/"));
+                    fallback_blocks.push(ExtractedBlock {
+                        locator,
+                        text: element_text.clone(),
+                        explicit_requirement: false,
+                        heading: false,
+                    });
+                    element_text.clear();
+                }
+                path.pop();
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::CData(event)) => {
+                let text = normalize_ws(event.as_ref());
+                if !text.is_empty() {
+                    all_text.push_str(&text);
+                    all_text.push('\n');
+                    if !requirement_stack.is_empty() {
+                        current_text.push(' ');
+                        current_text.push_str(&text);
+                    } else {
+                        element_text = text;
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(error) => {
+                return Err(PrdError::Extraction {
+                    filename: filename.to_string(),
+                    reason: format!("malformed XML: {error}"),
+                });
+            }
+            _ => {}
+        }
+    }
+    let blocks = if !explicit_blocks.is_empty() {
+        explicit_blocks
+    } else {
+        fallback_blocks
+    };
+    Ok(ExtractedDocument {
+        text: if all_text.trim().is_empty() {
+            blocks
+                .iter()
+                .map(|block| block.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            all_text.trim().to_string()
+        },
+        blocks,
+    })
+}
+
+fn extract_drawio(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdError> {
+    let xml = parse_utf8(bytes, filename)?;
+    let mut blocks = Vec::new();
+    let mut all_text = String::new();
+    let mut reader = Reader::from_str(&xml);
+    let mut in_diagram = false;
+    let mut diagram_text = String::new();
+    let mut cell_index = 0usize;
+    let mut diagram_index = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                let local = local_name(event.name().as_ref());
+                if local == "diagram" {
+                    in_diagram = true;
+                    diagram_index += 1;
+                    diagram_text.clear();
+                } else if in_diagram {
+                    for attr in event.attributes().flatten() {
+                        let key = local_name(attr.key.as_ref());
+                        if matches!(key.as_str(), "value" | "label")
+                            && let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
+                        {
+                            let text = normalize_ws(&strip_html_tags(&value));
+                            if !text.is_empty() {
+                                cell_index += 1;
+                                blocks.push(ExtractedBlock {
+                                    locator: format!("{filename}:/diagram/{}", cell_index),
+                                    text: text.clone(),
+                                    explicit_requirement: true,
+                                    heading: false,
+                                });
+                                all_text.push_str(&text);
+                                all_text.push('\n');
+                            }
+                        }
+                    }
+                }
+                if !in_diagram || local == "diagram" {
+                    for attr in event.attributes().flatten() {
+                        let key = local_name(attr.key.as_ref());
+                        if matches!(key.as_str(), "value" | "label")
+                            && local != "diagram"
+                            && let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
+                        {
+                            let text = normalize_ws(&strip_html_tags(&value));
+                            if !text.is_empty() {
+                                cell_index += 1;
+                                blocks.push(ExtractedBlock {
+                                    locator: format!("{filename}:/node/{cell_index}"),
+                                    text: text.clone(),
+                                    explicit_requirement: true,
+                                    heading: false,
+                                });
+                                all_text.push_str(&text);
+                                all_text.push('\n');
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                let local = local_name(event.name().as_ref());
+                for attr in event.attributes().flatten() {
+                    let key = local_name(attr.key.as_ref());
+                    if matches!(key.as_str(), "value" | "label")
+                        && local != "diagram"
+                        && let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
+                    {
+                        let text = normalize_ws(&strip_html_tags(&value));
+                        if !text.is_empty() {
+                            cell_index += 1;
+                            blocks.push(ExtractedBlock {
+                                locator: format!("{filename}:/node/{cell_index}"),
+                                text: text.clone(),
+                                explicit_requirement: true,
+                                heading: false,
+                            });
+                            all_text.push_str(&text);
+                            all_text.push('\n');
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(event)) if in_diagram => {
+                diagram_text.push_str(&event.xml10_content());
+            }
+            Ok(Event::End(event)) if local_name(event.name().as_ref()) == "diagram" => {
+                in_diagram = false;
+                let compressed = diagram_text.trim();
+                if !compressed.is_empty() && !compressed.starts_with('<') {
+                    let decoded = decode_compressed_drawio(compressed).map_err(|reason| {
+                        PrdError::Extraction {
+                            filename: filename.to_string(),
+                            reason,
+                        }
+                    })?;
+                    let page_locator = format!("{filename}/diagram-{diagram_index}");
+                    let inner = extract_drawio(&page_locator, decoded.as_bytes())?;
+                    blocks.extend(inner.blocks);
+                    if !inner.text.is_empty() {
+                        all_text.push_str(&inner.text);
+                        all_text.push('\n');
+                    }
+                }
+                diagram_text.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(error) => {
+                return Err(PrdError::Extraction {
+                    filename: filename.to_string(),
+                    reason: format!("malformed draw.io XML: {error}"),
+                });
+            }
+            _ => {}
+        }
+    }
+    if blocks.is_empty() {
+        return Err(PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: "draw.io document carries no labelled nodes".to_string(),
+        });
+    }
+    Ok(ExtractedDocument {
+        text: all_text.trim().to_string(),
+        blocks,
+    })
+}
+
+fn decode_compressed_drawio(input: &str) -> Result<String, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(input.trim())
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(input.trim()))
+        .map_err(|error| format!("draw.io compressed diagram is not valid base64: {error}"))?;
+    let mut decoder = DeflateDecoder::new(bytes.as_slice());
+    let mut decoded_bytes = Vec::new();
+    let mut limited = Read::take(&mut decoder, MAX_EXTRACTED_PART_BYTES as u64 + 1);
+    limited
+        .read_to_end(&mut decoded_bytes)
+        .map_err(|error| format!("draw.io diagram deflate failed: {error}"))?;
+    if decoded_bytes.len() > MAX_EXTRACTED_PART_BYTES {
+        return Err(format!(
+            "draw.io compressed diagram exceeds the {MAX_EXTRACTED_PART_BYTES}-byte extraction limit"
+        ));
+    }
+    let decoded = String::from_utf8(decoded_bytes)
+        .map_err(|error| format!("draw.io compressed diagram is not valid UTF-8: {error}"))?;
+    let percent_decoded = percent_decode(&decoded);
+    if percent_decoded.trim_start().starts_with('<') {
+        Ok(percent_decoded)
+    } else {
+        Ok(decoded)
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && let Ok(value) = u8::from_str_radix(hex, 16)
+        {
+            out.push(value);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_pdf(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdError> {
+    let text = pdf_extract::extract_text_from_mem(bytes).map_err(|error| PrdError::Extraction {
+        filename: filename.to_string(),
+        reason: format!("PDF text extraction failed: {error}"),
+    })?;
+    let normalized = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if normalized.is_empty() {
+        return Err(PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: "PDF contains no extractable text (scanned/image PDFs are not supported)"
+                .to_string(),
+        });
+    }
+    let blocks = line_blocks(&normalized, filename, false);
+    Ok(ExtractedDocument {
+        text: normalized,
+        blocks,
+    })
+}
+
+/// Extracts normalized text and locator blocks from one document.
+pub fn extract_document_text(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdError> {
+    if bytes.is_empty() {
+        return Err(PrdError::EmptyFile {
+            filename: filename.to_string(),
+        });
+    }
+    if bytes.len() > MAX_PRD_FILE_BYTES {
+        return Err(PrdError::FileTooLarge {
+            filename: filename.to_string(),
+            bytes: bytes.len(),
+        });
+    }
+    let format = SourceFormat::from_filename(filename).ok_or_else(|| {
+        let extension = Path::new(filename)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_string();
+        PrdError::UnsupportedFormat {
+            filename: filename.to_string(),
+            extension,
+        }
+    })?;
+    match format {
+        SourceFormat::Markdown => {
+            let text = parse_utf8(bytes, filename)?;
+            let blocks = line_blocks(&text, filename, true);
+            Ok(ExtractedDocument {
+                text: text.trim().to_string(),
+                blocks,
+            })
+        }
+        SourceFormat::Pdf => extract_pdf(filename, bytes),
+        SourceFormat::Word => extract_docx(filename, bytes),
+        SourceFormat::Powerpoint => extract_pptx(filename, bytes),
+        SourceFormat::Excel => extract_xlsx(filename, bytes),
+        SourceFormat::Drawio => extract_drawio(filename, bytes),
+        SourceFormat::Web => {
+            let text = parse_utf8(bytes, filename)?;
+            let extracted = html_to_text(&text);
+            if extracted.trim().is_empty() {
+                return Err(PrdError::Extraction {
+                    filename: filename.to_string(),
+                    reason: "web document contains no extractable text".to_string(),
+                });
+            }
+            let blocks = line_blocks(&extracted, filename, false);
+            Ok(ExtractedDocument {
+                text: extracted,
+                blocks,
+            })
+        }
+        SourceFormat::Xml => {
+            let text = parse_utf8(bytes, filename)?;
+            extract_xml_requirements(filename, &text, filename)
+        }
+    }
+}
+
+fn strip_list_prefix(line: &str) -> (&str, bool) {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        return (rest.trim(), true);
+    }
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        let rest = &trimmed[digits.len()..];
+        if let Some(rest) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            return (rest.trim(), true);
+        }
+    }
+    (trimmed, false)
+}
+
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (index, ch) in chars.iter().copied().enumerate() {
+        current.push(ch);
+        if matches!(ch, '.' | '!' | '?') {
+            let next = chars.get(index + 1).copied();
+            if next.is_none() || next.is_some_and(|c| c.is_whitespace()) {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    sentences.push(trimmed.to_string());
+                }
+                current.clear();
+            }
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        sentences.push(trimmed.to_string());
+    }
+    if sentences.is_empty() {
+        sentences.push(text.trim().to_string());
+    }
+    sentences
+}
+
+fn is_normative(statement: &str) -> bool {
+    let upper = statement.to_ascii_uppercase();
+    ["SHALL", "MUST", "MUST NOT", "SHOULD", "REQUIRED", "WILL"]
+        .iter()
+        .any(|needle| {
+            upper
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != ' ')
+                .any(|word| word.trim() == *needle)
+                || upper.contains(&format!(" {needle} "))
+                || upper.starts_with(&format!("{needle} "))
+        })
+}
+
+fn atomize_blocks(blocks: &[ExtractedBlock]) -> Vec<(String, String)> {
+    let explicit: Vec<&ExtractedBlock> = blocks
+        .iter()
+        .filter(|block| block.explicit_requirement)
+        .collect();
+    if !explicit.is_empty() {
+        let mut atoms = Vec::new();
+        for block in explicit {
+            let statement = normalize_ws(&block.text);
+            if !statement.is_empty() {
+                atoms.push((block.locator.clone(), statement));
+            }
+        }
+        if !atoms.is_empty() {
+            return atoms;
+        }
+    }
+
+    let mut units: Vec<(String, String, bool)> = Vec::new(); // locator, text, is_list_like
+    for block in blocks.iter().filter(|block| !block.heading) {
+        let (stripped, list_like) = strip_list_prefix(&block.text);
+        if stripped.is_empty() {
+            continue;
+        }
+        let is_row = block.text.contains('|');
+        if list_like || is_row {
+            units.push((block.locator.clone(), normalize_ws(stripped), true));
+        } else {
+            for (sentence_index, sentence) in split_sentences(stripped).into_iter().enumerate() {
+                units.push((
+                    format!("{}#s{}", block.locator, sentence_index + 1),
+                    normalize_ws(&sentence),
+                    false,
+                ));
+            }
+        }
+    }
+    let selected: Vec<(String, String)> = units
+        .iter()
+        .filter(|(_, text, is_list_like)| *is_list_like || is_normative(text))
+        .map(|(locator, text, _)| (locator.clone(), text.clone()))
+        .collect();
+    if !selected.is_empty() {
+        return selected;
+    }
+    // Fall back to all non-empty units so no document content is dropped.
+    units
+        .into_iter()
+        .map(|(locator, text, _)| (locator, text))
+        .filter(|(_, text)| !text.is_empty())
+        .collect::<Vec<_>>()
+}
+
+/// Extracts deterministic atomic document intents for one source id.
+pub fn extract_document_intents(
+    source_id: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<Vec<DocumentIntent>, PrdError> {
+    let extracted = extract_document_text(filename, bytes)?;
+    let atoms = atomize_blocks(&extracted.blocks);
+    Ok(atoms
+        .into_iter()
+        .enumerate()
+        .map(|(index, (locator, statement))| DocumentIntent {
+            id: format!("{source_id}-i{}", index + 1),
+            source_id: source_id.to_string(),
+            locator,
+            statement,
+        })
+        .collect())
+}
+
+fn make_title(statement: &str, index: usize) -> String {
+    let mut title = statement.trim().to_string();
+    for separator in [". ", ": ", " — ", " - "] {
+        if let Some((head, _)) = title.split_once(separator)
+            && head.trim().len() >= 12
+        {
+            title = head.trim().to_string();
+            break;
+        }
+    }
+    if title.chars().count() > 72 {
+        let mut cut = String::new();
+        for word in title.split_whitespace() {
+            let candidate_len =
+                cut.chars().count() + if cut.is_empty() { 0 } else { 1 } + word.chars().count();
+            if candidate_len > 71 {
+                break;
+            }
+            if !cut.is_empty() {
+                cut.push(' ');
+            }
+            cut.push_str(word);
+        }
+        title = if cut.is_empty() {
+            title.chars().take(71).collect()
+        } else {
+            format!("{cut}…")
+        };
+    }
+    if title.trim().is_empty() {
+        format!("Idea {}", index + 1)
+    } else {
+        title
+    }
+}
+
+/// Drafts atomic idea candidates partitioning the document intents.
+pub fn draft_atomic_ideas(intents: &[DocumentIntent]) -> Vec<IdeaCandidate> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    let mut index_by_statement: HashMap<String, usize> = HashMap::new();
+    for intent in intents {
+        let statement = normalize_ws(&intent.statement);
+        if statement.is_empty() {
+            continue;
+        }
+        match index_by_statement.get(&statement).copied() {
+            Some(index) => groups[index].1.push(intent.id.clone()),
+            None => {
+                index_by_statement.insert(statement.clone(), groups.len());
+                groups.push((statement, vec![intent.id.clone()]));
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(index, (statement, covers))| IdeaCandidate {
+            id: format!("idea-{}", index + 1),
+            title: make_title(&statement, index),
+            intent: statement.clone(),
+            covers,
+            acceptance: vec![format!(
+                "The delivered change satisfies the requirement intent: {statement}"
+            )],
+        })
+        .collect()
+}
+
+/// Resolves the canonical bestpractices guideline documents: the real
+/// sidecar's ids when present, otherwise the canonical volume ids.
+pub fn resolve_guideline_documents(library_document_ids: Option<&[String]>) -> Vec<String> {
+    let mut documents = Vec::new();
+    if let Some(ids) = library_document_ids {
+        for guideline in GUIDELINE_DOCUMENTS {
+            if ids.iter().any(|id| id == guideline) {
+                documents.push(guideline.to_string());
+            }
+        }
+    }
+    for guideline in GUIDELINE_DOCUMENTS {
+        if !documents.iter().any(|doc| doc == guideline) {
+            documents.push(guideline.to_string());
+        }
+    }
+    documents
+}
+
+/// Validates the upload set, extracts intents, drafts ideas, and builds the
+/// discovery manifest plus the raw source files to store.
+pub fn prepare_discovery(
+    discovery_id: &str,
+    files: Vec<PrdFile>,
+    guideline_documents: Vec<String>,
+) -> Result<PreparedDiscovery, PrdError> {
+    if !valid_discovery_id(discovery_id) {
+        return Err(invalid_discovery_id(discovery_id));
+    }
+    if files.is_empty() {
+        return Err(PrdError::NoFiles);
+    }
+    if files.len() > MAX_PRD_FILES {
+        return Err(PrdError::TooManyFiles { count: files.len() });
+    }
+    let total_bytes: usize = files.iter().map(|file| file.bytes.len()).sum();
+    if total_bytes > MAX_PRD_TOTAL_BYTES {
+        return Err(PrdError::TotalTooLarge { bytes: total_bytes });
+    }
+    let mut sources = Vec::new();
+    let mut document_intents = Vec::new();
+    let mut source_files = Vec::new();
+    for (index, file) in files.into_iter().enumerate() {
+        if file.bytes.is_empty() {
+            return Err(PrdError::EmptyFile {
+                filename: file.filename,
+            });
+        }
+        if file.bytes.len() > MAX_PRD_FILE_BYTES {
+            return Err(PrdError::FileTooLarge {
+                filename: file.filename,
+                bytes: file.bytes.len(),
+            });
+        }
+        let format = SourceFormat::from_filename(&file.filename).ok_or_else(|| {
+            let extension = Path::new(&file.filename)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("")
+                .to_string();
+            PrdError::UnsupportedFormat {
+                filename: file.filename.clone(),
+                extension,
+            }
+        })?;
+        let source_id = source_id_for(index);
+        let intents = extract_document_intents(&source_id, &file.filename, &file.bytes)?;
+        if intents.is_empty() {
+            return Err(PrdError::Extraction {
+                filename: file.filename.clone(),
+                reason: "no requirement intents were extracted from the document".to_string(),
+            });
+        }
+        let stored_path = safe_stored_name(index, &file.filename);
+        let sha256 = sha256_bytes(&file.bytes);
+        let byte_len = file.bytes.len();
+        sources.push(SourceDocument {
+            id: source_id,
+            filename: file.filename,
+            stored_path: stored_path.clone(),
+            format,
+            sha256,
+            byte_len,
+        });
+        document_intents.extend(intents);
+        if document_intents.len() > MAX_PRD_DOCUMENT_INTENTS {
+            return Err(PrdError::TooManyIntents {
+                count: document_intents.len(),
+            });
+        }
+        source_files.push(StoredSourceFile {
+            stored_path,
+            bytes: file.bytes,
+        });
+    }
+    let ideas = draft_atomic_ideas(&document_intents);
+    let guideline_documents = if guideline_documents.is_empty() {
+        resolve_guideline_documents(None)
+    } else {
+        guideline_documents
+    };
+    let manifest = PrdDiscoveryManifest {
+        discovery_id: discovery_id.to_string(),
+        sources,
+        guideline_documents,
+        document_intents,
+        ideas,
+        proof: None,
+        created_tickets: Vec::new(),
+    };
+    Ok(PreparedDiscovery {
+        manifest,
+        source_files,
+    })
+}
+
+/// Computes the deterministic coverage gaps (the same predicate as the Lean
+/// proof). An empty vector means the idea intents completely meet the
+/// document intents.
+pub fn coverage_gaps(manifest: &PrdDiscoveryManifest) -> Vec<String> {
+    let mut gaps = Vec::new();
+    if manifest.discovery_id.trim().is_empty() {
+        gaps.push("the discovery manifest declares no discovery id".to_string());
+    }
+    if manifest.sources.is_empty() {
+        gaps.push("the discovery manifest records no source documents".to_string());
+    }
+    if manifest.document_intents.is_empty() {
+        gaps.push("no document intents were extracted from the provided documents".to_string());
+    }
+    if manifest.ideas.is_empty() {
+        gaps.push("no idea candidates were drafted from the document intents".to_string());
+    }
+    let mut intent_ids = HashSet::new();
+    for intent in &manifest.document_intents {
+        if !intent_ids.insert(intent.id.as_str()) {
+            gaps.push(format!("duplicate document intent id `{}`", intent.id));
+        }
+        if intent.statement.trim().is_empty() {
+            gaps.push(format!(
+                "document intent `{}` has an empty statement",
+                intent.id
+            ));
+        }
+    }
+    let mut idea_ids = HashSet::new();
+    let mut cover_counts: HashMap<&str, usize> = HashMap::new();
+    for idea in &manifest.ideas {
+        if !idea_ids.insert(idea.id.as_str()) {
+            gaps.push(format!("duplicate idea id `{}`", idea.id));
+        }
+        if idea.title.trim().is_empty() || idea.intent.trim().is_empty() {
+            gaps.push(format!(
+                "idea `{}` has an empty title or intent statement",
+                idea.id
+            ));
+        }
+        if idea.covers.is_empty() {
+            gaps.push(format!("idea `{}` covers no document intents", idea.id));
+        }
+        for covered in &idea.covers {
+            *cover_counts.entry(covered.as_str()).or_insert(0) += 1;
+            match manifest
+                .document_intents
+                .iter()
+                .find(|intent| intent.id == *covered)
+            {
+                None => gaps.push(format!(
+                    "idea `{}` covers unknown document intent `{covered}`",
+                    idea.id
+                )),
+                Some(intent) => {
+                    if intent.statement.trim() != idea.intent.trim() {
+                        gaps.push(format!(
+                            "idea `{}` intent statement does not match covered document intent `{covered}`",
+                            idea.id
+                        ));
+                    }
+                    if intent.statement.trim().is_empty() {
+                        gaps.push(format!(
+                            "document intent `{covered}` has an empty statement"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for intent in &manifest.document_intents {
+        match cover_counts.get(intent.id.as_str()).copied().unwrap_or(0) {
+            0 => gaps.push(format!(
+                "document intent `{}` is not covered by any idea",
+                intent.id
+            )),
+            1 => {}
+            count => gaps.push(format!(
+                "document intent `{}` is covered {count} times (atomic ideas must cover it exactly once)",
+                intent.id
+            )),
+        }
+    }
+    gaps
+}
+
+fn validate_relative_manifest_path(path: &str) -> Result<(), String> {
+    if path.trim().is_empty() || path.contains('\\') {
+        return Err(format!("invalid stored source path `{path}`"));
+    }
+    let parsed = Path::new(path);
+    if parsed.is_absolute() {
+        return Err(format!("stored source path `{path}` must be relative"));
+    }
+    for component in parsed.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "stored source path `{path}` escapes the discovery directory"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_read_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+fn ensure_existing_dir_chain(base: &Path, relative: &Path) -> Result<PathBuf, String> {
+    let mut current = base.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::Normal(segment) => {
+                current.push(segment);
+                let metadata = std::fs::symlink_metadata(&current)
+                    .map_err(|error| format!("cannot inspect `{}`: {error}", current.display()))?;
+                if metadata.file_type().is_symlink() {
+                    return Err(format!("`{}` is a symlink", current.display()));
+                }
+                if !metadata.file_type().is_dir() {
+                    return Err(format!("`{}` is not a directory", current.display()));
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "path `{}` escapes the project boundary",
+                    relative.display()
+                ));
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn resolve_existing_discovery_dir(
+    project_root: &Path,
+    discovery_id: &str,
+) -> Result<PathBuf, String> {
+    if !valid_discovery_id(discovery_id) {
+        return Err(invalid_discovery_id(discovery_id).to_string());
+    }
+    let root = std::fs::canonicalize(project_root).map_err(|error| {
+        format!(
+            "cannot resolve project root `{}`: {error}",
+            project_root.display()
+        )
+    })?;
+    let discovery_root = ensure_existing_dir_chain(&root, Path::new(PRD_DISCOVERY_ROOT))?;
+    let canonical_root = std::fs::canonicalize(&discovery_root)
+        .map_err(|error| format!("cannot resolve `{}`: {error}", discovery_root.display()))?;
+    if canonical_root != discovery_root || !canonical_root.starts_with(&root) {
+        return Err(format!(
+            "PRD discovery root `{}` is outside the project boundary",
+            discovery_root.display()
+        ));
+    }
+    let dir = ensure_existing_dir_chain(&discovery_root, Path::new(discovery_id))?;
+    let canonical_dir = std::fs::canonicalize(&dir)
+        .map_err(|error| format!("cannot resolve `{}`: {error}", dir.display()))?;
+    if canonical_dir != dir || canonical_dir.parent() != Some(discovery_root.as_path()) {
+        return Err(format!(
+            "PRD discovery directory `{}` is outside the discovery boundary",
+            dir.display()
+        ));
+    }
+    Ok(canonical_dir)
+}
+
+fn ensure_confined_directory_for_write(
+    project_root: &Path,
+    relative: &Path,
+) -> Result<PathBuf, PrdError> {
+    let root = std::fs::canonicalize(project_root).map_err(|error| {
+        PrdError::Storage(format!(
+            "cannot resolve project root `{}`: {error}",
+            project_root.display()
+        ))
+    })?;
+    let mut current = root;
+    for component in relative.components() {
+        match component {
+            Component::Normal(segment) => {
+                current.push(segment);
+                match std::fs::symlink_metadata(&current) {
+                    Ok(metadata) => {
+                        if metadata.file_type().is_symlink() {
+                            return Err(PrdError::Storage(format!(
+                                "refusing to follow symlink `{}`",
+                                current.display()
+                            )));
+                        }
+                        if !metadata.file_type().is_dir() {
+                            return Err(PrdError::Storage(format!(
+                                "`{}` is not a directory",
+                                current.display()
+                            )));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::create_dir(&current) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let metadata =
+                                    std::fs::symlink_metadata(&current).map_err(|error| {
+                                        PrdError::Storage(format!(
+                                            "cannot inspect `{}`: {error}",
+                                            current.display()
+                                        ))
+                                    })?;
+                                if metadata.file_type().is_symlink()
+                                    || !metadata.file_type().is_dir()
+                                {
+                                    return Err(PrdError::Storage(format!(
+                                        "`{}` is not a confined directory",
+                                        current.display()
+                                    )));
+                                }
+                            }
+                            Err(error) => {
+                                return Err(PrdError::Storage(format!(
+                                    "could not create directory `{}`: {error}",
+                                    current.display()
+                                )));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        return Err(PrdError::Storage(format!(
+                            "cannot inspect `{}`: {error}",
+                            current.display()
+                        )));
+                    }
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(PrdError::Storage(format!(
+                    "path `{}` escapes the project boundary",
+                    relative.display()
+                )));
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn write_confined_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), PrdError> {
+    if filename.is_empty() || filename == "." || filename == ".." || filename.contains(['/', '\\'])
+    {
+        return Err(PrdError::Storage(format!(
+            "invalid confined file name `{filename}`"
+        )));
+    }
+    let target = dir.join(filename);
+    let temp = dir.join(format!(".{filename}.tmp-{}", Uuid::new_v4().simple()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(PrdError::Storage(error.to_string()));
+    }
+    if let Err(error) = std::fs::rename(&temp, &target) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(PrdError::Storage(error.to_string()));
+    }
+    Ok(())
+}
+
+fn read_confined_source(discovery_dir: &Path, stored_path: &str) -> Result<Vec<u8>, String> {
+    validate_relative_manifest_path(stored_path)?;
+    let components: Vec<_> = Path::new(stored_path)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(segment) => Some(segment),
+            Component::CurDir => None,
+            _ => None,
+        })
+        .collect();
+    if components.is_empty() {
+        return Err(format!("stored source `{stored_path}` has no file name"));
+    }
+    let mut current = discovery_dir.to_path_buf();
+    for (index, segment) in components.iter().enumerate() {
+        current.push(segment);
+        let metadata = std::fs::symlink_metadata(&current).map_err(|error| {
+            format!("stored source `{stored_path}` cannot be inspected: {error}")
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "stored source `{stored_path}` resolves through a symlink"
+            ));
+        }
+        if index + 1 < components.len() {
+            if !metadata.file_type().is_dir() {
+                return Err(format!(
+                    "stored source `{stored_path}` has a non-directory parent component"
+                ));
+            }
+        } else if !metadata.file_type().is_file() {
+            return Err(format!(
+                "stored source `{stored_path}` is not a regular file"
+            ));
+        }
+    }
+    let resolved = std::fs::canonicalize(&current)
+        .map_err(|error| format!("stored source `{stored_path}` cannot be read: {error}"))?;
+    if !resolved.starts_with(discovery_dir) || resolved != current {
+        return Err(format!(
+            "stored source `{stored_path}` resolves outside the discovery directory"
+        ));
+    }
+    let file = open_read_no_follow(&resolved)
+        .map_err(|error| format!("stored source `{stored_path}` cannot be read: {error}"))?;
+    let mut bytes = Vec::new();
+    let mut limited = Read::take(file, MAX_PRD_FILE_BYTES as u64 + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("stored source `{stored_path}` cannot be read: {error}"))?;
+    if bytes.len() > MAX_PRD_FILE_BYTES {
+        return Err(format!(
+            "stored source `{stored_path}` exceeds the {MAX_PRD_FILE_BYTES}-byte limit"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Loads and parses one discovery manifest.
+pub fn load_manifest(
+    project_root: &Path,
+    discovery_id: &str,
+) -> Result<PrdDiscoveryManifest, String> {
+    let dir = resolve_existing_discovery_dir(project_root, discovery_id)?;
+    let path = dir.join(PRD_DISCOVERY_MANIFEST);
+    let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+        format!(
+            "PRD discovery manifest `{}` is missing or unreadable: {error}",
+            path.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "PRD discovery manifest `{}` must not be a symlink",
+            path.display()
+        ));
+    }
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "PRD discovery manifest `{}` is not a regular file",
+            path.display()
+        ));
+    }
+    let file = open_read_no_follow(&path).map_err(|error| {
+        format!(
+            "PRD discovery manifest `{}` is missing or unreadable: {error}",
+            path.display()
+        )
+    })?;
+    let mut raw = String::new();
+    let mut limited = Read::take(file, MAX_PRD_TOTAL_BYTES as u64 + 1);
+    limited.read_to_string(&mut raw).map_err(|error| {
+        format!(
+            "PRD discovery manifest `{}` is missing or unreadable: {error}",
+            path.display()
+        )
+    })?;
+    if raw.len() > MAX_PRD_TOTAL_BYTES {
+        return Err(format!(
+            "PRD discovery manifest `{}` exceeds the {MAX_PRD_TOTAL_BYTES}-byte limit",
+            path.display()
+        ));
+    }
+    let manifest: PrdDiscoveryManifest = serde_json::from_str(&raw)
+        .map_err(|error| format!("PRD discovery manifest is malformed: {error}"))?;
+    if manifest.discovery_id != discovery_id {
+        return Err(format!(
+            "manifest discovery_id `{}` does not match requested discovery `{discovery_id}`",
+            manifest.discovery_id
+        ));
+    }
+    Ok(manifest)
+}
+
+/// Persists a discovery manifest.
+pub fn write_manifest(
+    project_root: &Path,
+    manifest: &PrdDiscoveryManifest,
+) -> Result<(), PrdError> {
+    if !valid_discovery_id(&manifest.discovery_id) {
+        return Err(invalid_discovery_id(&manifest.discovery_id));
+    }
+    let relative = Path::new(PRD_DISCOVERY_ROOT).join(&manifest.discovery_id);
+    let dir = ensure_confined_directory_for_write(project_root, &relative)?;
+    let raw = serde_json::to_vec_pretty(manifest)
+        .map_err(|error| PrdError::Storage(error.to_string()))?;
+    write_confined_file(&dir, PRD_DISCOVERY_MANIFEST, &raw)
+}
+
+/// Writes one source file under the confined discovery directory.
+pub fn write_discovery_source(
+    project_root: &Path,
+    discovery_id: &str,
+    stored_path: &str,
+    bytes: &[u8],
+) -> Result<(), PrdError> {
+    if !valid_discovery_id(discovery_id) {
+        return Err(invalid_discovery_id(discovery_id));
+    }
+    validate_relative_manifest_path(stored_path).map_err(PrdError::Storage)?;
+    let relative = Path::new(PRD_DISCOVERY_ROOT)
+        .join(discovery_id)
+        .join(stored_path);
+    let file_name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| PrdError::Storage(format!("invalid stored source path `{stored_path}`")))?
+        .to_string();
+    let parent = relative
+        .parent()
+        .ok_or_else(|| PrdError::Storage(format!("invalid stored source path `{stored_path}`")))?;
+    let parent = ensure_confined_directory_for_write(project_root, parent)?;
+    write_confined_file(&parent, &file_name, bytes)
+}
+
+/// Validates the manifest against the actual source bytes: recomputes every
+/// digest, re-extracts intents from those bytes, and requires exact equality.
+pub fn validate_sources_and_intents(
+    project_root: &Path,
+    discovery_id: &str,
+    manifest: &PrdDiscoveryManifest,
+) -> Result<(Vec<PrdSourceBinding>, Vec<DocumentIntent>), String> {
+    if manifest.discovery_id != discovery_id {
+        return Err(format!(
+            "manifest discovery_id `{}` does not match requested discovery `{discovery_id}`",
+            manifest.discovery_id
+        ));
+    }
+    if manifest.sources.is_empty() {
+        return Err("manifest records no source documents".to_string());
+    }
+    let dir = resolve_existing_discovery_dir(project_root, discovery_id)?;
+    let mut source_ids = HashSet::new();
+    let mut recomputed_intents = Vec::new();
+    let mut bindings = Vec::new();
+    for source in &manifest.sources {
+        if !source_ids.insert(source.id.as_str()) {
+            return Err(format!("duplicate source id `{}`", source.id));
+        }
+        if safe_stored_name(0, &source.filename).is_empty() {
+            return Err(format!("source `{}` has an invalid filename", source.id));
+        }
+        let bytes = read_confined_source(&dir, &source.stored_path)?;
+        let actual_digest = sha256_bytes(&bytes);
+        if actual_digest != source.sha256 {
+            return Err(format!(
+                "source `{}` digest mismatch: manifest records {} but the stored bytes hash to {actual_digest}",
+                source.filename, source.sha256
+            ));
+        }
+        if source.byte_len != bytes.len() {
+            return Err(format!(
+                "source `{}` byte length mismatch: manifest records {} bytes but the stored file has {}",
+                source.filename,
+                source.byte_len,
+                bytes.len()
+            ));
+        }
+        let actual_format = SourceFormat::from_filename(&source.filename).ok_or_else(|| {
+            format!(
+                "source `{}` has an unsupported filename extension",
+                source.filename
+            )
+        })?;
+        if source.format != actual_format {
+            return Err(format!(
+                "source `{}` format mismatch: manifest records {} but the filename implies {}",
+                source.filename,
+                source.format.as_str(),
+                actual_format.as_str()
+            ));
+        }
+        let actual_intents = extract_document_intents(&source.id, &source.filename, &bytes)
+            .map_err(|error| error.to_string())?;
+        let manifest_intents: Vec<&DocumentIntent> = manifest
+            .document_intents
+            .iter()
+            .filter(|intent| intent.source_id == source.id)
+            .collect();
+        if manifest_intents.len() != actual_intents.len() {
+            return Err(format!(
+                "source `{}` re-extraction produced {} intents but the manifest declares {}",
+                source.filename,
+                actual_intents.len(),
+                manifest_intents.len()
+            ));
+        }
+        for (declared, actual) in manifest_intents.iter().zip(actual_intents.iter()) {
+            if declared.id != actual.id
+                || declared.locator != actual.locator
+                || declared.statement != actual.statement
+            {
+                return Err(format!(
+                    "source `{}` intent `{}` does not match deterministic re-extraction (expected id `{}` at `{}` with statement `{}`)",
+                    source.filename, declared.id, actual.id, actual.locator, actual.statement
+                ));
+            }
+            recomputed_intents.push(actual.clone());
+        }
+        bindings.push(PrdSourceBinding {
+            id: source.id.clone(),
+            filename: source.filename.clone(),
+            format: source.format,
+            sha256: actual_digest,
+        });
+    }
+    if manifest.document_intents.len() != recomputed_intents.len() {
+        return Err(format!(
+            "manifest declares {} document intents but source re-extraction found {}",
+            manifest.document_intents.len(),
+            recomputed_intents.len()
+        ));
+    }
+    Ok((bindings, recomputed_intents))
+}
+
+fn generate_prd_evidence_module(
+    discovery_id: &str,
+    bindings: &[PrdSourceBinding],
+    sources: &[SourceDocument],
+    intents: &[DocumentIntent],
+    ideas: &[IdeaCandidate],
+) -> String {
+    let mut module = String::new();
+    module.push_str(
+        "import Unicron.PrdDiscovery\n\nnamespace UnicronPrdGenerated\nopen Unicron.PrdDiscovery\n\n",
+    );
+    module.push_str("def evidence : Evidence := {\n");
+    let _ = writeln!(module, "  discoveryId := {},", lean_string(discovery_id));
+    module.push_str("  sources := [\n");
+    for (index, binding) in bindings.iter().enumerate() {
+        let comma = if index + 1 == bindings.len() { "" } else { "," };
+        let format = sources
+            .iter()
+            .find(|source| source.id == binding.id)
+            .map(|source| source.format)
+            .unwrap_or(binding.format);
+        let _ = writeln!(
+            module,
+            "    {{ id := {}, filename := {}, format := {}, sha256 := {} }}{comma}",
+            lean_string(&binding.id),
+            lean_string(&binding.filename),
+            format.lean_constructor(),
+            lean_string(&binding.sha256)
+        );
+    }
+    module.push_str("  ],\n  documentIntents := [\n");
+    for (index, intent) in intents.iter().enumerate() {
+        let comma = if index + 1 == intents.len() { "" } else { "," };
+        let _ = writeln!(
+            module,
+            "    {{ id := {}, sourceId := {}, locator := {}, statement := {} }}{comma}",
+            lean_string(&intent.id),
+            lean_string(&intent.source_id),
+            lean_string(&intent.locator),
+            lean_string(&intent.statement)
+        );
+    }
+    module.push_str("  ],\n  ideas := [\n");
+    for (index, idea) in ideas.iter().enumerate() {
+        let comma = if index + 1 == ideas.len() { "" } else { "," };
+        let covers = idea
+            .covers
+            .iter()
+            .map(|id| lean_string(id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let acceptance = idea
+            .acceptance
+            .iter()
+            .map(|item| lean_string(item))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            module,
+            "    {{ id := {}, title := {}, intent := {}, covers := [{}], acceptance := [{}] }}{comma}",
+            lean_string(&idea.id),
+            lean_string(&idea.title),
+            lean_string(&idea.intent),
+            covers,
+            acceptance
+        );
+    }
+    module.push_str("  ]\n}\n\nend UnicronPrdGenerated\n");
+    module
+}
+
+/// The deterministic theorem names proved for a verified discovery.
+pub fn proof_theorem_names() -> Vec<String> {
+    [
+        "all_document_intents_covered",
+        "all_document_intents_covered_exactly_once",
+        "all_covers_known",
+        "all_ideas_atomic_nonempty",
+        "all_idea_intents_match_documents",
+        "coverage_complete",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn generate_prd_proof_module() -> String {
+    let mut module = String::new();
+    module.push_str("import Unicron.PrdDiscovery\nimport UnicronPrdGenerated\n");
+    module.push_str("set_option maxRecDepth 100000\n");
+    module.push_str("namespace UnicronPrdProofs\nopen Unicron.PrdDiscovery\n");
+    for (name, predicate) in [
+        ("all_document_intents_covered", "allDocumentIntentsCovered"),
+        (
+            "all_document_intents_covered_exactly_once",
+            "allDocumentIntentsCoveredExactlyOnce",
+        ),
+        ("all_covers_known", "allCoversKnown"),
+        ("all_ideas_atomic_nonempty", "allIdeasAtomicNonempty"),
+        (
+            "all_idea_intents_match_documents",
+            "allIdeaIntentsMatchDocuments",
+        ),
+    ] {
+        let _ = writeln!(
+            module,
+            "theorem {name} : UnicronPrdGenerated.evidence.{predicate} = true := by decide"
+        );
+    }
+    let _ = writeln!(
+        module,
+        "theorem coverage_complete : UnicronPrdGenerated.evidence.proofHolds = true := by decide"
+    );
+    module.push_str("end UnicronPrdProofs\n");
+    module
+}
+
+fn generate_prd_check_module(discovery_id: &str) -> String {
+    let mut module = String::new();
+    module.push_str(
+        "import Unicron.PrdDiscovery\nimport UnicronPrdGenerated\nimport PrdDiscoveryProofs\nimport Lean\nimport Lean.Elab.Command\n\nnamespace UnicronPrdCheck\n\n",
+    );
+    let _ = writeln!(
+        module,
+        "theorem check_discovery_id : UnicronPrdGenerated.evidence.discoveryId = {} := by decide",
+        lean_string(discovery_id)
+    );
+    module.push_str(
+        "theorem check_sources_present : UnicronPrdGenerated.evidence.sources.length > 0 := by decide\n",
+    );
+    for (check_name, proof_name, predicate) in [
+        (
+            "check_all_document_intents_covered",
+            "all_document_intents_covered",
+            "allDocumentIntentsCovered",
+        ),
+        (
+            "check_all_document_intents_covered_exactly_once",
+            "all_document_intents_covered_exactly_once",
+            "allDocumentIntentsCoveredExactlyOnce",
+        ),
+        (
+            "check_all_covers_known",
+            "all_covers_known",
+            "allCoversKnown",
+        ),
+        (
+            "check_all_ideas_atomic_nonempty",
+            "all_ideas_atomic_nonempty",
+            "allIdeasAtomicNonempty",
+        ),
+        (
+            "check_all_idea_intents_match_documents",
+            "all_idea_intents_match_documents",
+            "allIdeaIntentsMatchDocuments",
+        ),
+    ] {
+        let _ = writeln!(
+            module,
+            "theorem {check_name} : UnicronPrdGenerated.evidence.{predicate} = true := UnicronPrdProofs.{proof_name}"
+        );
+    }
+    module.push_str(
+        "theorem check_coverage_complete : UnicronPrdGenerated.evidence.proofHolds = true := UnicronPrdProofs.coverage_complete\n",
+    );
+    module.push_str("\nend UnicronPrdCheck\n\nopen Lean Elab Command\n\nrun_cmd do\n");
+    module.push_str("  let allowed : List Name := [");
+    for (index, axiom) in ALLOWED_LEAN_AXIOMS.iter().enumerate() {
+        if index > 0 {
+            module.push_str(", ");
+        }
+        let _ = write!(module, "`{axiom}");
+    }
+    module.push_str("]\n  let names : List Name := [\n");
+    for name in [
+        "`UnicronPrdCheck.check_discovery_id",
+        "`UnicronPrdCheck.check_sources_present",
+        "`UnicronPrdCheck.check_all_document_intents_covered",
+        "`UnicronPrdCheck.check_all_document_intents_covered_exactly_once",
+        "`UnicronPrdCheck.check_all_covers_known",
+        "`UnicronPrdCheck.check_all_ideas_atomic_nonempty",
+        "`UnicronPrdCheck.check_all_idea_intents_match_documents",
+        "`UnicronPrdCheck.check_coverage_complete",
+    ] {
+        let _ = writeln!(module, "    {name},");
+    }
+    module.push_str("  ]\n");
+    module.push_str("  for n in names do\n");
+    module.push_str("    let axioms ← collectAxioms n\n");
+    module.push_str("    for ax in axioms do\n");
+    module.push_str("      if !allowed.contains ax then\n");
+    module.push_str("        throwError \"proof {n} depends on forbidden axiom {ax}\"\n");
+    let marker = format!("UNICRON_PRD_DISCOVERY_VERIFIED {discovery_id}");
+    let _ = writeln!(module, "  logInfo {}", lean_string(&marker));
+    module
+}
+
+fn execute_prd_lean_check(
+    lean_bin: &Path,
+    discovery_id: &str,
+    proof_source: &str,
+    evidence_source: &str,
+    check_source: &str,
+) -> Result<(String, String), String> {
+    let _guard = PRD_VERIFICATION_LOCK
+        .lock()
+        .map_err(|_| "PRD discovery verification lock was poisoned".to_string())?;
+    isolated_runtime_available()?;
+    let deadline = Instant::now() + LEAN_CHECK_TIMEOUT;
+    let work_dir: PathBuf =
+        std::env::temp_dir().join(format!("unicron-prd-proof-{}", Uuid::new_v4()));
+    let trusted_dir = work_dir.join("trusted");
+    let proof_dir = work_dir.join("proof");
+    std::fs::create_dir_all(trusted_dir.join("Unicron"))
+        .map_err(|error| format!("could not create PRD proof work directory: {error}"))?;
+    std::fs::create_dir_all(&proof_dir)
+        .map_err(|error| format!("could not create PRD proof work directory: {error}"))?;
+    let result = (|| -> Result<(String, String), String> {
+        std::fs::write(
+            trusted_dir.join("Unicron/PrdDiscovery.lean"),
+            PRD_LEAN_LIBRARY_SOURCE,
+        )
+        .map_err(|error| format!("could not write PRD Lean library: {error}"))?;
+        std::fs::write(
+            trusted_dir.join("UnicronPrdGenerated.lean"),
+            evidence_source,
+        )
+        .map_err(|error| format!("could not write PRD generated evidence: {error}"))?;
+        std::fs::write(trusted_dir.join("PrdDiscoveryCheck.lean"), check_source)
+            .map_err(|error| format!("could not write PRD checker module: {error}"))?;
+        std::fs::write(proof_dir.join("PrdDiscoveryProofs.lean"), proof_source)
+            .map_err(|error| format!("could not write PRD proof module: {error}"))?;
+
+        let version_output = crate::intent_proof::run_lean_command(
+            lean_bin,
+            &trusted_dir,
+            &proof_dir,
+            false,
+            &trusted_dir,
+            &["--version"],
+            deadline,
+        )
+        .map_err(|error| format!("PRD discovery Lean unavailable: {error}"))?;
+        let lean_version = version_output
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        let mut transcript = String::new();
+        transcript.push_str(&crate::intent_proof::run_lean_command(
+            lean_bin,
+            &trusted_dir,
+            &proof_dir,
+            false,
+            &trusted_dir,
+            &[
+                "-o",
+                "Unicron/PrdDiscovery.olean",
+                "Unicron/PrdDiscovery.lean",
+            ],
+            deadline,
+        )?);
+        transcript.push('\n');
+        transcript.push_str(&crate::intent_proof::run_lean_command(
+            lean_bin,
+            &trusted_dir,
+            &proof_dir,
+            false,
+            &trusted_dir,
+            &[
+                "-o",
+                "UnicronPrdGenerated.olean",
+                "UnicronPrdGenerated.lean",
+            ],
+            deadline,
+        )?);
+        transcript.push('\n');
+        prepare_untrusted_proof_directory(&proof_dir)?;
+        transcript.push_str(&crate::intent_proof::run_lean_command(
+            lean_bin,
+            &trusted_dir,
+            &proof_dir,
+            true,
+            &work_dir,
+            &[
+                "-o",
+                "proof/PrdDiscoveryProofs.olean",
+                "proof/PrdDiscoveryProofs.lean",
+            ],
+            deadline,
+        )?);
+        transcript.push('\n');
+        let check_output = crate::intent_proof::run_lean_command(
+            lean_bin,
+            &trusted_dir,
+            &proof_dir,
+            true,
+            &trusted_dir,
+            &["PrdDiscoveryCheck.lean"],
+            deadline,
+        )?;
+        transcript.push_str(&check_output);
+        let marker = format!("UNICRON_PRD_DISCOVERY_VERIFIED {discovery_id}");
+        if !check_output.contains(&marker) {
+            return Err(format!(
+                "Lean checker finished without emitting the PRD discovery marker `{marker}`"
+            ));
+        }
+        Ok((lean_version, truncate_output(&transcript)))
+    })();
+    let _ = std::fs::remove_dir_all(&work_dir);
+    result
+}
+
+fn structural_proof_result(
+    discovery_id: &str,
+    sources: &[PrdSourceBinding],
+    manifest: &PrdDiscoveryManifest,
+    lean_version: Option<String>,
+    output: Option<String>,
+) -> PrdDiscoveryProofResult {
+    let gaps = coverage_gaps(manifest);
+    if gaps.is_empty() {
+        PrdDiscoveryProofResult::verified(
+            discovery_id,
+            proof_theorem_names(),
+            sources.to_vec(),
+            manifest.document_intents.len(),
+            manifest.ideas.len(),
+            lean_version,
+            output,
+        )
+    } else {
+        let mut result = PrdDiscoveryProofResult::failed(
+            discovery_id,
+            format!("PRD discovery coverage proof failed: {}", gaps.join("; ")),
+        );
+        result.sources = sources.to_vec();
+        result.document_intents = manifest.document_intents.len();
+        result.ideas = manifest.ideas.len();
+        result
+    }
+}
+
+/// Validates the manifest against actual stored sources and applies the same
+/// deterministic coverage predicate the Lean proof checks, without invoking
+/// Lean. Used by the in-memory test harness and as a preflight before Lean.
+pub fn verify_prd_discovery_structure(
+    project_root: &Path,
+    discovery_id: &str,
+) -> PrdDiscoveryProofResult {
+    if !valid_discovery_id(discovery_id) {
+        return PrdDiscoveryProofResult::failed(
+            discovery_id,
+            format!("invalid PRD discovery id `{discovery_id}`"),
+        );
+    }
+    let manifest = match load_manifest(project_root, discovery_id) {
+        Ok(manifest) => manifest,
+        Err(error) => return PrdDiscoveryProofResult::failed(discovery_id, error),
+    };
+    let (bindings, _intents) =
+        match validate_sources_and_intents(project_root, discovery_id, &manifest) {
+            Ok(bound) => bound,
+            Err(error) => return PrdDiscoveryProofResult::failed(discovery_id, error),
+        };
+    structural_proof_result(discovery_id, &bindings, &manifest, None, None)
+}
+
+/// Verifies a PRD discovery with Lean 4 against the actual stored source
+/// documents. `lean_bin` is resolved by the caller; core reads no environment.
+pub fn verify_prd_discovery(
+    project_root: &Path,
+    discovery_id: &str,
+    lean_bin: &Path,
+) -> PrdDiscoveryProofResult {
+    if !valid_discovery_id(discovery_id) {
+        return PrdDiscoveryProofResult::failed(
+            discovery_id,
+            format!("invalid PRD discovery id `{discovery_id}`"),
+        );
+    }
+    let manifest = match load_manifest(project_root, discovery_id) {
+        Ok(manifest) => manifest,
+        Err(error) => return PrdDiscoveryProofResult::failed(discovery_id, error),
+    };
+    let (bindings, intents) =
+        match validate_sources_and_intents(project_root, discovery_id, &manifest) {
+            Ok(bound) => bound,
+            Err(error) => return PrdDiscoveryProofResult::failed(discovery_id, error),
+        };
+    let preflight = structural_proof_result(discovery_id, &bindings, &manifest, None, None);
+    if !preflight.verified {
+        return preflight;
+    }
+    let evidence_source = generate_prd_evidence_module(
+        discovery_id,
+        &bindings,
+        &manifest.sources,
+        &intents,
+        &manifest.ideas,
+    );
+    let proof_source = generate_prd_proof_module();
+    let check_source = generate_prd_check_module(discovery_id);
+    match execute_prd_lean_check(
+        lean_bin,
+        discovery_id,
+        &proof_source,
+        &evidence_source,
+        &check_source,
+    ) {
+        Ok((lean_version, output)) => PrdDiscoveryProofResult::verified(
+            discovery_id,
+            proof_theorem_names(),
+            bindings,
+            manifest.document_intents.len(),
+            manifest.ideas.len(),
+            Some(lean_version),
+            Some(output),
+        ),
+        Err(error) => {
+            let mut result = PrdDiscoveryProofResult::failed(discovery_id, error);
+            result.sources = bindings;
+            result.document_intents = manifest.document_intents.len();
+            result.ideas = manifest.ideas.len();
+            result
+        }
+    }
+}
+
+/// Returns the generated Lean proof/evidence/checker modules for a stored
+/// discovery (useful for audit and deterministic tests).
+pub fn generate_prd_lean_modules(
+    project_root: &Path,
+    discovery_id: &str,
+) -> Result<(String, String, String), String> {
+    let manifest = load_manifest(project_root, discovery_id)?;
+    let (bindings, intents) = validate_sources_and_intents(project_root, discovery_id, &manifest)?;
+    Ok((
+        generate_prd_proof_module(),
+        generate_prd_evidence_module(
+            discovery_id,
+            &bindings,
+            &manifest.sources,
+            &intents,
+            &manifest.ideas,
+        ),
+        generate_prd_check_module(discovery_id),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    fn zip_bytes(entries: &[(&str, &str)]) -> Vec<u8> {
+        let raw: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, content)| (*name, content.as_bytes()))
+            .collect();
+        zip_bytes_raw(&raw)
+    }
+
+    fn zip_bytes_raw(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut archive = zip::ZipWriter::new(&mut cursor);
+            let options = SimpleFileOptions::default();
+            for (name, content) in entries {
+                archive.start_file(*name, options).unwrap();
+                archive.write_all(content).unwrap();
+            }
+            archive.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    fn compressed_drawio_page(inner: &str) -> String {
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(inner.as_bytes()).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(encoder.finish().unwrap())
+    }
+
+    #[test]
+    fn supported_formats_and_bounds() {
+        for (name, format) in [
+            ("prd.md", SourceFormat::Markdown),
+            ("prd.markdown", SourceFormat::Markdown),
+            ("prd.pdf", SourceFormat::Pdf),
+            ("prd.docx", SourceFormat::Word),
+            ("prd.pptx", SourceFormat::Powerpoint),
+            ("prd.xlsx", SourceFormat::Excel),
+            ("prd.drawio", SourceFormat::Drawio),
+            ("prd.html", SourceFormat::Web),
+            ("prd.htm", SourceFormat::Web),
+            ("prd.xhtml", SourceFormat::Web),
+            ("prd.xml", SourceFormat::Xml),
+        ] {
+            assert_eq!(SourceFormat::from_filename(name), Some(format), "{name}");
+        }
+        assert_eq!(SourceFormat::from_filename("prd.exe"), None);
+        assert_eq!(SourceFormat::from_filename("prd.doc"), None);
+    }
+
+    #[test]
+    fn markdown_extracts_normative_and_fallback_intents_deterministically() {
+        let md = b"# Requirements\n\nThe system SHALL accept Markdown uploads.\n\n- Users MUST see a proof result.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(intents.len(), 2);
+        assert_eq!(
+            intents[0].statement,
+            "The system SHALL accept Markdown uploads."
+        );
+        assert_eq!(intents[1].statement, "Users MUST see a proof result.");
+        let again = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(intents, again);
+        let fallback = extract_document_intents("src-02", "prd.md", b"Just a sentence.").unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].statement, "Just a sentence.");
+    }
+
+    #[test]
+    fn docx_pptx_xlsx_extract_text() {
+        let docx = zip_bytes(&[(
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>The system SHALL accept Word uploads.</w:t></w:r></w:p></w:body></w:document>"#,
+        )]);
+        let doc = extract_document_text("prd.docx", &docx).unwrap();
+        assert!(doc.text.contains("The system SHALL accept Word uploads."));
+
+        let pptx = zip_bytes(&[(
+            "ppt/slides/slide1.xml",
+            r#"<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Users MUST see slides.</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+        )]);
+        let ppt = extract_document_text("prd.pptx", &pptx).unwrap();
+        assert!(ppt.text.contains("Users MUST see slides."));
+
+        let xlsx = zip_bytes(&[
+            (
+                "xl/sharedStrings.xml",
+                r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Requirement one</t></si></sst>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>"#,
+            ),
+        ]);
+        let sheet = extract_document_text("prd.xlsx", &xlsx).unwrap();
+        assert!(sheet.text.contains("A1=Requirement one"), "{}", sheet.text);
+    }
+
+    #[test]
+    fn drawio_xml_html_and_compressed_drawio_extract() {
+        let drawio = br#"<mxfile><diagram name="Page-1"><mxGraphModel><root><mxCell id="2" value="Users SHALL export ideas."/><mxCell id="3" label="Admins MUST approve."/></root></mxGraphModel></diagram></mxfile>"#;
+        let extracted = extract_document_intents("src-01", "prd.drawio", drawio).unwrap();
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].statement, "Users SHALL export ideas.");
+        assert_eq!(extracted[1].statement, "Admins MUST approve.");
+
+        let inner = r#"<mxGraphModel><root><mxCell id="2" value="Users SHALL export compressed diagrams."/></root></mxGraphModel>"#;
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(inner.as_bytes()).unwrap();
+        let compressed =
+            base64::engine::general_purpose::STANDARD.encode(encoder.finish().unwrap());
+        let compressed_drawio =
+            format!(r#"<mxfile><diagram name="Page-1">{compressed}</diagram></mxfile>"#);
+        let compressed_intents =
+            extract_document_intents("src-02", "compressed.drawio", compressed_drawio.as_bytes())
+                .unwrap();
+        assert_eq!(compressed_intents.len(), 1);
+        assert_eq!(
+            compressed_intents[0].statement,
+            "Users SHALL export compressed diagrams."
+        );
+
+        let xml = br#"<prd><requirement id="r1">The system SHALL ingest XML.</requirement><requirement id="r2">Users MUST see results.</requirement></prd>"#;
+        let xml_intents = extract_document_intents("src-01", "prd.xml", xml).unwrap();
+        assert_eq!(xml_intents.len(), 2);
+        assert!(xml_intents[0].locator.contains("requirement"));
+        assert_eq!(xml_intents[0].statement, "The system SHALL ingest XML.");
+
+        let html = br#"<html><head><style>p{}</style><script>alert(1)</script></head><body><h1>PRD</h1><p>The system SHALL accept HTML &amp; web formats.</p><ul><li>Users MUST see results.</li></ul></body></html>"#;
+        let web = extract_document_text("prd.html", html).unwrap();
+        assert!(web.text.contains("accept HTML & web formats."));
+        assert!(web.text.contains("Users MUST see results."));
+    }
+
+    fn minimal_pdf(text: &str) -> Vec<u8> {
+        let content = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, object).as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in &offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn pdf_extracts_text_or_fails_closed() {
+        let err = extract_document_text("empty.pdf", b"").unwrap_err();
+        assert!(matches!(err, PrdError::EmptyFile { .. }));
+        let invalid = extract_document_text("bad.pdf", b"not a pdf").unwrap_err();
+        assert!(matches!(invalid, PrdError::Extraction { .. }));
+
+        let pdf = minimal_pdf("The system SHALL accept PDF uploads.");
+        let intents = extract_document_intents("src-01", "prd.pdf", &pdf).unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].statement, "The system SHALL accept PDF uploads.");
+        assert!(intents[0].locator.contains(":L"));
+    }
+
+    #[test]
+    fn unsupported_and_oversize_inputs_refuse() {
+        let err = prepare_discovery(
+            "prd-test",
+            vec![PrdFile {
+                filename: "prd.exe".to_string(),
+                bytes: vec![1],
+            }],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PrdError::UnsupportedFormat { .. }));
+        assert!(matches!(
+            prepare_discovery("prd-test", vec![], Vec::new()).unwrap_err(),
+            PrdError::NoFiles
+        ));
+        let too_many: Vec<PrdFile> = (0..=MAX_PRD_FILES)
+            .map(|i| PrdFile {
+                filename: format!("{i}.md"),
+                bytes: b"SHALL".to_vec(),
+            })
+            .collect();
+        assert!(matches!(
+            prepare_discovery("prd-test", too_many, Vec::new()).unwrap_err(),
+            PrdError::TooManyFiles { .. }
+        ));
+    }
+
+    #[test]
+    fn drafting_partitions_intents_and_duplicate_statements_share_an_idea() {
+        let intents = vec![
+            DocumentIntent {
+                id: "src-01-i1".to_string(),
+                source_id: "src-01".to_string(),
+                locator: "a".to_string(),
+                statement: "The system SHALL accept Markdown.".to_string(),
+            },
+            DocumentIntent {
+                id: "src-01-i2".to_string(),
+                source_id: "src-01".to_string(),
+                locator: "b".to_string(),
+                statement: "Users MUST see results.".to_string(),
+            },
+            DocumentIntent {
+                id: "src-02-i1".to_string(),
+                source_id: "src-02".to_string(),
+                locator: "c".to_string(),
+                statement: "The system SHALL accept Markdown.".to_string(),
+            },
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        assert_eq!(ideas.len(), 2);
+        assert_eq!(ideas[0].covers, vec!["src-01-i1", "src-02-i1"]);
+        assert_eq!(ideas[0].intent, "The system SHALL accept Markdown.");
+        let manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-test".to_string(),
+            sources: Vec::new(),
+            guideline_documents: resolve_guideline_documents(None),
+            document_intents: intents,
+            ideas,
+            proof: None,
+            created_tickets: Vec::new(),
+        };
+        let gaps = coverage_gaps(&manifest);
+        assert!(
+            gaps.iter().all(|gap| gap.contains("source documents")),
+            "{gaps:?}"
+        );
+        assert!(!gaps.iter().any(|gap| gap.contains("intent")), "{gaps:?}");
+    }
+
+    #[test]
+    fn coverage_gaps_report_missing_unknown_and_mismatch() {
+        let intents = vec![
+            DocumentIntent {
+                id: "src-01-i1".to_string(),
+                source_id: "src-01".to_string(),
+                locator: "a".to_string(),
+                statement: "A".to_string(),
+            },
+            DocumentIntent {
+                id: "src-01-i2".to_string(),
+                source_id: "src-01".to_string(),
+                locator: "b".to_string(),
+                statement: "B".to_string(),
+            },
+        ];
+        let manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-test".to_string(),
+            sources: vec![SourceDocument {
+                id: "src-01".to_string(),
+                filename: "a.md".to_string(),
+                stored_path: "sources/01-a.md".to_string(),
+                format: SourceFormat::Markdown,
+                sha256: "x".to_string(),
+                byte_len: 1,
+            }],
+            guideline_documents: resolve_guideline_documents(None),
+            document_intents: intents,
+            ideas: vec![
+                IdeaCandidate {
+                    id: "idea-1".to_string(),
+                    title: "Idea".to_string(),
+                    intent: "C".to_string(),
+                    covers: vec!["src-01-i1".to_string(), "src-01-unknown".to_string()],
+                    acceptance: Vec::new(),
+                },
+                IdeaCandidate {
+                    id: "idea-2".to_string(),
+                    title: "Idea".to_string(),
+                    intent: "A".to_string(),
+                    covers: vec!["src-01-i1".to_string()],
+                    acceptance: Vec::new(),
+                },
+            ],
+            proof: None,
+            created_tickets: Vec::new(),
+        };
+        let gaps = coverage_gaps(&manifest).join("\n");
+        assert!(gaps.contains("src-01-i2"), "{gaps}");
+        assert!(gaps.contains("src-01-unknown"), "{gaps}");
+        assert!(gaps.contains("covered 2 times"), "{gaps}");
+        assert!(gaps.contains("does not match"), "{gaps}");
+    }
+
+    #[test]
+    fn prepare_manifest_roundtrip_and_tamper_detection() {
+        let root = tempfile::tempdir().unwrap();
+        let files = vec![
+            PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: b"The system SHALL accept Markdown.".to_vec(),
+            },
+            PrdFile {
+                filename: "prd.xml".to_string(),
+                bytes: b"<prd><requirement>The system SHALL accept XML.</requirement></prd>"
+                    .to_vec(),
+            },
+        ];
+        let prepared = prepare_discovery("prd-1", files, Vec::new()).unwrap();
+        let dir = root.path().join(PRD_DISCOVERY_ROOT).join("prd-1");
+        for stored in &prepared.source_files {
+            let path = dir.join(&stored.stored_path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, &stored.bytes).unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let result = verify_prd_discovery_structure(root.path(), "prd-1");
+        assert!(result.verified, "{:?}", result.error);
+        assert_eq!(result.document_intents, 2);
+        assert_eq!(result.ideas, 2);
+        assert_eq!(result.theorems, proof_theorem_names());
+
+        // Tamper the stored source: digest and re-extraction must fail closed.
+        let source_path = dir.join(&prepared.manifest.sources[0].stored_path);
+        std::fs::write(&source_path, b"changed").unwrap();
+        let tampered = verify_prd_discovery_structure(root.path(), "prd-1");
+        assert!(!tampered.verified);
+        assert!(tampered.error.unwrap().contains("digest mismatch"));
+    }
+
+    #[test]
+    fn generated_lean_modules_name_all_theorems_and_actual_digests() {
+        let root = tempfile::tempdir().unwrap();
+        let files = vec![PrdFile {
+            filename: "prd.md".to_string(),
+            bytes: b"The system SHALL accept Markdown.".to_vec(),
+        }];
+        let prepared = prepare_discovery("prd-1", files, Vec::new()).unwrap();
+        let dir = root.path().join(PRD_DISCOVERY_ROOT).join("prd-1");
+        for stored in &prepared.source_files {
+            let path = dir.join(&stored.stored_path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, &stored.bytes).unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let (proof, evidence, check) = generate_prd_lean_modules(root.path(), "prd-1").unwrap();
+        assert!(proof.contains("theorem coverage_complete : UnicronPrdGenerated.evidence.proofHolds = true := by decide"));
+        let digest = sha256_bytes(b"The system SHALL accept Markdown.");
+        assert!(evidence.contains(&digest), "{evidence}");
+        assert!(evidence.contains("The system SHALL accept Markdown."));
+        assert!(check.contains("UNICRON_PRD_DISCOVERY_VERIFIED prd-1"));
+        assert!(check.contains("collectAxioms"));
+    }
+
+    #[test]
+    fn lean_verification_fails_closed_outside_verifier_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        let files = vec![PrdFile {
+            filename: "prd.md".to_string(),
+            bytes: b"The system SHALL accept Markdown.".to_vec(),
+        }];
+        let prepared = prepare_discovery("prd-1", files, Vec::new()).unwrap();
+        let dir = root.path().join(PRD_DISCOVERY_ROOT).join("prd-1");
+        for stored in &prepared.source_files {
+            let path = dir.join(&stored.stored_path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, &stored.bytes).unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let result = verify_prd_discovery(root.path(), "prd-1", Path::new("lean"));
+        assert!(!result.verified);
+        assert!(result.error.is_some());
+    }
+
+    #[test]
+    fn html_list_markers_and_non_normative_list_units_are_preserved() {
+        let html = br#"<html><body><p>The system SHALL authenticate.</p><ul><li>Export audit logs</li></ul></body></html>"#;
+        let doc = extract_document_text("prd.html", html).unwrap();
+        assert!(
+            doc.text.lines().any(|line| line == "- Export audit logs"),
+            "{}",
+            doc.text
+        );
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        assert_eq!(intents[0].statement, "The system SHALL authenticate.");
+        assert_eq!(intents[1].statement, "Export audit logs");
+
+        let md = b"The system SHALL authenticate.\n\n- Export audit logs\n\nOwner | Scope\n";
+        let intents = extract_document_intents("src-02", "prd.md", md).unwrap();
+        assert_eq!(intents.len(), 3, "{intents:?}");
+        assert_eq!(intents[1].statement, "Export audit logs");
+        assert_eq!(intents[2].statement, "Owner | Scope");
+    }
+
+    #[test]
+    fn xml_plural_wrappers_keep_child_requirements_separate() {
+        let xml = br#"<prd><requirements><requirement id="r1">The system SHALL ingest XML.</requirement><requirement id="r2">Users MUST see results.</requirement></requirements></prd>"#;
+        let intents = extract_document_intents("src-01", "prd.xml", xml).unwrap();
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        assert_eq!(intents[0].statement, "The system SHALL ingest XML.");
+        assert_eq!(intents[1].statement, "Users MUST see results.");
+        assert_ne!(intents[0].locator, intents[1].locator);
+
+        let xml = br#"<prd><intents><intent>First intent.</intent><intent>Second intent.</intent></intents></prd>"#;
+        let intents = extract_document_intents("src-02", "prd.xml", xml).unwrap();
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        assert_eq!(intents[0].statement, "First intent.");
+        assert_eq!(intents[1].statement, "Second intent.");
+    }
+
+    #[test]
+    fn office_parts_propagate_errors_and_require_the_main_word_document() {
+        let header_only = zip_bytes(&[(
+            "word/header1.xml",
+            r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>The system SHALL accept headers alone.</w:t></w:r></w:p></w:hdr>"#,
+        )]);
+        let err = extract_document_text("header-only.docx", &header_only).unwrap_err();
+        assert!(matches!(err, PrdError::Extraction { .. }));
+        assert!(err.to_string().contains("word/document.xml"), "{err}");
+
+        let corrupt_document = zip_bytes_raw(&[
+            ("word/document.xml", &[0xff, 0xfe]),
+            (
+                "word/header1.xml",
+                &br#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>The system SHALL accept headers.</w:t></w:r></w:p></w:hdr>"#[..],
+            ),
+        ]);
+        let err = extract_document_text("corrupt.docx", &corrupt_document).unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+
+        let corrupt_header = zip_bytes_raw(&[
+            (
+                "word/document.xml",
+                &br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>The system SHALL accept documents.</w:t></w:r></w:p></w:body></w:document>"#[..],
+            ),
+            ("word/header1.xml", &[0xff]),
+        ]);
+        assert!(extract_document_text("bad-header.docx", &corrupt_header).is_err());
+
+        let corrupt_sheet = zip_bytes_raw(&[
+            (
+                "xl/sharedStrings.xml",
+                &br#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>One</t></si></sst>"#[..],
+            ),
+            ("xl/worksheets/sheet1.xml", &[0xff]),
+        ]);
+        assert!(extract_document_text("bad.xlsx", &corrupt_sheet).is_err());
+    }
+
+    #[test]
+    fn zip_reading_enforces_cumulative_budgets_and_missing_optional_parts() {
+        let bytes = zip_bytes(&[("word/document.xml", "The system SHALL fit.")]);
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let mut budget = ExtractionBudget::default();
+        assert!(
+            read_zip_entry_limited("prd.docx", &mut archive, "word/missing.xml", &mut budget)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut budget = ExtractionBudget {
+            decoded_bytes: MAX_EXTRACTED_TOTAL_BYTES,
+            parts: 0,
+        };
+        let err =
+            read_zip_entry_limited("prd.docx", &mut archive, "word/document.xml", &mut budget)
+                .unwrap_err();
+        assert!(err.to_string().contains("extraction budget"), "{err}");
+
+        let mut budget = ExtractionBudget {
+            decoded_bytes: 0,
+            parts: MAX_EXTRACTED_PARTS,
+        };
+        let err =
+            read_zip_entry_limited("prd.docx", &mut archive, "word/document.xml", &mut budget)
+                .unwrap_err();
+        assert!(err.to_string().contains("extractable parts"), "{err}");
+
+        let mut budget = ExtractionBudget::default();
+        let xml =
+            read_zip_entry_limited("prd.docx", &mut archive, "word/document.xml", &mut budget)
+                .unwrap()
+                .unwrap();
+        assert!(xml.contains("SHALL"));
+        assert_eq!(budget.parts, 1);
+        assert!(budget.decoded_bytes > 0);
+    }
+
+    #[test]
+    fn compressed_drawio_pages_keep_each_occurrence_and_percent_utf8() {
+        let page = r#"<mxGraphModel><root><mxCell id="2" value="Users SHALL export ideas."/></root></mxGraphModel>"#;
+        let drawio = format!(
+            r#"<mxfile><diagram name="Page-1">{}</diagram><diagram name="Page-2">{}</diagram></mxfile>"#,
+            compressed_drawio_page(page),
+            compressed_drawio_page(page)
+        );
+        let doc = extract_document_text("two.drawio", drawio.as_bytes()).unwrap();
+        assert_eq!(doc.blocks.len(), 2, "{doc:?}");
+        assert_ne!(doc.blocks[0].locator, doc.blocks[1].locator);
+        let intents = extract_document_intents("src-01", "two.drawio", drawio.as_bytes()).unwrap();
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        assert_ne!(intents[0].locator, intents[1].locator);
+
+        let weird = r#"<mxGraphModel><root><mxCell id="2" value="Users SHALL keep 100%€ literal."/></root></mxGraphModel>"#;
+        let percent_drawio = format!(
+            r#"<mxfile><diagram name="Percent">{}</diagram></mxfile>"#,
+            compressed_drawio_page(weird)
+        );
+        let intents =
+            extract_document_intents("src-02", "percent.drawio", percent_drawio.as_bytes())
+                .unwrap();
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert!(
+            intents[0].statement.contains("100%€"),
+            "{}",
+            intents[0].statement
+        );
+        assert_eq!(percent_decode("100%€"), "100%€");
+        assert_eq!(percent_decode("100%41"), "100A");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_reads_and_writes_reject_symlinks_outside_the_project() {
+        use std::os::unix::fs::symlink;
+
+        let files = vec![PrdFile {
+            filename: "prd.md".to_string(),
+            bytes: b"The system SHALL stay confined.".to_vec(),
+        }];
+
+        // Manifest symlink pointing outside the project.
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let prepared = prepare_discovery("prd-1", files.clone(), Vec::new()).unwrap();
+        for stored in &prepared.source_files {
+            write_discovery_source(root.path(), "prd-1", &stored.stored_path, &stored.bytes)
+                .unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let dir = root.path().join(PRD_DISCOVERY_ROOT).join("prd-1");
+        let manifest_path = dir.join(PRD_DISCOVERY_MANIFEST);
+        let outside_manifest = outside.path().join("manifest.json");
+        std::fs::write(&outside_manifest, b"untouched").unwrap();
+        std::fs::remove_file(&manifest_path).unwrap();
+        symlink(&outside_manifest, &manifest_path).unwrap();
+        assert!(load_manifest(root.path(), "prd-1").is_err());
+        assert!(!verify_prd_discovery_structure(root.path(), "prd-1").verified);
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&manifest_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&outside_manifest).unwrap(), b"untouched");
+
+        // Discovery directory symlink pointing outside the project.
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let claimed = prepare_discovery("prd-2", files.clone(), Vec::new()).unwrap();
+        for stored in &claimed.source_files {
+            write_discovery_source(outside.path(), "prd-2", &stored.stored_path, &stored.bytes)
+                .unwrap();
+        }
+        write_manifest(outside.path(), &claimed.manifest).unwrap();
+        let outside_dir = outside.path().join(PRD_DISCOVERY_ROOT).join("prd-2");
+        std::fs::create_dir_all(root.path().join(PRD_DISCOVERY_ROOT)).unwrap();
+        symlink(
+            &outside_dir,
+            root.path().join(PRD_DISCOVERY_ROOT).join("prd-2"),
+        )
+        .unwrap();
+        assert!(load_manifest(root.path(), "prd-2").is_err());
+        assert!(!verify_prd_discovery_structure(root.path(), "prd-2").verified);
+        assert!(write_manifest(root.path(), &claimed.manifest).is_err());
+        assert!(write_discovery_source(root.path(), "prd-2", "sources/01-prd.md", b"x").is_err());
+
+        // Discovery root ancestor symlink pointing outside the project.
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("openspec")).unwrap();
+        let claimed = prepare_discovery("prd-3", files.clone(), Vec::new()).unwrap();
+        for stored in &claimed.source_files {
+            write_discovery_source(outside.path(), "prd-3", &stored.stored_path, &stored.bytes)
+                .unwrap();
+        }
+        write_manifest(outside.path(), &claimed.manifest).unwrap();
+        let outside_root = outside.path().join(PRD_DISCOVERY_ROOT);
+        symlink(&outside_root, root.path().join(PRD_DISCOVERY_ROOT)).unwrap();
+        assert!(load_manifest(root.path(), "prd-3").is_err());
+        assert!(!verify_prd_discovery_structure(root.path(), "prd-3").verified);
+        assert!(write_manifest(root.path(), &claimed.manifest).is_err());
+
+        // Source symlink pointing outside the discovery directory.
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let prepared = prepare_discovery("prd-4", files, Vec::new()).unwrap();
+        for stored in &prepared.source_files {
+            write_discovery_source(root.path(), "prd-4", &stored.stored_path, &stored.bytes)
+                .unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let source_path = root
+            .path()
+            .join(PRD_DISCOVERY_ROOT)
+            .join("prd-4")
+            .join(&prepared.manifest.sources[0].stored_path);
+        let outside_source = outside.path().join("source.md");
+        std::fs::write(&outside_source, b"The system SHALL stay confined.").unwrap();
+        std::fs::remove_file(&source_path).unwrap();
+        symlink(&outside_source, &source_path).unwrap();
+        let result = verify_prd_discovery_structure(root.path(), "prd-4");
+        assert!(!result.verified);
+        assert!(result.error.unwrap().contains("symlink"));
+    }
+}

@@ -1297,6 +1297,88 @@ async function waitForThemeHydration(page: Page): Promise<void> {
   });
 }
 
+test.describe("PRD discovery panel", () => {
+  test("uploads a Markdown PRD, proves coverage, and shows promoted idea cards", async ({
+    page,
+  }) => {
+    await gotoHydratedBoard(page);
+    const tag = `e2e-${Date.now()}`;
+    const statement = `The system SHALL verify PRD discovery upload ${tag}.`;
+    const markdown = `# PRD ${tag}\n\n${statement}\n\n- Users MUST see the verified proof result.\n`;
+
+    const responsePromise = page.waitForResponse(
+      (response) =>
+        response.url().includes("/api/prd/discovery") &&
+        response.request().method() === "POST",
+    );
+    await page.getByTestId("prd-discovery-files").setInputFiles([
+      {
+        name: `prd-${tag}.md`,
+        mimeType: "text/markdown",
+        buffer: Buffer.from(markdown, "utf8"),
+      },
+    ]);
+    await page.getByRole("button", { name: "Run PRD discovery" }).click();
+    const response = await responsePromise;
+    expect(response.status()).toBe(201);
+    const record = (await response.json()) as {
+      discovery_id: string;
+      proof: { verified: boolean; theorems: string[] };
+      created_tickets: Array<{ id: string; title: string; idea_id: string }>;
+    };
+    expect(record.proof.verified).toBe(true);
+    expect(record.created_tickets.length).toBe(2);
+
+    const result = page.getByTestId("prd-discovery-result");
+    await expect(result).toBeVisible();
+    await expect(result).toHaveAttribute("data-proof-verified", "true");
+    await expect(result).toContainText("coverage_complete");
+    for (const ticket of record.created_tickets) {
+      await expect(result).toContainText(ticket.title);
+      await expect(cardInColumn(page, ticket.id, "idea")).toBeVisible();
+    }
+    await expect(
+      cardInColumn(page, record.created_tickets[0].id, "idea"),
+    ).toContainText(statement);
+  });
+
+  test("refuses an unsupported upload with the named refusal and adds no cards", async ({
+    page,
+  }) => {
+    await gotoHydratedBoard(page);
+    const before = await api("GET", "/api/board");
+    const beforeCount = ((await before.json()) as { tickets: unknown[] }).tickets.length;
+
+    const responsePromise = page.waitForResponse(
+      (response) =>
+        response.url().includes("/api/prd/discovery") &&
+        response.request().method() === "POST",
+    );
+    await page.getByTestId("prd-discovery-files").setInputFiles([
+      {
+        name: "malware.exe",
+        mimeType: "application/octet-stream",
+        buffer: Buffer.from("MZ", "utf8"),
+      },
+    ]);
+    await page.getByRole("button", { name: "Run PRD discovery" }).click();
+    const response = await responsePromise;
+    expect(response.status()).toBe(400);
+    const error = (await response.json()) as { code: string; message: string };
+    expect(error.code).toBe("invalid_input");
+
+    const errorArea = page.getByTestId("prd-discovery-error");
+    await expect(errorArea).toBeVisible();
+    await expect(errorArea).toContainText("unsupported PRD document");
+    await expect(errorArea).toContainText("Markdown");
+    await expect(errorArea).toContainText("XML");
+
+    const after = await api("GET", "/api/board");
+    const afterCount = ((await after.json()) as { tickets: unknown[] }).tickets.length;
+    expect(afterCount).toBe(beforeCount);
+  });
+});
+
 test.describe("board theme", () => {
   test.describe.configure({ timeout: 120_000 });
 

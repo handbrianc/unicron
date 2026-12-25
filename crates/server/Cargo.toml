@@ -15,7 +15,7 @@ tracing = { workspace = true }
 # --- ssr (Axum server, ports, OpenCode client) ---
 anyhow = { workspace = true, optional = true }
 leptos_axum = { version = "0.8", optional = true }
-axum = { version = "0.8", optional = true, features = ["ws"] }
+axum = { version = "0.8", optional = true, features = ["ws", "multipart"] }
 tower = { version = "0.5", optional = true }
 tower-http = { version = "0.6", optional = true, features = ["fs", "set-header"] }
 tokio = { workspace = true, optional = true }
@@ -62,8 +62,18 @@ web-sys = { version = "0.3", optional = true, features = [
     "Element",
     "Storage",
     "MediaQueryList",
+    # The PRD discovery panel uploads selected files as multipart FormData.
+    "Blob",
+    "File",
+    "FileList",
+    "FormData",
+    "HtmlInputElement",
+    "Request",
+    "RequestInit",
+    "Response",
 ] }
 wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
 
 [features]
 default = ["ssr"]
@@ -92,7 +102,12 @@ ssr = [
     "dep:unicron-orchestrator",
     "dep:async-nats",
 ]
-hydrate = ["leptos/hydrate", "dep:web-sys", "dep:wasm-bindgen"]
+hydrate = [
+    "leptos/hydrate",
+    "dep:web-sys",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+]
 
 [dev-dependencies]
 # The proxy tests need an HTTP client to read streamed SSE bodies back

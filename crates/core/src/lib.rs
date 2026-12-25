@@ -34,6 +34,7 @@ pub mod openspec_fs;
 #[cfg(feature = "postgres")]
 pub mod pg;
 pub mod ports;
+pub mod prd_discovery;
 pub mod status;
 pub mod ticket;
 pub mod time;
@@ -78,6 +79,15 @@ pub use ports::{
     TOOL_INPUT_MAX_CHARS, TOOL_OUTPUT_MAX_CHARS, TicketRepository, TranscriptEntry,
     TranscriptModel, TranscriptStore, TranscriptToolCall, USER_SPEAKER, WorkQueue, WorkTrigger,
     redact_sensitive, sanitize_tool_text,
+};
+pub use prd_discovery::{
+    CreatedDiscoveryTicket, DocumentIntent, IdeaCandidate, PRD_DISCOVERY_MANIFEST,
+    PRD_DISCOVERY_ROOT, PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile,
+    PrdSourceBinding, PreparedDiscovery, SourceDocument, SourceFormat, coverage_gaps,
+    discovery_dir, draft_atomic_ideas, extract_document_intents, extract_document_text,
+    load_manifest, new_discovery_id, prepare_discovery, resolve_guideline_documents, sha256_bytes,
+    valid_discovery_id, verify_prd_discovery, verify_prd_discovery_structure,
+    write_discovery_source, write_manifest,
 };
 pub use status::Status;
 pub use ticket::{

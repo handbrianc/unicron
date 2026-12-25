@@ -45,12 +45,17 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+flate2 = "1"
 hex = "0.4"
 libc = "0.2"
 # Pseudo-terminal allocation/spawn/resize for the opt-in host terminal.
 portable-pty = "=0.9.0"
+pdf-extract = "0.12"
+quick-xml = "0.43"
+zip = { version = "2.2.2", default-features = false, features = ["deflate-flate2", "flate2"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 serde_json = "1"

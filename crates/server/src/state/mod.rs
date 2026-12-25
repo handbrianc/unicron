@@ -20,7 +20,7 @@ pub use ports::{
 };
 pub use registry::{SessionEntry, SessionRegistry};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +28,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use unicron_config::{
     Config, DEFAULT_OPENCODE_USERNAME, ENV_OPENCODE_PASSWORD, ENV_OPENCODE_SERVER_PASSWORD,
-    ENV_OPENCODE_USERNAME,
+    ENV_OPENCODE_USERNAME, SidecarLibrary,
 };
 use unicron_core::memory::{
     InMemoryEscalationStore, InMemoryFactoryStateStore, InMemorySessionGateway,
@@ -36,9 +36,12 @@ use unicron_core::memory::{
 };
 use unicron_core::ports::StoredSession;
 use unicron_core::{
-    Actor, ActorRole, Escalation, GateKind, GatewayError, Intake, RuleBasedGateDecider,
-    SessionHandle, SessionRequest, Status, StorageError, Ticket, TicketId, TranscriptEntry,
-    WorkTrigger, advance, escalate, resume,
+    Actor, ActorRole, CreatedDiscoveryTicket, DocumentIntent, Escalation, GateKind, GatewayError,
+    Intake, PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile, RuleBasedGateDecider,
+    SessionHandle, SessionRequest, SourceDocument, Status, StorageError, Ticket, TicketId,
+    TranscriptEntry, WorkTrigger, advance, coverage_gaps, discovery_dir, escalate, load_manifest,
+    new_discovery_id, prepare_discovery, resolve_guideline_documents, resume, valid_discovery_id,
+    write_discovery_source, write_manifest,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
@@ -260,6 +263,14 @@ pub struct AppServices {
     /// Serializes project bootstrap runs: concurrent ticket actions must not
     /// launch duplicate tool commands or OpenCode `/init` sessions.
     pub bootstrap_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Verifies PRD discovery coverage proofs. The real stack wires the
+    /// isolated Lean verifier socket and fails closed when it is absent;
+    /// the in-memory test harness injects the structural verifier.
+    pub prd_proof_verifier: Option<Arc<dyn crate::prd::PrdProofVerifier>>,
+    /// The loaded bestpractices sidecar library (PRD discovery records the
+    /// requirements-to-epics/story-mapping guideline documents it applies).
+    /// `None` in the in-memory harness, which still records canonical ids.
+    pub best_practices_library: Option<Arc<SidecarLibrary>>,
     /// Whether the opt-in host terminal (`UNICRON_TERMINAL`) is enabled.
     pub terminal_enabled: bool,
     /// Server-configured trusted Host/Origin authorities for the host terminal
@@ -324,6 +335,8 @@ impl AppServices {
             triggers: None,
             project_bootstrapper,
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            prd_proof_verifier: Some(Arc::new(crate::prd::StructuralPrdProofVerifier)),
+            best_practices_library: None,
             terminal_enabled,
             terminal_allowed_hosts,
         })
@@ -896,6 +909,30 @@ impl AppServices {
                 "no factory project bound — create a project first",
             )
         })?;
+        self.create_ticket_with_binding(&binding, title, change_id, goal, constraints, acceptance)
+            .await
+    }
+
+    /// Creates a ticket inside the caller-captured project binding. The
+    /// proposal lookup, derived change-id reservation, project stamp, and
+    /// ready-input derivation all address the same directory even if the live
+    /// project binding changes mid-flight.
+    async fn create_ticket_with_binding(
+        &self,
+        binding: &Path,
+        title: &str,
+        change_id: Option<&str>,
+        goal: Option<String>,
+        constraints: Vec<String>,
+        acceptance: Vec<String>,
+    ) -> Result<TicketSummary, MutationError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(MutationError::new(
+                "invalid_input",
+                "ticket title must not be empty",
+            ));
+        }
         // An explicit id keeps today's behavior byte-for-byte (validation and
         // the proposal-on-disk → proposed path); only a missing id is derived.
         let explicit_change_id = match change_id.map(str::trim).filter(|id| !id.is_empty()) {
@@ -905,10 +942,10 @@ impl AppServices {
         // Existing projects missing any bootstrap piece are backfilled before
         // the ticket is created; a bootstrap failure refuses the ticket
         // rather than allowing work on an uninitialized project.
-        self.ensure_project_bootstrapped(&binding).await?;
+        self.ensure_project_bootstrapped(binding).await?;
         let change_id = match explicit_change_id {
             Some(explicit) => explicit,
-            None => self.derive_change_id(&binding, title).await?,
+            None => self.derive_change_id(binding, title).await?,
         };
 
         let mut ticket = {
@@ -2044,12 +2081,237 @@ impl AppServices {
         }
     }
 
+    /// Runs PRD discovery over uploaded documents: deterministic extraction,
+    /// bestpractices-guided atomic idea drafting, Lean proof verification
+    /// against the actual stored source bytes, and proof-gated promotion of
+    /// verified idea candidates into `idea` tickets. A refused proof creates
+    /// no tickets and returns a `prd_discovery` gate refusal.
+    pub async fn prd_discovery(
+        &self,
+        files: Vec<PrdFile>,
+    ) -> Result<crate::dto::PrdDiscoveryRecordDto, MutationError> {
+        let binding = self.project.get().ok_or_else(|| {
+            MutationError::new(
+                "no_project",
+                "no factory project bound — create a project first",
+            )
+        })?;
+        self.ensure_project_bootstrapped(&binding).await?;
+        let library_ids: Option<Vec<String>> =
+            self.best_practices_library.as_ref().map(|library| {
+                library
+                    .documents()
+                    .iter()
+                    .map(|document| document.id.clone())
+                    .collect()
+            });
+        let guideline_documents = resolve_guideline_documents(library_ids.as_deref());
+        let discovery_id = new_discovery_id();
+
+        let prepared = {
+            let discovery_id = discovery_id.clone();
+            tokio::task::spawn_blocking(move || {
+                prepare_discovery(&discovery_id, files, guideline_documents)
+            })
+            .await
+            .map_err(|error| {
+                MutationError::internal(format!("PRD discovery preparation panicked: {error}"))
+            })?
+            .map_err(map_prd_error)?
+        };
+
+        let project_root = binding.clone();
+        let verifier = self.prd_proof_verifier.clone();
+        let (mut manifest, proof) = tokio::task::spawn_blocking(
+            move || -> Result<(PrdDiscoveryManifest, PrdDiscoveryProofResult), PrdError> {
+                let prepared_manifest = prepared.manifest;
+                let dir = discovery_dir(&project_root, &prepared_manifest.discovery_id)?;
+                let store_result = (|| -> Result<(), PrdError> {
+                    for source_file in &prepared.source_files {
+                        write_discovery_source(
+                            &project_root,
+                            &prepared_manifest.discovery_id,
+                            &source_file.stored_path,
+                            &source_file.bytes,
+                        )?;
+                    }
+                    write_manifest(&project_root, &prepared_manifest)?;
+                    Ok(())
+                })();
+                if let Err(error) = store_result {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(error);
+                }
+                let mut manifest = prepared_manifest;
+                let proof = match verifier {
+                    Some(verifier) => {
+                        verifier.verify(&project_root, &manifest.discovery_id)
+                    }
+                    None => PrdDiscoveryProofResult::failed(
+                        &manifest.discovery_id,
+                        "isolated Lean PRD discovery verifier is unavailable: no verifier socket configured",
+                    ),
+                };
+                manifest.proof = Some(proof.clone());
+                write_manifest(&project_root, &manifest)?;
+                Ok((manifest, proof))
+            },
+        )
+        .await
+        .map_err(|error| {
+            MutationError::internal(format!("PRD discovery verification panicked: {error}"))
+        })?
+        .map_err(map_prd_error)?;
+
+        if !proof.verified {
+            let mut unmet = coverage_gaps(&manifest);
+            if let Some(error) = &proof.error {
+                unmet.push(error.clone());
+            }
+            if unmet.is_empty() {
+                unmet.push("PRD discovery coverage proof did not verify".to_string());
+            }
+            let message = proof
+                .error
+                .clone()
+                .unwrap_or_else(|| "PRD discovery coverage proof did not verify".to_string());
+            return Err(MutationError::new("gate_refused", message)
+                .with_gate("prd_discovery")
+                .with_unmet_criteria(unmet));
+        }
+
+        let source_by_id: HashMap<&str, &SourceDocument> = manifest
+            .sources
+            .iter()
+            .map(|source| (source.id.as_str(), source))
+            .collect();
+        let intent_by_id: HashMap<&str, &DocumentIntent> = manifest
+            .document_intents
+            .iter()
+            .map(|intent| (intent.id.as_str(), intent))
+            .collect();
+        let ideas = manifest.ideas.clone();
+        for idea in ideas {
+            let constraints: Vec<String> = idea
+                .covers
+                .iter()
+                .map(|intent_id| {
+                    let intent = intent_by_id.get(intent_id.as_str());
+                    let source =
+                        intent.and_then(|intent| source_by_id.get(intent.source_id.as_str()));
+                    match (intent, source) {
+                        (Some(intent), Some(source)) => {
+                            format!("{}:{} ({})", source.filename, intent.locator, intent.id)
+                        }
+                        _ => format!("document intent {intent_id}"),
+                    }
+                })
+                .collect();
+            let summary = match self
+                .create_ticket_with_binding(
+                    &binding,
+                    &idea.title,
+                    None,
+                    Some(idea.intent.clone()),
+                    constraints,
+                    idea.acceptance.clone(),
+                )
+                .await
+            {
+                Ok(summary) => summary,
+                Err(error) => {
+                    if !manifest.created_tickets.is_empty() {
+                        let root = binding.clone();
+                        let partial = manifest.clone();
+                        let _ =
+                            tokio::task::spawn_blocking(move || write_manifest(&root, &partial))
+                                .await;
+                    }
+                    return Err(error);
+                }
+            };
+            manifest.created_tickets.push(CreatedDiscoveryTicket {
+                id: summary.id,
+                title: summary.title,
+                idea_id: idea.id,
+            });
+            let root = binding.clone();
+            let snapshot = manifest.clone();
+            tokio::task::spawn_blocking(move || write_manifest(&root, &snapshot))
+                .await
+                .map_err(|error| {
+                    MutationError::internal(format!(
+                        "PRD discovery manifest write panicked: {error}"
+                    ))
+                })?
+                .map_err(map_prd_error)?;
+        }
+        Ok(crate::prd::record_dto(&manifest))
+    }
+
+    /// Loads a stored PRD discovery result for the bound project.
+    pub async fn prd_discovery_detail(
+        &self,
+        discovery_id: &str,
+    ) -> Result<crate::dto::PrdDiscoveryRecordDto, MutationError> {
+        let binding = self.project.get().ok_or_else(|| {
+            MutationError::new(
+                "no_project",
+                "no factory project bound — create a project first",
+            )
+        })?;
+        if !valid_discovery_id(discovery_id) {
+            return Err(MutationError::new(
+                "invalid_input",
+                format!("invalid PRD discovery id `{discovery_id}`"),
+            ));
+        }
+        let id = discovery_id.to_string();
+        let manifest =
+            tokio::task::spawn_blocking(move || -> Result<PrdDiscoveryManifest, MutationError> {
+                let dir = discovery_dir(&binding, &id).map_err(map_prd_error)?;
+                if !dir.join(unicron_core::PRD_DISCOVERY_MANIFEST).is_file() {
+                    return Err(MutationError::new(
+                        "not_found",
+                        format!("PRD discovery `{id}` not found"),
+                    ));
+                }
+                load_manifest(&binding, &id).map_err(|error| MutationError::new("storage", error))
+            })
+            .await
+            .map_err(|error| {
+                MutationError::internal(format!("PRD discovery load panicked: {error}"))
+            })??;
+        Ok(crate::prd::record_dto(&manifest))
+    }
+
     async fn read_change_doc(&self, dir: &Path, name: &str) -> Option<Doc> {
         let content = tokio::fs::read_to_string(dir.join(name)).await.ok()?;
         Some(Doc {
             name: name.to_string(),
             content,
         })
+    }
+}
+
+/// Maps a named PRD discovery failure into the API's structured refusal.
+fn map_prd_error(error: PrdError) -> MutationError {
+    match &error {
+        PrdError::InvalidManifest { .. } => {
+            MutationError::new("gate_refused", error.to_string()).with_gate("prd_discovery")
+        }
+        PrdError::Storage(_) => MutationError::new("storage", error.to_string()),
+        PrdError::NoFiles
+        | PrdError::UnsupportedFormat { .. }
+        | PrdError::TooManyFiles { .. }
+        | PrdError::EmptyFile { .. }
+        | PrdError::FileTooLarge { .. }
+        | PrdError::TotalTooLarge { .. }
+        | PrdError::TooManyIntents { .. }
+        | PrdError::Extraction { .. }
+        | PrdError::InvalidDiscoveryId { .. } => {
+            MutationError::new("invalid_input", error.to_string())
+        }
     }
 }
 
