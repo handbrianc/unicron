@@ -342,11 +342,16 @@ When a verifier's completed step satisfies every Definition-of-Done input
 except the project lifecycle, Unicron runs an idempotent post-Done lifecycle
 before advancing: it removes verified ELF core-dump files under the project
 root (never evidence), runs `openspec archive <change-id> --yes --json` and
-verifies the archived change/synced specs, refreshes a managed
-`<!-- unicron:lifecycle:start -->` block in the project `AGENTS.md`, and
-commits the result with the Unicron identity. The lifecycle report is stored
-on the ticket, shown in the drill-down, and any failure refuses Done and
-becomes a failed verifier step. The instance
+verifies the archived change/synced specs, verifies every Lean intent proof in
+the project (active and dated archived changes carrying intent-proof
+artifacts), updates the project's CodeGraph index (`codegraph sync`, or
+`codegraph init --yes` when absent), refreshes project guidance by running
+OpenCode `/init` against the project root and preserving/updating the managed
+`<!-- unicron:lifecycle:start -->` block in `AGENTS.md`, and commits the
+result with the Unicron identity. The lifecycle report is stored on the
+ticket, shown in the drill-down (including verified proof change ids and the
+CodeGraph update state), and any failure refuses Done and becomes a failed
+verifier step. The instance
 default model is a third: `UNICRON_DEFAULT_MODEL` overrides `[defaults]`
 `model` in `unicron.toml` (an empty value means unset); `unicron config
 check` reports which layer — environment, file, or built-in default —

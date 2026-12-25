@@ -449,6 +449,11 @@ pub struct LifecycleReport {
     pub cleaned: Vec<String>,
     #[serde(default)]
     pub guidance_updated: bool,
+    #[serde(default)]
+    pub codegraph_updated: bool,
+    /// Change ids whose Lean intent proofs verified during this lifecycle run.
+    #[serde(default)]
+    pub proofs_verified: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub at: DateTime<Utc>,
@@ -468,6 +473,8 @@ impl LifecycleReport {
             branch: None,
             cleaned: Vec::new(),
             guidance_updated: false,
+            codegraph_updated: false,
+            proofs_verified: Vec::new(),
             error: None,
             at: now(),
         }
@@ -486,6 +493,8 @@ impl LifecycleReport {
             branch: None,
             cleaned: Vec::new(),
             guidance_updated: false,
+            codegraph_updated: false,
+            proofs_verified: Vec::new(),
             error: Some(error.into()),
             at: now(),
         }

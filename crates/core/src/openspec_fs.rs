@@ -5,7 +5,7 @@
 //! back to `tasks.md`) is the atomicity breakdown evidence, and `design.md`
 //! (falling back to `design-notes.md`) seeds the current-state doc.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::ticket::{VerificationPlan, is_repo_relative_path};
@@ -207,6 +207,130 @@ pub fn change_ids_on_disk(project_root: &Path) -> HashSet<String> {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|id| valid_change_id(id))
         .collect()
+}
+
+/// The change ids under `<root>/openspec/changes` that carry Lean intent-proof
+/// artifacts, including active changes and dated archived changes. A change
+/// qualifies when it contains `intent-proof.json` or
+/// `proofs/IntentProofs.lean`. Results are sorted and deterministic. Duplicate
+/// active/archived or multiple archived directories for the same change id are
+/// ambiguous and fail closed.
+pub fn proof_change_ids_on_disk(project_root: &Path) -> Result<Vec<String>, String> {
+    let changes = changes_dir(project_root);
+    let mut active = BTreeSet::new();
+    match std::fs::read_dir(&changes) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|error| format!("reading changes entry: {error}"))?;
+                let file_type = entry
+                    .file_type()
+                    .map_err(|error| format!("reading changes entry type: {error}"))?;
+                if !file_type.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if name == "archive" || !valid_change_id(name) {
+                    continue;
+                }
+                if has_proof_artifacts(&entry.path())? {
+                    active.insert(name.to_string());
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "reading changes directory `{}`: {error}",
+                changes.display()
+            ));
+        }
+    }
+
+    let archive = changes.join("archive");
+    let mut archived: BTreeMap<String, String> = BTreeMap::new();
+    match std::fs::read_dir(&archive) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|error| format!("reading archive entry: {error}"))?;
+                let file_type = entry
+                    .file_type()
+                    .map_err(|error| format!("reading archive entry type: {error}"))?;
+                if !file_type.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let Some(change_id) = dated_archive_change_id(name) else {
+                    continue;
+                };
+                if !valid_change_id(change_id) {
+                    continue;
+                }
+                if !has_proof_artifacts(&entry.path())? {
+                    continue;
+                }
+                if let Some(previous) = archived.insert(change_id.to_string(), name.to_string()) {
+                    return Err(format!(
+                        "multiple dated archives for change `{change_id}` carry intent-proof artifacts: `{previous}` and `{name}`"
+                    ));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!("reading archive `{}`: {error}", archive.display()));
+        }
+    }
+
+    if let Some(duplicate) = active.iter().find(|id| archived.contains_key(*id)).cloned() {
+        return Err(format!(
+            "change `{duplicate}` carries intent-proof artifacts in both the active changes directory and an archive"
+        ));
+    }
+
+    let mut ids: BTreeSet<String> = active;
+    ids.extend(archived.into_keys());
+    Ok(ids.into_iter().collect())
+}
+
+fn dated_archive_change_id(name: &str) -> Option<&str> {
+    if name.len() < 12 {
+        return None;
+    }
+    let bytes = name.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let change_id = &name[11..];
+    (!change_id.is_empty()).then_some(change_id)
+}
+
+/// Whether a change directory carries Lean intent-proof artifacts (either the
+/// claims manifest or the authored proof module).
+fn has_proof_artifacts(change_dir: &Path) -> Result<bool, String> {
+    for relative in ["intent-proof.json", "proofs/IntentProofs.lean"] {
+        let path = change_dir.join(relative);
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("inspecting `{}`: {error}", path.display()));
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Reads one active or uniquely archived change's artifacts. An invalid id,
@@ -791,5 +915,75 @@ mod tests {
         );
         assert!(read_verification_plan(dir.path(), "draft").is_none());
         assert!(read_verification_plan(dir.path(), "..").is_none());
+    }
+
+    #[test]
+    fn proof_change_ids_include_active_and_dated_archived_changes_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        temp_change(
+            dir.path(),
+            "active-with-manifest",
+            &[("intent-proof.json", "{}")],
+        );
+        let active_proof = temp_change(dir.path(), "active-with-proof", &[]);
+        fs::create_dir_all(active_proof.join("proofs")).unwrap();
+        fs::write(
+            active_proof.join("proofs/IntentProofs.lean"),
+            "theorem t : True := by decide\n",
+        )
+        .unwrap();
+        temp_change(dir.path(), "proofless", &[("proposal.md", "# Proposal")]);
+        let archive = dir.path().join("openspec").join("changes").join("archive");
+        let archived = archive.join("2026-12-23-old-proof");
+        fs::create_dir_all(archived.join("proofs")).unwrap();
+        fs::write(
+            archived.join("proofs/IntentProofs.lean"),
+            "theorem t := rfl\n",
+        )
+        .unwrap();
+        let archived_proofless = archive.join("2026-12-22-old-plain");
+        fs::create_dir_all(&archived_proofless).unwrap();
+        fs::write(archived_proofless.join("proposal.md"), "# Old\n").unwrap();
+        fs::create_dir_all(archive.join("not-a-dated-change")).unwrap();
+        fs::write(archive.join("not-a-dated-change/intent-proof.json"), "{}").unwrap();
+
+        assert_eq!(
+            proof_change_ids_on_disk(dir.path()).unwrap(),
+            vec![
+                "active-with-manifest".to_string(),
+                "active-with-proof".to_string(),
+                "old-proof".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn proof_change_ids_fail_closed_on_ambiguous_archives_or_duplicates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("openspec").join("changes").join("archive");
+        for name in ["2026-12-22-dup", "2026-12-23-dup"] {
+            let change = archive.join(name);
+            fs::create_dir_all(&change).unwrap();
+            fs::write(change.join("intent-proof.json"), "{}").unwrap();
+        }
+        let error = proof_change_ids_on_disk(dir.path()).unwrap_err();
+        assert!(error.contains("multiple dated archives"), "{error}");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        temp_change(dir.path(), "same", &[("intent-proof.json", "{}")]);
+        let archived = dir.path().join("openspec/changes/archive/2026-12-23-same");
+        fs::create_dir_all(&archived).unwrap();
+        fs::write(archived.join("intent-proof.json"), "{}").unwrap();
+        let error = proof_change_ids_on_disk(dir.path()).unwrap_err();
+        assert!(
+            error.contains("both the active changes directory and an archive"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn proof_change_ids_missing_changes_dir_is_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(proof_change_ids_on_disk(dir.path()).unwrap().is_empty());
     }
 }

@@ -251,6 +251,10 @@ pub struct LifecycleDto {
     #[serde(default)]
     pub guidance_updated: bool,
     #[serde(default)]
+    pub codegraph_updated: bool,
+    #[serde(default)]
+    pub proofs_verified: Vec<String>,
+    #[serde(default)]
     pub error: Option<String>,
     pub at: String,
 }

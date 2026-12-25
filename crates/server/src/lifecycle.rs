@@ -3,7 +3,7 @@
 //! the lifecycle report, the orchestrator's [`ProjectLifecycle`] port calls
 //! [`SystemProjectLifecycle::finalize_done`] against the ticket's project root.
 //!
-//! The lifecycle is idempotent and runs four steps in order:
+//! The lifecycle is idempotent and runs these steps in order:
 //!
 //! 1. Cleanup: remove only verified ELF core dumps (`core`, `core.*`, ELF type
 //!    `ET_CORE`) under the project root, skipping `.git`, `node_modules`,
@@ -15,11 +15,18 @@
 //!    canonical spec contains the delta's ADDED/MODIFIED requirements,
 //!    excludes REMOVED requirements, and handles RENAMED requirements.
 //!    Spec-free changes are allowed.
-//! 3. Guidance refresh: update the managed block in `AGENTS.md`
+//! 3. All project Lean proofs: discover every active and dated archived change
+//!    carrying `intent-proof.json` or `proofs/IntentProofs.lean` and verify
+//!    each through the isolated verifier (collecting every failure before
+//!    failing the lifecycle).
+//! 4. CodeGraph refresh: run `codegraph sync` when `.codegraph/` exists,
+//!    otherwise `codegraph init --yes`.
+//! 5. Guidance refresh: run OpenCode `/init` against the project root, then
+//!    update the managed block in `AGENTS.md`
 //!    (`<!-- unicron:lifecycle:start -->` … `<!-- unicron:lifecycle:end -->`)
 //!    with `- <change-id>: <title>`, preserving human content outside the block
 //!    and existing bullet entries inside it.
-//! 4. Commit: verify the project root is a git work tree, stage all changes,
+//! 6. Commit: verify the project root is a git work tree, stage all changes,
 //!    commit with the explicit Unicron identity and message
 //!    `unicron: complete <change-id>`, and capture the branch and commit sha.
 //!    Nothing-to-commit is a successful no-op.
@@ -28,16 +35,21 @@
 //! than an `Err`) so the caller records a refused lifecycle with its reason;
 //! the orchestrator converts an `Err` to the same failed-report shape.
 
-use std::path::Path;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use tokio::io::AsyncReadExt;
-use unicron_core::{LifecycleReport, Ticket};
-use unicron_orchestrator::runner::ProjectLifecycle;
+use unicron_core::{IntentProofResult, LifecycleReport, Ticket, proof_change_ids_on_disk};
+use unicron_opencode_client::{ModelRef, OpenCodeClient};
+use unicron_orchestrator::runner::{ProjectLifecycle, verify_intent_proof_over_socket};
 
-/// Default timeout for each lifecycle tool command (`git`, `openspec`),
-/// matching the bootstrap command timeout.
+use crate::bootstrap::{DEFAULT_BOOTSTRAP_TIMEOUT, run_opencode_init_session};
+
+/// Default timeout for each lifecycle tool command (`git`, `openspec`,
+/// `codegraph`), matching the bootstrap command timeout.
 pub const DEFAULT_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Opening marker of the managed implemented-changes block in project
@@ -54,28 +66,110 @@ const OUTPUT_EXCERPT_LIMIT: usize = 2000;
 /// proof and evidence artifacts that must never be deleted.
 const CLEANUP_SKIP_DIRS: [&str; 4] = [".git", "node_modules", "target", "openspec"];
 
-/// Production lifecycle finalizer: invokes the installed `git` and `openspec`
-/// binaries with configurable paths and timeout. Tests inject fake scripts.
-#[derive(Clone, Debug)]
+/// Runs an OpenCode `/init` turn that updates the project's `AGENTS.md`.
+/// Production uses the configured OpenCode client and default model; tests
+/// inject a deterministic fake.
+pub trait GuidanceInitializer: Send + Sync {
+    fn initialize<'a>(
+        &'a self,
+        project: &'a Path,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<(), String>>;
+}
+
+/// Verifies one change's Lean intent proof against the project root.
+/// Production talks to the isolated verifier worker over its private Unix
+/// socket; tests inject deterministic results.
+pub trait ProjectProofVerifier: Send + Sync {
+    fn verify(&self, project_root: &Path, change_id: &str) -> IntentProofResult;
+}
+
+#[derive(Clone)]
+struct OpenCodeGuidanceInitializer {
+    client: OpenCodeClient,
+    model: ModelRef,
+}
+
+impl GuidanceInitializer for OpenCodeGuidanceInitializer {
+    fn initialize<'a>(
+        &'a self,
+        project: &'a Path,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            run_opencode_init_session(&self.client, &self.model, project, timeout, "lifecycle")
+                .await
+        })
+    }
+}
+
+struct SocketProofVerifier {
+    socket: PathBuf,
+}
+
+impl ProjectProofVerifier for SocketProofVerifier {
+    fn verify(&self, project_root: &Path, change_id: &str) -> IntentProofResult {
+        verify_intent_proof_over_socket(&self.socket, project_root, change_id)
+    }
+}
+
+/// Production lifecycle finalizer: invokes the installed `git`, `openspec`,
+/// and `codegraph` binaries with configurable paths and timeout, verifies all
+/// project Lean proofs through the isolated verifier socket, and refreshes
+/// `AGENTS.md` with OpenCode `/init`. Tests inject fake scripts and seams.
+#[derive(Clone)]
 pub struct SystemProjectLifecycle {
     git_bin: String,
     openspec_bin: String,
+    codegraph_bin: String,
     command_timeout: Duration,
+    opencode_timeout: Duration,
+    guidance_initializer: Option<Arc<dyn GuidanceInitializer>>,
+    proof_verifier: Option<Arc<dyn ProjectProofVerifier>>,
+}
+
+impl fmt::Debug for SystemProjectLifecycle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SystemProjectLifecycle")
+            .field("git_bin", &self.git_bin)
+            .field("openspec_bin", &self.openspec_bin)
+            .field("codegraph_bin", &self.codegraph_bin)
+            .field("command_timeout", &self.command_timeout)
+            .field("opencode_timeout", &self.opencode_timeout)
+            .field(
+                "guidance_initializer",
+                &self
+                    .guidance_initializer
+                    .as_ref()
+                    .map(|_| "GuidanceInitializer"),
+            )
+            .field(
+                "proof_verifier",
+                &self.proof_verifier.as_ref().map(|_| "ProjectProofVerifier"),
+            )
+            .finish()
+    }
 }
 
 impl SystemProjectLifecycle {
-    /// Build with the default tool names (`git`, `openspec` on `PATH`) and
-    /// timeout.
+    /// Build with the default tool names (`git`, `openspec`, `codegraph` on
+    /// PATH) and timeout. OpenCode `/init` and proof verification must be
+    /// configured before `finalize_done` can succeed.
     pub fn new() -> Self {
         Self {
             git_bin: "git".to_string(),
             openspec_bin: "openspec".to_string(),
+            codegraph_bin: "codegraph".to_string(),
             command_timeout: DEFAULT_LIFECYCLE_TIMEOUT,
+            opencode_timeout: DEFAULT_BOOTSTRAP_TIMEOUT,
+            guidance_initializer: None,
+            proof_verifier: None,
         }
     }
 
-    /// Build from configuration (the lifecycle currently uses the default
-    /// `git`/`openspec` binaries on `PATH`, matching project bootstrap).
+    /// Build from configuration (the lifecycle uses the default
+    /// `git`/`openspec`/`codegraph` binaries on `PATH`, matching project
+    /// bootstrap).
     pub fn from_config(_config: &unicron_config::Config) -> Self {
         Self::new()
     }
@@ -91,10 +185,54 @@ impl SystemProjectLifecycle {
         self.with_timeout(timeout)
     }
 
+    /// Override the command timeout and OpenCode `/init` timeout.
+    pub fn with_command_and_opencode_timeouts(
+        mut self,
+        command: Duration,
+        opencode: Duration,
+    ) -> Self {
+        self.command_timeout = command;
+        self.opencode_timeout = opencode;
+        self
+    }
+
     /// Override the tool binaries (used by tests and custom installs).
     pub fn with_binaries(mut self, git: impl Into<String>, openspec: impl Into<String>) -> Self {
         self.git_bin = git.into();
         self.openspec_bin = openspec.into();
+        self
+    }
+
+    /// Override the CodeGraph binary (used by tests and custom installs).
+    pub fn with_codegraph_binary(mut self, codegraph: impl Into<String>) -> Self {
+        self.codegraph_bin = codegraph.into();
+        self
+    }
+
+    /// Configure the production OpenCode `/init` guidance initializer for the
+    /// instance default model.
+    pub fn with_opencode_init(mut self, client: OpenCodeClient, model: ModelRef) -> Self {
+        self.guidance_initializer = Some(Arc::new(OpenCodeGuidanceInitializer { client, model }));
+        self
+    }
+
+    /// Inject a guidance initializer (used by tests).
+    pub fn with_guidance_initializer(mut self, initializer: Arc<dyn GuidanceInitializer>) -> Self {
+        self.guidance_initializer = Some(initializer);
+        self
+    }
+
+    /// Verify project proofs through the isolated verifier worker's socket.
+    pub fn with_proof_verifier_socket(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.proof_verifier = Some(Arc::new(SocketProofVerifier {
+            socket: socket.into(),
+        }));
+        self
+    }
+
+    /// Inject a proof verifier (used by tests).
+    pub fn with_proof_verifier(mut self, verifier: Arc<dyn ProjectProofVerifier>) -> Self {
+        self.proof_verifier = Some(verifier);
         self
     }
 
@@ -134,6 +272,132 @@ impl SystemProjectLifecycle {
             ));
         }
         Ok(value)
+    }
+
+    async fn verify_project_proofs(
+        &self,
+        project_root: &Path,
+        report: &mut LifecycleReport,
+    ) -> Result<(), String> {
+        let change_ids = proof_change_ids_on_disk(project_root)
+            .map_err(|error| format!("discovering project Lean intent proofs failed: {error}"))?;
+        let mut failures = Vec::new();
+        for change_id in change_ids {
+            let result = match self.proof_verifier.as_ref() {
+                Some(verifier) => {
+                    let verifier = Arc::clone(verifier);
+                    let root = project_root.to_path_buf();
+                    let id = change_id.clone();
+                    tokio::task::spawn_blocking(move || verifier.verify(&root, &id))
+                        .await
+                        .unwrap_or_else(|error| {
+                            IntentProofResult::failed(
+                                &change_id,
+                                format!("intent proof verifier worker failed: {error}"),
+                            )
+                        })
+                }
+                None => IntentProofResult::failed(
+                    &change_id,
+                    "isolated intent proof verifier is not configured",
+                ),
+            };
+            if result.verified {
+                report.proofs_verified.push(change_id);
+            } else {
+                let reason = result
+                    .error
+                    .unwrap_or_else(|| "proof verification failed".to_string());
+                failures.push(format!("{change_id}: {reason}"));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "project Lean intent proof verification failed: {}",
+                failures.join("; ")
+            ))
+        }
+    }
+
+    async fn update_codegraph(
+        &self,
+        project_root: &Path,
+        report: &mut LifecycleReport,
+    ) -> Result<(), String> {
+        let index_dir = project_root.join(".codegraph");
+        let index_exists = tokio::fs::metadata(&index_dir)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir());
+        let args: &[&str] = if index_exists {
+            &["sync"]
+        } else {
+            &["init", "--yes"]
+        };
+        let output = self
+            .run_command(&self.codegraph_bin, args, project_root)
+            .await
+            .map_err(|error| format!("updating the CodeGraph index failed: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "updating the CodeGraph index failed: {}",
+                command_failure(&self.codegraph_bin, args, &output)
+            ));
+        }
+        report.codegraph_updated = true;
+        Ok(())
+    }
+
+    async fn update_guidance(
+        &self,
+        project_root: &Path,
+        change_id: &str,
+        title: &str,
+    ) -> Result<bool, String> {
+        let agents_path = project_root.join("AGENTS.md");
+        let before = match tokio::fs::read_to_string(&agents_path).await {
+            Ok(content) => Some(content),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(format!("reading `{}`: {error}", agents_path.display()));
+            }
+        };
+        let previous_entries = extract_block_entries(before.as_deref())?;
+
+        let Some(initializer) = self.guidance_initializer.as_ref() else {
+            return Err("OpenCode `/init` guidance initializer is not configured".to_string());
+        };
+        initializer
+            .initialize(project_root, self.opencode_timeout)
+            .await
+            .map_err(|error| format!("OpenCode `/init` failed: {error}"))?;
+
+        let after = match tokio::fs::read_to_string(&agents_path).await {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "OpenCode `/init` finished but `{}` is missing",
+                    agents_path.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "reading `{}` after OpenCode `/init`: {error}",
+                    agents_path.display()
+                ));
+            }
+        };
+        let title = title.replace(['\n', '\r'], " ");
+        let bullet = format!("- {change_id}: {title}");
+        let updated = merge_guidance_content(after, &previous_entries, change_id, &bullet)?;
+        let changed = before.as_deref() != Some(updated.as_str());
+        if changed {
+            tokio::fs::write(&agents_path, &updated)
+                .await
+                .map_err(|error| format!("writing `{}`: {error}", agents_path.display()))?;
+        }
+        Ok(changed)
     }
 
     async fn commit_project(
@@ -360,8 +624,22 @@ impl ProjectLifecycle for SystemProjectLifecycle {
                 }
             }
 
-            // Step 3: refresh the managed project guidance block.
-            match refresh_guidance(project_root, &change_id, &ticket.title).await {
+            // Step 3: verify every Lean intent proof in the project.
+            if let Err(error) = self.verify_project_proofs(project_root, &mut report).await {
+                return Ok(fail(report, error));
+            }
+
+            // Step 4: update the project's CodeGraph index.
+            if let Err(error) = self.update_codegraph(project_root, &mut report).await {
+                return Ok(fail(report, error));
+            }
+
+            // Step 5: refresh project guidance through OpenCode `/init` and
+            // the managed lifecycle block.
+            match self
+                .update_guidance(project_root, &change_id, &ticket.title)
+                .await
+            {
                 Ok(updated) => report.guidance_updated = updated,
                 Err(error) => {
                     return Ok(fail(
@@ -371,7 +649,7 @@ impl ProjectLifecycle for SystemProjectLifecycle {
                 }
             }
 
-            // Step 4: commit the resulting repository state.
+            // Step 6: commit the resulting repository state.
             if let Err(error) = self
                 .commit_project(project_root, &change_id, &mut report)
                 .await
@@ -837,41 +1115,64 @@ fn normalize_markdown(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Refresh the managed lifecycle block in the project's `AGENTS.md`, returning
-/// whether the file changed.
-async fn refresh_guidance(
-    project_root: &Path,
-    change_id: &str,
-    title: &str,
-) -> Result<bool, String> {
-    let path = project_root.join("AGENTS.md");
-    let existing = match tokio::fs::read_to_string(&path).await {
-        Ok(content) => Some(content),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("reading `{}`: {error}", path.display())),
+/// Extract the bullet entries inside the managed lifecycle block. Returns an
+/// empty list when the file has no block, and fails closed on mismatched
+/// markers.
+fn extract_block_entries(content: Option<&str>) -> Result<Vec<String>, String> {
+    let Some(content) = content else {
+        return Ok(Vec::new());
     };
-    let title = title.replace(['\n', '\r'], " ");
-    let bullet = format!("- {change_id}: {title}");
-    let (updated, changed) = match existing {
-        None => (
-            format!("{LIFECYCLE_BLOCK_START}\n{bullet}\n{LIFECYCLE_BLOCK_END}\n"),
-            true,
-        ),
-        Some(content) => update_guidance_content(content, change_id, &bullet)?,
-    };
-    if changed {
-        tokio::fs::write(&path, updated)
-            .await
-            .map_err(|error| format!("writing `{}`: {error}", path.display()))?;
+    let start = content.find(LIFECYCLE_BLOCK_START);
+    let end = content.find(LIFECYCLE_BLOCK_END);
+    match (start, end) {
+        (None, None) => Ok(Vec::new()),
+        (Some(start), Some(end)) if end > start => {
+            let inner = &content[start + LIFECYCLE_BLOCK_START.len()..end];
+            Ok(inner
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect())
+        }
+        _ => Err(malformed_guidance_block()),
     }
-    Ok(changed)
 }
 
-fn update_guidance_content(
+fn malformed_guidance_block() -> String {
+    format!(
+        "`AGENTS.md` has a malformed lifecycle managed block \
+         (expected matching `{LIFECYCLE_BLOCK_START}` and \
+         `{LIFECYCLE_BLOCK_END}` markers)"
+    )
+}
+
+/// Merge the lifecycle managed block into `content` after OpenCode `/init`.
+/// Existing entries from both the pre-`/init` block and any block `/init`
+/// preserved are kept (deduplicated by trimmed line), and the current change's
+/// bullet is added unless already present for that change id.
+fn merge_guidance_content(
     content: String,
+    previous_entries: &[String],
     change_id: &str,
     bullet: &str,
-) -> Result<(String, bool), String> {
+) -> Result<String, String> {
+    let current_entries = extract_block_entries(Some(&content))?;
+    let mut merged: Vec<String> = Vec::new();
+    for entry in current_entries
+        .into_iter()
+        .chain(previous_entries.iter().cloned())
+    {
+        if !merged.contains(&entry) {
+            merged.push(entry);
+        }
+    }
+    let inner_joined = merged.join("\n");
+    if !block_has_change_entry(&inner_joined, change_id) {
+        merged.push(bullet.to_string());
+    }
+    let rendered_inner = merged.join("\n");
+
     let start = content.find(LIFECYCLE_BLOCK_START);
     let end = content.find(LIFECYCLE_BLOCK_END);
     match (start, end) {
@@ -885,34 +1186,27 @@ fn update_guidance_content(
             }
             updated.push_str(LIFECYCLE_BLOCK_START);
             updated.push('\n');
-            updated.push_str(bullet);
-            updated.push('\n');
+            if !rendered_inner.is_empty() {
+                updated.push_str(&rendered_inner);
+                updated.push('\n');
+            }
             updated.push_str(LIFECYCLE_BLOCK_END);
             updated.push('\n');
-            Ok((updated, true))
+            Ok(updated)
         }
         (Some(start), Some(end)) if end > start => {
             let inner_start = start + LIFECYCLE_BLOCK_START.len();
-            let inner = &content[inner_start..end];
-            if block_has_change_entry(inner, change_id) {
-                return Ok((content, false));
-            }
-            let mut updated = String::with_capacity(content.len() + bullet.len() + 2);
+            let mut updated = String::with_capacity(content.len() + rendered_inner.len() + 2);
             updated.push_str(&content[..inner_start]);
-            updated.push_str(inner);
-            if inner.is_empty() || !inner.ends_with('\n') {
+            updated.push('\n');
+            if !rendered_inner.is_empty() {
+                updated.push_str(&rendered_inner);
                 updated.push('\n');
             }
-            updated.push_str(bullet);
-            updated.push('\n');
             updated.push_str(&content[end..]);
-            Ok((updated, true))
+            Ok(updated)
         }
-        _ => Err(format!(
-            "`AGENTS.md` has a malformed lifecycle managed block \
-             (expected matching `{LIFECYCLE_BLOCK_START}` and \
-             `{LIFECYCLE_BLOCK_END}` markers)"
-        )),
+        _ => Err(malformed_guidance_block()),
     }
 }
 
@@ -934,8 +1228,10 @@ fn block_has_change_entry(inner: &str, change_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
+    use std::sync::Mutex;
     use std::time::Instant;
 
     use unicron_orchestrator::runner::ProjectLifecycle;
@@ -1021,6 +1317,150 @@ touch openspec/specs/unrelated/spec.md
         .unwrap();
     }
 
+    #[derive(Clone)]
+    enum InitBehavior {
+        Leave,
+        RemoveAgents,
+        Rewrite(String),
+        Fail(String),
+    }
+
+    struct RecordingGuidance {
+        calls: Arc<Mutex<Vec<String>>>,
+        timeouts: Arc<Mutex<Vec<Duration>>>,
+        behavior: InitBehavior,
+    }
+
+    impl GuidanceInitializer for RecordingGuidance {
+        fn initialize<'a>(
+            &'a self,
+            project: &'a Path,
+            timeout: Duration,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(project.display().to_string());
+                self.timeouts.lock().unwrap().push(timeout);
+                match &self.behavior {
+                    InitBehavior::Leave => {
+                        let path = project.join("AGENTS.md");
+                        if tokio::fs::metadata(&path).await.is_err() {
+                            tokio::fs::write(
+                                &path,
+                                "# Project guidance\n\nGenerated by fake OpenCode /init.\n",
+                            )
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        }
+                        Ok(())
+                    }
+                    InitBehavior::RemoveAgents => {
+                        let _ = tokio::fs::remove_file(project.join("AGENTS.md")).await;
+                        Ok(())
+                    }
+                    InitBehavior::Rewrite(content) => {
+                        tokio::fs::write(project.join("AGENTS.md"), content)
+                            .await
+                            .map_err(|error| error.to_string())
+                    }
+                    InitBehavior::Fail(message) => Err(message.clone()),
+                }
+            })
+        }
+    }
+
+    struct RecordedGuidance {
+        initializer: Arc<dyn GuidanceInitializer>,
+        calls: Arc<Mutex<Vec<String>>>,
+        timeouts: Arc<Mutex<Vec<Duration>>>,
+    }
+
+    fn recording_guidance_with_timeouts(behavior: InitBehavior) -> RecordedGuidance {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let timeouts = Arc::new(Mutex::new(Vec::new()));
+        RecordedGuidance {
+            initializer: Arc::new(RecordingGuidance {
+                calls: calls.clone(),
+                timeouts: timeouts.clone(),
+                behavior,
+            }),
+            calls,
+            timeouts,
+        }
+    }
+
+    fn recording_guidance(
+        behavior: InitBehavior,
+    ) -> (Arc<dyn GuidanceInitializer>, Arc<Mutex<Vec<String>>>) {
+        let recorded = recording_guidance_with_timeouts(behavior);
+        (recorded.initializer, recorded.calls)
+    }
+
+    struct FakeProofVerifier {
+        outcomes: HashMap<String, IntentProofResult>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ProjectProofVerifier for FakeProofVerifier {
+        fn verify(&self, _project_root: &Path, change_id: &str) -> IntentProofResult {
+            self.calls.lock().unwrap().push(change_id.to_string());
+            self.outcomes.get(change_id).cloned().unwrap_or_else(|| {
+                IntentProofResult::verified(
+                    change_id,
+                    Vec::new(),
+                    Some("0".repeat(64)),
+                    Some("Lean (test fixture)".to_string()),
+                    None,
+                )
+            })
+        }
+    }
+
+    fn fake_proofs(
+        outcomes: HashMap<String, IntentProofResult>,
+    ) -> (Arc<dyn ProjectProofVerifier>, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        (
+            Arc::new(FakeProofVerifier {
+                outcomes,
+                calls: calls.clone(),
+            }),
+            calls,
+        )
+    }
+
+    fn fake_codegraph_script(log: &Path) -> String {
+        format!(
+            r#"#!/bin/sh
+echo "codegraph:$*" >> '{log}'
+if [ "$1" = init ]; then
+  mkdir -p .codegraph
+  touch .codegraph/codegraph.db .codegraph/.gitignore
+fi
+"#,
+            log = log.display()
+        )
+    }
+
+    fn test_lifecycle(
+        root: &Path,
+        openspec: &Path,
+        guidance: Arc<dyn GuidanceInitializer>,
+        proofs: Arc<dyn ProjectProofVerifier>,
+    ) -> SystemProjectLifecycle {
+        let codegraph = root.join("codegraph");
+        let log = root.join("codegraph.log");
+        write_script(&codegraph, &fake_codegraph_script(&log));
+        SystemProjectLifecycle::new()
+            .with_binaries("git", openspec.display().to_string())
+            .with_codegraph_binary(codegraph.display().to_string())
+            .with_guidance_initializer(guidance)
+            .with_proof_verifier(proofs)
+            .with_timeout(Duration::from_secs(10))
+    }
+
     #[tokio::test]
     async fn successful_lifecycle_archives_syncs_guidance_cleans_and_commits() {
         let root = tempfile::tempdir().unwrap();
@@ -1053,6 +1493,30 @@ touch openspec/specs/unrelated/spec.md
         std::fs::create_dir_all(project.join("target")).unwrap();
         std::fs::write(project.join("target").join("core"), elf_bytes(4)).unwrap();
 
+        // Proof artifacts for the current change and a previously archived
+        // change: the lifecycle must verify every discovered proof.
+        std::fs::write(
+            project
+                .join("openspec")
+                .join("changes")
+                .join(CHANGE_ID)
+                .join("intent-proof.json"),
+            "{}",
+        )
+        .unwrap();
+        let archived_other = project
+            .join("openspec")
+            .join("changes")
+            .join("archive")
+            .join("2026-12-20-earlier-proof");
+        std::fs::create_dir_all(archived_other.join("proofs")).unwrap();
+        std::fs::write(
+            archived_other.join("proofs").join("IntentProofs.lean"),
+            "theorem earlier : True := by decide\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(project.join(".codegraph")).unwrap();
+
         init_git(&project);
         let bin = root.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -1060,9 +1524,9 @@ touch openspec/specs/unrelated/spec.md
         let openspec = bin.join("openspec");
         write_script(&openspec, &fake_archive_script(&log));
 
-        let lifecycle = SystemProjectLifecycle::new()
-            .with_binaries("git", openspec.display().to_string())
-            .with_timeout(Duration::from_secs(10));
+        let (guidance, guidance_calls) = recording_guidance(InitBehavior::Leave);
+        let (proofs, proof_calls) = fake_proofs(HashMap::new());
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
         let report = lifecycle
             .finalize_done(&ticket(), &project)
             .await
@@ -1078,8 +1542,23 @@ touch openspec/specs/unrelated/spec.md
         assert_eq!(report.specs_synced, vec!["alpha", "zeta"]);
         assert_eq!(report.cleaned, vec!["core", "sub/core.1234"]);
         assert!(report.guidance_updated);
+        assert!(report.codegraph_updated);
+        assert_eq!(
+            report.proofs_verified,
+            vec![CHANGE_ID.to_string(), "earlier-proof".to_string()]
+        );
+        assert_eq!(
+            *proof_calls.lock().unwrap(),
+            vec![CHANGE_ID.to_string(), "earlier-proof".to_string()]
+        );
+        assert_eq!(
+            *guidance_calls.lock().unwrap(),
+            vec![project.display().to_string()]
+        );
         assert!(report.committed);
         assert!(report.error.is_none(), "{report:?}");
+        let codegraph_log = std::fs::read_to_string(root.path().join("codegraph.log")).unwrap();
+        assert!(codegraph_log.contains("codegraph:sync"), "{codegraph_log}");
         assert_eq!(
             report.commit_sha.as_deref(),
             Some(git_output(&project, &["rev-parse", "HEAD"]).as_str())
@@ -1174,9 +1653,9 @@ touch openspec/specs/unrelated/spec.md
             "#!/bin/sh\nmkdir -p \"openspec/changes/archive/2026-12-23-$2\"\n",
         );
 
-        let lifecycle = SystemProjectLifecycle::new()
-            .with_binaries("git", openspec.display().to_string())
-            .with_timeout(Duration::from_secs(10));
+        let (guidance, _) = recording_guidance(InitBehavior::Leave);
+        let (proofs, _) = fake_proofs(HashMap::new());
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
         let report = lifecycle
             .finalize_done(&ticket(), &project)
             .await
@@ -1303,9 +1782,9 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
         let openspec = bin.join("openspec");
         write_script(&openspec, &fake_archive_script(&log));
 
-        let lifecycle = SystemProjectLifecycle::new()
-            .with_binaries("git", openspec.display().to_string())
-            .with_timeout(Duration::from_secs(10));
+        let (guidance, _) = recording_guidance(InitBehavior::Leave);
+        let (proofs, _) = fake_proofs(HashMap::new());
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
         let first = lifecycle
             .finalize_done(&ticket(), &project)
             .await
@@ -1362,9 +1841,9 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
         let openspec = bin.join("openspec");
         write_script(&openspec, &fake_archive_script(&log));
 
-        let lifecycle = SystemProjectLifecycle::new()
-            .with_binaries("git", openspec.display().to_string())
-            .with_timeout(Duration::from_secs(10));
+        let (guidance, _) = recording_guidance(InitBehavior::Leave);
+        let (proofs, _) = fake_proofs(HashMap::new());
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
         let report = lifecycle
             .finalize_done(&ticket(), &project)
             .await
@@ -1523,5 +2002,308 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
         assert!(project.join("node_modules/core").exists());
         assert!(project.join("target/core").exists());
         assert!(project.join("openspec/evidence/core").exists());
+    }
+
+    fn write_proof_marker(path: &Path, relative: &str) {
+        let file = path.join(relative);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "{}").unwrap();
+    }
+
+    #[tokio::test]
+    async fn runs_all_project_proofs_and_fails_lifecycle_on_any_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        write_proof_marker(
+            &project.join("openspec/changes").join(CHANGE_ID),
+            "intent-proof.json",
+        );
+        write_proof_marker(
+            &project.join("openspec/changes").join("bad-proof"),
+            "intent-proof.json",
+        );
+        write_proof_marker(
+            &project.join("openspec/changes/archive/2026-12-20-old-proof"),
+            "proofs/IntentProofs.lean",
+        );
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "bad-proof".to_string(),
+            IntentProofResult::failed("bad-proof", "unsupported claim"),
+        );
+        let (guidance, guidance_calls) = recording_guidance(InitBehavior::Leave);
+        let (proofs, proof_calls) = fake_proofs(outcomes);
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(!report.completed, "{report:?}");
+        assert!(!report.committed, "{report:?}");
+        assert!(!report.guidance_updated, "{report:?}");
+        assert!(!report.codegraph_updated, "{report:?}");
+        assert_eq!(
+            report.proofs_verified,
+            vec![CHANGE_ID.to_string(), "old-proof".to_string()]
+        );
+        assert_eq!(
+            *proof_calls.lock().unwrap(),
+            vec![
+                CHANGE_ID.to_string(),
+                "bad-proof".to_string(),
+                "old-proof".to_string()
+            ]
+        );
+        assert!(guidance_calls.lock().unwrap().is_empty());
+        let error = report.error.expect("failure reason");
+        assert!(error.contains("proof verification failed"), "{error}");
+        assert!(error.contains("bad-proof: unsupported claim"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn unavailable_proof_verifier_refuses_lifecycle_when_proofs_exist() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        write_proof_marker(
+            &project.join("openspec/changes").join(CHANGE_ID),
+            "intent-proof.json",
+        );
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+        let codegraph = root.path().join("codegraph");
+        write_script(
+            &codegraph,
+            &fake_codegraph_script(&root.path().join("cg.log")),
+        );
+        let (guidance, _) = recording_guidance(InitBehavior::Leave);
+
+        let lifecycle = SystemProjectLifecycle::new()
+            .with_binaries("git", openspec.display().to_string())
+            .with_codegraph_binary(codegraph.display().to_string())
+            .with_guidance_initializer(guidance)
+            .with_timeout(Duration::from_secs(10));
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(!report.completed, "{report:?}");
+        let error = report.error.expect("failure reason");
+        assert!(error.contains("not configured"), "{error}");
+        assert!(report.proofs_verified.is_empty());
+    }
+
+    #[tokio::test]
+    async fn codegraph_index_is_initialized_when_absent_then_synced_on_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+        let (guidance, _) = recording_guidance(InitBehavior::Leave);
+        let (proofs, _) = fake_proofs(HashMap::new());
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
+
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(report.completed, "{report:?}");
+        assert!(report.codegraph_updated, "{report:?}");
+        assert!(project.join(".codegraph/codegraph.db").is_file());
+        let codegraph_log = std::fs::read_to_string(root.path().join("codegraph.log")).unwrap();
+        assert!(
+            codegraph_log.contains("codegraph:init --yes"),
+            "{codegraph_log}"
+        );
+
+        let second = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("second lifecycle");
+        assert!(second.completed, "{second:?}");
+        assert!(second.codegraph_updated);
+        let codegraph_log = std::fs::read_to_string(root.path().join("codegraph.log")).unwrap();
+        assert!(codegraph_log.contains("codegraph:sync"), "{codegraph_log}");
+    }
+
+    #[tokio::test]
+    async fn codegraph_failure_refuses_the_lifecycle() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+        let codegraph = root.path().join("codegraph");
+        write_script(&codegraph, "#!/bin/sh\necho 'index exploded' >&2\nexit 1\n");
+        let (guidance, guidance_calls) = recording_guidance(InitBehavior::Leave);
+        let (proofs, _) = fake_proofs(HashMap::new());
+
+        let lifecycle = SystemProjectLifecycle::new()
+            .with_binaries("git", openspec.display().to_string())
+            .with_codegraph_binary(codegraph.display().to_string())
+            .with_guidance_initializer(guidance)
+            .with_proof_verifier(proofs)
+            .with_timeout(Duration::from_secs(10));
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(!report.completed, "{report:?}");
+        assert!(!report.codegraph_updated, "{report:?}");
+        assert!(!report.committed, "{report:?}");
+        assert!(guidance_calls.lock().unwrap().is_empty());
+        let error = report.error.expect("failure reason");
+        assert!(
+            error.contains("CodeGraph") && error.contains("index exploded"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_init_updates_agents_and_preserves_lifecycle_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        std::fs::write(
+            project.join("AGENTS.md"),
+            format!(
+                "# Old guidance\n\n{LIFECYCLE_BLOCK_START}\n- earlier-change: Earlier change\n{LIFECYCLE_BLOCK_END}\n"
+            ),
+        )
+        .unwrap();
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+
+        let (guidance, guidance_calls) = recording_guidance(InitBehavior::Rewrite(
+            "# New guidance\n\nUpdated by /init.\n".to_string(),
+        ));
+        let (proofs, _) = fake_proofs(HashMap::new());
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(report.completed, "{report:?}");
+        assert!(report.guidance_updated, "{report:?}");
+        assert_eq!(
+            *guidance_calls.lock().unwrap(),
+            vec![project.display().to_string()]
+        );
+        let agents = std::fs::read_to_string(project.join("AGENTS.md")).unwrap();
+        assert!(agents.contains("# New guidance"));
+        assert!(agents.contains("Updated by /init."));
+        assert!(
+            agents.contains("- earlier-change: Earlier change"),
+            "{agents}"
+        );
+        assert!(
+            agents.contains(&format!("- {CHANGE_ID}: {TITLE}")),
+            "{agents}"
+        );
+        assert_eq!(
+            agents.matches(&format!("- {CHANGE_ID}:")).count(),
+            1,
+            "{agents}"
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_init_receives_lifecycle_timeout_regardless_of_builder_order() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let recorded = recording_guidance_with_timeouts(InitBehavior::Leave);
+        let lifecycle = SystemProjectLifecycle::new()
+            .with_guidance_initializer(recorded.initializer)
+            .with_command_and_opencode_timeouts(Duration::from_secs(3), Duration::from_secs(7));
+
+        let changed = lifecycle
+            .update_guidance(&project, CHANGE_ID, TITLE)
+            .await
+            .expect("guidance update");
+
+        assert!(changed);
+        assert_eq!(
+            *recorded.timeouts.lock().unwrap(),
+            vec![Duration::from_secs(7)]
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_init_missing_agents_or_failure_refuses_lifecycle() {
+        for (behavior, expected) in [
+            (InitBehavior::RemoveAgents, "is missing"),
+            (
+                InitBehavior::Fail("init blew up".to_string()),
+                "OpenCode `/init` failed",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let project = root.path().join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            write_project_change(&project);
+            std::fs::write(project.join("AGENTS.md"), "# Guidance\n").unwrap();
+            init_git(&project);
+            let bin = root.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let log = root.path().join("openspec.log");
+            let openspec = bin.join("openspec");
+            write_script(&openspec, &fake_archive_script(&log));
+
+            let (guidance, _) = recording_guidance(behavior);
+            let (proofs, _) = fake_proofs(HashMap::new());
+            let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
+            let report = lifecycle
+                .finalize_done(&ticket(), &project)
+                .await
+                .expect("lifecycle report");
+
+            assert!(!report.completed, "{report:?}");
+            assert!(!report.guidance_updated, "{report:?}");
+            assert!(!report.committed, "{report:?}");
+            let error = report.error.expect("failure reason");
+            assert!(
+                error.contains(expected),
+                "expected `{expected}` in `{error}`"
+            );
+            if expected == "is missing" {
+                assert!(error.contains("AGENTS.md"), "{error}");
+            }
+        }
     }
 }

@@ -1601,6 +1601,8 @@ fn lifecycle_view(report: LifecycleDto) -> impl IntoView {
         branch,
         cleaned,
         guidance_updated,
+        codegraph_updated,
+        proofs_verified,
         error,
         at,
     } = report;
@@ -1632,6 +1634,12 @@ fn lifecycle_view(report: LifecycleDto) -> impl IntoView {
         cleaned.join(", ")
     };
     let guidance_label = if guidance_updated { "yes" } else { "no" };
+    let codegraph_label = if codegraph_updated { "yes" } else { "no" };
+    let proofs_detail = if proofs_verified.is_empty() {
+        "none".to_string()
+    } else {
+        proofs_verified.join(", ")
+    };
     let error_view = error.map(|reason| {
         view! { <p class="lifecycle-error chip warn">"Lifecycle error: "{reason}</p> }
     });
@@ -1648,6 +1656,8 @@ fn lifecycle_view(report: LifecycleDto) -> impl IntoView {
             <ul class="sessions lifecycle-details">
                 <li>"Archived: "{archive_detail}</li>
                 <li>"Specs synced: "{specs_detail}</li>
+                <li>"Lean proofs verified: "{proofs_detail}</li>
+                <li>"CodeGraph updated: "{codegraph_label}</li>
                 <li>"Committed: "{commit_detail}</li>
                 <li>"Cleaned: "{cleaned_detail}</li>
                 <li>"Guidance updated: "{guidance_label}</li>

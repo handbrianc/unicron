@@ -255,150 +255,158 @@ impl SystemProjectBootstrapper {
     }
 
     async fn run_opencode_init(&self, project: &Path) -> Result<(), BootstrapError> {
-        let deadline = tokio::time::Instant::now() + self.opencode_timeout;
-        let request =
-            CreateSessionRequest::new(format!("unicron bootstrap /init for {}", project.display()))
-                .with_model(self.model.clone())
-                .with_location(project.to_string_lossy().into_owned());
-        let session =
-            match tokio::time::timeout_at(deadline, self.client.create_session(&request)).await {
-                Err(_) => {
-                    return Err(BootstrapError::new(
-                        BootstrapStep::OpencodeInit,
-                        format!(
-                            "creating the OpenCode bootstrap session timed out after {}s",
-                            self.opencode_timeout.as_secs()
-                        ),
-                    ));
-                }
-                Ok(Err(error)) => {
-                    return Err(BootstrapError::new(
-                        BootstrapStep::OpencodeInit,
-                        format!("creating the OpenCode bootstrap session failed: {error}"),
-                    ));
-                }
-                Ok(Ok(session)) => session,
-            };
-        let session_id = session.id.clone();
-
-        let result = self
-            .drive_opencode_init(&session_id, project, deadline)
-            .await;
-        match tokio::time::timeout(
-            self.opencode_timeout.min(OPENCODE_CLEANUP_TIMEOUT),
-            self.client.delete_session(&session_id),
+        run_opencode_init_session(
+            &self.client,
+            &self.model,
+            project,
+            self.opencode_timeout,
+            "bootstrap",
         )
         .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::debug!(
-                    session = %session_id,
-                    "deleting the OpenCode bootstrap session failed: {error}"
-                );
-            }
-            Err(_) => tracing::debug!(
-                session = %session_id,
-                "deleting the OpenCode bootstrap session timed out"
-            ),
+        .map_err(|message| BootstrapError::new(BootstrapStep::OpencodeInit, message))
+    }
+}
+
+/// Run an OpenCode `/init` command in a fresh session located at `project`,
+/// wait for the delivered run to report idle, verify the project `AGENTS.md`
+/// exists, and clean the session up with a bounded delete. Shared by project
+/// bootstrap and the post-Done project lifecycle.
+pub(crate) async fn run_opencode_init_session(
+    client: &OpenCodeClient,
+    model: &ModelRef,
+    project: &Path,
+    timeout: Duration,
+    session_label: &str,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let request = CreateSessionRequest::new(format!(
+        "unicron {session_label} /init for {}",
+        project.display()
+    ))
+    .with_model(model.clone())
+    .with_location(project.to_string_lossy().into_owned());
+    let session = match tokio::time::timeout_at(deadline, client.create_session(&request)).await {
+        Err(_) => {
+            return Err(format!(
+                "creating the OpenCode {session_label} session timed out after {}s",
+                timeout.as_secs()
+            ));
         }
-        result
+        Ok(Err(error)) => {
+            return Err(format!(
+                "creating the OpenCode {session_label} session failed: {error}"
+            ));
+        }
+        Ok(Ok(session)) => session,
+    };
+    let session_id = session.id.clone();
+
+    let result = drive_opencode_init(
+        client,
+        timeout,
+        &session_id,
+        project,
+        deadline,
+        session_label,
+    )
+    .await;
+    match tokio::time::timeout(
+        timeout.min(OPENCODE_CLEANUP_TIMEOUT),
+        client.delete_session(&session_id),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::debug!(
+                session = %session_id,
+                "deleting the OpenCode {session_label} session failed: {error}"
+            );
+        }
+        Err(_) => tracing::debug!(
+            session = %session_id,
+            "deleting the OpenCode {session_label} session timed out"
+        ),
+    }
+    result
+}
+
+async fn drive_opencode_init(
+    client: &OpenCodeClient,
+    timeout: Duration,
+    session_id: &str,
+    project: &Path,
+    deadline: tokio::time::Instant,
+    session_label: &str,
+) -> Result<(), String> {
+    let baseline_idle =
+        match tokio::time::timeout_at(deadline, client.get_session(session_id)).await {
+            Err(_) => {
+                return Err(format!(
+                    "probing the OpenCode {session_label} session before /init timed out"
+                ));
+            }
+            Ok(Err(error)) => {
+                return Err(format!(
+                    "probing the OpenCode {session_label} session failed: {error}"
+                ));
+            }
+            Ok(Ok(info)) => info.time.idle,
+        };
+
+    match tokio::time::timeout_at(
+        deadline,
+        client.run_command(session_id, &RunCommandRequest::new("init", "")),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return Err(format!("running OpenCode `/init` failed: {error}"));
+        }
+        Err(_) => {
+            return Err("running OpenCode `/init` timed out".to_string());
+        }
     }
 
-    async fn drive_opencode_init(
-        &self,
-        session_id: &str,
-        project: &Path,
-        deadline: tokio::time::Instant,
-    ) -> Result<(), BootstrapError> {
-        let baseline_idle =
-            match tokio::time::timeout_at(deadline, self.client.get_session(session_id)).await {
-                Err(_) => {
-                    return Err(BootstrapError::new(
-                        BootstrapStep::OpencodeInit,
-                        "probing the OpenCode bootstrap session before /init timed out",
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "OpenCode `/init` did not finish within {}s",
+                timeout.as_secs()
+            ));
+        }
+        let probe = tokio::time::timeout_at(deadline, client.get_session(session_id)).await;
+        match probe {
+            Ok(Ok(info)) => {
+                if idle_advanced(info.time.idle, baseline_idle) {
+                    match info.outcome.as_deref() {
+                        Some("failed") | Some("interrupted") => {
+                            return Err(format!(
+                                "OpenCode `/init` ended with outcome `{}`",
+                                info.outcome.as_deref().unwrap_or_default()
+                            ));
+                        }
+                        _ => {}
+                    }
+                    if has_agents_marker(project) {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "OpenCode `/init` finished but did not create `{}` in the project",
+                        PROJECT_AGENTS_FILE
                     ));
                 }
-                Ok(Err(error)) => {
-                    return Err(BootstrapError::new(
-                        BootstrapStep::OpencodeInit,
-                        format!("probing the OpenCode bootstrap session failed: {error}"),
-                    ));
-                }
-                Ok(Ok(info)) => info.time.idle,
-            };
-
-        match tokio::time::timeout_at(
-            deadline,
-            self.client
-                .run_command(session_id, &RunCommandRequest::new("init", "")),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
+            }
             Ok(Err(error)) => {
-                return Err(BootstrapError::new(
-                    BootstrapStep::OpencodeInit,
-                    format!("running OpenCode `/init` failed: {error}"),
-                ));
+                tracing::debug!(session = %session_id, "OpenCode {session_label} poll failed: {error}");
             }
             Err(_) => {
-                return Err(BootstrapError::new(
-                    BootstrapStep::OpencodeInit,
-                    "running OpenCode `/init` timed out",
-                ));
+                // Deadline elapsed; the next iteration reports the timeout.
             }
         }
-
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(BootstrapError::new(
-                    BootstrapStep::OpencodeInit,
-                    format!(
-                        "OpenCode `/init` did not finish within {}s",
-                        self.opencode_timeout.as_secs()
-                    ),
-                ));
-            }
-            let probe =
-                tokio::time::timeout_at(deadline, self.client.get_session(session_id)).await;
-            match probe {
-                Ok(Ok(info)) => {
-                    if idle_advanced(info.time.idle, baseline_idle) {
-                        match info.outcome.as_deref() {
-                            Some("failed") | Some("interrupted") => {
-                                return Err(BootstrapError::new(
-                                    BootstrapStep::OpencodeInit,
-                                    format!(
-                                        "OpenCode `/init` ended with outcome `{}`",
-                                        info.outcome.as_deref().unwrap_or_default()
-                                    ),
-                                ));
-                            }
-                            _ => {}
-                        }
-                        if has_agents_marker(project) {
-                            return Ok(());
-                        }
-                        return Err(BootstrapError::new(
-                            BootstrapStep::OpencodeInit,
-                            format!(
-                                "OpenCode `/init` finished but did not create `{}` in the project",
-                                PROJECT_AGENTS_FILE
-                            ),
-                        ));
-                    }
-                }
-                Ok(Err(error)) => {
-                    tracing::debug!(session = %session_id, "OpenCode bootstrap poll failed: {error}");
-                }
-                Err(_) => {
-                    // Deadline elapsed; the next iteration reports the timeout.
-                }
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            tokio::time::sleep(OPENCODE_POLL_INTERVAL.min(remaining)).await;
-        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(OPENCODE_POLL_INTERVAL.min(remaining)).await;
     }
 }
 

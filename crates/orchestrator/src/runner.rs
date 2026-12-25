@@ -122,7 +122,11 @@ const MAX_VERIFIER_RESPONSE_BYTES: usize = 1024 * 1024;
 const VERIFIER_SOCKET_TIMEOUT: Duration = Duration::from_secs(125);
 const PRE_SAVE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn verify_intent_proof_over_socket(
+/// Verifies one change's Lean intent proof through the isolated verifier
+/// worker's private Unix socket. Blocking; callers run it off Tokio executor
+/// threads. Shared by the runner's verifier completion and the server's
+/// post-Done project lifecycle.
+pub fn verify_intent_proof_over_socket(
     socket_path: &Path,
     project_root: &Path,
     change_id: &str,
