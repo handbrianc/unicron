@@ -44,6 +44,21 @@ pub struct BlockedInfo {
     pub blocked_at: String,
 }
 
+/// The latest refused gate evaluation shown in the ticket drill-down: the
+/// gate slug, every unmet criterion, the decider identity, and when the gate
+/// ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct GateRefusalDto {
+    #[serde(default)]
+    pub gate: String,
+    #[serde(default)]
+    pub unmet_criteria: Vec<String>,
+    #[serde(default)]
+    pub decided_by: String,
+    #[serde(default)]
+    pub at: String,
+}
+
 /// An agent session bound to a ticket (session-linkage spec).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SessionInfo {
@@ -387,6 +402,11 @@ pub struct TicketDetail {
     pub intake: Option<IntakeInfo>,
     pub dashboard_facing: bool,
     pub blocked: Option<BlockedInfo>,
+    /// The latest refused Definition of Ready evaluation while the ticket is
+    /// waiting on readiness criteria; `None` once the latest result is
+    /// approved or when no readiness evaluation has run.
+    #[serde(default)]
+    pub definition_of_ready_refusal: Option<GateRefusalDto>,
     /// The proposal, when one exists (disk first, then the stored snapshot).
     pub proposal: Option<Doc>,
     /// Supplemental documents.

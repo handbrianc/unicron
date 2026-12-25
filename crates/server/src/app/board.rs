@@ -14,11 +14,11 @@ use std::{
 };
 
 use crate::dto::{
-    BestPracticesAuditInfo, BoardData, COLUMNS, IntakeInfo, IntentClaimDto, IntentProofDto,
-    KeptPieceInfo, LifecycleDto, OmittedPieceInfo, PlannedSuiteDto, PracticeAttestationInfo,
-    ProofArtifactDto, QaAdherenceInfo, SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary,
-    TranscriptData, TranscriptMessage, TranscriptModel, TranscriptPart, VerificationPlanDto,
-    parse_session_model,
+    BestPracticesAuditInfo, BoardData, COLUMNS, GateRefusalDto, IntakeInfo, IntentClaimDto,
+    IntentProofDto, KeptPieceInfo, LifecycleDto, OmittedPieceInfo, PlannedSuiteDto,
+    PracticeAttestationInfo, ProofArtifactDto, QaAdherenceInfo, SuiteResultDto, TestResultsDto,
+    TicketDetail, TicketSummary, TranscriptData, TranscriptMessage, TranscriptModel,
+    TranscriptPart, VerificationPlanDto, parse_session_model,
 };
 
 /// Accessible theme toggle in the topbar. Its first render is deterministic on
@@ -1422,6 +1422,37 @@ fn card_view(
     }
 }
 
+/// The "Definition of Ready failed" drill-down section: the latest refused
+/// readiness evaluation with every unmet criterion and when it was decided, so
+/// a ticket waiting in ready explains exactly what must change.
+fn definition_of_ready_refusal_view(refusal: GateRefusalDto) -> impl IntoView {
+    let GateRefusalDto {
+        gate,
+        unmet_criteria,
+        decided_by,
+        at,
+    } = refusal;
+    let gate_label = match gate.as_str() {
+        "" | "definition_of_ready" => "Definition of Ready".to_string(),
+        "proposal" => "Proposal gate".to_string(),
+        "definition_of_done" => "Definition of Done".to_string(),
+        other => other.to_string(),
+    };
+    let criteria: Vec<_> = unmet_criteria
+        .into_iter()
+        .map(|criterion| view! { <li class="dor-refusal-criterion">{criterion}</li> })
+        .collect();
+    view! {
+        <section class="detail-section dor-refusal">
+            <h3>{format!("{gate_label} failed")}</h3>
+            <p class="muted dor-refusal-meta">
+                "Decided by "{decided_by}" at "{at}
+            </p>
+            <ul class="sessions dor-refusal-criteria">{criteria}</ul>
+        </section>
+    }
+}
+
 /// One recorded suite in the "Test results" section: the suite label, its
 /// explicit execution status and honest verdict, the summary, evidence paths,
 /// output reference, and residual risk when recorded.
@@ -2182,6 +2213,11 @@ fn detail_view(
                 }
             })}
 
+            {data
+                .definition_of_ready_refusal
+                .clone()
+                .map(definition_of_ready_refusal_view)}
+
             {data.intake.clone().map(|intake| {
                 // Guided intake (design D1): what the creator supplied at
                 // creation — the free-text goal plus the one-per-line lists
@@ -2767,12 +2803,12 @@ fn opencode_session_link(session_id: &str) -> String {
 mod tests {
     use super::{
         BoardRefreshState, DetailRefreshState, TranscriptRefreshState, best_practices_audit_view,
-        creation_step_label, message_view, normalized_messages, opencode_session_link,
-        parse_session_model,
+        creation_step_label, definition_of_ready_refusal_view, message_view, normalized_messages,
+        opencode_session_link, parse_session_model,
     };
     use crate::dto::{
-        BestPracticesAuditInfo, KeptPieceInfo, OmittedPieceInfo, PracticeAttestationInfo,
-        QaAdherenceInfo, TranscriptMessage, TranscriptModel,
+        BestPracticesAuditInfo, GateRefusalDto, KeptPieceInfo, OmittedPieceInfo,
+        PracticeAttestationInfo, QaAdherenceInfo, TranscriptMessage, TranscriptModel,
     };
     use leptos::prelude::*;
 
@@ -2850,6 +2886,29 @@ mod tests {
             texts,
             vec!["latest", "earlier", "untimed one", "untimed two"]
         );
+    }
+
+    #[test]
+    fn definition_of_ready_refusal_renders_every_criterion() {
+        let refusal = GateRefusalDto {
+            gate: "definition_of_ready".to_string(),
+            unmet_criteria: vec![
+                "the verification plan names repository-relative test paths for browser E2E"
+                    .to_string(),
+                "the browser E2E verification command is confirmed runnable".to_string(),
+            ],
+            decided_by: "rule-engine".to_string(),
+            at: "2026-12-25T02:44:48+00:00".to_string(),
+        };
+        let html = Owner::new().with(|| definition_of_ready_refusal_view(refusal).to_html());
+        assert!(html.contains("dor-refusal"), "{html}");
+        assert!(html.contains("Definition of Ready failed"), "{html}");
+        assert!(
+            html.contains("repository-relative test paths for browser E2E"),
+            "{html}"
+        );
+        assert!(html.contains("confirmed runnable"), "{html}");
+        assert!(html.contains("2026-12-25T02:44:48+00:00"), "{html}");
     }
 
     #[test]

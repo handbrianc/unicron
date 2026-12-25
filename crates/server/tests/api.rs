@@ -3379,6 +3379,73 @@ async fn ticket_detail_exposes_verification_plan_lifecycle_and_honest_suite_fiel
 }
 
 #[tokio::test]
+async fn ticket_detail_exposes_definition_of_ready_refusal_criteria() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (status, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "refused ready", "change_id": "add-dashboard"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    app.services
+        .advance(id, unicron_core::Status::Ready)
+        .await
+        .expect("ready");
+    app.services.approve(id, "reviewer").await.expect("approve");
+
+    // Record the atomicity input and clear the attached plan so the next
+    // advance records a detailed refusal for the verification plan.
+    let mut stored = app.services.tickets.get(id).await.unwrap().unwrap();
+    stored.record_atomicity(
+        true,
+        "tasks.md breaks the change into atomic work",
+        unicron_core::Actor::system(),
+    );
+    stored.verification_plan = None;
+    app.services.tickets.save(&mut stored).await.unwrap();
+    let refusal = app
+        .services
+        .advance(id, unicron_core::Status::Implementing)
+        .await
+        .expect_err("missing plan refuses ready");
+    assert_eq!(refusal.code, "gate_refused");
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let dor = &detail["definition_of_ready_refusal"];
+    assert_eq!(dor["gate"], "definition_of_ready", "{detail}");
+    assert_eq!(dor["decided_by"], "rule-engine", "{detail}");
+    assert!(
+        dor["at"].as_str().is_some_and(|at| !at.is_empty()),
+        "{detail}"
+    );
+    let criteria = dor["unmet_criteria"].as_array().expect("criteria");
+    assert!(!criteria.is_empty(), "{detail}");
+    assert!(
+        criteria
+            .iter()
+            .any(|c| c.as_str().is_some_and(|c| c.contains("verification plan"))),
+        "{detail}"
+    );
+
+    // Fixing the plan and passing the gate clears the old refusal from detail.
+    let mut stored = app.services.tickets.get(id).await.unwrap().unwrap();
+    stored.attach_verification_plan(unicron_core::test_support::passing_verification_plan(false));
+    app.services.tickets.save(&mut stored).await.unwrap();
+    app.services
+        .advance(id, unicron_core::Status::Implementing)
+        .await
+        .expect("ready advances");
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(detail["definition_of_ready_refusal"].is_null(), "{detail}");
+}
+
+#[tokio::test]
 async fn ticket_detail_exposes_best_practices_audit_records() {
     use unicron_core::{
         Actor, BestPracticesAudit, KeptPieceAudit, OmittedPieceAudit, PracticeAttestation,
