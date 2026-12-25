@@ -4,14 +4,17 @@
 //! (status codes + structured refusal payloads).
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::multipart::Field;
+use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
-use unicron_core::{Escalation, Status, TicketId};
+use unicron_core::prd_discovery::{MAX_PRD_FILE_BYTES, MAX_PRD_FILES, MAX_PRD_TOTAL_BYTES};
+use unicron_core::{Escalation, PrdError, PrdFile, Status, TicketId};
 
 use crate::dto::{
-    BoardData, MutationError, ProjectData, SessionInfo, TicketDetail, TicketSummary, TranscriptData,
+    BoardData, MutationError, PrdDiscoveryRecordDto, ProjectData, SessionInfo, TicketDetail,
+    TicketSummary, TranscriptData,
 };
 use crate::state::{self, AppServices, DASHBOARD_ACTOR};
 
@@ -29,7 +32,7 @@ impl ApiError {
 
     fn from_action(error: MutationError) -> Self {
         let status = match error.code.as_str() {
-            "ticket_not_found" => StatusCode::NOT_FOUND,
+            "ticket_not_found" | "not_found" => StatusCode::NOT_FOUND,
             // Conflicts with the instance's state: a refused gate, an illegal
             // move, an existing project folder, or no bound project to create
             // a ticket in (a retry after creating one can succeed).
@@ -329,6 +332,110 @@ pub async fn transcript(
     Ok(Json(
         services
             .transcript(id, &session_id)
+            .await
+            .map_err(ApiError::from_action)?,
+    ))
+}
+
+async fn read_upload_field(
+    field: Field<'_>,
+    filename: &str,
+    total: &mut usize,
+) -> Result<Vec<u8>, ApiError> {
+    let mut bytes = Vec::new();
+    let mut field_stream = field;
+    loop {
+        match field_stream.chunk().await {
+            Ok(Some(chunk)) => {
+                let next_len = bytes.len() + chunk.len();
+                *total += chunk.len();
+                if next_len > MAX_PRD_FILE_BYTES {
+                    let error = PrdError::FileTooLarge {
+                        filename: filename.to_string(),
+                        bytes: next_len,
+                    };
+                    return Err(ApiError::from_action(MutationError::new(
+                        "invalid_input",
+                        error.to_string(),
+                    )));
+                }
+                if *total > MAX_PRD_TOTAL_BYTES {
+                    let error = PrdError::TotalTooLarge { bytes: *total };
+                    return Err(ApiError::from_action(MutationError::new(
+                        "invalid_input",
+                        error.to_string(),
+                    )));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                return Err(ApiError::from_action(MutationError::new(
+                    "invalid_input",
+                    format!("reading PRD upload field `{filename}` failed: {error}"),
+                )));
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// Upload PRD documents, extract requirement intents, draft atomic ideas,
+/// verify the Lean coverage proof, and promote verified candidates into
+/// `idea` tickets. Verified responses are `201 Created` with the stored
+/// discovery record; refusals carry the structured error payload.
+pub async fn prd_discovery(
+    State(services): State<AppServices>,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<PrdDiscoveryRecordDto>), ApiError> {
+    let mut files: Vec<PrdFile> = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(error) => {
+                return Err(ApiError::from_action(MutationError::new(
+                    "invalid_input",
+                    format!("malformed PRD multipart upload: {error}"),
+                )));
+            }
+        };
+        let Some(filename) = field
+            .file_name()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if files.len() >= MAX_PRD_FILES {
+            let error = PrdError::TooManyFiles {
+                count: files.len() + 1,
+            };
+            return Err(ApiError::from_action(MutationError::new(
+                "invalid_input",
+                error.to_string(),
+            )));
+        }
+        let bytes = read_upload_field(field, &filename, &mut total).await?;
+        files.push(PrdFile { filename, bytes });
+    }
+    let record = services
+        .prd_discovery(files)
+        .await
+        .map_err(ApiError::from_action)?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+/// Retrieve a previously stored PRD discovery result by id.
+pub async fn prd_discovery_detail(
+    State(services): State<AppServices>,
+    Path(id): Path<String>,
+) -> ApiResult<PrdDiscoveryRecordDto> {
+    Ok(Json(
+        services
+            .prd_discovery_detail(&id)
             .await
             .map_err(ApiError::from_action)?,
     ))

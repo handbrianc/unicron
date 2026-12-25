@@ -6,7 +6,9 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
-use unicron_core::{IntentProofResult, verify_intent_proof};
+use unicron_core::{
+    IntentProofResult, PrdDiscoveryProofResult, verify_intent_proof, verify_prd_discovery,
+};
 
 const DEFAULT_SOCKET: &str = "/run/lean-verifier/verify.sock";
 const ENV_SOCKET_UID: &str = "UNICRON_LEAN_VERIFIER_SOCKET_UID";
@@ -111,29 +113,68 @@ async fn handle_connection(
     let mut body = vec![0; length];
     stream.read_exact(&mut body).await?;
     let request: Value = serde_json::from_slice(&body)?;
-    let change_id = request
-        .get("change_id")
+    let kind = request
+        .get("kind")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let result = match request
-        .get("project_root")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-    {
-        Some(root) => match allowed_project_root(&root, allowed_roots) {
-            Ok(root) => {
-                let change_id = change_id.to_string();
-                let lean_bin = lean_bin.to_path_buf();
-                tokio::task::spawn_blocking(move || {
-                    verify_intent_proof(&root, &change_id, &lean_bin)
-                })
-                .await?
-            }
-            Err(error) => IntentProofResult::failed(change_id, error.to_string()),
-        },
-        None => IntentProofResult::failed(change_id, "missing project_root in verifier request"),
+        .unwrap_or("intent_proof");
+    let response = match kind {
+        "intent_proof" => {
+            let change_id = request
+                .get("change_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let result = match request
+                .get("project_root")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+            {
+                Some(root) => match allowed_project_root(&root, allowed_roots) {
+                    Ok(root) => {
+                        let change_id = change_id.to_string();
+                        let lean_bin = lean_bin.to_path_buf();
+                        tokio::task::spawn_blocking(move || {
+                            verify_intent_proof(&root, &change_id, &lean_bin)
+                        })
+                        .await?
+                    }
+                    Err(error) => IntentProofResult::failed(change_id, error.to_string()),
+                },
+                None => {
+                    IntentProofResult::failed(change_id, "missing project_root in verifier request")
+                }
+            };
+            serde_json::to_vec(&result)?
+        }
+        "prd_discovery" => {
+            let discovery_id = request
+                .get("discovery_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let result = match request
+                .get("project_root")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+            {
+                Some(root) => match allowed_project_root(&root, allowed_roots) {
+                    Ok(root) => {
+                        let discovery_id = discovery_id.to_string();
+                        let lean_bin = lean_bin.to_path_buf();
+                        tokio::task::spawn_blocking(move || {
+                            verify_prd_discovery(&root, &discovery_id, &lean_bin)
+                        })
+                        .await?
+                    }
+                    Err(error) => PrdDiscoveryProofResult::failed(discovery_id, error.to_string()),
+                },
+                None => PrdDiscoveryProofResult::failed(
+                    discovery_id,
+                    "missing project_root in PRD discovery verifier request",
+                ),
+            };
+            serde_json::to_vec(&result)?
+        }
+        other => bail!("unsupported verifier request kind `{other}`"),
     };
-    let response = serde_json::to_vec(&result)?;
     if response.len() > MAX_RESPONSE_SIZE {
         bail!("verifier response exceeds the size limit");
     }
@@ -227,6 +268,93 @@ mod tests {
         })
         .unwrap();
         assert_eq!(owner, (4242, 4343));
+    }
+
+    async fn round_trip(request: Value) -> anyhow::Result<Vec<u8>> {
+        let allowed = tempfile::tempdir().unwrap();
+        let (mut client, server) = UnixStream::pair()?;
+        let roots = vec![allowed.path().to_path_buf()];
+        let server_task =
+            tokio::spawn(async move { handle_connection(server, &roots, Path::new("lean")).await });
+        let request = serde_json::to_vec(&request)?;
+        client
+            .write_all(&(request.len() as u32).to_be_bytes())
+            .await?;
+        client.write_all(&request).await?;
+        client.flush().await?;
+        let mut length = [0; 4];
+        client.read_exact(&mut length).await?;
+        let length = u32::from_be_bytes(length) as usize;
+        let mut response = vec![0; length];
+        client.read_exact(&mut response).await?;
+        server_task.await??;
+        Ok(response)
+    }
+
+    #[tokio::test]
+    async fn prd_discovery_kind_dispatches_to_prd_verifier() {
+        let response = round_trip(serde_json::json!({
+            "kind": "prd_discovery",
+            "discovery_id": "prd-demo"
+        }))
+        .await
+        .expect("prd discovery response");
+        let result: unicron_core::PrdDiscoveryProofResult =
+            serde_json::from_slice(&response).expect("prd discovery result payload");
+        assert!(!result.verified);
+        assert_eq!(result.discovery_id, "prd-demo");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("missing project_root")
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_kind_keeps_the_intent_proof_protocol() {
+        let response = round_trip(serde_json::json!({
+            "change_id": "demo-change"
+        }))
+        .await
+        .expect("intent proof response");
+        let result: unicron_core::IntentProofResult =
+            serde_json::from_slice(&response).expect("intent proof result payload");
+        assert!(!result.verified);
+        assert_eq!(result.change_id, "demo-change");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("missing project_root")
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_request_kind_fails_closed() {
+        let request = serde_json::to_vec(&serde_json::json!({"kind": "mystery"})).unwrap();
+        let allowed = tempfile::tempdir().unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let roots = vec![allowed.path().to_path_buf()];
+        let server_task =
+            tokio::spawn(async move { handle_connection(server, &roots, Path::new("lean")).await });
+        client
+            .write_all(&(request.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        client.write_all(&request).await.unwrap();
+        client.flush().await.unwrap();
+        let error = server_task
+            .await
+            .unwrap()
+            .expect_err("unknown kind is rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported verifier request kind")
+        );
     }
 
     #[test]

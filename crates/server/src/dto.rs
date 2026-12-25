@@ -139,6 +139,32 @@ mod tests {
     }
 
     #[test]
+    fn prd_discovery_payloads_default_optional_fields() {
+        let proof: super::PrdDiscoveryProofDto = serde_json::from_value(serde_json::json!({
+            "verified": false,
+            "discovery_id": "prd-legacy",
+            "error": "refused",
+            "lean_version": null,
+            "output": null
+        }))
+        .expect("legacy PRD proof payload");
+        assert!(proof.theorems.is_empty());
+        assert!(proof.sources.is_empty());
+        assert_eq!(proof.document_intents, 0);
+        assert_eq!(proof.ideas, 0);
+
+        let record: super::PrdDiscoveryRecordDto =
+            serde_json::from_value(serde_json::json!({"discovery_id": "prd-legacy"}))
+                .expect("legacy PRD record payload");
+        assert!(record.sources.is_empty());
+        assert!(record.guideline_documents.is_empty());
+        assert!(record.document_intents.is_empty());
+        assert!(record.ideas.is_empty());
+        assert!(record.proof.is_none());
+        assert!(record.created_tickets.is_empty());
+    }
+
+    #[test]
     fn legacy_suite_and_tool_payloads_default_new_fields() {
         let suite: super::SuiteResultDto = serde_json::from_value(serde_json::json!({
             "passed": true,
@@ -772,4 +798,91 @@ impl leptos::server_fn::error::FromServerFnError for MutationError {
     fn from_server_fn_error(value: leptos::server_fn::error::ServerFnErrorErr) -> Self {
         Self::internal(value.to_string())
     }
+}
+
+/// One stored PRD source document as shown in the discovery result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PrdDiscoverySourceDto {
+    pub id: String,
+    pub filename: String,
+    /// `markdown` | `pdf` | `word` | `powerpoint` | `excel` | `drawio` | `web` | `xml`
+    pub format: String,
+    pub sha256: String,
+    pub stored_path: String,
+    pub byte_len: u64,
+}
+
+/// One atomic requirement intent extracted from a PRD document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PrdDiscoveryIntentDto {
+    pub id: String,
+    pub source_id: String,
+    /// Source locator (`page`, `slide`, `sheet`, line, element path, node).
+    pub locator: String,
+    pub statement: String,
+}
+
+/// One atomic idea candidate drafted from document intents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PrdDiscoveryIdeaDto {
+    pub id: String,
+    pub title: String,
+    pub intent: String,
+    /// Document intent ids this idea covers (an atomic partition).
+    pub covers: Vec<String>,
+    pub acceptance: Vec<String>,
+}
+
+/// One source digest binding declared in the verified proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PrdDiscoverySourceBindingDto {
+    pub id: String,
+    pub filename: String,
+    pub format: String,
+    pub sha256: String,
+}
+
+/// The deterministic Lean (or test-harness structural) proof result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PrdDiscoveryProofDto {
+    pub verified: bool,
+    pub discovery_id: String,
+    #[serde(default)]
+    pub theorems: Vec<String>,
+    #[serde(default)]
+    pub sources: Vec<PrdDiscoverySourceBindingDto>,
+    #[serde(default)]
+    pub document_intents: usize,
+    #[serde(default)]
+    pub ideas: usize,
+    pub error: Option<String>,
+    pub lean_version: Option<String>,
+    pub output: Option<String>,
+}
+
+/// One idea ticket promoted after the proof verified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PrdDiscoveryTicketDto {
+    pub id: String,
+    pub title: String,
+    pub idea_id: String,
+}
+
+/// A stored PRD discovery result: sources, extracted intents, atomic idea
+/// candidates, proof result, and the promoted idea tickets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PrdDiscoveryRecordDto {
+    pub discovery_id: String,
+    #[serde(default)]
+    pub sources: Vec<PrdDiscoverySourceDto>,
+    #[serde(default)]
+    pub guideline_documents: Vec<String>,
+    #[serde(default)]
+    pub document_intents: Vec<PrdDiscoveryIntentDto>,
+    #[serde(default)]
+    pub ideas: Vec<PrdDiscoveryIdeaDto>,
+    #[serde(default)]
+    pub proof: Option<PrdDiscoveryProofDto>,
+    #[serde(default)]
+    pub created_tickets: Vec<PrdDiscoveryTicketDto>,
 }

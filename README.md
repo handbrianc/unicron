@@ -516,6 +516,57 @@ review — approval stays with you at the Definition-of-Ready gate. The CLI's
 `ticket create` still creates title-only tickets.
 
 
+### PRD discovery
+
+When a project is bound, the board renders a PRD discovery panel that accepts
+requirement documents in Markdown (`.md`, `.markdown`), PDF (`.pdf`), Word
+(`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), draw.io (`.drawio`,
+including compressed diagram pages), web (`.html`, `.htm`, `.xhtml`), and XML
+(`.xml`) formats. The browser uploads the files to `POST /api/prd/discovery`
+as multipart form data with file parts named `files`; `GET
+/api/prd/discovery/{id}` returns a stored discovery. Uploads are bounded
+(at most 20 files, 20 MiB per file, 64 MiB total, 500 extracted document
+intents) and fail closed with a named reason for unsupported or legacy
+formats (`.doc`/`.ppt`/`.xls`), empty files, corrupt archives or XML, and
+oversized inputs; rejected uploads create no manifest or tickets.
+
+The server extracts normalised text and deterministic atomic requirement
+intents with source locators (XML requirement elements and draw.io node
+labels when present, otherwise normative statements, list/table rows, and a
+non-empty paragraph fallback). Under the bestpractices requirements-to-epics
+(`vol-16-requirements-to-epics`) and story-mapping (`vol-17-story-mapping`)
+guidance, it drafts one atomic idea candidate per unique normalised
+requirement statement (equivalent duplicate source intents share one idea),
+so every document intent is covered by exactly one idea and each idea's
+intent statement equals the document statements it covers.
+
+Before candidates become tickets, the server stores the raw uploaded bytes
+and manifest under the bound project's
+`openspec/prd-discovery/<discovery-id>/` and verifies the discovery in Lean 4
+against those actual stored sources. Verification recomputes each source's
+SHA-256 digest, re-extracts document intents from the stored bytes, and
+generates evidence, `by decide` theorems over the embedded
+`Unicron.PrdDiscovery` library, and a trusted checker that rejects axioms
+outside `propext`, `Quot.sound`, and `Classical.choice`. The kernel-checked
+theorems prove that all document intents are covered exactly once, that
+every idea covers only declared intents, that every idea is non-empty, and
+that every idea's intent statement matches every covered document statement.
+The checker must emit `UNICRON_PRD_DISCOVERY_VERIFIED <discovery-id>`; a
+missing/refused proof, unavailable Lean verifier, or timeout fails closed.
+The proof result (with theorem names, source bindings, and any failure
+reason) is persisted in the manifest.
+
+Only verified candidates are promoted to `idea` tickets. Each promoted ticket
+carries the idea intent as its intake goal, the covered source references
+(file, locator, intent id) as constraints, and the idea acceptance criteria
+as acceptance; it receives a reserved OpenSpec change id and triggers the
+existing planner flow so an OpenSpec proposal is drafted from it. A refused
+proof creates no tickets and returns a `prd_discovery` gate refusal with the
+unmet criteria. In the production stack the proof runs through the isolated
+Lean verifier worker socket (`UNICRON_LEAN_VERIFIER_SOCKET`, protocol kind
+`prd_discovery`) and refuses when that socket is not configured; the
+in-memory test harness injects the structural predicate verifier instead.
+
 ## Architecture
 
 - `crates/core` — domain types, pipeline state machine, DoR/DoD gates, persistence

@@ -383,6 +383,40 @@ context: |
     flash light. `ThemeToggle` is a hydrated island; all color literals live in
     the token blocks of `crates/server/assets/board.css`.
 
+  - PRD discovery (prd-discovery): the bound board renders an upload panel
+    accepting Markdown, PDF, Word (`.docx`), PowerPoint (`.pptx`), Excel
+    (`.xlsx`), draw.io (`.drawio`), web (`.html`/`.htm`/`.xhtml`), and XML
+    (`.xml`) PRD documents via `POST /api/prd/discovery` multipart file parts
+    named `files` (and `GET /api/prd/discovery/{id}` for stored results).
+    Uploads are bounded (20 files, 20 MiB/file, 64 MiB total, 500 intents)
+    and unsupported/corrupt/empty/oversized inputs fail closed with named
+    reasons and no manifest or tickets. Core deterministic extraction
+    normalises text and atomic requirement intents with source locators;
+    XML requirement elements and draw.io node labels drive explicit intents,
+    otherwise normative statements, list/table rows, and a paragraph fallback
+    apply. Discovery records the bestpractices
+    `vol-16-requirements-to-epics` and `vol-17-story-mapping` guideline
+    documents and drafts one atomic idea per unique normalised requirement
+    statement (equivalent duplicates share one idea), partitioning the
+    document intents. The manifest and raw sources persist under
+    `<project>/openspec/prd-discovery/<discovery-id>/`. Before promotion the
+    discovery is verified in Lean 4 against the actual stored source bytes:
+    digests are recomputed, intents re-extracted, and generated evidence,
+    `by decide` theorems over embedded `Unicron.PrdDiscovery`, and a trusted
+    checker (allowing only `propext`, `Quot.sound`, `Classical.choice`)
+    prove every document intent is covered exactly once, every idea covers
+    only declared intents, every idea is non-empty, and each idea statement
+    matches its covered document statements; the checker emits
+    `UNICRON_PRD_DISCOVERY_VERIFIED <id>` or verification fails closed. The
+    verifier worker socket protocol accepts `kind: "prd_discovery"` requests
+    alongside change intent proofs. Verified ideas become `idea` tickets with
+    the idea intent as goal, covered source references as constraints,
+    acceptance criteria as intake, a reserved change id, and the planner
+    trigger; refused proofs create no tickets and return a `prd_discovery`
+    gate refusal with unmet criteria. Production wires the socket verifier
+    and fails closed when `UNICRON_LEAN_VERIFIER_SOCKET` is absent; the
+    in-memory test harness injects the structural predicate verifier.
+
   ## Audit and deployment hardening (audit-factory-runs)
   - Session model/effort and closure visibility: persisted session records
     keep closed/closed_at across restarts, and the board's ticket session list

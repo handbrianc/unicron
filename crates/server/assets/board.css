@@ -432,6 +432,272 @@ summary:focus-visible {
   }
 }
 
+/* --- PRD discovery (prd-discovery design D6) ----------------------------- */
+
+/* Bound-board document discovery panel: same surface/border language as the
+   project strip, with an accent edge for the upload surface and an ok edge on
+   a verified result. Only rendered while a project is bound. */
+.prd-discovery {
+  margin-bottom: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius);
+}
+
+.prd-discovery-head {
+  margin-bottom: var(--space-2);
+}
+
+.prd-discovery-title {
+  margin: 0 0 var(--space-1);
+  font-size: 1rem;
+}
+
+.prd-discovery-hint {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.prd-discovery-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.prd-discovery-label {
+  flex: 0 0 auto;
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.prd-discovery-files {
+  flex: 1 1 260px;
+  max-width: 520px;
+  min-width: 0;
+}
+
+.prd-discovery-submit {
+  flex: 0 0 auto;
+}
+
+.prd-discovery .button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.prd-discovery-status:not(:empty) {
+  margin-top: var(--space-2);
+}
+
+.prd-discovery-status-text {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--accent);
+}
+
+.prd-discovery-result {
+  margin-top: var(--space-3);
+  padding: var(--space-3);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--ok);
+  border-radius: var(--radius);
+}
+
+.prd-discovery-result-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.prd-discovery-result-title {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.prd-discovery-proof-state {
+  margin-left: auto;
+  padding: 2px 10px;
+  border: 1px solid var(--ok);
+  border-radius: 999px;
+  color: var(--ok);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.prd-discovery-proof-state[data-proof-verified="false"] {
+  border-color: var(--blocked);
+  color: var(--blocked);
+  background: var(--blocked-bg);
+}
+
+.prd-discovery-meta {
+  margin: var(--space-1) 0 0;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.prd-discovery-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  margin: var(--space-3) 0 0;
+}
+
+.prd-discovery-facts > div {
+  min-width: 110px;
+}
+
+.prd-discovery-facts dt {
+  font-size: 0.65rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.prd-discovery-facts dd {
+  margin: 2px 0 0;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.prd-discovery-group {
+  margin-top: var(--space-3);
+}
+
+.prd-discovery-group-title {
+  margin: 0 0 var(--space-1);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.prd-discovery-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.85rem;
+}
+
+.prd-discovery-list li {
+  padding: 2px 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+
+.prd-discovery-theorems li {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+}
+
+.prd-discovery-theorems code {
+  font-family: inherit;
+}
+
+.prd-discovery-tickets {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.prd-discovery-ticket {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.prd-discovery-ticket-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.prd-discovery-ticket-id {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.prd-discovery-proof-error {
+  margin: var(--space-1) 0 0;
+  color: var(--blocked);
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.prd-discovery-error {
+  margin-top: var(--space-3);
+}
+
+.prd-discovery-error-message {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.prd-discovery-error-meta {
+  margin: var(--space-1) 0 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.prd-discovery-unmet {
+  margin-top: var(--space-2);
+}
+
+.prd-discovery-unmet-title {
+  margin: 0 0 var(--space-1);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.prd-discovery-unmet-list {
+  margin: 0;
+  padding-left: var(--space-4);
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .prd-discovery {
+    padding: var(--space-3);
+  }
+
+  .prd-discovery-controls {
+    align-items: stretch;
+  }
+
+  .prd-discovery-files {
+    flex-basis: 100%;
+    max-width: none;
+  }
+
+  .prd-discovery-submit {
+    width: 100%;
+  }
+}
+
 /* --- columns and cards -------------------------------------------------- */
 
 .board {

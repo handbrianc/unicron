@@ -1,0 +1,157 @@
+# prd-discovery Specification
+
+## Purpose
+Turn provided PRD documents in common office, web, Markdown, draw.io, PDF, and
+XML formats into atomic idea tickets whose intent coverage is deterministically
+proven in Lean 4 before the ideas can enter `idea` status and become OpenSpec
+proposals.
+
+## Requirements
+
+### Requirement: PRD discovery intake accepts the supported document formats
+
+The system SHALL accept uploaded PRD documents in Markdown (`.md`, `.markdown`),
+PDF (`.pdf`), Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), draw.io
+(`.drawio`), web (`.html`, `.htm`, `.xhtml`), and XML (`.xml`) formats,
+SHALL extract normalised text from each accepted document, and SHALL record
+the original filename, detected format, and SHA-256 digest of the actual
+uploaded bytes. The system SHALL reject an empty upload, an unsupported
+extension, an empty file, an over-limit file set (more than 20 files, more
+than 20 MiB per file, more than 64 MiB total, or more than 500 extracted
+intents), or a corrupt/unreadable document with a named refusal, before
+creating any idea ticket.
+
+#### Scenario: Accepted formats are ingested and recorded
+- **WHEN** a user uploads a Markdown, PDF, DOCX, PPTX, XLSX, draw.io, HTML, and XML PRD document
+- **THEN** each document is stored under the discovery directory with its
+  filename, format, and recomputable SHA-256 digest recorded in the manifest
+
+#### Scenario: Unsupported or legacy format refused
+- **WHEN** a user uploads a file with an unsupported extension such as `.exe` or a legacy binary Office format
+- **THEN** discovery refuses with a named reason stating the supported formats and creates no discovery tickets
+
+#### Scenario: Corrupt or empty document refused
+- **WHEN** an uploaded PDF, Office archive, draw.io, HTML, or XML document is empty or cannot be parsed
+- **THEN** discovery refuses with a named reason and leaves no manifest or idea tickets
+
+#### Scenario: Upload bounds refuse safely
+- **WHEN** an upload exceeds the file count, per-file size, total size, or extracted-intent limit
+- **THEN** discovery refuses with a named bounded-input reason before promoting any idea
+
+### Requirement: Document requirement intents are extracted deterministically
+
+The system SHALL extract atomic document intents from each uploaded PRD,
+each carrying a stable id, source document id, source locator, and statement.
+XML requirement/intent/story/feature/capability elements SHALL drive the XML
+intent set when present; draw.io node labels SHALL be intents; Markdown and
+extracted office/web/PDF text SHALL be atomized from normative statements,
+list/table rows, and non-empty paragraphs. The same bytes and filenames SHALL
+produce the same intent ids, locators, and statements.
+
+#### Scenario: Same bytes produce identical intents
+- **WHEN** the same PRD documents are extracted twice
+- **THEN** both runs produce byte-identical document intent lists
+
+#### Scenario: XML requirement elements drive intents
+- **WHEN** an XML PRD contains `<requirement>` elements
+- **THEN** each requirement element becomes a document intent with its element locator and statement
+
+### Requirement: Discovery drafts atomic idea candidates under bestpractices guidance
+
+The discovery process SHALL apply the bestpractices requirements-to-epics and
+story-mapping guidance and SHALL build atomic idea candidates that cover the
+extracted document intents: each candidate SHALL represent one independently
+deliverable outcome with non-empty intent text, SHALL map only to declared
+document intent ids, SHALL have a non-empty covered intent set, and SHALL
+carry an intent statement equal to every covered document intent statement.
+Every document intent SHALL be covered by exactly one idea candidate. The
+manifest SHALL record the applied bestpractices guideline document ids.
+
+#### Scenario: Every document intent has an atomic idea
+- **WHEN** discovery drafts ideas from extracted document intents
+- **THEN** each document intent is covered by exactly one atomic idea candidate whose intent equals that document intent's statement
+
+#### Scenario: Equivalent duplicate intents share one idea
+- **WHEN** two source documents state the same normalised requirement intent
+- **THEN** one idea candidate covers both intent ids and its intent statement matches both
+
+### Requirement: Lean 4 deterministically proves idea intents completely meet document intents
+
+Before any candidate becomes an idea ticket, the system SHALL verify the
+discovery against the actual stored source documents using Lean 4. Verification
+SHALL recompute the SHA-256 digest of each stored source file, re-extract the
+document intents from those actual bytes, and fail closed unless the
+re-extraction matches the manifest. Verification SHALL generate a trusted
+evidence module binding those actual digests, document intents, and idea
+candidates, and SHALL kernel-check theorems over that evidence proving: every
+document intent is covered exactly once, every idea covers only declared
+document intents, every idea is non-empty, and every idea's intent statement
+matches all document intents it covers. Verification SHALL accept success only
+when the checker emits the discovery verification marker and every checked
+theorem depends only on Lean's standard axioms (`propext`, `Quot.sound`,
+`Classical.choice`); `sorry`, custom axioms, mismatches, missing Lean, or
+timeout SHALL fail closed with a named reason.
+
+#### Scenario: Complete coverage proves
+- **WHEN** the idea candidates exactly partition the re-extracted document intents and every idea intent matches its covered document statements
+- **THEN** Lean kernel-checks every theorem, rejects no axiom, and returns a verified proof result naming the theorems
+
+#### Scenario: Missing requirement fails proof
+- **WHEN** an idea candidate is missing so a document intent is uncovered
+- **THEN** Lean verification fails closed and the refusal names the uncovered intent
+
+#### Scenario: Invented scope fails proof
+- **WHEN** an idea covers an id that is not a declared document intent or its intent statement differs from the covered document intent
+- **THEN** Lean verification fails closed and the refusal names the invalid idea or statement mismatch
+
+#### Scenario: Source document tampering fails proof
+- **WHEN** a stored source document changes so its digest or re-extracted intents differ from the manifest
+- **THEN** verification fails closed before accepting any theorem
+
+#### Scenario: Lean unavailable fails closed
+- **WHEN** the configured Lean binary or verifier service is unavailable or exceeds the verification deadline
+- **THEN** verification fails closed with a named reason and no idea tickets are created
+
+### Requirement: Verified proof gates promotion into idea status
+
+The system SHALL promote idea candidates to tickets in `idea` status only when
+the discovery proof verifies. Each promoted ticket SHALL carry the idea
+intent as its intake goal, the covered document intent references as intake
+constraints, and the idea acceptance criteria as intake acceptance, SHALL
+reserve a unique OpenSpec change id, and SHALL trigger the existing planner so
+an OpenSpec proposal can be created from it. When the proof is refused, the
+system SHALL create no idea tickets and SHALL expose the unmet criteria as a
+`prd_discovery` gate refusal. The discovery manifest, stored sources, proof
+result, and created ticket references SHALL persist under the project's
+`openspec/prd-discovery/<discovery-id>/` directory.
+
+#### Scenario: Verified discovery creates idea tickets
+- **WHEN** discovery proof verifies for a set of idea candidates
+- **THEN** one `idea` ticket is created per candidate with the intent goal,
+  covered intent constraints, acceptance criteria, reserved change id, and
+  planner trigger, and the manifest records the created tickets
+
+#### Scenario: Refused proof creates no tickets
+- **WHEN** the Lean proof fails or the verifier is unavailable
+- **THEN** no `idea` ticket is created and the API returns a gate refusal naming the unmet coverage criteria
+
+### Requirement: PRD discovery API stores and returns discovery results
+
+The server SHALL expose a multipart upload endpoint `POST /api/prd/discovery`
+accepting one or more document files and returning the discovery record with
+sources, document intents, idea candidates, proof result, and created idea
+tickets, and a retrieval endpoint `GET /api/prd/discovery/{id}` for a stored
+discovery. Both endpoints SHALL require a bound factory project and SHALL
+reject identifiers or filenames that escape the project discovery directory.
+
+#### Scenario: Upload returns verified discovery
+- **WHEN** a client posts valid PRD files to the discovery endpoint
+- **THEN** the response contains the verified proof and created idea ticket summaries
+
+#### Scenario: Stored discovery can be retrieved
+- **WHEN** a client requests a previously stored discovery id
+- **THEN** the response returns the stored sources, intents, ideas, proof, and created tickets
+
+#### Scenario: Unsafe discovery id refused
+- **WHEN** a client requests a discovery id containing path traversal or separators
+- **THEN** the server refuses with an invalid-input error and reads no file outside the discovery directory

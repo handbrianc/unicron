@@ -40,11 +40,11 @@ pub const INTENT_PROOF_LEAN_FILE: &str = "IntentProofs.lean";
 const LEAN_LIBRARY_SOURCE: &str = include_str!("../lean/Unicron/Intent.lean");
 /// Lean standard axioms allowed in a verified proof. Anything else — notably
 /// `sorryAx` or a user-declared axiom — is rejected by the checker.
-const ALLOWED_LEAN_AXIOMS: &[&str] = &["propext", "Quot.sound", "Classical.choice"];
-const LEAN_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_LEAN_OUTPUT_BYTES: usize = 32 * 1024;
-const UNTRUSTED_LEAN_UID: u32 = 65_533;
-static LEAN_VERIFICATION_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) const ALLOWED_LEAN_AXIOMS: &[&str] = &["propext", "Quot.sound", "Classical.choice"];
+pub(crate) const LEAN_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const MAX_LEAN_OUTPUT_BYTES: usize = 32 * 1024;
+pub(crate) const UNTRUSTED_LEAN_UID: u32 = 65_533;
+pub(crate) static LEAN_VERIFICATION_LOCK: Mutex<()> = Mutex::new(());
 
 /// The kind of project artifact a claim binds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -401,7 +401,7 @@ fn read_project_artifact(project_root: &Path, relative: &str) -> Result<Vec<u8>,
 }
 
 /// Escapes a Rust string into a Lean string literal.
-fn lean_string(value: &str) -> String {
+pub(crate) fn lean_string(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len() + 2);
     escaped.push('"');
     for ch in value.chars() {
@@ -429,7 +429,7 @@ fn lean_string(value: &str) -> String {
     escaped
 }
 
-fn truncate_output(output: &str) -> String {
+pub(crate) fn truncate_output(output: &str) -> String {
     const LIMIT: usize = 4000;
     if output.chars().count() <= LIMIT {
         output.to_string()
@@ -611,7 +611,7 @@ fn suites_from_results(results: &TestResults) -> Vec<(String, crate::ticket::Sui
     suites
 }
 
-fn resolve_executable(executable: &Path) -> Result<PathBuf, String> {
+pub(crate) fn resolve_executable(executable: &Path) -> Result<PathBuf, String> {
     let candidates = if executable.is_absolute() || executable.components().count() > 1 {
         vec![executable.to_path_buf()]
     } else {
@@ -632,7 +632,7 @@ fn resolve_executable(executable: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("Lean binary `{}` could not be found", executable.display()))
 }
 
-fn elan_home_for(executable: &Path) -> Option<PathBuf> {
+pub(crate) fn elan_home_for(executable: &Path) -> Option<PathBuf> {
     std::env::var_os("ELAN_HOME")
         .map(PathBuf::from)
         .or_else(|| {
@@ -654,7 +654,7 @@ fn elan_home_for(executable: &Path) -> Option<PathBuf> {
         })
 }
 
-fn isolated_runtime_available() -> Result<(), String> {
+pub(crate) fn isolated_runtime_available() -> Result<(), String> {
     #[cfg(unix)]
     {
         // The dedicated verifier container runs as root only so it can start
@@ -691,7 +691,7 @@ fn isolated_runtime_available() -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn prepare_untrusted_proof_directory(path: &Path) -> Result<(), String> {
+pub(crate) fn prepare_untrusted_proof_directory(path: &Path) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
 
@@ -712,11 +712,11 @@ fn prepare_untrusted_proof_directory(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
-fn prepare_untrusted_proof_directory(_path: &Path) -> Result<(), String> {
+pub(crate) fn prepare_untrusted_proof_directory(_path: &Path) -> Result<(), String> {
     Err("isolated intent proof verification requires a Unix runtime".to_string())
 }
 
-fn read_limited(mut reader: impl Read) -> Vec<u8> {
+pub(crate) fn read_limited(mut reader: impl Read) -> Vec<u8> {
     let mut output = Vec::new();
     let mut chunk = [0; 4096];
     loop {
@@ -731,7 +731,7 @@ fn read_limited(mut reader: impl Read) -> Vec<u8> {
     output
 }
 
-fn join_output_reader(reader: thread::JoinHandle<Vec<u8>>) -> String {
+pub(crate) fn join_output_reader(reader: thread::JoinHandle<Vec<u8>>) -> String {
     let output = reader.join().unwrap_or_default();
     let mut output = String::from_utf8_lossy(&output).into_owned();
     if output.len() >= MAX_LEAN_OUTPUT_BYTES {
@@ -740,7 +740,11 @@ fn join_output_reader(reader: thread::JoinHandle<Vec<u8>>) -> String {
     output
 }
 
-fn run_child(mut command: Command, description: &str, deadline: Instant) -> Result<String, String> {
+pub(crate) fn run_child(
+    mut command: Command,
+    description: &str,
+    deadline: Instant,
+) -> Result<String, String> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
@@ -803,7 +807,7 @@ fn run_child(mut command: Command, description: &str, deadline: Instant) -> Resu
     Ok(output)
 }
 
-fn run_lean_command(
+pub(crate) fn run_lean_command(
     lean_bin: &Path,
     trusted_dir: &Path,
     proof_dir: &Path,

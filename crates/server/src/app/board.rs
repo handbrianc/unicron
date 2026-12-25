@@ -15,10 +15,10 @@ use std::{
 
 use crate::dto::{
     BestPracticesAuditInfo, BoardData, COLUMNS, GateRefusalDto, IntakeInfo, IntentClaimDto,
-    IntentProofDto, KeptPieceInfo, LifecycleDto, OmittedPieceInfo, PlannedSuiteDto,
-    PracticeAttestationInfo, ProofArtifactDto, QaAdherenceInfo, SuiteResultDto, TestResultsDto,
-    TicketDetail, TicketSummary, TranscriptData, TranscriptMessage, TranscriptModel,
-    TranscriptPart, VerificationPlanDto, parse_session_model,
+    IntentProofDto, KeptPieceInfo, LifecycleDto, MutationError, OmittedPieceInfo, PlannedSuiteDto,
+    PracticeAttestationInfo, PrdDiscoveryRecordDto, ProofArtifactDto, QaAdherenceInfo,
+    SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary, TranscriptData, TranscriptMessage,
+    TranscriptModel, TranscriptPart, VerificationPlanDto, parse_session_model,
 };
 
 /// Accessible theme toggle in the topbar. Its first render is deterministic on
@@ -164,6 +164,15 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let project_error = RwSignal::new(None::<String>);
     let project_notice = RwSignal::new(None::<String>);
 
+    // PRD discovery panel (prd-discovery design D6): available only while a
+    // project is bound. State lives here so the panel keeps its upload/proof
+    // feedback; the memo keeps board refetches from recreating its controls.
+    let prd_pending = RwSignal::new(false);
+    let prd_status = RwSignal::new(None::<String>);
+    let prd_result = RwSignal::new(None::<PrdDiscoveryRecordDto>);
+    let prd_error = RwSignal::new(None::<MutationError>);
+    let project_bound = Memo::new(move |_| board.get().project.is_some());
+
     // --- live updates (client only; a no-op while rendering on the server) ---
     connect_events(
         board,
@@ -176,6 +185,7 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
         transcript_refresh.clone(),
     );
     let project_board_refresh = board_refresh.clone();
+    let prd_board_refresh = board_refresh.clone();
     let create_board_refresh = board_refresh.clone();
     let cards_board_refresh = board_refresh.clone();
     let cards_detail_refresh = detail_refresh.clone();
@@ -452,6 +462,19 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
             </div>
 
             {move || {
+                project_bound.get().then(|| {
+                    prd_discovery_panel(
+                        board,
+                        prd_board_refresh.clone(),
+                        prd_pending,
+                        prd_status,
+                        prd_result,
+                        prd_error,
+                    )
+                })
+            }}
+
+            {move || {
                 message.get().map(|text| view! { <p class="error-line">{text}</p> })
             }}
 
@@ -538,6 +561,399 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                     )
                 })
             }}
+        </div>
+    }
+}
+
+// --- PRD discovery panel (prd-discovery design D6) ------------------------------
+
+/// The supported file extensions offered by the native PRD file picker.
+const PRD_DISCOVERY_ACCEPT: &str =
+    ".md,.markdown,.pdf,.docx,.pptx,.xlsx,.drawio,.html,.htm,.xhtml,.xml";
+
+/// The bound-board PRD discovery panel: a native multi-file input, a submit
+/// button disabled while the upload/proof is in flight, a polite status
+/// region, and result/error sections. The caller gates it on a bound project.
+fn prd_discovery_panel(
+    board: RwSignal<BoardData>,
+    board_refresh: Arc<BoardRefreshState>,
+    pending: RwSignal<bool>,
+    status: RwSignal<Option<String>>,
+    result: RwSignal<Option<PrdDiscoveryRecordDto>>,
+    error: RwSignal<Option<MutationError>>,
+) -> impl IntoView {
+    let file_input = NodeRef::<leptos::html::Input>::new();
+    view! {
+        <section
+            class="prd-discovery"
+            data-testid="prd-discovery-panel"
+            aria-labelledby="prd-discovery-heading"
+        >
+            <div class="prd-discovery-head">
+                <h2 id="prd-discovery-heading" class="prd-discovery-title">
+                    "PRD discovery"
+                </h2>
+                <p class="prd-discovery-hint muted">
+                    "Upload PRD documents to extract requirements, draft atomic ideas, \
+                     and prove coverage before idea tickets are created."
+                </p>
+            </div>
+            <div class="prd-discovery-controls">
+                <label class="prd-discovery-label" for="prd-discovery-files">
+                    "PRD documents"
+                </label>
+                <input
+                    id="prd-discovery-files"
+                    class="input prd-discovery-files"
+                    type="file"
+                    multiple=true
+                    accept=PRD_DISCOVERY_ACCEPT
+                    data-testid="prd-discovery-files"
+                    node_ref=file_input
+                    disabled=move || pending.get()
+                />
+                <button
+                    type="button"
+                    class="button primary prd-discovery-submit"
+                    data-testid="prd-discovery-submit"
+                    disabled=move || pending.get()
+                    on:click=move |_| run_prd_discovery(
+                        file_input,
+                        pending,
+                        status,
+                        result,
+                        error,
+                        board,
+                        board_refresh.clone(),
+                    )
+                >
+                    "Run PRD discovery"
+                </button>
+            </div>
+            <div
+                class="prd-discovery-status"
+                data-testid="prd-discovery-status"
+                role="status"
+                aria-live="polite"
+            >
+                {move || {
+                    status.get().map(|text| {
+                        view! { <p class="prd-discovery-status-text">{text}</p> }
+                    })
+                }}
+            </div>
+            {move || result.get().map(prd_discovery_result_view)}
+            {move || error.get().map(prd_discovery_error_view)}
+        </section>
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_prd_discovery(
+    file_input: NodeRef<leptos::html::Input>,
+    pending: RwSignal<bool>,
+    status: RwSignal<Option<String>>,
+    result: RwSignal<Option<PrdDiscoveryRecordDto>>,
+    error: RwSignal<Option<MutationError>>,
+    board: RwSignal<BoardData>,
+    board_refresh: Arc<BoardRefreshState>,
+) {
+    spawn_local(async move {
+        if pending.get_untracked() {
+            return;
+        }
+        error.set(None);
+        result.set(None);
+        pending.set(true);
+        status.set(Some(
+            "Uploading PRD documents and running the coverage proof…".to_string(),
+        ));
+        match submit_prd_files(file_input).await {
+            Ok(record) => {
+                pending.set(false);
+                status.set(Some("PRD discovery verified.".to_string()));
+                result.set(Some(record));
+                // The promoted idea tickets also publish SSE events, but the
+                // panel refetches immediately from this response so the new
+                // cards appear even if the stream reconnects or lags.
+                refetch_board(board, board_refresh);
+            }
+            Err(failure) => {
+                pending.set(false);
+                status.set(None);
+                error.set(Some(failure));
+            }
+        }
+    });
+}
+
+/// Uploads the selected files as multipart `files` fields to the PRD
+/// discovery API from the hydrated island.
+#[cfg(feature = "hydrate")]
+async fn submit_prd_files(
+    file_input: NodeRef<leptos::html::Input>,
+) -> Result<PrdDiscoveryRecordDto, MutationError> {
+    use wasm_bindgen::JsCast;
+
+    let input = file_input
+        .get()
+        .ok_or_else(|| MutationError::new("invalid_input", "PRD file input is not available"))?;
+    let files = input
+        .files()
+        .ok_or_else(|| MutationError::new("invalid_input", "Select at least one PRD document."))?;
+    if files.length() == 0 {
+        return Err(MutationError::new(
+            "invalid_input",
+            "Select at least one PRD document.",
+        ));
+    }
+    let form = web_sys::FormData::new().map_err(|error| {
+        MutationError::internal(format!(
+            "could not build PRD upload form data: {}",
+            js_error_text(&error)
+        ))
+    })?;
+    for index in 0..files.length() {
+        let file = files
+            .get(index)
+            .ok_or_else(|| MutationError::internal("could not read a selected PRD file"))?;
+        form.append_with_blob_and_filename("files", &file, &file.name())
+            .map_err(|error| {
+                MutationError::internal(format!(
+                    "could not append PRD file `{}`: {}",
+                    file.name(),
+                    js_error_text(&error)
+                ))
+            })?;
+    }
+    let init = web_sys::RequestInit::new();
+    init.set_method("POST");
+    init.set_body_opt_form_data(Some(&form));
+    let request =
+        web_sys::Request::new_with_str_and_init("/api/prd/discovery", &init).map_err(|error| {
+            MutationError::internal(format!(
+                "could not create PRD upload request: {}",
+                js_error_text(&error)
+            ))
+        })?;
+    let window = web_sys::window()
+        .ok_or_else(|| MutationError::internal("browser window is not available"))?;
+    let response_value = wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&request))
+        .await
+        .map_err(|error| {
+            MutationError::internal(format!(
+                "PRD discovery request failed: {}",
+                js_error_text(&error)
+            ))
+        })?;
+    let response: web_sys::Response = response_value
+        .dyn_into()
+        .map_err(|_| MutationError::internal("unexpected PRD discovery response"))?;
+    let status = response.status();
+    let body_promise = response.text().map_err(|error| {
+        MutationError::internal(format!(
+            "could not read PRD discovery response: {}",
+            js_error_text(&error)
+        ))
+    })?;
+    let body_value = wasm_bindgen_futures::JsFuture::from(body_promise)
+        .await
+        .map_err(|error| {
+            MutationError::internal(format!(
+                "could not read PRD discovery response: {}",
+                js_error_text(&error)
+            ))
+        })?;
+    let body = body_value.as_string().unwrap_or_default();
+    if (200..300).contains(&status) {
+        serde_json::from_str::<PrdDiscoveryRecordDto>(&body).map_err(|error| {
+            MutationError::internal(format!("invalid PRD discovery response: {error}"))
+        })
+    } else {
+        Err(parse_prd_error_body(status, &body))
+    }
+}
+
+#[cfg(feature = "hydrate")]
+fn js_error_text(error: &wasm_bindgen::JsValue) -> String {
+    error
+        .as_string()
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| format!("{error:?}"))
+}
+
+#[cfg(feature = "hydrate")]
+fn parse_prd_error_body(status: u16, body: &str) -> MutationError {
+    serde_json::from_str::<MutationError>(body).unwrap_or_else(|_| {
+        let trimmed = body.trim();
+        let message = if trimmed.is_empty() {
+            format!("PRD discovery failed with HTTP {status}")
+        } else {
+            trimmed.to_string()
+        };
+        MutationError::new("invalid_input", message)
+    })
+}
+
+/// The SSR twin: the panel markup renders without JS, but uploading requires
+/// the hydrated island (and its interactive file input).
+#[cfg(not(feature = "hydrate"))]
+async fn submit_prd_files(
+    _file_input: NodeRef<leptos::html::Input>,
+) -> Result<PrdDiscoveryRecordDto, MutationError> {
+    Err(MutationError::internal(
+        "PRD discovery upload requires the hydrated dashboard",
+    ))
+}
+
+fn prd_discovery_result_view(record: PrdDiscoveryRecordDto) -> impl IntoView {
+    let discovery_id = record.discovery_id;
+    let verified = record.proof.as_ref().is_some_and(|proof| proof.verified);
+    let proof_attr = if verified { "true" } else { "false" };
+    let source_count = record.sources.len();
+    let source_filenames: Vec<String> = record
+        .sources
+        .into_iter()
+        .map(|source| source.filename)
+        .collect();
+    let intent_count = record.document_intents.len();
+    let idea_count = record.ideas.len();
+    let proof = record.proof;
+    let theorems = proof
+        .as_ref()
+        .map(|proof| proof.theorems.clone())
+        .unwrap_or_default();
+    let proof_error = proof.as_ref().and_then(|proof| proof.error.clone());
+    let lean_version = proof.as_ref().and_then(|proof| proof.lean_version.clone());
+    let created_tickets = record.created_tickets;
+    view! {
+        <section
+            class="prd-discovery-result"
+            data-testid="prd-discovery-result"
+            data-proof-verified=proof_attr
+            aria-label="PRD discovery result"
+        >
+            <div class="prd-discovery-result-head">
+                <h3 class="prd-discovery-result-title">"Discovery result"</h3>
+                <span
+                    class="prd-discovery-proof-state"
+                    data-testid="prd-discovery-proof"
+                    data-proof-verified=proof_attr
+                >
+                    {if verified { "Proof verified" } else { "Proof not verified" }}
+                </span>
+            </div>
+            <p class="prd-discovery-meta muted">
+                {format!("Discovery {discovery_id}")}
+            </p>
+            <dl class="prd-discovery-facts">
+                <div>
+                    <dt>"Sources"</dt>
+                    <dd data-testid="prd-discovery-source-count">{source_count}</dd>
+                </div>
+                <div>
+                    <dt>"Document intents"</dt>
+                    <dd data-testid="prd-discovery-intent-count">{intent_count}</dd>
+                </div>
+                <div>
+                    <dt>"Ideas"</dt>
+                    <dd data-testid="prd-discovery-idea-count">{idea_count}</dd>
+                </div>
+                <div>
+                    <dt>"Proof"</dt>
+                    <dd>{if verified { "verified" } else { "not verified" }}</dd>
+                </div>
+            </dl>
+            <div class="prd-discovery-group">
+                <h4 class="prd-discovery-group-title">
+                    {format!("Source documents ({source_count})")}
+                </h4>
+                <ul class="prd-discovery-list" data-testid="prd-discovery-sources">
+                    {source_filenames
+                        .into_iter()
+                        .map(|filename| view! { <li>{filename}</li> })
+                        .collect::<Vec<_>>()}
+                </ul>
+            </div>
+            <div class="prd-discovery-group">
+                <h4 class="prd-discovery-group-title">"Proof theorems"</h4>
+                <ul
+                    class="prd-discovery-list prd-discovery-theorems"
+                    data-testid="prd-discovery-theorems"
+                >
+                    {theorems
+                        .into_iter()
+                        .map(|theorem| view! { <li><code>{theorem}</code></li> })
+                        .collect::<Vec<_>>()}
+                </ul>
+                {proof_error.map(|error| {
+                    view! { <p class="prd-discovery-proof-error">{error}</p> }
+                })}
+                {lean_version.map(|version| {
+                    view! { <p class="prd-discovery-meta muted">{format!("Lean {version}")}</p> }
+                })}
+            </div>
+            <div class="prd-discovery-group">
+                <h4 class="prd-discovery-group-title">
+                    {format!("Created idea tickets ({})", created_tickets.len())}
+                </h4>
+                <ul class="prd-discovery-tickets" data-testid="prd-discovery-tickets">
+                    {created_tickets
+                        .into_iter()
+                        .map(|ticket| {
+                            let ticket_id_attr = ticket.id.clone();
+                            let ticket_id_text = ticket.id;
+                            view! {
+                                <li
+                                    class="prd-discovery-ticket"
+                                    data-testid="prd-discovery-ticket"
+                                    data-ticket-id=ticket_id_attr
+                                >
+                                    <span class="prd-discovery-ticket-title">{ticket.title}</span>
+                                    <code class="prd-discovery-ticket-id">{ticket_id_text}</code>
+                                </li>
+                            }
+                        })
+                        .collect::<Vec<_>>()}
+                </ul>
+            </div>
+        </section>
+    }
+}
+
+fn prd_discovery_error_view(error: MutationError) -> impl IntoView {
+    let message = error.message.clone();
+    let code = error.code.clone();
+    let gate = error.gate.clone();
+    let unmet = error.unmet_criteria.clone();
+    view! {
+        <div
+            class="prd-discovery-error error-line"
+            data-testid="prd-discovery-error"
+            data-code=code
+            role="alert"
+        >
+            <p class="prd-discovery-error-message">{message}</p>
+            {gate.map(|gate| {
+                view! {
+                    <p class="prd-discovery-error-meta">
+                        {format!("Gate: {gate}")}
+                    </p>
+                }
+            })}
+            {(!unmet.is_empty()).then(|| {
+                view! {
+                    <div class="prd-discovery-unmet">
+                        <p class="prd-discovery-unmet-title">"Unmet criteria"</p>
+                        <ul class="prd-discovery-unmet-list">
+                            {unmet
+                                .into_iter()
+                                .map(|criterion| view! { <li>{criterion}</li> })
+                                .collect::<Vec<_>>()}
+                        </ul>
+                    </div>
+                }
+            })}
         </div>
     }
 }
@@ -2801,14 +3217,20 @@ fn opencode_session_link(session_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{
-        BoardRefreshState, DetailRefreshState, TranscriptRefreshState, best_practices_audit_view,
-        creation_step_label, definition_of_ready_refusal_view, message_view, normalized_messages,
-        opencode_session_link, parse_session_model,
+        BoardIsland, BoardRefreshState, DetailRefreshState, PRD_DISCOVERY_ACCEPT,
+        TranscriptRefreshState, best_practices_audit_view, creation_step_label,
+        definition_of_ready_refusal_view, message_view, normalized_messages, opencode_session_link,
+        parse_session_model, prd_discovery_error_view, prd_discovery_panel,
+        prd_discovery_result_view,
     };
     use crate::dto::{
-        BestPracticesAuditInfo, GateRefusalDto, KeptPieceInfo, OmittedPieceInfo,
-        PracticeAttestationInfo, QaAdherenceInfo, TranscriptMessage, TranscriptModel,
+        BestPracticesAuditInfo, BoardData, GateRefusalDto, KeptPieceInfo, MutationError,
+        OmittedPieceInfo, PracticeAttestationInfo, PrdDiscoveryIntentDto, PrdDiscoveryProofDto,
+        PrdDiscoveryRecordDto, PrdDiscoverySourceDto, PrdDiscoveryTicketDto, QaAdherenceInfo,
+        TranscriptMessage, TranscriptModel,
     };
     use leptos::prelude::*;
 
@@ -3154,5 +3576,183 @@ mod tests {
             assert!(html.contains(expected), "missing {expected:?} in {html}");
         }
         assert!(html.contains("audit-attestation-missing"), "{html}");
+    }
+
+    fn render_prd_panel() -> String {
+        Owner::new().with(|| {
+            let board = RwSignal::new(BoardData {
+                project: Some("/tmp/project".to_string()),
+                ..Default::default()
+            });
+            let pending = RwSignal::new(false);
+            let status = RwSignal::new(None::<String>);
+            let result = RwSignal::new(None::<PrdDiscoveryRecordDto>);
+            let error = RwSignal::new(None::<MutationError>);
+            prd_discovery_panel(
+                board,
+                Arc::new(BoardRefreshState::default()),
+                pending,
+                status,
+                result,
+                error,
+            )
+            .to_html()
+        })
+    }
+
+    #[test]
+    fn prd_discovery_panel_ssr_markup_has_accept_list_label_and_controls() {
+        let html = render_prd_panel();
+        assert!(
+            html.contains("data-testid=\"prd-discovery-panel\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-testid=\"prd-discovery-files\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-testid=\"prd-discovery-submit\""),
+            "{html}"
+        );
+        assert!(html.contains("type=\"file\""), "{html}");
+        assert!(html.contains("multiple"), "{html}");
+        let accept = format!("accept=\"{PRD_DISCOVERY_ACCEPT}\"");
+        assert!(html.contains(&accept), "missing {accept:?} in {html}");
+        for extension in [
+            ".md",
+            ".markdown",
+            ".pdf",
+            ".docx",
+            ".pptx",
+            ".xlsx",
+            ".drawio",
+            ".html",
+            ".htm",
+            ".xhtml",
+            ".xml",
+        ] {
+            assert!(
+                PRD_DISCOVERY_ACCEPT
+                    .split(',')
+                    .any(|item| item == extension),
+                "accept list is missing {extension}"
+            );
+        }
+        assert!(html.contains("PRD documents"), "{html}");
+        assert!(html.contains("for=\"prd-discovery-files\""), "{html}");
+        assert!(html.contains("Run PRD discovery"), "{html}");
+        assert!(html.contains("role=\"status\""), "{html}");
+        assert!(html.contains("aria-live=\"polite\""), "{html}");
+    }
+
+    #[test]
+    fn prd_discovery_panel_is_hidden_on_an_unbound_board_and_visible_when_bound() {
+        let unbound =
+            Owner::new().with(|| view! { <BoardIsland initial=BoardData::default() /> }.to_html());
+        assert!(
+            !unbound.contains("prd-discovery-files"),
+            "unbound board must not render the PRD discovery panel: {unbound}"
+        );
+        assert!(!unbound.contains("prd-discovery-submit"), "{unbound}");
+
+        let bound_initial = BoardData {
+            project: Some("/tmp/project".to_string()),
+            ..Default::default()
+        };
+        let bound = Owner::new().with(|| view! { <BoardIsland initial=bound_initial /> }.to_html());
+        assert!(
+            bound.contains("data-testid=\"prd-discovery-panel\""),
+            "bound board must render the PRD discovery panel: {bound}"
+        );
+        assert!(
+            bound.contains("data-testid=\"prd-discovery-files\""),
+            "{bound}"
+        );
+    }
+
+    #[test]
+    fn prd_discovery_result_shows_verified_proof_sources_theorems_and_tickets() {
+        let record = PrdDiscoveryRecordDto {
+            discovery_id: "disc-1".to_string(),
+            sources: vec![PrdDiscoverySourceDto {
+                id: "src-1".to_string(),
+                filename: "requirements.md".to_string(),
+                format: "markdown".to_string(),
+                sha256: "abc".to_string(),
+                stored_path: "sources/requirements.md".to_string(),
+                byte_len: 42,
+            }],
+            guideline_documents: vec!["vol-16-requirements-to-epics".to_string()],
+            document_intents: vec![
+                PrdDiscoveryIntentDto {
+                    id: "src-1-i0".to_string(),
+                    source_id: "src-1".to_string(),
+                    locator: "line 1".to_string(),
+                    statement: "The system SHALL search.".to_string(),
+                },
+                PrdDiscoveryIntentDto {
+                    id: "src-1-i1".to_string(),
+                    source_id: "src-1".to_string(),
+                    locator: "line 2".to_string(),
+                    statement: "The system SHALL filter.".to_string(),
+                },
+            ],
+            ideas: vec![],
+            proof: Some(PrdDiscoveryProofDto {
+                verified: true,
+                discovery_id: "disc-1".to_string(),
+                theorems: vec![
+                    "all_intents_covered".to_string(),
+                    "coverage_complete".to_string(),
+                ],
+                ..Default::default()
+            }),
+            created_tickets: vec![PrdDiscoveryTicketDto {
+                id: "tkt-9".to_string(),
+                title: "Search requirements".to_string(),
+                idea_id: "idea-1".to_string(),
+            }],
+        };
+        let html = Owner::new().with(|| prd_discovery_result_view(record).to_html());
+        assert!(
+            html.contains("data-testid=\"prd-discovery-result\""),
+            "{html}"
+        );
+        assert!(html.contains("data-proof-verified=\"true\""), "{html}");
+        assert!(html.contains("requirements.md"), "{html}");
+        assert!(html.contains("Source documents (1)"), "{html}");
+        assert!(html.contains("prd-discovery-source-count"), "{html}");
+        assert!(html.contains("prd-discovery-intent-count"), "{html}");
+        assert!(html.contains("prd-discovery-idea-count"), "{html}");
+        assert!(html.contains("Proof verified"), "{html}");
+        assert!(html.contains("all_intents_covered"), "{html}");
+        assert!(html.contains("coverage_complete"), "{html}");
+        assert!(html.contains("Search requirements"), "{html}");
+        assert!(html.contains("tkt-9"), "{html}");
+    }
+
+    #[test]
+    fn prd_discovery_refusal_shows_server_message_and_unmet_criteria() {
+        let error = MutationError::new("gate_refused", "PRD coverage proof did not verify")
+            .with_gate("prd_discovery")
+            .with_unmet_criteria(vec![
+                "document intent src-1-i0 is not covered".to_string(),
+                "coverage proof failed".to_string(),
+            ]);
+        let html = Owner::new().with(|| prd_discovery_error_view(error).to_html());
+        assert!(
+            html.contains("data-testid=\"prd-discovery-error\""),
+            "{html}"
+        );
+        assert!(html.contains("role=\"alert\""), "{html}");
+        assert!(html.contains("PRD coverage proof did not verify"), "{html}");
+        assert!(html.contains("Gate: prd_discovery"), "{html}");
+        assert!(html.contains("Unmet criteria"), "{html}");
+        assert!(
+            html.contains("document intent src-1-i0 is not covered"),
+            "{html}"
+        );
+        assert!(html.contains("coverage proof failed"), "{html}");
     }
 }

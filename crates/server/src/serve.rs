@@ -91,6 +91,18 @@ pub fn build_router(services: AppServices) -> Router {
         .route("/api/board", get(crate::api::board))
         .route("/api/tickets", post(crate::api::create_ticket))
         .route("/api/projects", post(crate::api::create_project))
+        .route(
+            "/api/prd/discovery",
+            post(crate::api::prd_discovery)
+                // Bounds are enforced while streaming the multipart fields so
+                // an oversized upload refuses with the named bounded-input
+                // reason instead of axum's generic body-limit response.
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/prd/discovery/{id}",
+            get(crate::api::prd_discovery_detail),
+        )
         .route("/api/tickets/{id}", get(crate::api::ticket_detail))
         .route("/api/tickets/{id}/advance", post(crate::api::advance))
         .route("/api/tickets/{id}/approve", post(crate::api::approve))

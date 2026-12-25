@@ -212,6 +212,7 @@ pub async fn start(
         SystemProjectBootstrapper::from_config(config, (*client).clone())
             .map_err(|error| anyhow::anyhow!("configuring project bootstrap: {error}"))?,
     );
+    let verifier_socket = std::env::var_os(ENV_LEAN_VERIFIER_SOCKET).map(PathBuf::from);
     let services = AppServices {
         tickets: Arc::new(PgTicketRepository::new(pool.clone())),
         sessions: Arc::new(OpenCodeSessionGateway::new(
@@ -237,6 +238,11 @@ pub async fn start(
         triggers: Some(Arc::new(NatsTriggerSink::new(nats.clone()))),
         project_bootstrapper,
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+        prd_proof_verifier: verifier_socket.clone().map(|socket| {
+            Arc::new(crate::prd::SocketPrdProofVerifier::new(socket))
+                as Arc<dyn crate::prd::PrdProofVerifier>
+        }),
+        best_practices_library: Some(library.clone()),
     };
 
     // The shutdown watch stays open for the process lifetime: the sender
@@ -323,7 +329,6 @@ pub async fn start(
     });
     let lifecycle_model = parse_model_ref(config.default_model())
         .map_err(|error| anyhow::anyhow!("configuring lifecycle OpenCode /init: {error}"))?;
-    let verifier_socket = std::env::var_os(ENV_LEAN_VERIFIER_SOCKET).map(PathBuf::from);
     let mut lifecycle = SystemProjectLifecycle::from_config(config)
         .with_opencode_init((*services.client).clone(), lifecycle_model);
     if let Some(socket) = verifier_socket.as_ref() {
