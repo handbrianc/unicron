@@ -41,7 +41,7 @@ use unicron_core::{
     SessionHandle, SessionRequest, SourceDocument, Status, StorageError, Ticket, TicketId,
     TranscriptEntry, WorkTrigger, advance, coverage_gaps, discovery_dir, escalate, load_manifest,
     new_discovery_id, prepare_discovery, resolve_guideline_documents, resume, valid_discovery_id,
-    write_manifest,
+    write_discovery_source, write_manifest,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
@@ -763,6 +763,30 @@ impl AppServices {
                 "no factory project bound — create a project first",
             )
         })?;
+        self.create_ticket_with_binding(&binding, title, change_id, goal, constraints, acceptance)
+            .await
+    }
+
+    /// Creates a ticket inside the caller-captured project binding. The
+    /// proposal lookup, derived change-id reservation, project stamp, and
+    /// ready-input derivation all address the same directory even if the live
+    /// project binding changes mid-flight.
+    async fn create_ticket_with_binding(
+        &self,
+        binding: &Path,
+        title: &str,
+        change_id: Option<&str>,
+        goal: Option<String>,
+        constraints: Vec<String>,
+        acceptance: Vec<String>,
+    ) -> Result<TicketSummary, MutationError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(MutationError::new(
+                "invalid_input",
+                "ticket title must not be empty",
+            ));
+        }
         // An explicit id keeps today's behavior byte-for-byte (validation and
         // the proposal-on-disk → proposed path); only a missing id is derived.
         let explicit_change_id = match change_id.map(str::trim).filter(|id| !id.is_empty()) {
@@ -772,10 +796,10 @@ impl AppServices {
         // Existing projects missing any bootstrap piece are backfilled before
         // the ticket is created; a bootstrap failure refuses the ticket
         // rather than allowing work on an uninitialized project.
-        self.ensure_project_bootstrapped(&binding).await?;
+        self.ensure_project_bootstrapped(binding).await?;
         let change_id = match explicit_change_id {
             Some(explicit) => explicit,
-            None => self.derive_change_id(&binding, title).await?,
+            None => self.derive_change_id(binding, title).await?,
         };
 
         let mut ticket = {
@@ -1800,18 +1824,13 @@ impl AppServices {
                 let prepared_manifest = prepared.manifest;
                 let dir = discovery_dir(&project_root, &prepared_manifest.discovery_id)?;
                 let store_result = (|| -> Result<(), PrdError> {
-                    std::fs::create_dir_all(dir.join("sources"))
-                        .map_err(|error| PrdError::Storage(error.to_string()))?;
                     for source_file in &prepared.source_files {
-                        let path = dir.join(&source_file.stored_path);
-                        if !path.starts_with(&dir) {
-                            return Err(PrdError::Storage(format!(
-                                "stored source path `{}` escapes the discovery directory",
-                                source_file.stored_path
-                            )));
-                        }
-                        std::fs::write(&path, &source_file.bytes)
-                            .map_err(|error| PrdError::Storage(error.to_string()))?;
+                        write_discovery_source(
+                            &project_root,
+                            &prepared_manifest.discovery_id,
+                            &source_file.stored_path,
+                            &source_file.bytes,
+                        )?;
                     }
                     write_manifest(&project_root, &prepared_manifest)?;
                     Ok(())
@@ -1886,7 +1905,8 @@ impl AppServices {
                 })
                 .collect();
             let summary = match self
-                .create_ticket(
+                .create_ticket_with_binding(
+                    &binding,
                     &idea.title,
                     None,
                     Some(idea.intent.clone()),

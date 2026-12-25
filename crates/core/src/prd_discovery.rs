@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -44,6 +44,8 @@ pub const MAX_PRD_FILE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_PRD_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PRD_DOCUMENT_INTENTS: usize = 500;
 const MAX_EXTRACTED_PART_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EXTRACTED_TOTAL_BYTES: usize = MAX_EXTRACTED_PART_BYTES;
+const MAX_EXTRACTED_PARTS: usize = 1024;
 
 /// The embedded Lean library shared with the dedicated verifier.
 const PRD_LEAN_LIBRARY_SOURCE: &str = include_str!("../lean/Unicron/PrdDiscovery.lean");
@@ -474,16 +476,35 @@ fn strip_html_tags(input: &str) -> String {
     decode_html_entities(&out)
 }
 
+fn starts_with_ascii_ignore_case(input: &str, prefix: &str) -> bool {
+    let bytes = input.as_bytes();
+    let prefix = prefix.as_bytes();
+    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn html_to_text(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
-    let mut skip_until: Option<Vec<u8>> = None;
+    let mut skip_until: Option<&'static str> = None;
     while i < bytes.len() {
-        if let Some(tag) = &skip_until {
-            let needle = format!("</{}", String::from_utf8_lossy(&tag[1..]));
-            let hay = input[i..].to_ascii_lowercase();
-            if let Some(pos) = hay.find(&needle)
+        if let Some(tag) = skip_until {
+            let needle = format!("</{tag}");
+            if let Some(pos) = find_ascii_ignore_case(&input[i..], &needle)
                 && let Some(end) = input[i + pos..].find('>')
             {
                 i += pos + end + 1;
@@ -494,8 +515,7 @@ fn html_to_text(input: &str) -> String {
         }
         if bytes[i] == b'<' {
             let rest = &input[i..];
-            let lower = rest.to_ascii_lowercase();
-            if lower.starts_with("<!--") {
+            if rest.starts_with("<!--") {
                 if let Some(end) = rest.find("-->") {
                     i += end + 3;
                 } else {
@@ -503,8 +523,8 @@ fn html_to_text(input: &str) -> String {
                 }
                 continue;
             }
-            if lower.starts_with("<script") {
-                skip_until = Some(b"<script".to_vec());
+            if starts_with_ascii_ignore_case(rest, "<script") {
+                skip_until = Some("script");
                 if let Some(end) = rest.find('>') {
                     i += end + 1;
                 } else {
@@ -512,8 +532,8 @@ fn html_to_text(input: &str) -> String {
                 }
                 continue;
             }
-            if lower.starts_with("<style") {
-                skip_until = Some(b"<style".to_vec());
+            if starts_with_ascii_ignore_case(rest, "<style") {
+                skip_until = Some("style");
                 if let Some(end) = rest.find('>') {
                     i += end + 1;
                 } else {
@@ -521,8 +541,8 @@ fn html_to_text(input: &str) -> String {
                 }
                 continue;
             }
-            if lower.starts_with("<noscript") {
-                skip_until = Some(b"<noscript".to_vec());
+            if starts_with_ascii_ignore_case(rest, "<noscript") {
+                skip_until = Some("noscript");
                 if let Some(end) = rest.find('>') {
                     i += end + 1;
                 } else {
@@ -532,17 +552,24 @@ fn html_to_text(input: &str) -> String {
             }
             if let Some(end) = rest.find('>') {
                 let tag_content = &rest[1..end];
-                let tag_name = tag_content
+                let trimmed = tag_content.trim_start();
+                let closing = trimmed.starts_with('/');
+                let tag_name = trimmed
                     .trim_start_matches('/')
                     .split(|c: char| c.is_whitespace() || c == '/')
                     .next()
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if matches!(
+                if tag_name == "li" {
+                    if closing {
+                        out.push('\n');
+                    } else {
+                        out.push_str("\n- ");
+                    }
+                } else if matches!(
                     tag_name.as_str(),
                     "br" | "p"
                         | "div"
-                        | "li"
                         | "tr"
                         | "h1"
                         | "h2"
@@ -563,8 +590,6 @@ fn html_to_text(input: &str) -> String {
                         | "th"
                 ) {
                     out.push('\n');
-                } else if tag_name == "li" {
-                    out.push_str("\n- ");
                 }
                 i += end + 1;
                 continue;
@@ -620,15 +645,67 @@ fn local_name(name: &str) -> String {
     name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase()
 }
 
+#[derive(Default)]
+struct ExtractionBudget {
+    decoded_bytes: usize,
+    parts: usize,
+}
+
 fn read_zip_entry_limited(
+    filename: &str,
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
     name: &str,
-) -> Option<String> {
-    let mut entry = archive.by_name(name).ok()?;
+    budget: &mut ExtractionBudget,
+) -> Result<Option<String>, PrdError> {
+    let mut entry = match archive.by_name(name) {
+        Ok(entry) => entry,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(error) => {
+            return Err(PrdError::Extraction {
+                filename: filename.to_string(),
+                reason: format!("could not open archive part `{name}`: {error}"),
+            });
+        }
+    };
+    if budget.parts >= MAX_EXTRACTED_PARTS {
+        return Err(PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!("archive carries more than {MAX_EXTRACTED_PARTS} extractable parts"),
+        });
+    }
+    budget.parts += 1;
+    let remaining_total = MAX_EXTRACTED_TOTAL_BYTES.saturating_sub(budget.decoded_bytes);
+    let limit = MAX_EXTRACTED_PART_BYTES.min(remaining_total);
     let mut bytes = Vec::new();
-    let mut take = Read::take(&mut entry, MAX_EXTRACTED_PART_BYTES as u64);
-    take.read_to_end(&mut bytes).ok()?;
-    String::from_utf8(bytes).ok()
+    let mut take = Read::take(&mut entry, (limit as u64).saturating_add(1));
+    take.read_to_end(&mut bytes)
+        .map_err(|error| PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!("could not read archive part `{name}`: {error}"),
+        })?;
+    if bytes.len() > MAX_EXTRACTED_PART_BYTES {
+        return Err(PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!(
+                "archive part `{name}` exceeds the {MAX_EXTRACTED_PART_BYTES}-byte extraction limit"
+            ),
+        });
+    }
+    if budget.decoded_bytes.saturating_add(bytes.len()) > MAX_EXTRACTED_TOTAL_BYTES {
+        return Err(PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!(
+                "archive decoded parts exceed the {MAX_EXTRACTED_TOTAL_BYTES}-byte extraction budget"
+            ),
+        });
+    }
+    budget.decoded_bytes += bytes.len();
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!("archive part `{name}` is not valid UTF-8: {error}"),
+        })
 }
 
 fn zip_entry_names(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, prefix: &str) -> Vec<String> {
@@ -641,93 +718,108 @@ fn zip_entry_names(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, prefix: &str) -
     names
 }
 
+fn parse_docx_part(
+    filename: &str,
+    part: &str,
+    xml: &str,
+    blocks: &mut Vec<ExtractedBlock>,
+    all_text: &mut String,
+) -> Result<(), PrdError> {
+    let mut reader = Reader::from_str(xml);
+    let mut in_paragraph = false;
+    let mut paragraph_index = 0usize;
+    let mut current = String::new();
+    let mut in_text = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                let local = local_name(event.name().as_ref());
+                if local == "p" {
+                    in_paragraph = true;
+                    paragraph_index += 1;
+                    current.clear();
+                } else if local == "t" && in_paragraph {
+                    in_text = true;
+                } else if local == "tab" && in_paragraph {
+                    current.push('\t');
+                } else if local == "br" && in_paragraph {
+                    current.push('\n');
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                let local = local_name(event.name().as_ref());
+                if local == "tab" && in_paragraph {
+                    current.push('\t');
+                } else if local == "br" && in_paragraph {
+                    current.push('\n');
+                }
+            }
+            Ok(Event::Text(event)) if in_text => {
+                let text = event.xml10_content().into_owned();
+                current.push_str(&text);
+            }
+            Ok(Event::End(event)) => {
+                let local = local_name(event.name().as_ref());
+                if local == "t" {
+                    in_text = false;
+                } else if local == "p" {
+                    in_paragraph = false;
+                    let text = normalize_ws(&current);
+                    if !text.is_empty() {
+                        all_text.push_str(&text);
+                        all_text.push('\n');
+                        blocks.push(ExtractedBlock {
+                            locator: format!("{part}#p{paragraph_index}"),
+                            text,
+                            explicit_requirement: false,
+                            heading: false,
+                        });
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(error) => {
+                return Err(PrdError::Extraction {
+                    filename: filename.to_string(),
+                    reason: format!("malformed Word XML `{part}`: {error}"),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn extract_docx(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdError> {
     let mut archive =
         zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| PrdError::Extraction {
             filename: filename.to_string(),
             reason: format!("invalid Word archive: {error}"),
         })?;
-    let mut parts = Vec::new();
-    for name in ["word/document.xml"]
+    let header_footer_names: Vec<String> = zip_entry_names(&mut archive, "word/header")
         .into_iter()
-        .map(str::to_string)
-        .chain(zip_entry_names(&mut archive, "word/header"))
         .chain(zip_entry_names(&mut archive, "word/footer"))
-    {
-        if let Some(xml) = read_zip_entry_limited(&mut archive, &name) {
-            parts.push((name, xml));
-        }
-    }
-    if parts.is_empty() {
-        return Err(PrdError::Extraction {
-            filename: filename.to_string(),
-            reason: "Word archive carries no word/document.xml".to_string(),
-        });
-    }
+        .collect();
+    let mut budget = ExtractionBudget::default();
+    let document_xml =
+        read_zip_entry_limited(filename, &mut archive, "word/document.xml", &mut budget)?
+            .ok_or_else(|| PrdError::Extraction {
+                filename: filename.to_string(),
+                reason: "Word archive carries no word/document.xml".to_string(),
+            })?;
     let mut blocks = Vec::new();
     let mut all_text = String::new();
-    for (part, xml) in parts {
-        let mut reader = Reader::from_str(&xml);
-        let mut in_paragraph = false;
-        let mut paragraph_index = 0usize;
-        let mut current = String::new();
-        let mut in_text = false;
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(event)) => {
-                    let local = local_name(event.name().as_ref());
-                    if local == "p" {
-                        in_paragraph = true;
-                        paragraph_index += 1;
-                        current.clear();
-                    } else if local == "t" && in_paragraph {
-                        in_text = true;
-                    } else if local == "tab" && in_paragraph {
-                        current.push('\t');
-                    } else if local == "br" && in_paragraph {
-                        current.push('\n');
-                    }
-                }
-                Ok(Event::Empty(event)) => {
-                    let local = local_name(event.name().as_ref());
-                    if local == "tab" && in_paragraph {
-                        current.push('\t');
-                    } else if local == "br" && in_paragraph {
-                        current.push('\n');
-                    }
-                }
-                Ok(Event::Text(event)) if in_text => {
-                    let text = event.xml10_content().into_owned();
-                    current.push_str(&text);
-                }
-                Ok(Event::End(event)) => {
-                    let local = local_name(event.name().as_ref());
-                    if local == "t" {
-                        in_text = false;
-                    } else if local == "p" {
-                        in_paragraph = false;
-                        let text = normalize_ws(&current);
-                        if !text.is_empty() {
-                            all_text.push_str(&text);
-                            all_text.push('\n');
-                            blocks.push(ExtractedBlock {
-                                locator: format!("{part}#p{paragraph_index}"),
-                                text,
-                                explicit_requirement: false,
-                                heading: false,
-                            });
-                        }
-                    }
-                }
-                Ok(Event::Eof) => break,
-                Err(error) => {
-                    return Err(PrdError::Extraction {
-                        filename: filename.to_string(),
-                        reason: format!("malformed Word XML `{part}`: {error}"),
-                    });
-                }
-                _ => {}
-            }
+    parse_docx_part(
+        filename,
+        "word/document.xml",
+        &document_xml,
+        &mut blocks,
+        &mut all_text,
+    )?;
+    drop(document_xml);
+    for name in header_footer_names {
+        if let Some(xml) = read_zip_entry_limited(filename, &mut archive, &name, &mut budget)? {
+            parse_docx_part(filename, &name, &xml, &mut blocks, &mut all_text)?;
         }
     }
     Ok(ExtractedDocument {
@@ -830,13 +922,14 @@ fn extract_pptx(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdEr
         }
         Ok(())
     };
+    let mut budget = ExtractionBudget::default();
     for part in slides {
-        if let Some(xml) = read_zip_entry_limited(&mut archive, &part) {
+        if let Some(xml) = read_zip_entry_limited(filename, &mut archive, &part, &mut budget)? {
             process(part, xml)?;
         }
     }
     for part in notes {
-        if let Some(xml) = read_zip_entry_limited(&mut archive, &part) {
+        if let Some(xml) = read_zip_entry_limited(filename, &mut archive, &part, &mut budget)? {
             process(part, xml)?;
         }
     }
@@ -852,8 +945,11 @@ fn extract_xlsx(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdEr
             filename: filename.to_string(),
             reason: format!("invalid Excel archive: {error}"),
         })?;
+    let mut budget = ExtractionBudget::default();
     let mut shared_strings: Vec<String> = Vec::new();
-    if let Some(xml) = read_zip_entry_limited(&mut archive, "xl/sharedStrings.xml") {
+    if let Some(xml) =
+        read_zip_entry_limited(filename, &mut archive, "xl/sharedStrings.xml", &mut budget)?
+    {
         let mut reader = Reader::from_str(&xml);
         let mut current = String::new();
         let mut in_text = false;
@@ -900,7 +996,7 @@ fn extract_xlsx(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdEr
     let mut blocks = Vec::new();
     let mut all_text = String::new();
     for (sheet_number, part) in sheets.iter().enumerate() {
-        let Some(xml) = read_zip_entry_limited(&mut archive, part) else {
+        let Some(xml) = read_zip_entry_limited(filename, &mut archive, part, &mut budget)? else {
             continue;
         };
         let mut reader = Reader::from_str(&xml);
@@ -1053,9 +1149,7 @@ fn extract_xml_requirements(
 ) -> Result<ExtractedDocument, PrdError> {
     let requirement_names = [
         "requirement",
-        "requirements",
         "intent",
-        "intents",
         "story",
         "userstory",
         "user-story",
@@ -1266,12 +1360,14 @@ fn extract_drawio(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, Prd
     let mut in_diagram = false;
     let mut diagram_text = String::new();
     let mut cell_index = 0usize;
+    let mut diagram_index = 0usize;
     loop {
         match reader.read_event() {
             Ok(Event::Start(event)) => {
                 let local = local_name(event.name().as_ref());
                 if local == "diagram" {
                     in_diagram = true;
+                    diagram_index += 1;
                     diagram_text.clear();
                 } else if in_diagram {
                     for attr in event.attributes().flatten() {
@@ -1353,15 +1449,9 @@ fn extract_drawio(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, Prd
                             reason,
                         }
                     })?;
-                    let inner = extract_drawio(&format!("{filename}/diagram"), decoded.as_bytes())?;
-                    for mut block in inner.blocks {
-                        block.locator = format!("{}:{}", filename, block.locator);
-                        if !blocks.iter().any(|existing: &ExtractedBlock| {
-                            existing.locator == block.locator && existing.text == block.text
-                        }) {
-                            blocks.push(block);
-                        }
-                    }
+                    let page_locator = format!("{filename}/diagram-{diagram_index}");
+                    let inner = extract_drawio(&page_locator, decoded.as_bytes())?;
+                    blocks.extend(inner.blocks);
                     if !inner.text.is_empty() {
                         all_text.push_str(&inner.text);
                         all_text.push('\n');
@@ -1397,10 +1487,18 @@ fn decode_compressed_drawio(input: &str) -> Result<String, String> {
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(input.trim()))
         .map_err(|error| format!("draw.io compressed diagram is not valid base64: {error}"))?;
     let mut decoder = DeflateDecoder::new(bytes.as_slice());
-    let mut decoded = String::new();
-    decoder
-        .read_to_string(&mut decoded)
+    let mut decoded_bytes = Vec::new();
+    let mut limited = Read::take(&mut decoder, MAX_EXTRACTED_PART_BYTES as u64 + 1);
+    limited
+        .read_to_end(&mut decoded_bytes)
         .map_err(|error| format!("draw.io diagram deflate failed: {error}"))?;
+    if decoded_bytes.len() > MAX_EXTRACTED_PART_BYTES {
+        return Err(format!(
+            "draw.io compressed diagram exceeds the {MAX_EXTRACTED_PART_BYTES}-byte extraction limit"
+        ));
+    }
+    let decoded = String::from_utf8(decoded_bytes)
+        .map_err(|error| format!("draw.io compressed diagram is not valid UTF-8: {error}"))?;
     let percent_decoded = percent_decode(&decoded);
     if percent_decoded.trim_start().starts_with('<') {
         Ok(percent_decoded)
@@ -1414,13 +1512,15 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &input[i + 1..i + 3];
-            if let Ok(value) = u8::from_str_radix(hex, 16) {
-                out.push(value);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && let Ok(value) = u8::from_str_radix(hex, 16)
+        {
+            out.push(value);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -1609,13 +1709,13 @@ fn atomize_blocks(blocks: &[ExtractedBlock]) -> Vec<(String, String)> {
             }
         }
     }
-    let normative: Vec<(String, String)> = units
+    let selected: Vec<(String, String)> = units
         .iter()
-        .filter(|(_, text, _)| is_normative(text))
+        .filter(|(_, text, is_list_like)| *is_list_like || is_normative(text))
         .map(|(locator, text, _)| (locator.clone(), text.clone()))
         .collect();
-    if !normative.is_empty() {
-        return normative;
+    if !selected.is_empty() {
+        return selected;
     }
     // Fall back to all non-empty units so no document content is dropped.
     units
@@ -1937,30 +2037,234 @@ fn validate_relative_manifest_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read_confined_source(discovery_dir: &Path, stored_path: &str) -> Result<Vec<u8>, String> {
-    validate_relative_manifest_path(stored_path)?;
-    let root = std::fs::canonicalize(discovery_dir).map_err(|error| {
+fn open_read_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+fn ensure_existing_dir_chain(base: &Path, relative: &Path) -> Result<PathBuf, String> {
+    let mut current = base.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::Normal(segment) => {
+                current.push(segment);
+                let metadata = std::fs::symlink_metadata(&current)
+                    .map_err(|error| format!("cannot inspect `{}`: {error}", current.display()))?;
+                if metadata.file_type().is_symlink() {
+                    return Err(format!("`{}` is a symlink", current.display()));
+                }
+                if !metadata.file_type().is_dir() {
+                    return Err(format!("`{}` is not a directory", current.display()));
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "path `{}` escapes the project boundary",
+                    relative.display()
+                ));
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn resolve_existing_discovery_dir(
+    project_root: &Path,
+    discovery_id: &str,
+) -> Result<PathBuf, String> {
+    if !valid_discovery_id(discovery_id) {
+        return Err(invalid_discovery_id(discovery_id).to_string());
+    }
+    let root = std::fs::canonicalize(project_root).map_err(|error| {
         format!(
-            "cannot resolve discovery directory `{}`: {error}",
-            discovery_dir.display()
+            "cannot resolve project root `{}`: {error}",
+            project_root.display()
         )
     })?;
-    let candidate = root.join(stored_path);
-    let resolved = std::fs::canonicalize(&candidate)
+    let discovery_root = ensure_existing_dir_chain(&root, Path::new(PRD_DISCOVERY_ROOT))?;
+    let canonical_root = std::fs::canonicalize(&discovery_root)
+        .map_err(|error| format!("cannot resolve `{}`: {error}", discovery_root.display()))?;
+    if canonical_root != discovery_root || !canonical_root.starts_with(&root) {
+        return Err(format!(
+            "PRD discovery root `{}` is outside the project boundary",
+            discovery_root.display()
+        ));
+    }
+    let dir = ensure_existing_dir_chain(&discovery_root, Path::new(discovery_id))?;
+    let canonical_dir = std::fs::canonicalize(&dir)
+        .map_err(|error| format!("cannot resolve `{}`: {error}", dir.display()))?;
+    if canonical_dir != dir || canonical_dir.parent() != Some(discovery_root.as_path()) {
+        return Err(format!(
+            "PRD discovery directory `{}` is outside the discovery boundary",
+            dir.display()
+        ));
+    }
+    Ok(canonical_dir)
+}
+
+fn ensure_confined_directory_for_write(
+    project_root: &Path,
+    relative: &Path,
+) -> Result<PathBuf, PrdError> {
+    let root = std::fs::canonicalize(project_root).map_err(|error| {
+        PrdError::Storage(format!(
+            "cannot resolve project root `{}`: {error}",
+            project_root.display()
+        ))
+    })?;
+    let mut current = root;
+    for component in relative.components() {
+        match component {
+            Component::Normal(segment) => {
+                current.push(segment);
+                match std::fs::symlink_metadata(&current) {
+                    Ok(metadata) => {
+                        if metadata.file_type().is_symlink() {
+                            return Err(PrdError::Storage(format!(
+                                "refusing to follow symlink `{}`",
+                                current.display()
+                            )));
+                        }
+                        if !metadata.file_type().is_dir() {
+                            return Err(PrdError::Storage(format!(
+                                "`{}` is not a directory",
+                                current.display()
+                            )));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::create_dir(&current) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let metadata =
+                                    std::fs::symlink_metadata(&current).map_err(|error| {
+                                        PrdError::Storage(format!(
+                                            "cannot inspect `{}`: {error}",
+                                            current.display()
+                                        ))
+                                    })?;
+                                if metadata.file_type().is_symlink()
+                                    || !metadata.file_type().is_dir()
+                                {
+                                    return Err(PrdError::Storage(format!(
+                                        "`{}` is not a confined directory",
+                                        current.display()
+                                    )));
+                                }
+                            }
+                            Err(error) => {
+                                return Err(PrdError::Storage(format!(
+                                    "could not create directory `{}`: {error}",
+                                    current.display()
+                                )));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        return Err(PrdError::Storage(format!(
+                            "cannot inspect `{}`: {error}",
+                            current.display()
+                        )));
+                    }
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(PrdError::Storage(format!(
+                    "path `{}` escapes the project boundary",
+                    relative.display()
+                )));
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn write_confined_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), PrdError> {
+    if filename.is_empty() || filename == "." || filename == ".." || filename.contains(['/', '\\'])
+    {
+        return Err(PrdError::Storage(format!(
+            "invalid confined file name `{filename}`"
+        )));
+    }
+    let target = dir.join(filename);
+    let temp = dir.join(format!(".{filename}.tmp-{}", Uuid::new_v4().simple()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(PrdError::Storage(error.to_string()));
+    }
+    if let Err(error) = std::fs::rename(&temp, &target) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(PrdError::Storage(error.to_string()));
+    }
+    Ok(())
+}
+
+fn read_confined_source(discovery_dir: &Path, stored_path: &str) -> Result<Vec<u8>, String> {
+    validate_relative_manifest_path(stored_path)?;
+    let components: Vec<_> = Path::new(stored_path)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(segment) => Some(segment),
+            Component::CurDir => None,
+            _ => None,
+        })
+        .collect();
+    if components.is_empty() {
+        return Err(format!("stored source `{stored_path}` has no file name"));
+    }
+    let mut current = discovery_dir.to_path_buf();
+    for (index, segment) in components.iter().enumerate() {
+        current.push(segment);
+        let metadata = std::fs::symlink_metadata(&current).map_err(|error| {
+            format!("stored source `{stored_path}` cannot be inspected: {error}")
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "stored source `{stored_path}` resolves through a symlink"
+            ));
+        }
+        if index + 1 < components.len() {
+            if !metadata.file_type().is_dir() {
+                return Err(format!(
+                    "stored source `{stored_path}` has a non-directory parent component"
+                ));
+            }
+        } else if !metadata.file_type().is_file() {
+            return Err(format!(
+                "stored source `{stored_path}` is not a regular file"
+            ));
+        }
+    }
+    let resolved = std::fs::canonicalize(&current)
         .map_err(|error| format!("stored source `{stored_path}` cannot be read: {error}"))?;
-    if !resolved.starts_with(&root) {
+    if !resolved.starts_with(discovery_dir) || resolved != current {
         return Err(format!(
             "stored source `{stored_path}` resolves outside the discovery directory"
         ));
     }
-    let metadata = std::fs::metadata(&resolved)
-        .map_err(|error| format!("stored source `{stored_path}` cannot be inspected: {error}"))?;
-    if !metadata.is_file() {
-        return Err(format!(
-            "stored source `{stored_path}` is not a regular file"
-        ));
-    }
-    let bytes = std::fs::read(&resolved)
+    let file = open_read_no_follow(&resolved)
+        .map_err(|error| format!("stored source `{stored_path}` cannot be read: {error}"))?;
+    let mut bytes = Vec::new();
+    let mut limited = Read::take(file, MAX_PRD_FILE_BYTES as u64 + 1);
+    limited
+        .read_to_end(&mut bytes)
         .map_err(|error| format!("stored source `{stored_path}` cannot be read: {error}"))?;
     if bytes.len() > MAX_PRD_FILE_BYTES {
         return Err(format!(
@@ -1975,14 +2279,46 @@ pub fn load_manifest(
     project_root: &Path,
     discovery_id: &str,
 ) -> Result<PrdDiscoveryManifest, String> {
-    let dir = discovery_dir(project_root, discovery_id).map_err(|error| error.to_string())?;
+    let dir = resolve_existing_discovery_dir(project_root, discovery_id)?;
     let path = dir.join(PRD_DISCOVERY_MANIFEST);
-    let raw = std::fs::read_to_string(&path).map_err(|error| {
+    let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
         format!(
             "PRD discovery manifest `{}` is missing or unreadable: {error}",
             path.display()
         )
     })?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "PRD discovery manifest `{}` must not be a symlink",
+            path.display()
+        ));
+    }
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "PRD discovery manifest `{}` is not a regular file",
+            path.display()
+        ));
+    }
+    let file = open_read_no_follow(&path).map_err(|error| {
+        format!(
+            "PRD discovery manifest `{}` is missing or unreadable: {error}",
+            path.display()
+        )
+    })?;
+    let mut raw = String::new();
+    let mut limited = Read::take(file, MAX_PRD_TOTAL_BYTES as u64 + 1);
+    limited.read_to_string(&mut raw).map_err(|error| {
+        format!(
+            "PRD discovery manifest `{}` is missing or unreadable: {error}",
+            path.display()
+        )
+    })?;
+    if raw.len() > MAX_PRD_TOTAL_BYTES {
+        return Err(format!(
+            "PRD discovery manifest `{}` exceeds the {MAX_PRD_TOTAL_BYTES}-byte limit",
+            path.display()
+        ));
+    }
     let manifest: PrdDiscoveryManifest = serde_json::from_str(&raw)
         .map_err(|error| format!("PRD discovery manifest is malformed: {error}"))?;
     if manifest.discovery_id != discovery_id {
@@ -1999,12 +2335,40 @@ pub fn write_manifest(
     project_root: &Path,
     manifest: &PrdDiscoveryManifest,
 ) -> Result<(), PrdError> {
-    let dir = discovery_dir(project_root, &manifest.discovery_id)?;
-    std::fs::create_dir_all(&dir).map_err(|error| PrdError::Storage(error.to_string()))?;
+    if !valid_discovery_id(&manifest.discovery_id) {
+        return Err(invalid_discovery_id(&manifest.discovery_id));
+    }
+    let relative = Path::new(PRD_DISCOVERY_ROOT).join(&manifest.discovery_id);
+    let dir = ensure_confined_directory_for_write(project_root, &relative)?;
     let raw = serde_json::to_vec_pretty(manifest)
         .map_err(|error| PrdError::Storage(error.to_string()))?;
-    std::fs::write(dir.join(PRD_DISCOVERY_MANIFEST), raw)
-        .map_err(|error| PrdError::Storage(error.to_string()))
+    write_confined_file(&dir, PRD_DISCOVERY_MANIFEST, &raw)
+}
+
+/// Writes one source file under the confined discovery directory.
+pub fn write_discovery_source(
+    project_root: &Path,
+    discovery_id: &str,
+    stored_path: &str,
+    bytes: &[u8],
+) -> Result<(), PrdError> {
+    if !valid_discovery_id(discovery_id) {
+        return Err(invalid_discovery_id(discovery_id));
+    }
+    validate_relative_manifest_path(stored_path).map_err(PrdError::Storage)?;
+    let relative = Path::new(PRD_DISCOVERY_ROOT)
+        .join(discovery_id)
+        .join(stored_path);
+    let file_name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| PrdError::Storage(format!("invalid stored source path `{stored_path}`")))?
+        .to_string();
+    let parent = relative
+        .parent()
+        .ok_or_else(|| PrdError::Storage(format!("invalid stored source path `{stored_path}`")))?;
+    let parent = ensure_confined_directory_for_write(project_root, parent)?;
+    write_confined_file(&parent, &file_name, bytes)
 }
 
 /// Validates the manifest against the actual source bytes: recomputes every
@@ -2023,7 +2387,7 @@ pub fn validate_sources_and_intents(
     if manifest.sources.is_empty() {
         return Err("manifest records no source documents".to_string());
     }
-    let dir = discovery_dir(project_root, discovery_id).map_err(|error| error.to_string())?;
+    let dir = resolve_existing_discovery_dir(project_root, discovery_id)?;
     let mut source_ids = HashSet::new();
     let mut recomputed_intents = Vec::new();
     let mut bindings = Vec::new();
@@ -2568,17 +2932,32 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     fn zip_bytes(entries: &[(&str, &str)]) -> Vec<u8> {
+        let raw: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, content)| (*name, content.as_bytes()))
+            .collect();
+        zip_bytes_raw(&raw)
+    }
+
+    fn zip_bytes_raw(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut archive = zip::ZipWriter::new(&mut cursor);
             let options = SimpleFileOptions::default();
             for (name, content) in entries {
                 archive.start_file(*name, options).unwrap();
-                archive.write_all(content.as_bytes()).unwrap();
+                archive.write_all(content).unwrap();
             }
             archive.finish().unwrap();
         }
         cursor.into_inner()
+    }
+
+    fn compressed_drawio_page(inner: &str) -> String {
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(inner.as_bytes()).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(encoder.finish().unwrap())
     }
 
     #[test]
@@ -2937,5 +3316,249 @@ mod tests {
         let result = verify_prd_discovery(root.path(), "prd-1", Path::new("lean"));
         assert!(!result.verified);
         assert!(result.error.is_some());
+    }
+
+    #[test]
+    fn html_list_markers_and_non_normative_list_units_are_preserved() {
+        let html = br#"<html><body><p>The system SHALL authenticate.</p><ul><li>Export audit logs</li></ul></body></html>"#;
+        let doc = extract_document_text("prd.html", html).unwrap();
+        assert!(
+            doc.text.lines().any(|line| line == "- Export audit logs"),
+            "{}",
+            doc.text
+        );
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        assert_eq!(intents[0].statement, "The system SHALL authenticate.");
+        assert_eq!(intents[1].statement, "Export audit logs");
+
+        let md = b"The system SHALL authenticate.\n\n- Export audit logs\n\nOwner | Scope\n";
+        let intents = extract_document_intents("src-02", "prd.md", md).unwrap();
+        assert_eq!(intents.len(), 3, "{intents:?}");
+        assert_eq!(intents[1].statement, "Export audit logs");
+        assert_eq!(intents[2].statement, "Owner | Scope");
+    }
+
+    #[test]
+    fn xml_plural_wrappers_keep_child_requirements_separate() {
+        let xml = br#"<prd><requirements><requirement id="r1">The system SHALL ingest XML.</requirement><requirement id="r2">Users MUST see results.</requirement></requirements></prd>"#;
+        let intents = extract_document_intents("src-01", "prd.xml", xml).unwrap();
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        assert_eq!(intents[0].statement, "The system SHALL ingest XML.");
+        assert_eq!(intents[1].statement, "Users MUST see results.");
+        assert_ne!(intents[0].locator, intents[1].locator);
+
+        let xml = br#"<prd><intents><intent>First intent.</intent><intent>Second intent.</intent></intents></prd>"#;
+        let intents = extract_document_intents("src-02", "prd.xml", xml).unwrap();
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        assert_eq!(intents[0].statement, "First intent.");
+        assert_eq!(intents[1].statement, "Second intent.");
+    }
+
+    #[test]
+    fn office_parts_propagate_errors_and_require_the_main_word_document() {
+        let header_only = zip_bytes(&[(
+            "word/header1.xml",
+            r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>The system SHALL accept headers alone.</w:t></w:r></w:p></w:hdr>"#,
+        )]);
+        let err = extract_document_text("header-only.docx", &header_only).unwrap_err();
+        assert!(matches!(err, PrdError::Extraction { .. }));
+        assert!(err.to_string().contains("word/document.xml"), "{err}");
+
+        let corrupt_document = zip_bytes_raw(&[
+            ("word/document.xml", &[0xff, 0xfe]),
+            (
+                "word/header1.xml",
+                &br#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>The system SHALL accept headers.</w:t></w:r></w:p></w:hdr>"#[..],
+            ),
+        ]);
+        let err = extract_document_text("corrupt.docx", &corrupt_document).unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+
+        let corrupt_header = zip_bytes_raw(&[
+            (
+                "word/document.xml",
+                &br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>The system SHALL accept documents.</w:t></w:r></w:p></w:body></w:document>"#[..],
+            ),
+            ("word/header1.xml", &[0xff]),
+        ]);
+        assert!(extract_document_text("bad-header.docx", &corrupt_header).is_err());
+
+        let corrupt_sheet = zip_bytes_raw(&[
+            (
+                "xl/sharedStrings.xml",
+                &br#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>One</t></si></sst>"#[..],
+            ),
+            ("xl/worksheets/sheet1.xml", &[0xff]),
+        ]);
+        assert!(extract_document_text("bad.xlsx", &corrupt_sheet).is_err());
+    }
+
+    #[test]
+    fn zip_reading_enforces_cumulative_budgets_and_missing_optional_parts() {
+        let bytes = zip_bytes(&[("word/document.xml", "The system SHALL fit.")]);
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let mut budget = ExtractionBudget::default();
+        assert!(
+            read_zip_entry_limited("prd.docx", &mut archive, "word/missing.xml", &mut budget)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut budget = ExtractionBudget {
+            decoded_bytes: MAX_EXTRACTED_TOTAL_BYTES,
+            parts: 0,
+        };
+        let err =
+            read_zip_entry_limited("prd.docx", &mut archive, "word/document.xml", &mut budget)
+                .unwrap_err();
+        assert!(err.to_string().contains("extraction budget"), "{err}");
+
+        let mut budget = ExtractionBudget {
+            decoded_bytes: 0,
+            parts: MAX_EXTRACTED_PARTS,
+        };
+        let err =
+            read_zip_entry_limited("prd.docx", &mut archive, "word/document.xml", &mut budget)
+                .unwrap_err();
+        assert!(err.to_string().contains("extractable parts"), "{err}");
+
+        let mut budget = ExtractionBudget::default();
+        let xml =
+            read_zip_entry_limited("prd.docx", &mut archive, "word/document.xml", &mut budget)
+                .unwrap()
+                .unwrap();
+        assert!(xml.contains("SHALL"));
+        assert_eq!(budget.parts, 1);
+        assert!(budget.decoded_bytes > 0);
+    }
+
+    #[test]
+    fn compressed_drawio_pages_keep_each_occurrence_and_percent_utf8() {
+        let page = r#"<mxGraphModel><root><mxCell id="2" value="Users SHALL export ideas."/></root></mxGraphModel>"#;
+        let drawio = format!(
+            r#"<mxfile><diagram name="Page-1">{}</diagram><diagram name="Page-2">{}</diagram></mxfile>"#,
+            compressed_drawio_page(page),
+            compressed_drawio_page(page)
+        );
+        let doc = extract_document_text("two.drawio", drawio.as_bytes()).unwrap();
+        assert_eq!(doc.blocks.len(), 2, "{doc:?}");
+        assert_ne!(doc.blocks[0].locator, doc.blocks[1].locator);
+        let intents = extract_document_intents("src-01", "two.drawio", drawio.as_bytes()).unwrap();
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        assert_ne!(intents[0].locator, intents[1].locator);
+
+        let weird = r#"<mxGraphModel><root><mxCell id="2" value="Users SHALL keep 100%€ literal."/></root></mxGraphModel>"#;
+        let percent_drawio = format!(
+            r#"<mxfile><diagram name="Percent">{}</diagram></mxfile>"#,
+            compressed_drawio_page(weird)
+        );
+        let intents =
+            extract_document_intents("src-02", "percent.drawio", percent_drawio.as_bytes())
+                .unwrap();
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert!(
+            intents[0].statement.contains("100%€"),
+            "{}",
+            intents[0].statement
+        );
+        assert_eq!(percent_decode("100%€"), "100%€");
+        assert_eq!(percent_decode("100%41"), "100A");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_reads_and_writes_reject_symlinks_outside_the_project() {
+        use std::os::unix::fs::symlink;
+
+        let files = vec![PrdFile {
+            filename: "prd.md".to_string(),
+            bytes: b"The system SHALL stay confined.".to_vec(),
+        }];
+
+        // Manifest symlink pointing outside the project.
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let prepared = prepare_discovery("prd-1", files.clone(), Vec::new()).unwrap();
+        for stored in &prepared.source_files {
+            write_discovery_source(root.path(), "prd-1", &stored.stored_path, &stored.bytes)
+                .unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let dir = root.path().join(PRD_DISCOVERY_ROOT).join("prd-1");
+        let manifest_path = dir.join(PRD_DISCOVERY_MANIFEST);
+        let outside_manifest = outside.path().join("manifest.json");
+        std::fs::write(&outside_manifest, b"untouched").unwrap();
+        std::fs::remove_file(&manifest_path).unwrap();
+        symlink(&outside_manifest, &manifest_path).unwrap();
+        assert!(load_manifest(root.path(), "prd-1").is_err());
+        assert!(!verify_prd_discovery_structure(root.path(), "prd-1").verified);
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&manifest_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&outside_manifest).unwrap(), b"untouched");
+
+        // Discovery directory symlink pointing outside the project.
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let claimed = prepare_discovery("prd-2", files.clone(), Vec::new()).unwrap();
+        for stored in &claimed.source_files {
+            write_discovery_source(outside.path(), "prd-2", &stored.stored_path, &stored.bytes)
+                .unwrap();
+        }
+        write_manifest(outside.path(), &claimed.manifest).unwrap();
+        let outside_dir = outside.path().join(PRD_DISCOVERY_ROOT).join("prd-2");
+        std::fs::create_dir_all(root.path().join(PRD_DISCOVERY_ROOT)).unwrap();
+        symlink(
+            &outside_dir,
+            root.path().join(PRD_DISCOVERY_ROOT).join("prd-2"),
+        )
+        .unwrap();
+        assert!(load_manifest(root.path(), "prd-2").is_err());
+        assert!(!verify_prd_discovery_structure(root.path(), "prd-2").verified);
+        assert!(write_manifest(root.path(), &claimed.manifest).is_err());
+        assert!(write_discovery_source(root.path(), "prd-2", "sources/01-prd.md", b"x").is_err());
+
+        // Discovery root ancestor symlink pointing outside the project.
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("openspec")).unwrap();
+        let claimed = prepare_discovery("prd-3", files.clone(), Vec::new()).unwrap();
+        for stored in &claimed.source_files {
+            write_discovery_source(outside.path(), "prd-3", &stored.stored_path, &stored.bytes)
+                .unwrap();
+        }
+        write_manifest(outside.path(), &claimed.manifest).unwrap();
+        let outside_root = outside.path().join(PRD_DISCOVERY_ROOT);
+        symlink(&outside_root, root.path().join(PRD_DISCOVERY_ROOT)).unwrap();
+        assert!(load_manifest(root.path(), "prd-3").is_err());
+        assert!(!verify_prd_discovery_structure(root.path(), "prd-3").verified);
+        assert!(write_manifest(root.path(), &claimed.manifest).is_err());
+
+        // Source symlink pointing outside the discovery directory.
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let prepared = prepare_discovery("prd-4", files, Vec::new()).unwrap();
+        for stored in &prepared.source_files {
+            write_discovery_source(root.path(), "prd-4", &stored.stored_path, &stored.bytes)
+                .unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let source_path = root
+            .path()
+            .join(PRD_DISCOVERY_ROOT)
+            .join("prd-4")
+            .join(&prepared.manifest.sources[0].stored_path);
+        let outside_source = outside.path().join("source.md");
+        std::fs::write(&outside_source, b"The system SHALL stay confined.").unwrap();
+        std::fs::remove_file(&source_path).unwrap();
+        symlink(&outside_source, &source_path).unwrap();
+        let result = verify_prd_discovery_structure(root.path(), "prd-4");
+        assert!(!result.verified);
+        assert!(result.error.unwrap().contains("symlink"));
     }
 }

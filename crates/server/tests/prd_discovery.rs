@@ -63,6 +63,15 @@ fn test_app_with_verifier(
     project: Option<PathBuf>,
     verifier: Option<Arc<dyn PrdProofVerifier>>,
 ) -> TestApp {
+    let handle = ProjectHandle::new(project.clone());
+    test_app_with_handle(project, handle, verifier)
+}
+
+fn test_app_with_handle(
+    project: Option<PathBuf>,
+    handle: ProjectHandle,
+    verifier: Option<Arc<dyn PrdProofVerifier>>,
+) -> TestApp {
     let triggers = Arc::new(RecordingSink::default());
     let services = AppServices {
         tickets: Arc::new(InMemoryTicketRepository::new()),
@@ -76,7 +85,7 @@ fn test_app_with_verifier(
             OpenCodeClient::new("http://127.0.0.1:1").expect("client with unreachable endpoint"),
         ),
         registry: SessionRegistry::new(),
-        project: ProjectHandle::new(project.clone()),
+        project: handle,
         boot_binding: project,
         binding_lock: Default::default(),
         projects_root: None,
@@ -115,6 +124,14 @@ fn multipart(files: &[(&str, &str, &[u8])]) -> (String, Vec<u8>) {
 
 async fn post_multipart(app: &TestApp, files: &[(&str, &str, &[u8])]) -> (StatusCode, Value) {
     let (content_type, body) = multipart(files);
+    post_raw_multipart(app, &content_type, body).await
+}
+
+async fn post_raw_multipart(
+    app: &TestApp,
+    content_type: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Value) {
     let response = app
         .router
         .clone()
@@ -437,4 +454,87 @@ async fn duplicate_requirement_statements_share_one_atomic_idea_and_ticket() {
     let intake = tickets[0].intake.as_ref().unwrap();
     assert_eq!(intake.constraints.len(), 2);
     let _: Value = json!({"ok": true});
+}
+
+#[tokio::test]
+async fn non_file_multipart_parts_are_rejected_without_artifacts() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let boundary = "----unicronprdtestboundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(b"Content-Disposition: form-data; name=\"ignored\"\r\n\r\n");
+    body.extend_from_slice(b"some non-file content\r\n");
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"files\"; filename=\"prd.md\"\r\n",
+    );
+    body.extend_from_slice(b"Content-Type: application/octet-stream\r\n\r\n");
+    body.extend_from_slice(b"The system SHALL be uploaded.");
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let (status, error) = post_raw_multipart(
+        &app,
+        &format!("multipart/form-data; boundary={boundary}"),
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], "invalid_input");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no filename"),
+        "{error}"
+    );
+    assert!(!project.join("openspec/prd-discovery").exists());
+    assert!(app.services.tickets.list().await.unwrap().is_empty());
+}
+
+struct RebindingVerifier {
+    handle: ProjectHandle,
+    rebound: PathBuf,
+}
+
+impl PrdProofVerifier for RebindingVerifier {
+    fn verify(
+        &self,
+        project_root: &Path,
+        discovery_id: &str,
+    ) -> unicron_core::PrdDiscoveryProofResult {
+        let result = unicron_core::verify_prd_discovery_structure(project_root, discovery_id);
+        self.handle.set(Some(self.rebound.clone()));
+        result
+    }
+}
+
+#[tokio::test]
+async fn promoted_tickets_and_changes_stay_in_the_verified_project_binding() {
+    let (_dir_a, project_a) = project();
+    let (_dir_b, project_b) = project();
+    let handle = ProjectHandle::new(Some(project_a.clone()));
+    let verifier = Arc::new(RebindingVerifier {
+        handle: handle.clone(),
+        rebound: project_b.clone(),
+    });
+    let app = test_app_with_handle(Some(project_a.clone()), handle, Some(verifier));
+    let md = b"The system SHALL stay in the verified project.";
+    let (status, record) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{record}");
+    assert_eq!(app.services.project.get(), Some(project_b.clone()));
+
+    let tickets = app.services.tickets.list().await.unwrap();
+    assert_eq!(tickets.len(), 1);
+    assert_eq!(tickets[0].project.as_deref(), project_a.to_str());
+    let change_id = tickets[0]
+        .openspec
+        .as_ref()
+        .expect("reserved change link")
+        .change_id
+        .clone();
+    assert!(
+        project_a.join("openspec/changes").join(&change_id).is_dir(),
+        "reserved change lives in the verified project"
+    );
+    assert!(!project_b.join("openspec/changes").exists());
 }

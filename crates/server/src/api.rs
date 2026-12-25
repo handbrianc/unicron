@@ -401,13 +401,19 @@ pub async fn prd_discovery(
                 )));
             }
         };
-        let Some(filename) = field
+        let filename = field
             .file_name()
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .map(str::to_string)
-        else {
-            continue;
+            .map(str::to_string);
+        let Some(filename) = filename else {
+            let field_name = field.name().unwrap_or("(unnamed)").to_string();
+            return Err(ApiError::from_action(MutationError::new(
+                "invalid_input",
+                format!(
+                    "PRD upload part `{field_name}` has no filename; only PRD document files are accepted"
+                ),
+            )));
         };
         if files.len() >= MAX_PRD_FILES {
             let error = PrdError::TooManyFiles {
