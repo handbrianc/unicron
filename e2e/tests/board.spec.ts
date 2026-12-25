@@ -24,13 +24,40 @@ const api = makeApi(stateFile);
 
 const COLUMNS = [
   "idea",
+  "ux_researcher",
+  "product_designer",
   "proposed",
   "ready",
   "implementing",
+  "frontend_engineer",
+  "data_engineer",
+  "ai_ml_engineer",
+  "platform_engineer",
+  "security_engineer",
+  "technical_writer",
   "verifying",
+  "devops_release_engineer",
+  "site_reliability_engineer",
+  "support_engineer",
+  "privacy_compliance_engineer",
   "done",
   "blocked",
 ] as const;
+
+const ROLE_LABELS: Partial<Record<(typeof COLUMNS)[number], string>> = {
+  ux_researcher: "UX Researcher",
+  product_designer: "Product Designer",
+  frontend_engineer: "Frontend Engineer",
+  data_engineer: "Data Engineer",
+  ai_ml_engineer: "AI/ML Engineer",
+  platform_engineer: "Platform Engineer",
+  security_engineer: "Security Engineer",
+  technical_writer: "Technical Writer",
+  devops_release_engineer: "DevOps / Release Engineer",
+  site_reliability_engineer: "Site Reliability Engineer",
+  support_engineer: "Support Engineer",
+  privacy_compliance_engineer: "Privacy & Compliance Engineer",
+};
 
 async function emitStub(payload: Record<string, unknown>): Promise<void> {
   const response = await fetch(`${stubUrl()}/stub/emit`, {
@@ -57,7 +84,7 @@ async function gotoHydratedBoard(page: import("@playwright/test").Page): Promise
 }
 
 test.describe("7.2 — the board renders", () => {
-  test("all seven pipeline columns render server-side, without JS", async ({
+  test("all nineteen role-backed columns render server-side, without JS", async ({
     browser,
   }) => {
     // SSR-first: with JavaScript disabled the board must still be readable.
@@ -65,9 +92,10 @@ test.describe("7.2 — the board renders", () => {
     const page = await context.newPage();
     await page.goto(boardUrl());
     for (const column of COLUMNS) {
+      const title = ROLE_LABELS[column] ?? column;
       await expect(
         page.locator(`.column[data-column="${column}"] .column-title`),
-      ).toContainText(column, { ignoreCase: true });
+      ).toContainText(title, { ignoreCase: true });
     }
     // The empty-state hint teaches how tickets are created.
     await expect(page.locator(".empty-hint")).toContainText("No tickets yet");
@@ -1356,7 +1384,7 @@ test.describe("board theme", () => {
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
     expect(luminance((await readAppearance(page)).bodyBg)).toBeLessThan(0.15);
-    await expect(page.locator(".column")).toHaveCount(7);
+    await expect(page.locator(".column")).toHaveCount(19);
   });
 
   test("blocked cards and active work remain distinct in dark appearance", async ({ page }) => {
