@@ -1371,31 +1371,31 @@ touch openspec/specs/unrelated/spec.md
         }
     }
 
-    fn recording_guidance_with_timeouts(
-        behavior: InitBehavior,
-    ) -> (
-        Arc<dyn GuidanceInitializer>,
-        Arc<Mutex<Vec<String>>>,
-        Arc<Mutex<Vec<Duration>>>,
-    ) {
+    struct RecordedGuidance {
+        initializer: Arc<dyn GuidanceInitializer>,
+        calls: Arc<Mutex<Vec<String>>>,
+        timeouts: Arc<Mutex<Vec<Duration>>>,
+    }
+
+    fn recording_guidance_with_timeouts(behavior: InitBehavior) -> RecordedGuidance {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let timeouts = Arc::new(Mutex::new(Vec::new()));
-        (
-            Arc::new(RecordingGuidance {
+        RecordedGuidance {
+            initializer: Arc::new(RecordingGuidance {
                 calls: calls.clone(),
                 timeouts: timeouts.clone(),
                 behavior,
             }),
             calls,
             timeouts,
-        )
+        }
     }
 
     fn recording_guidance(
         behavior: InitBehavior,
     ) -> (Arc<dyn GuidanceInitializer>, Arc<Mutex<Vec<String>>>) {
-        let (initializer, calls, _timeouts) = recording_guidance_with_timeouts(behavior);
-        (initializer, calls)
+        let recorded = recording_guidance_with_timeouts(behavior);
+        (recorded.initializer, recorded.calls)
     }
 
     struct FakeProofVerifier {
@@ -2247,9 +2247,9 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
-        let (guidance, _calls, timeouts) = recording_guidance_with_timeouts(InitBehavior::Leave);
+        let recorded = recording_guidance_with_timeouts(InitBehavior::Leave);
         let lifecycle = SystemProjectLifecycle::new()
-            .with_guidance_initializer(guidance)
+            .with_guidance_initializer(recorded.initializer)
             .with_command_and_opencode_timeouts(Duration::from_secs(3), Duration::from_secs(7));
 
         let changed = lifecycle
@@ -2258,7 +2258,10 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
             .expect("guidance update");
 
         assert!(changed);
-        assert_eq!(*timeouts.lock().unwrap(), vec![Duration::from_secs(7)]);
+        assert_eq!(
+            *recorded.timeouts.lock().unwrap(),
+            vec![Duration::from_secs(7)]
+        );
     }
 
     #[tokio::test]
