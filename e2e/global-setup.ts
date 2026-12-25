@@ -167,28 +167,28 @@ export async function globalSetup() {
     );
 
     // 3. The dashboard, pointed at the stub; the factory project is a fresh
-    // copy of the fixture under the gitignored `.factory/` directory, seeded
-    // with the bootstrap markers. The board suite runs the in-memory test
+    // copy of the fixture seeded with the bootstrap markers. It lives under
+    // the projects root as a valid project (`factory`) so the board's project
+    // switcher lists it and project-isolation tests can activate it again
+    // after switching away. The server is pinned to it with
+    // UNICRON_PROJECT_PATH. The board suite runs the in-memory test
     // server — `unicron serve` runs the persisted stack and requires Postgres
     // + NATS, which this suite deliberately does not need (the compose
     // harness covers that path).
     const fixtureDir = path.join(here, "fixtures/factory");
-    const factoryDir = path.join(here, ".factory");
-    fs.rmSync(factoryDir, { recursive: true, force: true });
-    fs.cpSync(fixtureDir, factoryDir, { recursive: true });
-    seedBootstrapMarkers(factoryDir);
-    // The projects root for pending-creation markers: cleaned on every run so
-    // progress tests start from a known-empty root (tests seed and clean up
-    // their own unique project folders/markers inside it).
     const projectsRoot = path.join(here, ".projects");
     fs.rmSync(projectsRoot, { recursive: true, force: true });
     fs.mkdirSync(projectsRoot, { recursive: true });
+    const factoryDir = path.join(projectsRoot, "factory");
+    fs.cpSync(fixtureDir, factoryDir, { recursive: true });
+    seedBootstrapMarkers(factoryDir);
     const server = await waitLine(
       path.join(repoRoot, "target/debug/examples/test_server"),
       [],
       factoryDir,
       {
         UNICRON_BIND: "127.0.0.1:0",
+        UNICRON_PROJECT_PATH: factoryDir,
         UNICRON_PROJECTS_ROOT: projectsRoot,
         OPENCODE_BASE_URL: `http://127.0.0.1:${stub.port}`,
         RUST_LOG: "warn",

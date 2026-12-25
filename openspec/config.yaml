@@ -233,8 +233,24 @@ context: |
     when a root is configured, and the board then offers creation. Tickets
     carry the project they were created under (`tickets.project`): their
     OpenSpec docs, drafts, recorded results, and sessions always address
-    that folder, so creating a new project and switching never misroutes
-    old tickets; the board shows all tickets regardless of project.
+    that folder. Projects are isolated contexts (isolate-project-contexts):
+    the board returns and renders only the active project's tickets (an
+    unbound board shows none), change-id reservation de-collides only against
+    the target project's tickets and changes, and ticket detail, mutations,
+    session open/stop, transcript reads, reconcile, work gates, and role steps
+    refuse or skip tickets stamped to any other project (legacy unstamped rows
+    use the boot binding; when it is not active they are likewise hidden and
+    refused). Existing projects under the projects root are listed
+    (`GET /api/projects`, `BoardData.projects`) and can be activated by name
+    (`POST /api/projects/{name}/activate`, `activate_project` server fn, and
+    project switch controls in the board's project strip): activation
+    validates the name, bootstraps missing pieces, persists the active
+    project, swaps the live binding, and refreshes the board so its own stories
+    return; non-active project tickets never open sessions or build code while
+    another project is active. Executable behavior-driven scenarios for these
+    acceptance criteria live under `e2e/features/` (Playwright BDD, run by
+    `cd e2e && npm test`) and `crates/server/tests/features/` (cucumber-rs,
+    run by `cargo test -p unicron-server --test project_isolation_bdd`).
   - `serve` brings up OpenCode itself: an endpoint that already answers is
     reused; otherwise (loopback only) unicron spawns `opencode serve` on the
     configured host/port and waits, bounded. OpenCode v2 always requires

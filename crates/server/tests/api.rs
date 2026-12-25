@@ -28,12 +28,13 @@ use unicron_core::{ActorRole, SessionHandle, TicketRepository, TranscriptStore};
 use unicron_opencode_client::OpenCodeClient;
 
 use futures_util::future::BoxFuture;
-use unicron_orchestrator::TranscriptMirror;
+use unicron_orchestrator::{TranscriptMirror, WorkGate};
 use unicron_server::bootstrap::{
     BootstrapError, BootstrapReport, BootstrapStep, ProjectBootstrapper,
 };
 use unicron_server::dto::BoardEvent;
-use unicron_server::state::{AppServices, ProjectHandle, SessionRegistry};
+use unicron_server::real::reconcile_once;
+use unicron_server::state::{AppServices, ProjectHandle, SessionRegistry, TriggerSink};
 use unicron_server::{events::InMemoryFanout, serve::build_router};
 
 /// Test double for project bootstrap: records every call and can be told to
@@ -69,6 +70,101 @@ impl ProjectBootstrapper for TestBootstrap {
                 return Err(error);
             }
             Ok(BootstrapReport::default())
+        })
+    }
+}
+
+/// Records every published work trigger so tests can assert what reconcile
+/// delegated to the orchestrator lane.
+#[derive(Default)]
+struct RecordingTriggerSink(Mutex<Vec<unicron_core::WorkTrigger>>);
+
+impl RecordingTriggerSink {
+    fn triggers(&self) -> Vec<unicron_core::WorkTrigger> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
+impl TriggerSink for RecordingTriggerSink {
+    fn publish_trigger(&self, trigger: unicron_core::WorkTrigger) {
+        self.0.lock().unwrap().push(trigger);
+    }
+}
+
+/// A bootstrap double that blocks only for one named project (inside the
+/// server's bootstrap lock) and records every project it was asked to
+/// bootstrap, so tests can stage a deterministic interleaving with project
+/// activation.
+struct BetaBlockingBootstrap {
+    blocked_name: &'static str,
+    started: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+    calls: Mutex<Vec<PathBuf>>,
+}
+
+impl BetaBlockingBootstrap {
+    fn new(blocked_name: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            blocked_name,
+            started: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> Vec<PathBuf> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl ProjectBootstrapper for BetaBlockingBootstrap {
+    fn ensure<'a>(
+        &'a self,
+        project: &'a Path,
+    ) -> BoxFuture<'a, Result<BootstrapReport, BootstrapError>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(project.to_path_buf());
+            if project.file_name().and_then(|name| name.to_str()) == Some(self.blocked_name) {
+                self.started.add_permits(1);
+                self.release.acquire().await.unwrap().forget();
+            }
+            Ok(BootstrapReport::default())
+        })
+    }
+}
+
+/// Wraps the board ticket port so `list` can pause mid-pass, letting a test
+/// activate another project while reconcile is loading tickets.
+struct BlockingListTickets {
+    inner: Arc<dyn unicron_server::state::BoardTickets>,
+    entered: Arc<tokio::sync::Semaphore>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+impl unicron_server::state::BoardTickets for BlockingListTickets {
+    fn save<'a>(
+        &'a self,
+        ticket: &'a mut unicron_core::Ticket,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        self.inner.save(ticket)
+    }
+
+    fn get(
+        &self,
+        id: unicron_core::TicketId,
+    ) -> BoxFuture<'_, Result<Option<unicron_core::Ticket>, unicron_core::StorageError>> {
+        self.inner.get(id)
+    }
+
+    fn list(&self) -> BoxFuture<'_, Result<Vec<unicron_core::Ticket>, unicron_core::StorageError>> {
+        Box::pin(async move {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            self.inner.list().await
         })
     }
 }
@@ -2595,8 +2691,38 @@ async fn switching_projects_keeps_old_tickets_addressing_their_folder() {
         Some(second_dir.to_string_lossy().into_owned())
     );
 
-    // The old ticket still reads its proposal from project one and reports
-    // its own stamp.
+    // Isolation: the board on project two shows no project-one stories, and
+    // reading project one's ticket while another project is active is refused.
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert_eq!(board["tickets"], json!([]), "{board}");
+    let (status, refusal) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["code"], "wrong_project", "{refusal}");
+    let message = refusal["message"].as_str().unwrap();
+    assert!(
+        message.contains(first_dir.to_string_lossy().as_ref()),
+        "{refusal}"
+    );
+    assert!(
+        message.contains(second_dir.to_string_lossy().as_ref()),
+        "{refusal}"
+    );
+
+    // Reactivating project one restores its story and proves ticket
+    // addressing still follows its own stamped folder.
+    let (status, activated) = post(&app, "/api/projects/first/activate", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{activated}");
+    assert_eq!(activated["name"], "first");
+    assert_eq!(activated["path"], first_dir.to_string_lossy().as_ref());
+    assert_eq!(app.services.project.get(), Some(first_dir.clone()));
+    assert_eq!(
+        factory_state.get_active().await.unwrap(),
+        Some(first_dir.to_string_lossy().into_owned())
+    );
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert_eq!(board["tickets"][0]["id"], id.as_str(), "{board}");
     let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(
@@ -2651,9 +2777,28 @@ async fn a_legacy_ticket_reads_the_boot_binding_not_the_live_one() {
     ticket.project = None;
     app.services.tickets.save(&mut ticket).await.unwrap();
 
+    // While another project is active, the legacy ticket (effective project
+    // = boot binding) is refused like any other non-active ticket.
+    let (status, refusal) = get(&app, &format!("/api/tickets/{}", ticket.id)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["code"], "wrong_project", "{refusal}");
+    let message = refusal["message"].as_str().unwrap();
+    assert!(
+        message.contains(boot.path().to_string_lossy().as_ref()),
+        "{refusal}"
+    );
+    assert!(
+        message.contains(other.path().to_string_lossy().as_ref()),
+        "{refusal}"
+    );
+
+    // When its boot project is active again, addressing still follows the
+    // boot fallback and reads the boot project's proposal, not the other's.
+    app.services.project.set(Some(boot.path().to_path_buf()));
     let (status, detail) = get(&app, &format!("/api/tickets/{}", ticket.id)).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
-    // The drill-down reads the boot project's proposal, not the live one's.
+    // The drill-down reads the boot project's proposal, not the other
+    // project's.
     assert_eq!(
         detail["proposal"]["content"].as_str().unwrap(),
         "# Proposal\n\nin the boot project\n"
@@ -2661,6 +2806,709 @@ async fn a_legacy_ticket_reads_the_boot_binding_not_the_live_one() {
     // And reports the boot binding as its project — the same fallback the
     // runner and the gateway hold.
     assert_eq!(detail["project"], boot.path().to_string_lossy().as_ref());
+}
+
+/// Creating project B hides project A's tickets from the board; a new ticket
+/// in B is stamped to B and reserves its own change id independently of A's
+/// stories (the same title in both projects derives the same id, each in its
+/// own project directory).
+#[tokio::test]
+async fn creating_a_second_project_hides_old_tickets_and_scopes_change_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+
+    let (status, first) = post(&app, "/api/projects", json!({"name": "first"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let first_dir = root.path().join("first");
+    let (status, first_ticket) = post(&app, "/api/tickets", json!({"title": "Shared idea"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{first_ticket}");
+    assert_eq!(first_ticket["change_id"], "shared-idea");
+    let first_id: unicron_core::TicketId = first_ticket["id"].as_str().unwrap().parse().unwrap();
+    assert!(first_dir.join("openspec/changes/shared-idea").is_dir());
+
+    // Creating project B switches the active binding and hides A's story.
+    let (status, second) = post(&app, "/api/projects", json!({"name": "second"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let second_dir = root.path().join("second");
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert_eq!(board["tickets"], json!([]), "{board}");
+
+    // The same title in B derives the same id in B's own directory — A's
+    // linked change id does not de-collide it.
+    let (status, second_ticket) = post(&app, "/api/tickets", json!({"title": "Shared idea"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{second_ticket}");
+    assert_eq!(second_ticket["change_id"], "shared-idea");
+    assert_eq!(second_ticket["status"], "idea");
+    let second_id: unicron_core::TicketId = second_ticket["id"].as_str().unwrap().parse().unwrap();
+    assert!(second_dir.join("openspec/changes/shared-idea").is_dir());
+    assert!(first_dir.join("openspec/changes/shared-idea").is_dir());
+    assert_eq!(
+        app.services
+            .tickets
+            .get(first_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .project
+            .as_deref(),
+        Some(first_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        app.services
+            .tickets
+            .get(second_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .project
+            .as_deref(),
+        Some(second_dir.to_string_lossy().as_ref())
+    );
+
+    // The board shows only B's story.
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    let tickets = board["tickets"].as_array().unwrap();
+    assert_eq!(tickets.len(), 1, "{board}");
+    assert_eq!(tickets[0]["id"], second_id.to_string());
+    assert_eq!(tickets[0]["change_id"], "shared-idea");
+}
+
+/// Every ticket entry point refuses a ticket from a non-active project with
+/// `wrong_project` (409) and leaves the ticket untouched.
+#[tokio::test]
+async fn cross_project_ticket_entry_points_are_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let (status, first) = post(&app, "/api/projects", json!({"name": "first"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let first_dir = root.path().join("first");
+    let (status, ticket) = post(&app, "/api/tickets", json!({"title": "alpha story"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let ticket_id: unicron_core::TicketId = id.parse().unwrap();
+    let (status, second) = post(&app, "/api/projects", json!({"name": "second"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let second_dir = root.path().join("second");
+
+    let bootstrap_calls = app.bootstrap.calls().len();
+    let expect_refusal = |status: StatusCode, body: Value| {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "wrong_project", "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains(first_dir.to_string_lossy().as_ref()),
+            "{body}"
+        );
+        assert!(
+            message.contains(second_dir.to_string_lossy().as_ref()),
+            "{body}"
+        );
+    };
+
+    let (status, refusal) = get(&app, &format!("/api/tickets/{id}")).await;
+    expect_refusal(status, refusal);
+
+    let (status, refusal) = post(
+        &app,
+        &format!("/api/tickets/{id}/advance"),
+        json!({"to": "proposed"}),
+    )
+    .await;
+    expect_refusal(status, refusal);
+
+    let (status, refusal) = post(&app, &format!("/api/tickets/{id}/approve"), json!({})).await;
+    expect_refusal(status, refusal);
+
+    let (status, refusal) = post(
+        &app,
+        &format!("/api/tickets/{id}/escalate"),
+        json!({"case": "failing_tests", "reason": "cross project"}),
+    )
+    .await;
+    expect_refusal(status, refusal);
+
+    let (status, refusal) = post(&app, &format!("/api/tickets/{id}/resume"), json!({})).await;
+    expect_refusal(status, refusal);
+
+    let (status, refusal) = post(&app, &format!("/api/tickets/{id}/stop"), json!({})).await;
+    expect_refusal(status, refusal);
+
+    let (status, refusal) = post(
+        &app,
+        &format!("/api/tickets/{id}/sessions"),
+        json!({"role": "planner"}),
+    )
+    .await;
+    expect_refusal(status, refusal);
+
+    // The transcript guard fires before the linked-session lookup.
+    let (status, refusal) = get(
+        &app,
+        &format!("/api/tickets/{id}/sessions/ses_unlinked/transcript"),
+    )
+    .await;
+    expect_refusal(status, refusal);
+
+    // None of the refusals touched the ticket, opened sessions, or ran
+    // project bootstrapping.
+    let stored = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    assert_eq!(stored.status, unicron_core::Status::Idea, "{stored:?}");
+    assert!(stored.blocked.is_none(), "{stored:?}");
+    assert!(app.services.registry.list_for_ticket(&ticket_id).is_empty());
+    assert_eq!(
+        app.bootstrap.calls().len(),
+        bootstrap_calls,
+        "refusals happen before any bootstrap work"
+    );
+}
+
+/// `GET /api/projects` lists valid project directories under the configured
+/// root (sorted by name), excluding files, invalid names, hidden folders, and
+/// pending/incomplete folders carrying a sibling pending marker.
+#[tokio::test]
+async fn project_listing_lists_valid_non_pending_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    for name in ["beta", "alpha"] {
+        let (status, project) = post(&app, "/api/projects", json!({"name": name})).await;
+        assert_eq!(status, StatusCode::CREATED, "{project}");
+    }
+    // A manually-created valid directory is part of the registry.
+    std::fs::create_dir(root.path().join("gamma")).unwrap();
+    // Pending/incomplete folder with its sibling marker is excluded.
+    std::fs::create_dir(root.path().join("pending")).unwrap();
+    std::fs::write(root.path().join(".unicron-creation-pending-pending"), "").unwrap();
+    // Invalid names and non-directories are excluded.
+    std::fs::create_dir(root.path().join("bad name")).unwrap();
+    std::fs::create_dir(root.path().join(".hidden")).unwrap();
+    std::fs::write(root.path().join("afile"), "").unwrap();
+
+    let (status, list) = get(&app, "/api/projects").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let projects = list.as_array().unwrap();
+    let names: Vec<&str> = projects
+        .iter()
+        .map(|project| project["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["alpha", "beta", "gamma"], "{list}");
+    for name in ["alpha", "beta", "gamma"] {
+        let listed = projects
+            .iter()
+            .find(|project| project["name"] == name)
+            .unwrap();
+        assert_eq!(
+            listed["path"],
+            root.path().join(name).to_string_lossy().as_ref()
+        );
+    }
+    // The board payload carries the same project list.
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert_eq!(board["projects"], list);
+}
+
+/// Activating an existing project restores its own stories and persists the
+/// active binding; switching between existing projects shows independent
+/// story sets.
+#[tokio::test]
+async fn activating_an_existing_project_restores_its_stories() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, alpha_ticket) = post(&app, "/api/tickets", json!({"title": "alpha story"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{alpha_ticket}");
+    let alpha_id = alpha_ticket["id"].as_str().unwrap().to_string();
+
+    let (status, _) = post(&app, "/api/projects", json!({"name": "beta"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, beta_ticket) = post(&app, "/api/tickets", json!({"title": "beta story"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{beta_ticket}");
+    let beta_id = beta_ticket["id"].as_str().unwrap().to_string();
+
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert_eq!(board["tickets"].as_array().unwrap().len(), 1, "{board}");
+    assert_eq!(board["tickets"][0]["id"], beta_id);
+
+    // Activate alpha: its story returns, beta's is hidden and refused.
+    let (status, activated) = post(&app, "/api/projects/alpha/activate", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{activated}");
+    let alpha_dir = root.path().join("alpha");
+    assert_eq!(activated["name"], "alpha");
+    assert_eq!(activated["path"], alpha_dir.to_string_lossy().as_ref());
+    assert_eq!(app.services.project.get(), Some(alpha_dir.clone()));
+    assert_eq!(
+        factory_state.get_active().await.unwrap(),
+        Some(alpha_dir.to_string_lossy().into_owned())
+    );
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert_eq!(board["tickets"].as_array().unwrap().len(), 1, "{board}");
+    assert_eq!(board["tickets"][0]["id"], alpha_id);
+    let (status, detail) = get(&app, &format!("/api/tickets/{alpha_id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let (status, refusal) = get(&app, &format!("/api/tickets/{beta_id}")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["code"], "wrong_project", "{refusal}");
+
+    // Activate beta again: its own story set returns.
+    let (status, activated) = post(&app, "/api/projects/beta/activate", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{activated}");
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert_eq!(board["tickets"].as_array().unwrap().len(), 1, "{board}");
+    assert_eq!(board["tickets"][0]["id"], beta_id);
+}
+
+/// Activating a missing project is 404/`project_not_found`; invalid names and
+/// an unconfigured root are refused without changing the binding.
+#[tokio::test]
+async fn activating_a_missing_or_invalid_project_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+
+    let (status, refusal) = post(&app, "/api/projects/missing/activate", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refusal}");
+    assert_eq!(refusal["code"], "project_not_found", "{refusal}");
+    assert!(app.services.project.get().is_none());
+    assert!(factory_state.get_active().await.unwrap().is_none());
+
+    let (status, refusal) = post(&app, "/api/projects/bad%20name/activate", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+    assert_eq!(refusal["code"], "invalid_name", "{refusal}");
+
+    // No projects root configured.
+    let (no_root_app, no_root_state) = project_app(None, None, "http://127.0.0.1:1");
+    let (status, refusal) = post(&no_root_app, "/api/projects/alpha/activate", json!({})).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refusal}");
+    assert_eq!(refusal["code"], "no_projects_root", "{refusal}");
+    assert!(no_root_app.services.project.get().is_none());
+    assert!(no_root_state.get_active().await.unwrap().is_none());
+}
+
+/// An activation bootstrap failure leaves the active binding and persisted
+/// state unchanged; clearing the failure lets activation succeed.
+#[tokio::test]
+async fn activation_bootstrap_failure_leaves_binding_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let alpha_dir = root.path().join("alpha");
+    assert_eq!(app.services.project.get(), Some(alpha_dir.clone()));
+
+    // Exists on disk but not created through the API.
+    let beta_dir = root.path().join("beta");
+    std::fs::create_dir(&beta_dir).unwrap();
+    app.bootstrap
+        .fail(BootstrapStep::OpencodeInit, "beta bootstrap failed");
+
+    let (status, refusal) = post(&app, "/api/projects/beta/activate", json!({})).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refusal}");
+    assert_eq!(refusal["code"], "project_bootstrap", "{refusal}");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("beta bootstrap failed")),
+        "{refusal}"
+    );
+    assert_eq!(app.services.project.get(), Some(alpha_dir.clone()));
+    assert_eq!(
+        factory_state.get_active().await.unwrap(),
+        Some(alpha_dir.to_string_lossy().into_owned())
+    );
+
+    app.bootstrap.clear_failure();
+    let (status, activated) = post(&app, "/api/projects/beta/activate", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{activated}");
+    assert_eq!(app.services.project.get(), Some(beta_dir.clone()));
+    assert_eq!(
+        factory_state.get_active().await.unwrap(),
+        Some(beta_dir.to_string_lossy().into_owned())
+    );
+}
+
+/// Activating a folder left by an interrupted create is refused: the sibling
+/// pending marker stays in place (so the project stays hidden from the
+/// switcher), the binding is unchanged, and no bootstrap runs. Submitting the
+/// same name through create_project resumes creation and clears the marker.
+#[tokio::test]
+async fn activating_a_pending_creation_is_refused_until_resumed() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let dir = root.path().join("alpha");
+    std::fs::create_dir(&dir).unwrap();
+    let marker = root.path().join(".unicron-creation-pending-alpha");
+    std::fs::write(&marker, "").unwrap();
+
+    let (status, refusal) = post(&app, "/api/projects/alpha/activate", json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["code"], "project_pending", "{refusal}");
+    let message = refusal["message"].as_str().unwrap();
+    assert!(message.contains("resume"), "{refusal}");
+    assert!(message.contains("same project name"), "{refusal}");
+    assert_eq!(app.services.project.get(), None, "binding unchanged");
+    assert!(
+        factory_state.get_active().await.unwrap().is_none(),
+        "nothing persisted"
+    );
+    assert!(marker.is_file(), "pending marker stays in place");
+    assert!(
+        app.bootstrap.calls().is_empty(),
+        "pending activation refused before any bootstrap/install work"
+    );
+    let (_, projects) = get(&app, "/api/projects").await;
+    assert_eq!(projects, json!([]), "pending project stays hidden");
+
+    // Creating the same name resumes the interrupted creation and completes
+    // the marker lifecycle.
+    let (status, project) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    assert_eq!(project["name"], "alpha");
+    assert_eq!(app.services.project.get(), Some(dir.clone()));
+    assert!(
+        !marker.exists(),
+        "resumed creation clears the pending marker"
+    );
+    let (_, board) = get(&app, "/api/board").await;
+    assert!(board["project_creation"].is_null(), "{board}");
+    let (_, projects) = get(&app, "/api/projects").await;
+    assert!(
+        projects
+            .as_array()
+            .is_some_and(|projects| projects.iter().any(|p| p["name"] == "alpha")),
+        "{projects}"
+    );
+}
+
+/// Work admission coordinates with the binding lock: while B holds the lock
+/// inside its bootstrap, an A ticket's gate waits at the lock; once B binds,
+/// the gate refuses A with wrong_project without bootstrapping or admitting
+/// work for the no-longer-active project.
+#[tokio::test]
+async fn work_admission_waits_behind_activation_and_refuses_the_old_project() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut app, _) = project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, ticket) = post(&app, "/api/tickets", json!({"title": "alpha work"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+    std::fs::create_dir(root.path().join("beta")).unwrap();
+
+    let bootstrap = BetaBlockingBootstrap::new("beta");
+    app.services.project_bootstrapper = bootstrap.clone();
+    app.router = build_router(app.services.clone());
+    let services = app.services.clone();
+    let activation_services = services.clone();
+    let activate = tokio::spawn(async move { activation_services.activate_project("beta").await });
+    bootstrap.started.acquire().await.unwrap().forget();
+
+    // Snapshot the ticket the runner loaded before activation completes.
+    let ticket = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    let gate_services = services.clone();
+    let gate = tokio::spawn(async move {
+        WorkGate::ensure_ready(&gate_services, &ticket)
+            .await
+            .map(|_| ())
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !gate.is_finished(),
+        "work admission must wait on the binding lock while activation bootstraps"
+    );
+    bootstrap.release.add_permits(1);
+    activate.await.unwrap().unwrap();
+    let refusal = gate
+        .await
+        .unwrap()
+        .expect_err("A work admission must be refused once B is active");
+    assert!(refusal.contains("wrong_project"), "{refusal}");
+    let alpha_dir = root.path().join("alpha");
+    let beta_dir = root.path().join("beta");
+    assert!(
+        refusal.contains(alpha_dir.to_string_lossy().as_ref()),
+        "{refusal}"
+    );
+    assert!(
+        refusal.contains(beta_dir.to_string_lossy().as_ref()),
+        "{refusal}"
+    );
+    let calls = bootstrap.calls();
+    assert!(
+        !calls.contains(&alpha_dir),
+        "refused admission must not bootstrap the old project: {calls:?}"
+    );
+    assert!(
+        calls.contains(&beta_dir),
+        "activation bootstrapped beta: {calls:?}"
+    );
+}
+
+/// Opening a session holds the binding lock from the active-project check
+/// through the bootstrap wait and gateway open: while B activates, an A
+/// session request waits behind the lock, then refuses with wrong_project
+/// instead of opening a new A session after B binds.
+#[tokio::test]
+async fn open_session_waits_behind_activation_and_refuses_after_switch() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut app, _) = project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, ticket) = post(&app, "/api/tickets", json!({"title": "alpha work"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+    std::fs::create_dir(root.path().join("beta")).unwrap();
+
+    let bootstrap = BetaBlockingBootstrap::new("beta");
+    app.services.project_bootstrapper = bootstrap.clone();
+    app.router = build_router(app.services.clone());
+    let services = app.services.clone();
+    let activate_services = services.clone();
+    let activate = tokio::spawn(async move { activate_services.activate_project("beta").await });
+    bootstrap.started.acquire().await.unwrap().forget();
+
+    let router = app.router.clone();
+    let open = tokio::spawn(async move {
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/tickets/{ticket_id}/sessions"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"role": "planner"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !open.is_finished(),
+        "session open must wait on the binding lock while activation bootstraps"
+    );
+    bootstrap.release.add_permits(1);
+    activate.await.unwrap().unwrap();
+    let (status, refusal) = open.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["code"], "wrong_project", "{refusal}");
+    assert!(
+        app.services.registry.list_for_ticket(&ticket_id).is_empty(),
+        "no A session opens after B becomes active"
+    );
+    let calls = bootstrap.calls();
+    let alpha_dir = root.path().join("alpha");
+    assert!(
+        !calls.contains(&alpha_dir),
+        "refused session must not bootstrap the old project: {calls:?}"
+    );
+}
+
+/// Reconcile checks the live binding per ticket under the binding lock: if B
+/// activates while the pass is loading tickets, A's ticket is skipped before
+/// any disk refresh or persistence, and a direct refresh after the switch is
+/// refused with wrong_project.
+#[tokio::test]
+async fn reconcile_skips_ticket_when_activation_happens_during_ticket_load() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _) = project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let alpha_dir = root.path().join("alpha");
+    let change = alpha_dir.join("openspec/changes/race-change");
+    std::fs::create_dir_all(&change).unwrap();
+    std::fs::write(change.join("proposal.md"), "# Proposal\n\nrace\n").unwrap();
+    std::fs::write(change.join("tasks.md"), "- [ ] One\n").unwrap();
+    std::fs::write(change.join("design.md"), "Design\n").unwrap();
+    std::fs::write(
+        change.join("verification-plan.json"),
+        r#"{
+            "unit": {"command": "cargo test --lib", "runnable": true,
+                     "evidence": "probe ok", "test_paths": ["tests/unit.rs"]},
+            "integration": {"command": "cargo test --test integration", "runnable": true,
+                            "evidence": "probe ok", "test_paths": ["tests/integration.rs"]},
+            "environment": "probe ok"
+        }"#,
+    )
+    .unwrap();
+
+    let (status, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "race work", "change_id": "race-change"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+    app.services
+        .advance(ticket_id, unicron_core::Status::Ready)
+        .await
+        .unwrap();
+    app.services.approve(ticket_id, "reviewer").await.unwrap();
+    // Clear the plan and get a refused DoR gate so reconcile's ready-refresh
+    // path is armed.
+    let mut stored = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    stored.verification_plan = None;
+    app.services.tickets.save(&mut stored).await.unwrap();
+    let refusal = app
+        .services
+        .advance(ticket_id, unicron_core::Status::Implementing)
+        .await
+        .expect_err("missing plan refuses ready");
+    assert_eq!(refusal.code, "gate_refused");
+    let version_before = app
+        .services
+        .tickets
+        .get(ticket_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .version;
+    // The corrected on-disk plan would be attached by a refresh for A.
+    std::fs::write(
+        change.join("verification-plan.json"),
+        r#"{
+            "unit": {"command": "cargo test --lib", "runnable": true,
+                     "evidence": "corrected", "test_paths": ["tests/unit.rs"]},
+            "integration": {"command": "cargo test --test integration", "runnable": true,
+                            "evidence": "corrected", "test_paths": ["tests/integration.rs"]},
+            "environment": "corrected"
+        }"#,
+    )
+    .unwrap();
+    std::fs::create_dir(root.path().join("beta")).unwrap();
+
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut services = app.services.clone();
+    let inner = services.tickets.clone();
+    services.tickets = Arc::new(BlockingListTickets {
+        inner,
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let check_services = services.clone();
+    let activation_services = services.clone();
+    let reconcile =
+        tokio::spawn(
+            async move { reconcile_once(&services, std::time::Duration::from_secs(0)).await },
+        );
+    entered.acquire().await.unwrap().forget();
+    activation_services.activate_project("beta").await.unwrap();
+    release.add_permits(1);
+    reconcile.await.unwrap().unwrap();
+
+    let after = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    assert_eq!(
+        after.version, version_before,
+        "reconcile must not persist A's refreshed inputs after B activates"
+    );
+    assert!(
+        after.verification_plan.is_none(),
+        "the old project's on-disk plan must not be attached after the switch"
+    );
+    // A direct refresh after the switch is refused and leaves the ticket
+    // unchanged as well.
+    let refusal = check_services
+        .refresh_ready_inputs(ticket_id)
+        .await
+        .expect_err("refresh refuses an inactive ticket");
+    assert_eq!(refusal.code, "wrong_project", "{refusal}");
+}
+
+/// An unbound board shows no tickets even when stored rows exist, and lists
+/// available projects from the configured root.
+#[tokio::test]
+async fn unbound_board_returns_no_tickets_but_lists_projects() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    std::fs::create_dir(root.path().join("alpha")).unwrap();
+    let mut ticket = unicron_core::Ticket::new("orphan");
+    ticket.project = Some(root.path().join("alpha").to_string_lossy().into_owned());
+    app.services.tickets.save(&mut ticket).await.unwrap();
+
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert!(board["project"].is_null(), "{board}");
+    assert_eq!(board["tickets"], json!([]), "{board}");
+    assert_eq!(board["projects"][0]["name"], "alpha", "{board}");
+}
+
+/// Reconcile skips tickets outside the active project and re-derives triggers
+/// when their project becomes active again; the orchestrator's work gate
+/// refuses them with `wrong_project` before any bootstrap work.
+#[tokio::test]
+async fn reconcile_and_work_gate_scope_to_the_active_project() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _factory_state) =
+        project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, ticket) = post(&app, "/api/tickets", json!({"title": "alpha work"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    let sink = Arc::new(RecordingTriggerSink::default());
+    let mut services = app.services.clone();
+    services.triggers = Some(sink.clone());
+    reconcile_once(&services, std::time::Duration::from_secs(0))
+        .await
+        .unwrap();
+    let triggers = sink.triggers();
+    assert_eq!(triggers.len(), 1, "{triggers:?}");
+    assert_eq!(triggers[0].ticket_id, ticket_id);
+
+    // Switch to another project: reconcile skips alpha's ticket entirely.
+    services.create_project("beta").await.unwrap();
+    sink.clear();
+    reconcile_once(&services, std::time::Duration::from_secs(0))
+        .await
+        .unwrap();
+    assert!(
+        sink.triggers().is_empty(),
+        "a non-active ticket must not re-derive a trigger"
+    );
+
+    // The orchestrator's work gate refuses the non-active ticket before any
+    // bootstrap work.
+    let stored = services.tickets.get(ticket_id).await.unwrap().unwrap();
+    let bootstrap_calls = app.bootstrap.calls().len();
+    let refusal = WorkGate::ensure_ready(&services, &stored)
+        .await
+        .expect_err("work gate refuses a non-active ticket");
+    assert!(refusal.contains("wrong_project"), "{refusal}");
+    assert!(
+        refusal.contains("alpha") && refusal.contains("beta"),
+        "{refusal}"
+    );
+    assert_eq!(
+        app.bootstrap.calls().len(),
+        bootstrap_calls,
+        "the gate refuses before bootstrapping"
+    );
+
+    // Reactivating alpha lets reconcile derive its trigger again.
+    services.activate_project("alpha").await.unwrap();
+    reconcile_once(&services, std::time::Duration::from_secs(0))
+        .await
+        .unwrap();
+    let triggers = sink.triggers();
+    assert_eq!(triggers.len(), 1, "{triggers:?}");
+    assert_eq!(triggers[0].ticket_id, ticket_id);
 }
 
 /// The drill-down exposes the Lean intent-proof verification result the

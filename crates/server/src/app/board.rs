@@ -163,11 +163,28 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let project_pending_name = RwSignal::new(None::<String>);
     let project_error = RwSignal::new(None::<String>);
     let project_notice = RwSignal::new(None::<String>);
+    // Switching the active project is a separate lock from creating one; it
+    // blocks a second activation click while the server fn is in flight.
+    let project_switch_pending = RwSignal::new(false);
 
     // --- live updates (client only; a no-op while rendering on the server) ---
     connect_events(
         board,
         board_refresh.clone(),
+        detail,
+        detail_refresh.clone(),
+        transcript_session,
+        transcript_ticket,
+        transcript,
+        transcript_refresh.clone(),
+    );
+    // Every project switch — a local activation, a create through "New
+    // project", or another tab's switch reflected by a board refetch — must
+    // close the old project's panes and invalidate their in-flight requests,
+    // not only the local activation button's success path.
+    #[cfg(feature = "hydrate")]
+    watch_board_project(
+        board,
         detail,
         detail_refresh.clone(),
         transcript_session,
@@ -183,6 +200,9 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let detail_action_refresh = detail_refresh.clone();
     let detail_transcript_refresh = transcript_refresh.clone();
     let pane_refresh = transcript_refresh.clone();
+    let activate_board_refresh = board_refresh.clone();
+    let activate_detail_refresh = detail_refresh.clone();
+    let activate_transcript_refresh = transcript_refresh.clone();
 
     // --- layout -------------------------------------------------------------
     view! {
@@ -252,6 +272,90 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                                 .into_any()
                         }
                     }
+                }}
+
+                // Available projects on the projects root (design D7): a
+                // wrapping row of switch controls under the active-project
+                // topbar. SSR-first — plain buttons showing the project name
+                // and carrying its full path as the title; hydration wires
+                // activation through the server fn.
+                {move || {
+                    let data = board.get();
+                    let active_project = data.project;
+                    let projects = data.projects;
+                    if projects.is_empty() {
+                        return None;
+                    }
+                    let buttons = projects
+                        .into_iter()
+                        .map(|project| {
+                            let is_active = active_project.as_deref()
+                                == Some(project.path.as_str());
+                            let name = project.name;
+                            let click_name = name.clone();
+                            let testid = project_switch_testid(&name);
+                            let title_path = project.path;
+                            let switch_board_refresh = activate_board_refresh.clone();
+                            let switch_detail_refresh = activate_detail_refresh.clone();
+                            let switch_transcript_refresh = activate_transcript_refresh.clone();
+                            view! {
+                                <button
+                                    type="button"
+                                    class="project-switch"
+                                    class:active=is_active
+                                    data-testid=testid
+                                    aria-current=move || {
+                                        if is_active { "true" } else { "false" }
+                                            .to_string()
+                                    }
+                                    title=title_path
+                                    disabled=move || {
+                                        is_active || project_switch_pending.get()
+                                    }
+                                    on:click=move |_| activate_project_action(
+                                        click_name.clone(),
+                                        project_switch_pending,
+                                        new_project_name,
+                                        show_project_form,
+                                        project_error,
+                                        project_notice,
+                                        new_title,
+                                        new_change,
+                                        new_goal,
+                                        new_constraints,
+                                        new_acceptance,
+                                        board,
+                                        switch_board_refresh.clone(),
+                                        detail,
+                                        switch_detail_refresh.clone(),
+                                        transcript_session,
+                                        transcript_ticket,
+                                        transcript,
+                                        switch_transcript_refresh.clone(),
+                                        message,
+                                    )
+                                >
+                                    <span class="project-switch-name">{name}</span>
+                                </button>
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    Some(
+                        view! {
+                            <div class="project-switcher">
+                                <div
+                                    class="project-list"
+                                    role="group"
+                                    aria-label="Available projects"
+                                >
+                                    {buttons}
+                                </div>
+                                <p class="project-switch-hint muted">
+                                    "Board shows only the active project's tickets."
+                                </p>
+                            </div>
+                        },
+                    )
                 }}
 
                 <div
@@ -499,13 +603,16 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
             </div>
 
             {move || {
-                (board.get().tickets.is_empty()).then(|| {
-                    view! {
-                        <p class="empty-hint">
-                            "No tickets yet. Create the first ticket from an OpenSpec change \
-                             (its proposal starts it in proposed) or as a raw idea."
-                        </p>
-                    }
+                let data = board.get();
+                (data.tickets.is_empty()).then(|| {
+                    let active_name = data.project.as_deref().and_then(|active_path| {
+                        data.projects
+                            .iter()
+                            .find(|project| project.path == active_path)
+                            .map(|project| project.name.clone())
+                    });
+                    let hint = empty_board_hint(active_name.as_deref(), data.project.is_some());
+                    view! { <p class="empty-hint">{hint}</p> }
                 })
             }}
 
@@ -559,6 +666,31 @@ fn creation_step_label(step: &str) -> String {
         "" => "Bootstrapping project".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Stable test id for a project switch control. Project names are already
+/// path-safe ASCII (`[A-Za-z0-9._-]`), so appending the name keeps the id
+/// readable and predictable for tests.
+fn project_switch_testid(name: &str) -> String {
+    format!("project-switch-{name}")
+}
+
+/// Empty-board copy that keeps the established "No tickets yet" phrase while
+/// making clear the board is scoped to the active project's tickets only.
+fn empty_board_hint(active_project_name: Option<&str>, project_bound: bool) -> String {
+    let scope = match (active_project_name, project_bound) {
+        (Some(name), _) => {
+            format!("No tickets yet in {name}. This board only shows the active project's tickets.")
+        }
+        (None, true) => {
+            "No tickets yet. This board only shows the active project's tickets.".to_string()
+        }
+        (None, false) => "No tickets yet. Create a project to start.".to_string(),
+    };
+    format!(
+        "{scope} Create the first ticket from an OpenSpec change (its proposal starts it \
+         in proposed) or as a raw idea."
+    )
 }
 
 /// Whether the create-project controls must stay locked: a local create call
@@ -700,6 +832,73 @@ fn create_project_action(
                 // Refetch too: an attempt can leave progress the server has
                 // since cleared (or a paused pending folder to resume).
                 refetch_board(board, board_refresh);
+            }
+        }
+    });
+}
+
+/// Activates an existing project by name (design D6/D7): the server validates
+/// the name, verifies the folder, bootstraps missing pieces, swaps the active
+/// binding, and returns the project. On success the project form and errors
+/// reset, the ticket form clears, the drill-down and transcript for the old
+/// project's ticket close, their in-flight requests cannot reopen them, and the
+/// board refetches so the columns converge on the newly active project's
+/// stories. On failure the message shows near the project form.
+#[allow(clippy::too_many_arguments)]
+fn activate_project_action(
+    name: String,
+    project_switch_pending: RwSignal<bool>,
+    new_project_name: RwSignal<String>,
+    show_project_form: RwSignal<bool>,
+    project_error: RwSignal<Option<String>>,
+    project_notice: RwSignal<Option<String>>,
+    new_title: RwSignal<String>,
+    new_change: RwSignal<String>,
+    new_goal: RwSignal<String>,
+    new_constraints: RwSignal<String>,
+    new_acceptance: RwSignal<String>,
+    board: RwSignal<BoardData>,
+    board_refresh: Arc<BoardRefreshState>,
+    detail: RwSignal<Option<TicketDetail>>,
+    detail_refresh: Arc<DetailRefreshState>,
+    transcript_session: RwSignal<Option<String>>,
+    transcript_ticket: RwSignal<Option<String>>,
+    transcript: RwSignal<Option<TranscriptData>>,
+    transcript_refresh: Arc<TranscriptRefreshState>,
+    message: RwSignal<Option<String>>,
+) {
+    spawn_local(async move {
+        if project_switch_pending.get_untracked() {
+            return;
+        }
+        project_switch_pending.set(true);
+        let result = crate::app::fns::activate_project(name).await;
+        project_switch_pending.set(false);
+        match result {
+            Ok(_project) => {
+                new_project_name.set(String::new());
+                show_project_form.set(false);
+                project_error.set(None);
+                project_notice.set(None);
+                new_title.set(String::new());
+                new_change.set(String::new());
+                new_goal.set(String::new());
+                new_constraints.set(String::new());
+                new_acceptance.set(String::new());
+                message.set(None);
+                // The open panes belonged to the old project's ticket: close
+                // them, and invalidate in-flight opens/transcript reads so a
+                // slow response cannot bring the old ticket back.
+                detail_refresh.invalidate_open();
+                detail.set(None);
+                transcript_refresh.next_generation();
+                transcript_session.set(None);
+                transcript_ticket.set(None);
+                transcript.set(None);
+                refetch_board(board, board_refresh);
+            }
+            Err(error) => {
+                project_error.set(Some(error.to_string()));
             }
         }
     });
@@ -1138,6 +1337,47 @@ fn connect_events(
     _transcript: RwSignal<Option<TranscriptData>>,
     _refresh: Arc<TranscriptRefreshState>,
 ) {
+}
+
+/// Observe the board's active project and clear both panes (plus invalidate
+/// their in-flight open/refresh requests) whenever it changes. The initial
+/// render seeds the observed value so hydration does not clear anything until
+/// an actual project switch arrives.
+#[cfg(feature = "hydrate")]
+#[allow(clippy::too_many_arguments)]
+fn watch_board_project(
+    board: RwSignal<BoardData>,
+    detail: RwSignal<Option<TicketDetail>>,
+    detail_refresh: Arc<DetailRefreshState>,
+    transcript_session: RwSignal<Option<String>>,
+    transcript_ticket: RwSignal<Option<String>>,
+    transcript: RwSignal<Option<TranscriptData>>,
+    transcript_refresh: Arc<TranscriptRefreshState>,
+) {
+    let observed = Arc::new(Mutex::new(board.get_untracked().project));
+    Effect::new(move |_| {
+        let current = board.get().project;
+        let changed = {
+            let mut previous = observed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *previous == current {
+                false
+            } else {
+                *previous = current;
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        detail_refresh.invalidate_open();
+        detail.set(None);
+        transcript_refresh.next_generation();
+        transcript_session.set(None);
+        transcript_ticket.set(None);
+        transcript.set(None);
+    });
 }
 
 fn refetch_board(board: RwSignal<BoardData>, refresh: Arc<BoardRefreshState>) {
@@ -2819,8 +3059,9 @@ fn opencode_session_link(session_id: &str) -> String {
 mod tests {
     use super::{
         BoardRefreshState, DetailRefreshState, TranscriptRefreshState, best_practices_audit_view,
-        column_label, creation_step_label, definition_of_ready_refusal_view, message_view,
-        next_column, normalized_messages, opencode_session_link, parse_session_model,
+        column_label, creation_step_label, definition_of_ready_refusal_view, empty_board_hint,
+        message_view, next_column, normalized_messages, opencode_session_link, parse_session_model,
+        project_switch_testid,
     };
     use crate::dto::{
         BestPracticesAuditInfo, GateRefusalDto, KeptPieceInfo, OmittedPieceInfo,
@@ -2953,6 +3194,24 @@ mod tests {
             opencode_session_link("ses_abc123"),
             "/opencode/?session=ses_abc123"
         );
+    }
+
+    #[test]
+    fn project_switch_testid_uses_project_name() {
+        assert_eq!(project_switch_testid("alpha"), "project-switch-alpha");
+        assert_eq!(project_switch_testid("a.b-c_d"), "project-switch-a.b-c_d");
+    }
+
+    #[test]
+    fn empty_board_hint_names_active_project_and_scopes_the_board() {
+        let hint = empty_board_hint(Some("alpha"), true);
+        assert!(hint.contains("No tickets yet"), "{hint}");
+        assert!(hint.contains("in alpha"), "{hint}");
+        assert!(hint.contains("active project's tickets"), "{hint}");
+
+        let bound = empty_board_hint(None, true);
+        assert!(bound.contains("No tickets yet"), "{bound}");
+        assert!(bound.contains("active project's tickets"), "{bound}");
     }
 
     #[test]

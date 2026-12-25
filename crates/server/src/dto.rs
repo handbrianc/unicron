@@ -661,6 +661,12 @@ pub struct BoardData {
     /// creation is pending.
     #[serde(default)]
     pub project_creation: Option<ProjectCreationProgress>,
+    /// Projects available under the configured projects root (design D6),
+    /// sorted by name; the board's project strip lists them as switch
+    /// controls. Empty when no root is configured; serde-defaulted for
+    /// compatibility with older payloads.
+    #[serde(default)]
+    pub projects: Vec<ProjectData>,
     /// Whether the opt-in host terminal is enabled (`UNICRON_TERMINAL`); the
     /// board only renders its terminal control when true. Serde-defaulted so
     /// older payloads stay compatible.
@@ -719,8 +725,9 @@ pub struct MutationError(Box<MutationErrorInner>);
 pub struct MutationErrorInner {
     /// `ticket_not_found` | `gate_refused` | `illegal_transition` |
     /// `invalid_state` | `invalid_status` | `invalid_case` | `invalid_input`
-    /// | `no_project` | `invalid_name` | `project_exists` |
-    /// `no_projects_root` | `storage` | `gateway` | `internal`.
+    /// | `no_project` | `wrong_project` | `invalid_name` | `project_exists` |
+    /// `project_not_found` | `no_projects_root` | `project_bootstrap` |
+    /// `storage` | `gateway` | `internal`.
     pub code: String,
     pub message: String,
     /// Gate slug for `gate_refused` (`proposal`, `definition_of_ready`,

@@ -22,6 +22,38 @@ const stubUrl = () => `http://127.0.0.1:${state(stateFile).stubPort!}`;
 
 const api = makeApi(stateFile);
 
+/** Seed the bootstrap markers a project needs so activating it runs no CLIs. */
+function seedSwitchableProject(project: string): void {
+  fs.mkdirSync(path.join(project, ".codegraph"), { recursive: true });
+  fs.mkdirSync(path.join(project, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(project, "openspec", "specs"), { recursive: true });
+  fs.writeFileSync(
+    path.join(project, "openspec", "config.yaml"),
+    "# Project isolation fixture\n",
+  );
+  fs.writeFileSync(
+    path.join(project, "opencode.jsonc"),
+    JSON.stringify(
+      {
+        plugins: ["oh-my-opencode-slim"],
+        mcp: {
+          codegraph: {
+            type: "local",
+            command: ["codegraph", "serve", "--mcp"],
+            enabled: true,
+          },
+        },
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  fs.writeFileSync(
+    path.join(project, "AGENTS.md"),
+    "# Project Agents\n\n<!-- CODEGRAPH_START -->\n## CodeGraph\n<!-- CODEGRAPH_END -->\n",
+  );
+}
+
 const COLUMNS = [
   "idea",
   "ux_researcher",
@@ -400,7 +432,7 @@ test.describe("3.1/6.1 — guided intake on create", () => {
   test("a ticket created with intake lands in idea and its drill-down shows the intake", async ({
     page,
   }) => {
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
 
     // The intake fields ride along with the existing create flow; no change
     // id is given, so the server derives and reserves one.
@@ -836,6 +868,97 @@ test.describe("project creation progress", () => {
       fs.rmSync(marker, { force: true });
       await expect(panel).toHaveCount(0, { timeout: 10_000 });
     } finally {
+      cleanup();
+    }
+  });
+});
+
+test.describe("project isolation", () => {
+  test("the board shows only the active project's stories and switching projects swaps them", async ({
+    page,
+  }) => {
+    const unique = `iso-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 6)}`;
+    const alphaName = `alpha-${unique}`;
+    const betaName = `beta-${unique}`;
+    const alphaDir = path.join(projectsRoot, alphaName);
+    const betaDir = path.join(projectsRoot, betaName);
+    seedSwitchableProject(alphaDir);
+    seedSwitchableProject(betaDir);
+    const cleanup = () => {
+      fs.rmSync(alphaDir, { recursive: true, force: true });
+      fs.rmSync(betaDir, { recursive: true, force: true });
+    };
+
+    try {
+      await gotoHydratedBoard(page);
+      // Switching to a seeded project is presented in the project strip.
+      await page.getByTestId(`project-switch-${alphaName}`).click();
+      await expect(page.getByTestId("project-path")).toContainText(alphaDir);
+      await expect(page.locator(".empty-hint")).toContainText(
+        `No tickets yet in ${alphaName}`,
+      );
+
+      // A new ticket belongs to the active project and appears only there.
+      await page.getByTestId("create-title").fill("Alpha story");
+      await page.getByRole("button", { name: "Create ticket" }).click();
+      await expect(page.locator(".card", { hasText: "Alpha story" })).toBeVisible();
+
+      const alphaBoard = (await (await api("GET", "/api/board")).json()) as {
+        project: string;
+        tickets: Array<{ id: string; title: string; change_id: string }>;
+        projects: Array<{ name: string; path: string }>;
+      };
+      expect(alphaBoard.project).toBe(alphaDir);
+      expect(alphaBoard.projects.map((project) => project.name)).toEqual(
+        expect.arrayContaining([alphaName, betaName]),
+      );
+      expect(alphaBoard.tickets.map((ticket) => ticket.title)).toEqual(["Alpha story"]);
+      const alphaTicket = alphaBoard.tickets[0];
+      expect(
+        fs.existsSync(
+          path.join(alphaDir, "openspec", "changes", alphaTicket.change_id),
+        ),
+      ).toBe(true);
+
+      // Switching to beta closes the old project's stories and board context.
+      await page.getByTestId(`project-switch-${betaName}`).click();
+      await expect(page.getByTestId("project-path")).toContainText(betaDir);
+      await expect(page.getByText("Alpha story")).toHaveCount(0);
+      await page.getByTestId("create-title").fill("Beta story");
+      await page.getByRole("button", { name: "Create ticket" }).click();
+      await expect(page.locator(".card", { hasText: "Beta story" })).toBeVisible();
+      await expect(page.getByText("Alpha story")).toHaveCount(0);
+
+      const betaBoard = (await (await api("GET", "/api/board")).json()) as {
+        project: string;
+        tickets: Array<{ id: string; title: string; change_id: string }>;
+      };
+      expect(betaBoard.project).toBe(betaDir);
+      expect(betaBoard.tickets.map((ticket) => ticket.title)).toEqual(["Beta story"]);
+      const betaTicket = betaBoard.tickets[0];
+      expect(
+        fs.existsSync(
+          path.join(betaDir, "openspec", "changes", betaTicket.change_id),
+        ),
+      ).toBe(true);
+      // The first project's change stays in its own folder.
+      expect(fs.existsSync(path.join(alphaDir, "openspec", "changes", "alpha-story"))).toBe(true);
+
+      // Cross-project ticket access while beta is active is refused.
+      const refused = await api("GET", `/api/tickets/${alphaTicket.id}`);
+      expect(refused.status).toBe(409);
+      expect(((await refused.json()) as { code: string }).code).toBe("wrong_project");
+
+      // Switching back to alpha restores its own stories and hides beta's.
+      await page.getByTestId(`project-switch-${alphaName}`).click();
+      await expect(page.getByTestId("project-path")).toContainText(alphaDir);
+      await expect(page.locator(".card", { hasText: "Alpha story" })).toBeVisible();
+      await expect(page.getByText("Beta story")).toHaveCount(0);
+    } finally {
+      // Restore the fixture project binding before removing the test projects.
+      await api("POST", "/api/projects/factory/activate", {});
       cleanup();
     }
   });
