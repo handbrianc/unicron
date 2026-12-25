@@ -615,6 +615,10 @@ pushes to `main`: Rust formatting, workspace and hydrate clippy, workspace
 tests, strict OpenSpec validation, the Playwright dev suite, and an image
 provenance label check.
 
+The BDD features under `e2e/features/` are generated into Playwright tests by
+`bddgen` before `cd e2e && npm test`; server-side runtime BDD scenarios run as
+`cargo test -p unicron-server --test project_isolation_bdd`.
+
 The server crate's two render configurations are mutually exclusive:
 default features build the Axum server (`ssr`), and the WASM islands
 build is `cargo clippy -p unicron-server --no-default-features --features

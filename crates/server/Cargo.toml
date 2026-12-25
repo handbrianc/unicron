@@ -99,6 +99,8 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
 ] }
 tempfile = "3"
+# Executable Gherkin scenarios for the project-isolation OpenSpec change.
+cucumber = "0.23"
 
 # The stub OpenCode server the Playwright suite points unicron at. It lives in
 # dev-dependencies so the example binary pulls no extra deps into the release

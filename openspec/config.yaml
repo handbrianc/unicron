@@ -247,7 +247,10 @@ context: |
     validates the name, bootstraps missing pieces, persists the active
     project, swaps the live binding, and refreshes the board so its own stories
     return; non-active project tickets never open sessions or build code while
-    another project is active.
+    another project is active. Executable behavior-driven scenarios for these
+    acceptance criteria live under `e2e/features/` (Playwright BDD, run by
+    `cd e2e && npm test`) and `crates/server/tests/features/` (cucumber-rs,
+    run by `cargo test -p unicron-server --test project_isolation_bdd`).
   - `serve` brings up OpenCode itself: an endpoint that already answers is
     reused; otherwise (loopback only) unicron spawns `opencode serve` on the
     configured host/port and waits, bounded. OpenCode v2 always requires
