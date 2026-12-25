@@ -70,7 +70,11 @@ const CLEANUP_SKIP_DIRS: [&str; 4] = [".git", "node_modules", "target", "openspe
 /// Production uses the configured OpenCode client and default model; tests
 /// inject a deterministic fake.
 pub trait GuidanceInitializer: Send + Sync {
-    fn initialize<'a>(&'a self, project: &'a Path) -> BoxFuture<'a, Result<(), String>>;
+    fn initialize<'a>(
+        &'a self,
+        project: &'a Path,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<(), String>>;
 }
 
 /// Verifies one change's Lean intent proof against the project root.
@@ -84,20 +88,17 @@ pub trait ProjectProofVerifier: Send + Sync {
 struct OpenCodeGuidanceInitializer {
     client: OpenCodeClient,
     model: ModelRef,
-    timeout: Duration,
 }
 
 impl GuidanceInitializer for OpenCodeGuidanceInitializer {
-    fn initialize<'a>(&'a self, project: &'a Path) -> BoxFuture<'a, Result<(), String>> {
+    fn initialize<'a>(
+        &'a self,
+        project: &'a Path,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            run_opencode_init_session(
-                &self.client,
-                &self.model,
-                project,
-                self.timeout,
-                "lifecycle",
-            )
-            .await
+            run_opencode_init_session(&self.client, &self.model, project, timeout, "lifecycle")
+                .await
         })
     }
 }
@@ -211,11 +212,7 @@ impl SystemProjectLifecycle {
     /// Configure the production OpenCode `/init` guidance initializer for the
     /// instance default model.
     pub fn with_opencode_init(mut self, client: OpenCodeClient, model: ModelRef) -> Self {
-        self.guidance_initializer = Some(Arc::new(OpenCodeGuidanceInitializer {
-            client,
-            model,
-            timeout: self.opencode_timeout,
-        }));
+        self.guidance_initializer = Some(Arc::new(OpenCodeGuidanceInitializer { client, model }));
         self
     }
 
@@ -372,7 +369,7 @@ impl SystemProjectLifecycle {
             return Err("OpenCode `/init` guidance initializer is not configured".to_string());
         };
         initializer
-            .initialize(project_root)
+            .initialize(project_root, self.opencode_timeout)
             .await
             .map_err(|error| format!("OpenCode `/init` failed: {error}"))?;
 
@@ -1330,16 +1327,22 @@ touch openspec/specs/unrelated/spec.md
 
     struct RecordingGuidance {
         calls: Arc<Mutex<Vec<String>>>,
+        timeouts: Arc<Mutex<Vec<Duration>>>,
         behavior: InitBehavior,
     }
 
     impl GuidanceInitializer for RecordingGuidance {
-        fn initialize<'a>(&'a self, project: &'a Path) -> BoxFuture<'a, Result<(), String>> {
+        fn initialize<'a>(
+            &'a self,
+            project: &'a Path,
+            timeout: Duration,
+        ) -> BoxFuture<'a, Result<(), String>> {
             Box::pin(async move {
                 self.calls
                     .lock()
                     .unwrap()
                     .push(project.display().to_string());
+                self.timeouts.lock().unwrap().push(timeout);
                 match &self.behavior {
                     InitBehavior::Leave => {
                         let path = project.join("AGENTS.md");
@@ -1368,17 +1371,31 @@ touch openspec/specs/unrelated/spec.md
         }
     }
 
-    fn recording_guidance(
+    fn recording_guidance_with_timeouts(
         behavior: InitBehavior,
-    ) -> (Arc<dyn GuidanceInitializer>, Arc<Mutex<Vec<String>>>) {
+    ) -> (
+        Arc<dyn GuidanceInitializer>,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<Vec<Duration>>>,
+    ) {
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let timeouts = Arc::new(Mutex::new(Vec::new()));
         (
             Arc::new(RecordingGuidance {
                 calls: calls.clone(),
+                timeouts: timeouts.clone(),
                 behavior,
             }),
             calls,
+            timeouts,
         )
+    }
+
+    fn recording_guidance(
+        behavior: InitBehavior,
+    ) -> (Arc<dyn GuidanceInitializer>, Arc<Mutex<Vec<String>>>) {
+        let (initializer, calls, _timeouts) = recording_guidance_with_timeouts(behavior);
+        (initializer, calls)
     }
 
     struct FakeProofVerifier {
@@ -2223,6 +2240,25 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
             1,
             "{agents}"
         );
+    }
+
+    #[tokio::test]
+    async fn opencode_init_receives_lifecycle_timeout_regardless_of_builder_order() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (guidance, _calls, timeouts) = recording_guidance_with_timeouts(InitBehavior::Leave);
+        let lifecycle = SystemProjectLifecycle::new()
+            .with_guidance_initializer(guidance)
+            .with_command_and_opencode_timeouts(Duration::from_secs(3), Duration::from_secs(7));
+
+        let changed = lifecycle
+            .update_guidance(&project, CHANGE_ID, TITLE)
+            .await
+            .expect("guidance update");
+
+        assert!(changed);
+        assert_eq!(*timeouts.lock().unwrap(), vec![Duration::from_secs(7)]);
     }
 
     #[tokio::test]
