@@ -113,6 +113,8 @@ pub fn passing_lifecycle(change_id: &str) -> LifecycleReport {
     report.commit_sha = Some("0123456789abcdef0123456789abcdef01234567".to_string());
     report.branch = Some("main".to_string());
     report.guidance_updated = true;
+    report.codegraph_updated = true;
+    report.proofs_verified = vec![change_id.to_string()];
     report
 }
 

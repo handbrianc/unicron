@@ -69,8 +69,8 @@ pub use intent_proof::{
 };
 pub use machine::{TransitionError, advance};
 pub use openspec_fs::{
-    ChangeArtifacts, apply_change_artifacts, change_ids_on_disk, read_change_artifacts,
-    read_test_results, read_verification_plan, valid_change_id,
+    ChangeArtifacts, apply_change_artifacts, change_ids_on_disk, proof_change_ids_on_disk,
+    read_change_artifacts, read_test_results, read_verification_plan, valid_change_id,
 };
 pub use ports::{
     EscalationRecord, EscalationStore, FactoryStateStore, GatewayError, QueueError, SessionGateway,

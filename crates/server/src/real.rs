@@ -71,7 +71,7 @@ use unicron_orchestrator::{
     TranscriptFinalizer, TranscriptMirror, trigger_subject,
 };
 
-use crate::bootstrap::SystemProjectBootstrapper;
+use crate::bootstrap::{SystemProjectBootstrapper, parse_model_ref};
 use crate::dto::BoardEvent;
 use crate::events::InMemoryFanout;
 use crate::lifecycle::SystemProjectLifecycle;
@@ -321,14 +321,23 @@ pub async fn start(
     let finalizer: Arc<dyn TranscriptFinalizer> = Arc::new(ServerTranscriptFinalizer {
         services: services.clone(),
     });
+    let lifecycle_model = parse_model_ref(config.default_model())
+        .map_err(|error| anyhow::anyhow!("configuring lifecycle OpenCode /init: {error}"))?;
+    let verifier_socket = std::env::var_os(ENV_LEAN_VERIFIER_SOCKET).map(PathBuf::from);
+    let mut lifecycle = SystemProjectLifecycle::from_config(config)
+        .with_opencode_init((*services.client).clone(), lifecycle_model);
+    if let Some(socket) = verifier_socket.as_ref() {
+        lifecycle = lifecycle.with_proof_verifier_socket(socket.clone());
+    }
     let options = RunnerOptions {
         library: Some(library),
         work_gate: Some(SharedWorkGate::new(Arc::new(services.clone()))),
         finalizer: Some(finalizer),
-        // Post-Done project lifecycle (harden-factory-run-quality D3): cleanup,
-        // `openspec archive`/spec verification, AGENTS.md guidance refresh, and
-        // git commit with the installed `git`/`openspec` binaries on PATH.
-        lifecycle: Some(Arc::new(SystemProjectLifecycle::from_config(config))),
+        // Post-Done project lifecycle (harden-factory-run-quality D3,
+        // post-done-project-maintenance): cleanup, `openspec archive`/spec
+        // verification, all project Lean proofs, CodeGraph index refresh,
+        // OpenCode `/init` guidance refresh, and git commit.
+        lifecycle: Some(Arc::new(lifecycle)),
         poll_interval,
         piece_budget_chars: piece_budget,
         failure_threshold: config
@@ -339,7 +348,7 @@ pub async fn start(
         // carry their project and never consult this.
         factory_root: binding.clone(),
         lean_bin: lean_bin(),
-        proof_verifier_socket: std::env::var_os(ENV_LEAN_VERIFIER_SOCKET).map(PathBuf::from),
+        proof_verifier_socket: verifier_socket,
         ..RunnerOptions::default()
     };
     let fanout = NatsEventFanout::connect(nats_url)

@@ -95,6 +95,8 @@ pub(super) fn lifecycle(report: &LifecycleReport) -> LifecycleDto {
         branch: report.branch.clone(),
         cleaned: report.cleaned.clone(),
         guidance_updated: report.guidance_updated,
+        codegraph_updated: report.codegraph_updated,
+        proofs_verified: report.proofs_verified.clone(),
         error: report.error.clone(),
         at: report.at.to_rfc3339(),
     }
@@ -2087,6 +2089,8 @@ mod tests {
         assert!(lifecycle_dto.archived);
         assert_eq!(lifecycle_dto.specs_synced, vec!["demo-capability"]);
         assert_eq!(lifecycle_dto.branch.as_deref(), Some("main"));
+        assert_eq!(lifecycle_dto.proofs_verified, vec!["add-login"]);
+        assert!(lifecycle_dto.codegraph_updated);
         assert_eq!(lifecycle_dto.at, report.at.to_rfc3339());
 
         let mut audit = BestPracticesAudit::new(ActorRole::Implementer, 10);

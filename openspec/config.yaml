@@ -460,10 +460,17 @@ context: |
     input passes. The server's `SystemProjectLifecycle` idempotently cleans
     verified ELF core dumps under the project root (skipping `.git`,
     `node_modules`, `target`, and evidence), runs/verifies `openspec archive
-    <id> --yes --json` and synced spec directories, refreshes a managed
-    `<!-- unicron:lifecycle:start/end -->` block in project `AGENTS.md`, and
+    <id> --yes --json` and synced spec directories, verifies every Lean intent
+    proof in the project (active and dated archived changes carrying
+    `intent-proof.json` or `proofs/IntentProofs.lean`, attempting all and
+    failing closed naming every failed change), updates the project's CodeGraph
+    index (`codegraph sync`, or `codegraph init --yes` when `.codegraph/` is
+    absent), refreshes project `AGENTS.md` through OpenCode `/init` (preserving
+    and updating the managed `<!-- unicron:lifecycle:start/end -->` block), and
     commits with the Unicron identity (`git add -A`; nothing-to-commit is a
-    successful no-op). Failures refuse Done and become a failed verifier step.
+    successful no-op). `LifecycleReport`/drill-down expose `proofs_verified`
+    and `codegraph_updated` alongside archive/spec/cleanup/guidance/commit
+    state. Failures refuse Done and become a failed verifier step.
   - Prompt/cache/tool-churn reduction: task prompts lead with the
     role-invariant verdict protocol and operating rules before dynamic pieces,
     ticket context, step asks, and role blocks; retry failure context is
