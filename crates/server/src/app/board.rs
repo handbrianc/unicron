@@ -2818,6 +2818,31 @@ mod tests {
     }
 
     #[test]
+    fn transcript_untimed_messages_stay_last_in_original_order() {
+        let message = |role: &str, text: &str, at: Option<&str>| TranscriptMessage {
+            role: role.to_string(),
+            text: text.to_string(),
+            at: at.map(str::to_string),
+            ..Default::default()
+        };
+        let messages = vec![
+            message("user", "untimed one", None),
+            message("assistant", "earlier", Some("2026-01-01T00:00:01+00:00")),
+            message("user", "untimed two", None),
+            message("assistant", "latest", Some("2026-01-01T00:00:02+00:00")),
+        ];
+        let normalized = normalized_messages(&messages);
+        let texts: Vec<&str> = normalized
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["latest", "earlier", "untimed one", "untimed two"]
+        );
+    }
+
+    #[test]
     fn system_prompt_renders_as_collapsed_details() {
         let system = TranscriptMessage {
             role: "system".to_string(),
