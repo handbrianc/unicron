@@ -548,14 +548,14 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
 
     const switches = transcript.locator(".msg-model-switched");
     await expect(switches).toHaveCount(2);
-    const secondSwitch = switches.last();
+    const secondSwitch = switches.first();
     await expect(secondSwitch).toContainText("from");
     await expect(secondSwitch).toContainText("litellm/model-a");
     await expect(secondSwitch).toContainText("low");
     await expect(secondSwitch).toContainText("anthropic/claude-sonnet-4");
     await expect(secondSwitch).toContainText("high");
 
-    const secondAssistant = transcript.locator(".msg-assistant").last();
+    const secondAssistant = transcript.locator(".msg-assistant").first();
     await expect(secondAssistant.locator(".msg-model")).toHaveText("anthropic/claude-sonnet-4");
     await expect(secondAssistant.locator(".msg-effort")).toHaveText("effort: high");
   });
