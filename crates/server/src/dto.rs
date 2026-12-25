@@ -661,6 +661,11 @@ pub struct BoardData {
     /// creation is pending.
     #[serde(default)]
     pub project_creation: Option<ProjectCreationProgress>,
+    /// Whether the opt-in host terminal is enabled (`UNICRON_TERMINAL`); the
+    /// board only renders its terminal control when true. Serde-defaulted so
+    /// older payloads stay compatible.
+    #[serde(default)]
+    pub terminal_enabled: bool,
 }
 
 /// A created factory project (design D5): the name is the top-level folder

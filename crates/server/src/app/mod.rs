@@ -2,6 +2,7 @@
 
 pub mod board;
 pub mod fns;
+pub mod terminal;
 
 use leptos::prelude::*;
 
@@ -35,6 +36,8 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
                 <script>{THEME_BOOTSTRAP_JS}</script>
                 <HydrationScripts options islands=true />
                 <style>{include_str!("../../assets/board.css")}</style>
+                <link rel="stylesheet" href="/assets/terminal/terminal.css" />
+                <script defer src="/assets/terminal/terminal.js"></script>
             </head>
             <body>
                 <App />
@@ -59,8 +62,11 @@ pub fn App() -> impl IntoView {
                 <span class="muted">
                     "factory board — tickets flow left to right; blocked work needs a human"
                 </span>
-                <div class="topbar-theme">
-                    <board::ThemeToggle />
+                <div class="topbar-actions">
+                    <terminal::HostTerminal enabled=initial.terminal_enabled />
+                    <div class="topbar-theme">
+                        <board::ThemeToggle />
+                    </div>
                 </div>
             </header>
             <board::BoardIsland initial=initial />
@@ -113,6 +119,19 @@ mod tests {
         // The root is not pre-marked: no stored choice follows the system
         // preference through CSS until the bootstrap runs.
         assert!(html.contains("<html lang=\"en\">"));
+    }
+
+    #[test]
+    fn shell_loads_terminal_glue_deferred_and_terminal_styles() {
+        let html = rendered_shell();
+        assert!(
+            html.contains("<link rel=\"stylesheet\" href=\"/assets/terminal/terminal.css\""),
+            "shell must link the local terminal stylesheet"
+        );
+        assert!(
+            html.contains("<script defer src=\"/assets/terminal/terminal.js\"></script>"),
+            "shell must load the terminal glue script with defer"
+        );
     }
 
     #[test]

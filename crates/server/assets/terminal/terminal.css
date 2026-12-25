@@ -1,0 +1,224 @@
+/* Host shell terminal panel. Colours come from the board token blocks in
+   board.css (including the --term-* xterm palette) so light and dark
+   appearances both stay readable. */
+
+.host-terminal {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.terminal-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 4px 10px;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.terminal-toggle-icon {
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--accent);
+}
+
+.terminal-toggle[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.terminal-panel {
+  position: fixed;
+  right: var(--space-4);
+  bottom: var(--space-4);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: min(820px, calc(100vw - 2 * var(--space-4)));
+  max-width: calc(100vw - 2 * var(--space-4));
+  height: min(500px, calc(100vh - 2 * var(--space-4)));
+  max-height: calc(100vh - 2 * var(--space-4));
+  height: min(500px, calc(100dvh - 2 * var(--space-4)));
+  max-height: calc(100dvh - 2 * var(--space-4));
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) + 2px);
+  box-shadow: 0 16px 40px var(--shadow);
+}
+
+.terminal-panel[hidden] {
+  display: none;
+}
+
+.terminal-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.terminal-heading {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.terminal-title {
+  margin: 0;
+  font-size: 0.95rem;
+  line-height: 1.25;
+}
+
+.terminal-subtitle {
+  font-size: 0.72rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  max-width: 100%;
+  padding: 2px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.72rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.terminal-status::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.terminal-status[data-state="starting"],
+.terminal-status[data-state="connecting"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.terminal-status[data-state="connected"] {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.terminal-status[data-state="error"] {
+  color: var(--blocked);
+  border-color: var(--blocked);
+  background: var(--blocked-bg);
+}
+
+.terminal-status[data-state="exited"] {
+  color: var(--muted);
+}
+
+.terminal-close {
+  flex: 0 0 auto;
+  margin-left: 0;
+  padding: 2px 8px;
+  font-size: 1.15rem;
+  line-height: 1.2;
+}
+
+.terminal-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: 0;
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  background: var(--term-bg);
+}
+
+.terminal-mount {
+  flex: 1 1 auto;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: var(--radius);
+  background: var(--term-bg);
+  color: var(--term-fg);
+  outline: none;
+}
+
+.terminal-mount:focus,
+.terminal-mount:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.terminal-mount .xterm {
+  width: 100%;
+  height: 100%;
+  background-color: var(--term-bg);
+}
+
+.terminal-mount .xterm .xterm-viewport {
+  background-color: var(--term-bg) !important;
+  scrollbar-color: var(--border) var(--term-bg);
+}
+
+.terminal-mount .xterm .xterm-screen canvas {
+  outline: none;
+}
+
+.terminal-hint {
+  margin: 0;
+  font-size: 0.7rem;
+  line-height: 1.35;
+}
+
+@media (max-width: 640px) {
+  .terminal-panel {
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    max-width: 100vw;
+    height: min(70vh, 460px);
+    max-height: 70vh;
+    height: min(70dvh, 460px);
+    max-height: 70dvh;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    border-radius: var(--radius) var(--radius) 0 0;
+  }
+
+  .terminal-subtitle {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .terminal-toggle,
+  .terminal-close {
+    transition: none;
+  }
+}

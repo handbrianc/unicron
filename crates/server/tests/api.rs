@@ -245,6 +245,8 @@ fn project_app(
         triggers: None,
         project_bootstrapper,
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+        terminal_enabled: false,
+        terminal_allowed_hosts: Vec::new(),
     };
     let router = build_router(services.clone());
     (
@@ -2050,6 +2052,8 @@ async fn a_storage_failure_between_read_and_publish_emits_no_trigger() {
         triggers: Some(sink.clone()),
         project_bootstrapper: Arc::new(TestBootstrap::default()),
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+        terminal_enabled: false,
+        terminal_allowed_hosts: Vec::new(),
     };
     let app = TestApp {
         router: build_router(services.clone()),
@@ -2818,6 +2822,8 @@ async fn a_failed_persistence_can_be_retried_even_if_it_committed() {
             triggers: None,
             project_bootstrapper: Arc::new(TestBootstrap::default()),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            terminal_enabled: false,
+            terminal_allowed_hosts: Vec::new(),
         };
         let app = TestApp {
             router: build_router(services.clone()),
@@ -2898,6 +2904,8 @@ async fn a_resumed_create_preserves_the_folder_when_bootstrap_fails() {
             triggers: None,
             project_bootstrapper: bootstrap.clone(),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            terminal_enabled: false,
+            terminal_allowed_hosts: Vec::new(),
         };
         let app = TestApp {
             router: build_router(services.clone()),
@@ -2971,6 +2979,8 @@ fn restarted_services(app: &TestApp) -> AppServices {
         triggers: app.services.triggers.clone(),
         project_bootstrapper: app.services.project_bootstrapper.clone(),
         bootstrap_lock: app.services.bootstrap_lock.clone(),
+        terminal_enabled: app.services.terminal_enabled,
+        terminal_allowed_hosts: app.services.terminal_allowed_hosts.clone(),
     }
 }
 

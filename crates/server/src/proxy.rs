@@ -124,10 +124,11 @@ fn upstream_origin(base: &str) -> Option<String> {
     Some(base.origin().ascii_serialization())
 }
 
-/// True when a browser `Origin` is same-origin with the dashboard request's
-/// `Host` authority. Both are normalized through the Origin's scheme so
-/// default ports compare equal and host casing is ignored.
-fn origin_matches_host(origin: &str, host: &str) -> bool {
+/// True when a browser `Origin` is same-origin with the request's `Host`
+/// authority. Both are normalized through the Origin's scheme so default
+/// ports compare equal and host casing is ignored. Shared with the host
+/// terminal endpoint's same-origin WebSocket gate.
+pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
     let Ok(origin_url) = reqwest::Url::parse(origin) else {
         return false;
     };

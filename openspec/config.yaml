@@ -265,6 +265,23 @@ context: |
     (traversal-proof). The CLI's OpenCode health check (`init`, `status`)
     falls back to probing through the dashboard's proxy when the direct URL
     is not published on the machine it runs on.
+  - Host shell terminal (host-shell-terminal): `UNICRON_TERMINAL`
+    (`1`/`true`/`yes`/`on`, default off; other values refuse startup) opts
+    into a dashboard **Host shell** panel and same-origin WebSocket
+    `GET /api/terminal` backed by an interactive bash PTY in the Unicron
+    server process environment (host for `unicron serve`, app container under
+    Compose; server user, cwd, env, `TERM`). Client binary frames are raw
+    input bytes, text control JSON resizes the PTY (`cols`/`rows` 1..=1000),
+    server binary frames are raw PTY output, and server text JSON carries
+    `error`/`exit` notices; closing the panel/socket kills and reaps the
+    shell and releases the PTY. Upgrade requires a present same-origin
+    `Origin` matching `Host` (403 otherwise, no PTY allocated); disabled
+    requests answer 404 before upgrade. Enabled non-loopback binds warn that
+    arbitrary commands are reachable as the Unicron process user. Vendored
+    local xterm.js 6.0.0 + addon-fit 0.11.0 assets load on demand from
+    `/assets/terminal/*`; the panel is theme-token aware, accessible, and
+    absent when disabled. No auth beyond the v0 unauthenticated dashboard
+    trust model; this is not a Docker-host-outside-container shell.
   - Integration tests skip (with a notice) when Postgres/NATS are not
     reachable, so `cargo test --workspace` passes on fresh clones.
   - Streaming tool transcript (stream-tool-transcript): the board transcript
