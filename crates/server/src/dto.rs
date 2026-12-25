@@ -111,15 +111,39 @@ pub struct IntakeInfo {
     pub acceptance: Vec<String>,
 }
 
-/// Board columns in pipeline order (matches `unicron_core::Status::ALL`).
-pub const COLUMNS: [&str; 7] = [
+/// Board columns in left-to-right lifecycle order, covering all nineteen
+/// bestpractices job-role statuses (matches `unicron_core::Status::ALL`).
+pub const COLUMNS: [&str; 19] = [
+    "idea",
+    "ux_researcher",
+    "product_designer",
+    "proposed",
+    "ready",
+    "implementing",
+    "frontend_engineer",
+    "data_engineer",
+    "ai_ml_engineer",
+    "platform_engineer",
+    "security_engineer",
+    "technical_writer",
+    "verifying",
+    "devops_release_engineer",
+    "site_reliability_engineer",
+    "support_engineer",
+    "privacy_compliance_engineer",
+    "done",
+    "blocked",
+];
+
+/// The automated pipeline sequence a ticket advances through left to right.
+/// Role-lane columns inserted into [`COLUMNS`] do not change this sequence.
+pub const PIPELINE: [&str; 6] = [
     "idea",
     "proposed",
     "ready",
     "implementing",
     "verifying",
     "done",
-    "blocked",
 ];
 
 #[cfg(all(test, feature = "ssr"))]
@@ -136,6 +160,14 @@ mod tests {
             .map(|status| status.to_string())
             .collect();
         assert_eq!(super::COLUMNS.as_slice(), expected.as_slice());
+
+        let mut pipeline = vec![Status::Idea.to_string()];
+        let mut current = Status::Idea;
+        while let Some(next) = current.next_pipeline() {
+            pipeline.push(next.to_string());
+            current = next;
+        }
+        assert_eq!(super::PIPELINE.as_slice(), pipeline.as_slice());
     }
 
     #[test]

@@ -358,6 +358,16 @@ mod tests {
             .filter_map(|from| from.next_pipeline().map(|to| (*from, to)))
             .collect();
 
+        let pipeline_reachable: Vec<Status> = {
+            let mut statuses = vec![Status::Idea];
+            let mut current = Status::Idea;
+            while let Some(next) = current.next_pipeline() {
+                statuses.push(next);
+                current = next;
+            }
+            statuses
+        };
+
         for from in Status::ALL {
             for to in Status::ALL {
                 let mut ticket = fully_loaded_ticket();
@@ -368,7 +378,7 @@ mod tests {
                     );
                     crate::escalate(&mut ticket, escalation, Actor::human("bob"))
                         .expect("fixture escalates");
-                } else {
+                } else if pipeline_reachable.contains(&from) {
                     // Walk the pipeline up to `from`.
                     while ticket.status != from {
                         let Some(next) = ticket.status.next_pipeline() else {
@@ -380,6 +390,10 @@ mod tests {
                         advance(&mut ticket, next, Actor::system(), &RuleBasedGateDecider)
                             .expect("fixture ticket satisfies every gate");
                     }
+                } else {
+                    // Role-lane statuses sit outside the pipeline; place the
+                    // ticket there directly and prove advances stay illegal.
+                    ticket.status = from;
                 }
 
                 let result = advance(&mut ticket, to, Actor::system(), &RuleBasedGateDecider);

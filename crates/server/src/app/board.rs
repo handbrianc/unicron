@@ -15,7 +15,7 @@ use std::{
 
 use crate::dto::{
     BestPracticesAuditInfo, BoardData, COLUMNS, GateRefusalDto, IntakeInfo, IntentClaimDto,
-    IntentProofDto, KeptPieceInfo, LifecycleDto, OmittedPieceInfo, PlannedSuiteDto,
+    IntentProofDto, KeptPieceInfo, LifecycleDto, OmittedPieceInfo, PIPELINE, PlannedSuiteDto,
     PracticeAttestationInfo, ProofArtifactDto, QaAdherenceInfo, SuiteResultDto, TestResultsDto,
     TicketDetail, TicketSummary, TranscriptData, TranscriptMessage, TranscriptModel,
     TranscriptPart, VerificationPlanDto, parse_session_model,
@@ -1284,6 +1284,21 @@ fn refresh_detail(detail: RwSignal<Option<TicketDetail>>, refresh: Arc<DetailRef
 // --- view pieces ----------------------------------------------------------------
 
 fn column_label(column: &str) -> String {
+    match column {
+        "ux_researcher" => return "UX Researcher".to_string(),
+        "product_designer" => return "Product Designer".to_string(),
+        "frontend_engineer" => return "Frontend Engineer".to_string(),
+        "data_engineer" => return "Data Engineer".to_string(),
+        "ai_ml_engineer" => return "AI/ML Engineer".to_string(),
+        "platform_engineer" => return "Platform Engineer".to_string(),
+        "security_engineer" => return "Security Engineer".to_string(),
+        "technical_writer" => return "Technical Writer".to_string(),
+        "devops_release_engineer" => return "DevOps / Release Engineer".to_string(),
+        "site_reliability_engineer" => return "Site Reliability Engineer".to_string(),
+        "support_engineer" => return "Support Engineer".to_string(),
+        "privacy_compliance_engineer" => return "Privacy & Compliance Engineer".to_string(),
+        _ => {}
+    }
     let mut chars = column.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
@@ -1291,10 +1306,11 @@ fn column_label(column: &str) -> String {
     }
 }
 
-/// The next pipeline column after `status`, if the ticket can still flow.
+/// The next automated pipeline column after `status`, if the ticket can still
+/// flow. Role-lane columns are not part of this sequence.
 fn next_column(status: &str) -> Option<&'static str> {
-    let index = COLUMNS.iter().position(|column| *column == status)?;
-    COLUMNS.get(index + 1).copied()
+    let index = PIPELINE.iter().position(|column| *column == status)?;
+    PIPELINE.get(index + 1).copied()
 }
 
 fn card_view(
@@ -2803,8 +2819,8 @@ fn opencode_session_link(session_id: &str) -> String {
 mod tests {
     use super::{
         BoardRefreshState, DetailRefreshState, TranscriptRefreshState, best_practices_audit_view,
-        creation_step_label, definition_of_ready_refusal_view, message_view, normalized_messages,
-        opencode_session_link, parse_session_model,
+        column_label, creation_step_label, definition_of_ready_refusal_view, message_view,
+        next_column, normalized_messages, opencode_session_link, parse_session_model,
     };
     use crate::dto::{
         BestPracticesAuditInfo, GateRefusalDto, KeptPieceInfo, OmittedPieceInfo,
@@ -2988,6 +3004,24 @@ mod tests {
         assert!(!refresh.finish(previous));
         assert!(refresh.is_current(current));
         assert!(!refresh.finish(current));
+    }
+
+    #[test]
+    fn role_columns_have_readable_labels_and_stay_out_of_the_advance_chain() {
+        assert_eq!(column_label("ux_researcher"), "UX Researcher");
+        assert_eq!(column_label("ai_ml_engineer"), "AI/ML Engineer");
+        assert_eq!(
+            column_label("privacy_compliance_engineer"),
+            "Privacy & Compliance Engineer"
+        );
+        assert_eq!(column_label("idea"), "Idea");
+
+        assert_eq!(next_column("idea"), Some("proposed"));
+        assert_eq!(next_column("proposed"), Some("ready"));
+        assert_eq!(next_column("verifying"), Some("done"));
+        assert_eq!(next_column("done"), None);
+        assert_eq!(next_column("ux_researcher"), None);
+        assert_eq!(next_column("support_engineer"), None);
     }
 
     #[test]

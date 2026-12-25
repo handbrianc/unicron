@@ -80,26 +80,32 @@ pub(crate) const SESSION_STATE_CLOSED: &str = "closed";
 pub(crate) fn status_name(status: Status) -> &'static str {
     match status {
         Status::Idea => "idea",
+        Status::UxResearcher => "ux_researcher",
+        Status::ProductDesigner => "product_designer",
         Status::Proposed => "proposed",
         Status::Ready => "ready",
         Status::Implementing => "implementing",
+        Status::FrontendEngineer => "frontend_engineer",
+        Status::DataEngineer => "data_engineer",
+        Status::AiMlEngineer => "ai_ml_engineer",
+        Status::PlatformEngineer => "platform_engineer",
+        Status::SecurityEngineer => "security_engineer",
+        Status::TechnicalWriter => "technical_writer",
         Status::Verifying => "verifying",
+        Status::DevopsReleaseEngineer => "devops_release_engineer",
+        Status::SiteReliabilityEngineer => "site_reliability_engineer",
+        Status::SupportEngineer => "support_engineer",
+        Status::PrivacyComplianceEngineer => "privacy_compliance_engineer",
         Status::Done => "done",
         Status::Blocked => "blocked",
     }
 }
 
 pub(crate) fn status_from_str(raw: &str) -> Result<Status, StorageError> {
-    match raw {
-        "idea" => Ok(Status::Idea),
-        "proposed" => Ok(Status::Proposed),
-        "ready" => Ok(Status::Ready),
-        "implementing" => Ok(Status::Implementing),
-        "verifying" => Ok(Status::Verifying),
-        "done" => Ok(Status::Done),
-        "blocked" => Ok(Status::Blocked),
-        other => Err(StorageError::Serde(format!("unknown status: {other}"))),
-    }
+    Status::ALL
+        .into_iter()
+        .find(|status| status_name(*status) == raw)
+        .ok_or_else(|| StorageError::Serde(format!("unknown status: {raw}")))
 }
 
 /// The column spelling of an [`ActorRole`] (serde snake_case).
