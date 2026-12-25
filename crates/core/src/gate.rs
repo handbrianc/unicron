@@ -187,8 +187,8 @@ pub fn check_definition_of_ready(ticket: &Ticket) -> GateVerdict {
 fn push_verification_plan_unmet(ticket: &Ticket, unmet: &mut Vec<String>) {
     let Some(plan) = ticket.verification_plan.as_ref() else {
         unmet.push(
-            "a verification plan names runnable unit and integration commands with capability \
-             evidence and repository-relative test paths"
+            "the verification plan (verification-plan.json) names runnable unit and integration \
+             commands with capability evidence and repository-relative test paths"
                 .to_string(),
         );
         if ticket.dashboard_facing {
@@ -197,7 +197,10 @@ fn push_verification_plan_unmet(ticket: &Ticket, unmet: &mut Vec<String>) {
         return;
     };
     if plan.environment.trim().is_empty() {
-        unmet.push("the verification plan records the execution environment".to_string());
+        unmet.push(
+            "the verification plan records the execution environment (environment is empty)"
+                .to_string(),
+        );
     }
     validate_planned_suite("unit", plan.unit.as_ref(), true, unmet);
     validate_planned_suite("integration", plan.integration.as_ref(), true, unmet);
@@ -218,24 +221,39 @@ fn validate_planned_suite(
     let Some(suite) = suite else {
         if required {
             unmet.push(format!(
-                "the verification plan records the {label} verification command"
+                "the verification plan records the {label} verification command \
+                 (no {label} suite entry)"
             ));
         }
         return;
     };
-    if suite.command.trim().is_empty() {
+    let invalid_paths: Vec<&str> = suite
+        .test_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|path| !is_repo_relative_path(path))
+        .collect();
+    if !invalid_paths.is_empty() {
         unmet.push(format!(
-            "the verification plan records the {label} verification command"
+            "the {label} verification plan names repository-relative test paths — invalid path(s): {}",
+            invalid_paths.join(", ")
         ));
     }
-    if suite.test_paths.is_empty()
-        || suite
-            .test_paths
-            .iter()
-            .any(|path| !is_repo_relative_path(path))
-    {
+    if !required {
+        // Optional suites (browser E2E on non-dashboard tickets) may be
+        // omitted or explicitly marked not applicable; only any listed test
+        // paths still need to stay inside the repository.
+        return;
+    }
+    if suite.command.trim().is_empty() {
         unmet.push(format!(
-            "the verification plan names repository-relative test paths for {label}"
+            "the verification plan records the {label} verification command (command is empty)"
+        ));
+    }
+    if suite.test_paths.is_empty() {
+        unmet.push(format!(
+            "the verification plan names repository-relative test paths for {label} \
+             (no test paths recorded)"
         ));
     }
     if !suite.runnable {
@@ -250,7 +268,8 @@ fn validate_planned_suite(
         ));
     } else if suite.evidence.trim().is_empty() {
         unmet.push(format!(
-            "the {label} verification capability records how runnability was confirmed"
+            "the {label} verification capability records how runnability was confirmed \
+             (evidence is empty)"
         ));
     }
 }
@@ -500,6 +519,23 @@ mod tests {
     }
 
     #[test]
+    fn dor_accepts_explicitly_not_applicable_optional_browser_e2e() {
+        let mut ticket = dor_ready_ticket();
+        let mut plan = passing_verification_plan(false);
+        let mut e2e = planned_suite("e2e");
+        e2e.command = "n/a".to_string();
+        e2e.runnable = false;
+        e2e.evidence =
+            "Not applicable: the ticket is a desktop game, not a dashboard-facing application"
+                .to_string();
+        e2e.test_paths.clear();
+        plan.e2e = Some(e2e);
+        ticket.attach_verification_plan(plan);
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(verdict.approved, "{verdict:?}");
+    }
+
+    #[test]
     fn dor_rejects_ephemeral_or_escaping_planned_test_paths() {
         for bad in [
             "/tmp/e2e.py",
@@ -516,13 +552,41 @@ mod tests {
             let verdict = check_definition_of_ready(&ticket);
             assert!(!verdict.approved, "`{bad}` must be refused");
             assert!(
-                verdict
-                    .unmet_criteria
-                    .iter()
-                    .any(|criterion| criterion.contains("repository-relative test paths")),
+                verdict.unmet_criteria.iter().any(|criterion| {
+                    criterion.contains("repository-relative test paths") && criterion.contains(bad)
+                }),
                 "{verdict:?}"
             );
         }
+    }
+
+    #[test]
+    fn dor_refusal_names_missing_required_plan_fields() {
+        let mut ticket = dor_ready_ticket();
+        let mut plan = passing_verification_plan(false);
+        let mut unit = planned_suite("unit");
+        unit.command.clear();
+        unit.test_paths.clear();
+        unit.evidence.clear();
+        plan.unit = Some(unit);
+        ticket.attach_verification_plan(plan);
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(!verdict.approved, "{verdict:?}");
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(
+            joined.contains("unit verification command") && joined.contains("command is empty"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("repository-relative test paths for unit")
+                && joined.contains("no test paths recorded"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("unit verification capability records how runnability was confirmed")
+                && joined.contains("evidence is empty"),
+            "{joined}"
+        );
     }
 
     #[test]

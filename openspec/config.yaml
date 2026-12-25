@@ -496,6 +496,18 @@ context: |
     adds nullable JSONB `verification_plan` and `lifecycle`; ticket drill-down
     DTOs/board render verification plan, lifecycle report, suite status/
     evidence/residual risk, and selection reuse.
+  - Optional browser E2E and readiness refusal details (fix-dor-e2e-and-refusal-details):
+    browser E2E is optional for non-dashboard tickets; an omitted E2E suite or
+    one recorded as not applicable is accepted, while any listed optional
+    test paths must still be repository-relative (invalid paths refuse naming
+    the suite and offending path). Required suites keep strict checks and
+    refusal criteria name the suite and missing field/invalid path/blocker
+    reason. `TicketDetail` carries a serde-defaulted
+    `definition_of_ready_refusal` (gate, unmet criteria, decider, timestamp)
+    from the latest refused DoR gate result; the board drill-down renders a
+    "Definition of Ready failed" section listing every unmet criterion.
+    Planner/gatekeeper prompts state optional browser E2E may be omitted or
+    marked not applicable for non-dashboard tickets.
 
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.

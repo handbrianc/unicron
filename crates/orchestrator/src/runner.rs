@@ -619,7 +619,7 @@ struct LifecycleCheckpoint {
 /// Ready refusal.
 const VERIFICATION_PLAN_SHAPE: &str = r#"Write verification-plan.json in exactly this snake_case shape (all suite evidence values are strings, test_paths contain repository-relative paths, and environment is a plain string summary):
 {"unit":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"integration":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"e2e":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"environment":"<plain-string execution environment summary>"}
-Include the e2e suite when the ticket is dashboard-facing; use snake_case keys (test_paths, evidence, e2e, environment), never camelCase aliases such as testPaths/capabilityEvidence/browser_e2e, and never an object environment."#;
+Include the e2e suite when the ticket is dashboard-facing; for a non-dashboard ticket omit e2e or record it with runnable:false and evidence explaining why it is not applicable, and keep any listed test_paths repository-relative. Use snake_case keys (test_paths, evidence, e2e, environment), never camelCase aliases such as testPaths/capabilityEvidence/browser_e2e, and never an object environment."#;
 
 /// What the role is asked to do for the ticket's current status. The idea
 /// ask names the ticket's linked OpenSpec change as the write target when
@@ -2084,9 +2084,14 @@ where
     /// human review moves the ticket to blocked; other unmet criteria keep
     /// the recorded refusal and wait for human input).
     fn record_gate_refusal(&self, ticket: &mut Ticket) {
+        let unmet_criteria = ticket
+            .latest_gate_result(GateKind::DefinitionOfReady)
+            .map(|result| result.unmet_criteria.clone())
+            .unwrap_or_default();
         if let Some(escalation) = proposal_awaiting_approval(ticket) {
             info!(
                 ticket = %ticket.id,
+                ?unmet_criteria,
                 "proposal awaits human approval; escalating for review"
             );
             if let Err(error) = escalate(ticket, escalation, Actor::system()) {
@@ -2096,8 +2101,9 @@ where
                 );
             }
         } else {
-            debug!(
+            warn!(
                 ticket = %ticket.id,
+                ?unmet_criteria,
                 "definition of ready unmet; the ticket waits for human input"
             );
         }
@@ -8775,6 +8781,10 @@ mod tests {
         assert!(
             proposed.contains("testPaths/capabilityEvidence"),
             "alias warning: {proposed}"
+        );
+        assert!(
+            proposed.contains("omit e2e") && proposed.contains("not applicable"),
+            "optional e2e guidance: {proposed}"
         );
 
         let idea = step_ask(Status::Idea, ActorRole::Planner, Some("add-login"));

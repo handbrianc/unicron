@@ -36,9 +36,9 @@ use unicron_core::memory::{
 };
 use unicron_core::ports::StoredSession;
 use unicron_core::{
-    Actor, ActorRole, Escalation, GatewayError, Intake, RuleBasedGateDecider, SessionHandle,
-    SessionRequest, Status, StorageError, Ticket, TicketId, TranscriptEntry, WorkTrigger, advance,
-    escalate, resume,
+    Actor, ActorRole, Escalation, GateKind, GatewayError, Intake, RuleBasedGateDecider,
+    SessionHandle, SessionRequest, Status, StorageError, Ticket, TicketId, TranscriptEntry,
+    WorkTrigger, advance, escalate, resume,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
@@ -47,8 +47,9 @@ use crate::bootstrap::{
     pending_project_marker_name, project_creation_step,
 };
 use crate::dto::{
-    BoardData, BoardEvent, Doc, MutationError, ProjectCreationProgress, ProjectData, SessionInfo,
-    TestResultsDto, TicketDetail, TicketSummary, TranscriptData, compare_transcript_timestamps,
+    BoardData, BoardEvent, Doc, GateRefusalDto, MutationError, ProjectCreationProgress,
+    ProjectData, SessionInfo, TestResultsDto, TicketDetail, TicketSummary, TranscriptData,
+    compare_transcript_timestamps,
 };
 use crate::events::{EventFanout, InMemoryFanout};
 use mapping::{
@@ -468,6 +469,15 @@ impl AppServices {
             }
         };
         let proposal_missing = proposal.is_none();
+        let definition_of_ready_refusal = ticket
+            .latest_gate_result(GateKind::DefinitionOfReady)
+            .filter(|result| !result.approved)
+            .map(|result| GateRefusalDto {
+                gate: result.gate.name().to_string(),
+                unmet_criteria: result.unmet_criteria.clone(),
+                decided_by: result.decided_by.clone(),
+                at: result.at.to_rfc3339(),
+            });
 
         Ok(TicketDetail {
             id: ticket.id.to_string(),
@@ -479,6 +489,7 @@ impl AppServices {
             intake: ticket.intake.as_ref().map(intake_info),
             dashboard_facing: ticket.dashboard_facing,
             blocked: ticket.blocked.as_ref().map(blocked_info),
+            definition_of_ready_refusal,
             approved: ticket.approval.is_some(),
             test_results: ticket.test_results.as_ref().map(|results| TestResultsDto {
                 unit: results.unit.as_ref().map(suite_result),
