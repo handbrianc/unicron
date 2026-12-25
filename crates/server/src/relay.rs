@@ -235,6 +235,7 @@ mod tests {
             triggers: None,
             project_bootstrapper: Arc::new(ReadyBootstrapper),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            terminal_enabled: false,
         }
     }
 

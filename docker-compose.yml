@@ -113,6 +113,12 @@ services:
       # OpenCode to know that provider — mount a provider-only opencode.json
       # (see README, "When the effective default names a gateway model").
       UNICRON_DEFAULT_MODEL: ${UNICRON_DEFAULT_MODEL:-}
+      # Opt-in host terminal (`/api/terminal` + dashboard panel): disabled
+      # unless set to 1/true/yes/on. When enabled the terminal runs bash
+      # inside this app container as the configured host user and grants
+      # arbitrary command execution to anyone who can reach the dashboard
+      # port; keep the default off on untrusted networks.
+      UNICRON_TERMINAL: ${UNICRON_TERMINAL:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

@@ -271,6 +271,7 @@ fn app_with_client(base_url: &str, password: Option<&str>) -> axum::Router {
         triggers: None,
         project_bootstrapper: Arc::new(ReadyBootstrapper),
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+        terminal_enabled: false,
     };
     build_router(services)
 }

@@ -251,6 +251,8 @@ pub struct AppServices {
     /// Serializes project bootstrap runs: concurrent ticket actions must not
     /// launch duplicate tool commands or OpenCode `/init` sessions.
     pub bootstrap_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Whether the opt-in host terminal (`UNICRON_TERMINAL`) is enabled.
+    pub terminal_enabled: bool,
 }
 
 impl AppServices {
@@ -263,6 +265,10 @@ impl AppServices {
     pub fn in_memory(config: &Config, opencode_password: Option<&str>) -> anyhow::Result<Self> {
         let client = OpenCodeClient::new(config.opencode_base_url())?;
         let client = apply_opencode_auth(client, opencode_password);
+        // Resolve the opt-in host terminal gate the same way `serve` does so
+        // the example test server honors `UNICRON_TERMINAL`; tests can still
+        // overwrite the public field after construction.
+        let terminal_enabled = unicron_config::terminal_enabled(&unicron_config::ProcessEnv)?;
         let project_bootstrapper: crate::bootstrap::SharedProjectBootstrapper = Arc::new(
             SystemProjectBootstrapper::from_config(config, client.clone())
                 .map_err(|error| anyhow::anyhow!("configuring project bootstrap: {error}"))?,
@@ -291,6 +297,7 @@ impl AppServices {
             triggers: None,
             project_bootstrapper,
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            terminal_enabled,
         })
     }
 
@@ -369,6 +376,7 @@ impl AppServices {
                 .map(|project| project.to_string_lossy().into_owned()),
             tickets: summaries,
             project_creation,
+            terminal_enabled: self.terminal_enabled,
         })
     }
 

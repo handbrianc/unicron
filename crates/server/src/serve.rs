@@ -7,7 +7,9 @@
 use std::net::{IpAddr, SocketAddr};
 
 use axum::Router;
-use axum::http::{HeaderValue, header};
+use axum::body::Body;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
 use axum::routing::{get, post};
 use leptos_axum::{LeptosRoutes, generate_route_list};
 use tower::Layer;
@@ -64,19 +66,73 @@ fn dist_root() -> Option<std::path::PathBuf> {
     }
 }
 
+fn is_loopback(addr: &SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
 /// The startup warning for a non-loopback bind, if the bind needs one. The
 /// dashboard has no authentication in v0, so this says so.
 pub fn non_loopback_warning(addr: &SocketAddr) -> Option<String> {
-    let loopback = match addr.ip() {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => v6.is_loopback(),
-    };
-    (!loopback).then(|| {
+    (!is_loopback(addr)).then(|| {
         format!(
             "binding to non-loopback address {addr}: the dashboard is unauthenticated \
              (no authentication in v0); do not expose it to untrusted networks"
         )
     })
+}
+
+/// The startup warning when the opt-in host terminal is enabled alongside a
+/// non-loopback bind: anyone who can reach the address can execute arbitrary
+/// commands as the Unicron process user. Loopback binds (or a disabled
+/// terminal) need no extra warning.
+pub fn terminal_exposure_warning(addr: &SocketAddr, terminal_enabled: bool) -> Option<String> {
+    (terminal_enabled && !is_loopback(addr)).then(|| {
+        format!(
+            "host terminal is enabled (UNICRON_TERMINAL) while binding to non-loopback address \
+             {addr}: anyone who can reach {addr} can run arbitrary commands as the Unicron \
+             process user"
+        )
+    })
+}
+
+/// Build a static terminal asset response with an explicit Content-Type.
+fn asset_response(body: &'static str, content_type: &'static str) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(body))
+        .expect("static terminal asset response builds")
+}
+
+fn javascript_asset(body: &'static str) -> Response {
+    asset_response(body, "application/javascript; charset=utf-8")
+}
+
+fn css_asset(body: &'static str) -> Response {
+    asset_response(body, "text/css; charset=utf-8")
+}
+
+async fn terminal_xterm_js() -> Response {
+    javascript_asset(include_str!("../assets/terminal/xterm.js"))
+}
+
+async fn terminal_addon_fit_js() -> Response {
+    javascript_asset(include_str!("../assets/terminal/addon-fit.js"))
+}
+
+async fn terminal_xterm_css() -> Response {
+    css_asset(include_str!("../assets/terminal/xterm.css"))
+}
+
+async fn terminal_js() -> Response {
+    javascript_asset(include_str!("../assets/terminal/terminal.js"))
+}
+
+async fn terminal_css() -> Response {
+    css_asset(include_str!("../assets/terminal/terminal.css"))
 }
 
 /// Build the full application router, state applied (exported for
@@ -106,6 +162,15 @@ pub fn build_router(services: AppServices) -> Router {
             "/api/files/openspec/{*path}",
             get(crate::files::openspec_file),
         )
+        .route("/api/terminal", get(crate::terminal::terminal_socket))
+        // Vendored terminal assets: explicit allowlisted routes compiled into
+        // the binary, claimed before the proxy fallback (no traversal/arbitrary
+        // path surface).
+        .route("/assets/terminal/xterm.js", get(terminal_xterm_js))
+        .route("/assets/terminal/addon-fit.js", get(terminal_addon_fit_js))
+        .route("/assets/terminal/xterm.css", get(terminal_xterm_css))
+        .route("/assets/terminal/terminal.js", get(terminal_js))
+        .route("/assets/terminal/terminal.css", get(terminal_css))
         .route(crate::EVENTS_PATH, get(crate::sse::events))
         // The WASM islands bundle: stable filenames (trunk `filehash = false`,
         // required by Leptos's server-side script injection), so every use
@@ -171,6 +236,15 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("invalid bind address `{}`: {e}", config.bind_addr()))?;
 
     if let Some(warning) = non_loopback_warning(&bind) {
+        tracing::warn!("{warning}");
+        println!("{warning}");
+    }
+
+    // Resolve the opt-in terminal gate early so an invalid value refuses
+    // startup before OpenCode provisioning, and warn loudly when it is enabled
+    // on a reachable non-loopback address.
+    let terminal_enabled = unicron_config::terminal_enabled(&unicron_config::ProcessEnv)?;
+    if let Some(warning) = terminal_exposure_warning(&bind, terminal_enabled) {
         tracing::warn!("{warning}");
         println!("{warning}");
     }

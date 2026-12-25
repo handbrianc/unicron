@@ -8,10 +8,11 @@
 //! `OPENCODE_BASE_URL`, `UNICRON_BIND`.
 //! Deployment knobs that are environment-only (there is no file section for
 //! them, like `UNICRON_RECONCILE_MS`): `UNICRON_PG_MAX_CONNECTIONS` (Postgres
-//! pool size), `UNICRON_RUNNER_POLL_MS` (role-runner poll interval), and
+//! pool size), `UNICRON_RUNNER_POLL_MS` (role-runner poll interval),
 //! `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` (per-step bestpractices piece
-//! character budget); an unparsable value for any is a startup error naming
-//! the variable.
+//! character budget), and `UNICRON_TERMINAL` (opt-in host terminal, disabled
+//! by default); an unparsable value for any is a startup error naming the
+//! variable.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -80,6 +81,12 @@ pub const ENV_RUNNER_POLL_MS: &str = "UNICRON_RUNNER_POLL_MS";
 /// passes in as the fallback — one owner for the number. An unparsable or
 /// zero value is a startup error naming the variable.
 pub const ENV_BESTPRACTICES_PIECE_BUDGET_CHARS: &str = "UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS";
+
+/// Environment knob for the opt-in host terminal. Environment-only and
+/// fail-closed: unset/empty means disabled; case-insensitive trimmed `1`,
+/// `true`, `yes`, or `on` enable it, while `0`, `false`, `no`, or `off`
+/// leave it disabled. Any other value refuses startup.
+pub const ENV_TERMINAL: &str = "UNICRON_TERMINAL";
 
 /// Where an effective value came from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -821,6 +828,28 @@ pub fn runner_poll_ms(env: &dyn EnvSource, default: Duration) -> Result<Duration
     Ok(Duration::from_millis(parsed))
 }
 
+/// Whether the opt-in host terminal is enabled (`UNICRON_TERMINAL`).
+///
+/// Fail closed: unset or empty (including whitespace-only) resolves to
+/// `false`. Accepted values are trimmed and matched case-insensitively:
+/// `1`, `true`, `yes`, and `on` enable the terminal; `0`, `false`, `no`, and
+/// `off` leave it disabled. Any other value is a startup error naming the
+/// variable and the accepted values.
+pub fn terminal_enabled(env: &dyn EnvSource) -> Result<bool, ConfigError> {
+    let Some(raw) = env.get(ENV_TERMINAL) else {
+        return Ok(false);
+    };
+    let value = raw.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        _ => Err(ConfigError::Invalid(format!(
+            "`{ENV_TERMINAL}` value `{raw}` is not a usable value: expected one of \
+             `1`, `true`, `yes`, `on` (enable) or `0`, `false`, `no`, `off` (disable)"
+        ))),
+    }
+}
+
 /// The startup error for an environment knob whose value cannot be used:
 /// names the variable and the expected format (the spec requires startup to
 /// refuse with both).
@@ -1167,6 +1196,61 @@ source = \"/tmp/bestpractices\"
         let error = runner_poll_ms(&StaticEnv(&[(ENV_RUNNER_POLL_MS, "0")]), default)
             .expect_err("zero interval");
         assert!(error.to_string().contains(ENV_RUNNER_POLL_MS), "{error}");
+    }
+
+    /// A single environment value backed by a runtime string, so table-driven
+    /// tests can vary the value without needing a `'static` slice.
+    struct OneEnv<'a>(&'a str, &'a str);
+
+    impl EnvSource for OneEnv<'_> {
+        fn get(&self, key: &str) -> Option<String> {
+            (key == self.0 && !self.1.is_empty()).then(|| self.1.to_string())
+        }
+    }
+
+    #[test]
+    fn terminal_enabled_knob_is_fail_closed_and_parsed() {
+        // Unset, empty, and whitespace-only values leave the terminal off.
+        assert!(!terminal_enabled(&StaticEnv(&[])).expect("unset"));
+        assert!(!terminal_enabled(&StaticEnv(&[(ENV_TERMINAL, "")])).expect("empty"));
+        assert!(!terminal_enabled(&StaticEnv(&[(ENV_TERMINAL, "   ")])).expect("whitespace"));
+
+        // Every accepted disabling spelling (case-insensitive, trimmed).
+        for value in [
+            "0", "false", "FALSE", "False", "no", "NO", "off", " off ", " oFf ",
+        ] {
+            assert!(
+                !terminal_enabled(&OneEnv(ENV_TERMINAL, value))
+                    .unwrap_or_else(|error| panic!("`{value}`: {error}")),
+                "`{value}` should disable the terminal"
+            );
+        }
+
+        // Every accepted enabling spelling (case-insensitive, trimmed).
+        for value in [
+            "1", "true", "TRUE", "True", "yes", "YES", "on", " on ", " oN ",
+        ] {
+            assert!(
+                terminal_enabled(&OneEnv(ENV_TERMINAL, value))
+                    .unwrap_or_else(|error| panic!("`{value}`: {error}")),
+                "`{value}` should enable the terminal"
+            );
+        }
+
+        // Unrecognized values refuse startup naming the variable and the
+        // accepted values.
+        for value in ["maybe", "2", "enabled", "truee"] {
+            let error = terminal_enabled(&OneEnv(ENV_TERMINAL, value))
+                .expect_err("invalid value must be refused");
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(ENV_TERMINAL), "{message}");
+            assert!(message.contains(value), "{message}");
+            assert!(message.contains("true"), "{message}");
+            assert!(message.contains("false"), "{message}");
+            assert!(message.contains("yes"), "{message}");
+            assert!(message.contains("on"), "{message}");
+        }
     }
 
     #[test]

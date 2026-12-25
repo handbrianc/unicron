@@ -165,6 +165,7 @@ fn services_with(
         triggers,
         project_bootstrapper: Arc::new(ReadyBootstrapper),
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+        terminal_enabled: false,
     }
 }
 

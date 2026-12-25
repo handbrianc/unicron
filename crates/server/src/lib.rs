@@ -11,6 +11,7 @@
 //! - [`relay`] — OpenCode event relay (session activity, transcript updates).
 //! - [`lifecycle`] — post-Done project lifecycle finalizer (cleanup, archive,
 //!   guidance refresh, commit).
+//! - [`terminal`] — the opt-in host shell WebSocket endpoint (PTY-backed).
 //! - [`proxy`] — the OpenCode reverse proxy (the router's fallback).
 //! - [`serve`] — router construction, bind resolution, and the serve loop.
 //!
@@ -75,6 +76,8 @@ pub mod real;
 pub mod relay;
 #[cfg(feature = "ssr")]
 pub mod serve;
+#[cfg(feature = "ssr")]
+pub mod terminal;
 
 /// Run the dashboard (re-exported so callers use `unicron_server::serve`).
 #[cfg(feature = "ssr")]
