@@ -8,6 +8,7 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::{
+    cmp::Ordering,
     future::Future,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -17,7 +18,7 @@ use crate::dto::{
     KeptPieceInfo, LifecycleDto, OmittedPieceInfo, PlannedSuiteDto, PracticeAttestationInfo,
     ProofArtifactDto, QaAdherenceInfo, SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary,
     TranscriptData, TranscriptMessage, TranscriptModel, TranscriptPart, VerificationPlanDto,
-    compare_transcript_timestamps, parse_session_model,
+    parse_session_model,
 };
 
 /// Accessible theme toggle in the topbar. Its first render is deterministic on
@@ -2476,15 +2477,20 @@ fn transcript_view(
     }
 }
 
-/// Renderable messages in chronological oldest-first order, preserving the
-/// relative order of entries without a timestamp. Blank/unrenderable rows are
-/// suppressed.
+/// Renderable messages in reverse chronological newest-first order, preserving
+/// the relative order of entries without a timestamp at the end.
+/// Blank/unrenderable rows are suppressed.
 fn normalized_messages(messages: &[TranscriptMessage]) -> Vec<&TranscriptMessage> {
     let mut messages: Vec<&TranscriptMessage> = messages
         .iter()
         .filter(|message| message.is_renderable())
         .collect();
-    messages.sort_by(|a, b| compare_transcript_timestamps(a.at.as_deref(), b.at.as_deref()));
+    messages.sort_by(|a, b| match (a.at.as_deref(), b.at.as_deref()) {
+        (Some(a), Some(b)) => b.cmp(a),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    });
     messages
 }
 
@@ -2779,7 +2785,7 @@ mod tests {
     }
 
     #[test]
-    fn transcript_messages_render_chronologically_without_blanks() {
+    fn transcript_messages_render_newest_first_without_blanks() {
         let message = |role: &str, text: &str, at: Option<&str>| TranscriptMessage {
             role: role.to_string(),
             text: text.to_string(),
@@ -2807,7 +2813,7 @@ mod tests {
             .iter()
             .map(|message| message.role.as_str())
             .collect();
-        assert_eq!(roles, vec!["system", "user", "assistant", "model-switched"]);
+        assert_eq!(roles, vec!["model-switched", "assistant", "user", "system"]);
         assert!(message_view(&messages[1]).is_none());
     }
 

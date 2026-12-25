@@ -580,7 +580,8 @@ The transcript pane also shows each assistant turn's model and effort level
 `model-switched` entries as a from → to change of model and effort. Stop
 snapshots retain this metadata so the closed-session fallback shows it too.
 Tool parts render exit codes, truncation markers, and full-output references
-alongside bounded output.
+alongside bounded output. The transcript pane displays entries newest-first so
+the most recent message stays at the top as a session runs.
 
 ## Development
 
