@@ -167,40 +167,77 @@ export async function globalSetup() {
     );
 
     // 3. The dashboard, pointed at the stub; the factory project is a fresh
-    // copy of the fixture under the gitignored `.factory/` directory, seeded
-    // with the bootstrap markers. The board suite runs the in-memory test
+    // copy of the fixture seeded with the bootstrap markers. It lives under
+    // the projects root as a valid project (`factory`) so the board's project
+    // switcher lists it and project-isolation tests can activate it again
+    // after switching away. The server is pinned to it with
+    // UNICRON_PROJECT_PATH. The board suite runs the in-memory test
     // server — `unicron serve` runs the persisted stack and requires Postgres
     // + NATS, which this suite deliberately does not need (the compose
     // harness covers that path).
     const fixtureDir = path.join(here, "fixtures/factory");
-    const factoryDir = path.join(here, ".factory");
-    fs.rmSync(factoryDir, { recursive: true, force: true });
-    fs.cpSync(fixtureDir, factoryDir, { recursive: true });
-    seedBootstrapMarkers(factoryDir);
-    // The projects root for pending-creation markers: cleaned on every run so
-    // progress tests start from a known-empty root (tests seed and clean up
-    // their own unique project folders/markers inside it).
     const projectsRoot = path.join(here, ".projects");
     fs.rmSync(projectsRoot, { recursive: true, force: true });
     fs.mkdirSync(projectsRoot, { recursive: true });
+    const factoryDir = path.join(projectsRoot, "factory");
+    fs.cpSync(fixtureDir, factoryDir, { recursive: true });
+    seedBootstrapMarkers(factoryDir);
     const server = await waitLine(
       path.join(repoRoot, "target/debug/examples/test_server"),
       [],
       factoryDir,
       {
         UNICRON_BIND: "127.0.0.1:0",
+        UNICRON_PROJECT_PATH: factoryDir,
         UNICRON_PROJECTS_ROOT: projectsRoot,
         OPENCODE_BASE_URL: `http://127.0.0.1:${stub.port}`,
         RUST_LOG: "warn",
+        // The host terminal is opt-in: this profile enables it for the
+        // terminal spec while the disabled profile below leaves it off.
+        UNICRON_TERMINAL: "1",
       },
       /unicron dashboard listening on http:\/\/127\.0\.0\.1:(\d+)/,
       "unicron server",
       children,
     );
 
+    // 4. The disabled dashboard: a separate fixture copy with an ephemeral
+    // port and UNICRON_TERMINAL explicitly empty so the terminal UI/endpoint
+    // must stay absent even when the parent environment sets the knob.
+    const factoryDisabledDir = path.join(here, ".factory-disabled");
+    fs.rmSync(factoryDisabledDir, { recursive: true, force: true });
+    fs.cpSync(fixtureDir, factoryDisabledDir, { recursive: true });
+    seedBootstrapMarkers(factoryDisabledDir);
+    const projectsDisabledRoot = path.join(here, ".projects-disabled");
+    fs.rmSync(projectsDisabledRoot, { recursive: true, force: true });
+    fs.mkdirSync(projectsDisabledRoot, { recursive: true });
+    const disabledServer = await waitLine(
+      path.join(repoRoot, "target/debug/examples/test_server"),
+      [],
+      factoryDisabledDir,
+      {
+        UNICRON_BIND: "127.0.0.1:0",
+        UNICRON_PROJECTS_ROOT: projectsDisabledRoot,
+        OPENCODE_BASE_URL: `http://127.0.0.1:${stub.port}`,
+        RUST_LOG: "warn",
+        UNICRON_TERMINAL: "",
+      },
+      /unicron dashboard listening on http:\/\/127\.0\.0\.1:(\d+)/,
+      "unicron disabled server",
+      children,
+    );
+
     fs.writeFileSync(
       stateFile,
-      JSON.stringify({ stubPort: stub.port, serverPort: server.port }, null, 2),
+      JSON.stringify(
+        {
+          stubPort: stub.port,
+          serverPort: server.port,
+          disabledServerPort: disabledServer.port,
+        },
+        null,
+        2,
+      ),
     );
 
     // Hand the handles to teardown (it kills them).

@@ -50,9 +50,13 @@ CLI), and reuses an already-running one otherwise.
    git, initializes OpenSpec, indexes the project with CodeGraph and wires its
    OpenCode MCP entry, registers the `oh-my-opencode-slim` plugin in the
    project's OpenCode config, and runs OpenCode `/init` to create the
-   project's own `AGENTS.md`. The active project persists across restarts; creating another
-   project rebinds the factory at run time (old tickets stay on the board and
-   keep working against their own folder). Existing projects missing any
+   project's own `AGENTS.md`. The active project persists across restarts;
+   creating another project rebinds the factory at run time and the board shows
+   only the active project's stories. Each project is an independent context:
+   its tickets, OpenSpec changes, sessions, and code work stay in its own
+   folder, and other projects' tickets are hidden and refused until that
+   project is activated again from the board's project strip. Existing
+   projects missing any
    bootstrap piece are backfilled before a ticket is created, a session opens,
    a trigger is re-derived, or a role step runs; a failed bootstrap refuses
    that work. To pin an existing directory as the factory project instead,
@@ -285,6 +289,24 @@ per role step, a character count defaulting to 12000; over-budget selections
 are omitted in selection order with a warning). All expect a positive
 integer; an unparsable or zero value refuses startup with an error naming the
 variable.
+`UNICRON_TERMINAL=1` (also `true`, `yes`, or `on`; any other value refuses
+startup naming the variable) opts into the dashboard's **Host shell** terminal:
+the topbar terminal control opens an interactive `bash` PTY in the environment
+of the Unicron server process itself — the local machine for `unicron serve`,
+or the `app` container under Compose — as the Unicron user, inheriting its
+working directory and environment. It is off by default and requires a
+same-origin browser WebSocket (``/api/terminal``) whose `Host` and `Origin`
+are in the server's trusted-host allowlist: loopback names/IPs (and the
+configured bind IP) by default, plus comma-separated hosts from
+`UNICRON_TERMINAL_ALLOWED_HOSTS` when the dashboard is reached through a LAN
+hostname/IP. When the dashboard binds a non-loopback address, startup warns
+that anyone reaching it can execute arbitrary commands as the Unicron user.
+The dashboard has no authentication in v0, so enable this only on a
+trusted/loopback deployment. The terminal panel
+uses locally vendored xterm.js assets served by the dashboard (no external
+network); closing the panel terminates its shell. This is not a shell on the
+Docker host outside the container — use the host toolchain/OpenCode route above
+for host commands.
 `UNICRON_LEAN_VERIFIER_SOCKET` points the app to the verifier's private Unix
 socket; it is required to accept intent proofs. The worker's
 `UNICRON_LEAN_BIN` selects the Lean binary (the Compose image pins Lean 4.37.0
@@ -444,6 +466,15 @@ project's own `/init` run, not from the unicron checkout or the bestpractices
 sidecar. Bootstrap failures roll a new folder back before it binds or
 persists; an existing project whose backfill fails refuses ticket creation,
 session opening, and agent work until the missing pieces can be created.
+Projects are listed under the board's project strip (and `GET /api/projects`)
+and can be activated with `POST /api/projects/{name}/activate` (or the
+`activate_project` server function): activation validates the name, bootstraps
+missing pieces, persists and swaps the active binding, and refreshes the board
+to that project's own tickets. Only the active project's tickets are visible or
+actionable; ticket detail, mutations, sessions, transcripts, reconcile, work
+gates, and role steps refuse or skip tickets from other projects, and change-id
+reservation de-collides only within the target project. Unbound boards show no
+tickets.
 
 OpenCode v2 always answers behind HTTP basic auth. A spawned server runs
 with the environment's `OPENCODE_PASSWORD` when one is set, and otherwise
@@ -652,6 +683,10 @@ CI (`.github/workflows/ci.yml`) runs on pull requests targeting `main` and
 pushes to `main`: Rust formatting, workspace and hydrate clippy, workspace
 tests, strict OpenSpec validation, the Playwright dev suite, and an image
 provenance label check.
+
+The BDD features under `e2e/features/` are generated into Playwright tests by
+`bddgen` before `cd e2e && npm test`; server-side runtime BDD scenarios run as
+`cargo test -p unicron-server --test project_isolation_bdd`.
 
 The server crate's two render configurations are mutually exclusive:
 default features build the Axum server (`ssr`), and the WASM islands

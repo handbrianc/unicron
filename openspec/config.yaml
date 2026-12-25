@@ -233,8 +233,24 @@ context: |
     when a root is configured, and the board then offers creation. Tickets
     carry the project they were created under (`tickets.project`): their
     OpenSpec docs, drafts, recorded results, and sessions always address
-    that folder, so creating a new project and switching never misroutes
-    old tickets; the board shows all tickets regardless of project.
+    that folder. Projects are isolated contexts (isolate-project-contexts):
+    the board returns and renders only the active project's tickets (an
+    unbound board shows none), change-id reservation de-collides only against
+    the target project's tickets and changes, and ticket detail, mutations,
+    session open/stop, transcript reads, reconcile, work gates, and role steps
+    refuse or skip tickets stamped to any other project (legacy unstamped rows
+    use the boot binding; when it is not active they are likewise hidden and
+    refused). Existing projects under the projects root are listed
+    (`GET /api/projects`, `BoardData.projects`) and can be activated by name
+    (`POST /api/projects/{name}/activate`, `activate_project` server fn, and
+    project switch controls in the board's project strip): activation
+    validates the name, bootstraps missing pieces, persists the active
+    project, swaps the live binding, and refreshes the board so its own stories
+    return; non-active project tickets never open sessions or build code while
+    another project is active. Executable behavior-driven scenarios for these
+    acceptance criteria live under `e2e/features/` (Playwright BDD, run by
+    `cd e2e && npm test`) and `crates/server/tests/features/` (cucumber-rs,
+    run by `cargo test -p unicron-server --test project_isolation_bdd`).
   - `serve` brings up OpenCode itself: an endpoint that already answers is
     reused; otherwise (loopback only) unicron spawns `opencode serve` on the
     configured host/port and waits, bounded. OpenCode v2 always requires
@@ -265,6 +281,23 @@ context: |
     (traversal-proof). The CLI's OpenCode health check (`init`, `status`)
     falls back to probing through the dashboard's proxy when the direct URL
     is not published on the machine it runs on.
+  - Host shell terminal (host-shell-terminal): `UNICRON_TERMINAL`
+    (`1`/`true`/`yes`/`on`, default off; other values refuse startup) opts
+    into a dashboard **Host shell** panel and same-origin WebSocket
+    `GET /api/terminal` backed by an interactive bash PTY in the Unicron
+    server process environment (host for `unicron serve`, app container under
+    Compose; server user, cwd, env, `TERM`). Client binary frames are raw
+    input bytes, text control JSON resizes the PTY (`cols`/`rows` 1..=1000),
+    server binary frames are raw PTY output, and server text JSON carries
+    `error`/`exit` notices; closing the panel/socket kills and reaps the
+    shell and releases the PTY. Upgrade requires a present same-origin
+    `Origin` matching `Host` (403 otherwise, no PTY allocated); disabled
+    requests answer 404 before upgrade. Enabled non-loopback binds warn that
+    arbitrary commands are reachable as the Unicron process user. Vendored
+    local xterm.js 6.0.0 + addon-fit 0.11.0 assets load on demand from
+    `/assets/terminal/*`; the panel is theme-token aware, accessible, and
+    absent when disabled. No auth beyond the v0 unauthenticated dashboard
+    trust model; this is not a Docker-host-outside-container shell.
   - Integration tests skip (with a notice) when Postgres/NATS are not
     reachable, so `cargo test --workspace` passes on fresh clones.
   - Streaming tool transcript (stream-tool-transcript): the board transcript

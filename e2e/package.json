@@ -4,10 +4,11 @@
   "type": "module",
   "description": "Playwright suite for the unicron factory board (tasks 7.2-7.5).",
   "scripts": {
-    "test": "playwright test"
+    "test": "bddgen && playwright test"
   },
   "devDependencies": {
     "@playwright/test": "^1.56.0",
-    "@types/node": "^24.19.4"
+    "@types/node": "^24.19.4",
+    "playwright-bdd": "^10.0.0"
   }
 }

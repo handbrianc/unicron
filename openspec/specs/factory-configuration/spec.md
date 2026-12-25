@@ -19,7 +19,12 @@ projects root is configured. Configuration SHALL also accept a projects root
 (`[projects] root` in `unicron.toml`, overridden by `UNICRON_PROJECTS_ROOT`;
 empty environment values mean unset; relative values resolve against the
 configuration directory; provenance reported like every other value), from
-which dashboard-created projects are built.
+which dashboard-created projects are built. Only the active project SHALL be
+visible on the board and allowed to execute ticket work: tickets stamped to a
+different project (including legacy unstamped tickets whose boot fallback
+project is not active) SHALL be excluded from the board and refused by ticket
+reads, mutations, sessions, transcripts, triggers, reconcile, and role steps.
+Creating or activating a project rebinds the instance to it immediately.
 
 #### Scenario: Bound instance operates on its project
 - **WHEN** `unicron serve` starts with a resolved project binding
@@ -41,6 +46,10 @@ which dashboard-created projects are built.
 #### Scenario: Persisted binding whose directory vanished
 - **WHEN** the persisted active project's directory no longer exists at startup
 - **THEN** the server warns, starts unbound, and offers project creation
+
+#### Scenario: Non-active project ticket work is refused
+- **WHEN** a ticket is stamped to a project other than the active binding
+- **THEN** board reads exclude it, ticket mutations and session actions refuse it, and runtime work triggers or reconcile passes do not execute it
 
 ### Requirement: Per-role model configuration
 
@@ -332,10 +341,17 @@ back and leave the binding and persisted state unchanged.
 
 #### Scenario: Switching projects keeps old tickets working
 
-- **WHEN** a new project is created while tickets from a previous project are on the board
-- **THEN** the board still shows the old tickets and their OpenSpec documents,
-  change reservations, and agent sessions continue to address the folder they
-  were created under
+- **WHEN** a new project is created while tickets from a previous project exist
+- **THEN** the board shows only the new active project's tickets; the old
+  tickets keep their OpenSpec documents, change reservations, and session
+  addressing inside their stamped folder, and are shown again when their
+  project is activated. No ticket from the previous project is readable or
+  actionable through the new active project's context.
+
+#### Scenario: Creating a project isolates the previous project's tickets
+
+- **WHEN** a new project is created while tickets from a previous project exist
+- **THEN** the board response contains none of the previous project's tickets and only tickets stamped to the new active project are returned
 
 ### Requirement: Created projects are free of unicron's own files
 
@@ -779,3 +795,28 @@ arguments when building images.
 #### Scenario: README documents volumes and build provenance
 - **WHEN** a reader seeks deployment guidance in the README
 - **THEN** it documents the OpenCode named volumes, the UID/GID runtime identity, and the build provenance build arguments
+
+### Requirement: Existing projects can be listed and activated
+
+When a projects root is configured, unicron SHALL list the existing project
+folders under the projects root and SHALL allow the operator to activate one by
+name. Activation SHALL validate the name, verify the folder exists as a
+directory, bootstrap any missing project pieces before binding, persist the
+activated project as active, swap the live binding, and publish a board refresh.
+An activation failure SHALL NOT change the active binding.
+
+#### Scenario: Existing projects are listed
+- **WHEN** the board data or project listing API is read
+- **THEN** it includes the existing project folders on the projects root (valid project-name directories, sorted by name)
+
+#### Scenario: Operator activates an existing project
+- **WHEN** the operator activates an existing project by a valid name
+- **THEN** its folder is verified and bootstrapped as needed, it becomes the persisted and live active project, and the board shows only that project's tickets
+
+#### Scenario: Activating a missing project is refused
+- **WHEN** the operator activates a name that does not exist under the projects root
+- **THEN** activation is refused with `project_not_found` and the active binding is unchanged
+
+#### Scenario: Activation bootstrap failure is refused
+- **WHEN** bootstrapping the activated project fails
+- **THEN** activation fails with `project_bootstrap` and the active binding stays on the previous project

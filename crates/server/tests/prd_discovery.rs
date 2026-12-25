@@ -94,6 +94,8 @@ fn test_app_with_handle(
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         prd_proof_verifier: verifier,
         best_practices_library: None,
+        terminal_enabled: false,
+        terminal_allowed_hosts: Vec::new(),
     };
     let router = build_router(services.clone());
     TestApp {

@@ -8,15 +8,48 @@ The Kanban board is the factory's visual control plane: it shows every ticket's 
 
 ### Requirement: Board renders the pipeline as left-to-right columns
 
-The board SHALL display the factory pipeline statuses (idea, proposed, ready, implementing, verifying, done, blocked) as columns ordered left to right, with each ticket rendered as a card in its current status column.
+The board SHALL display all nineteen role-backed statuses as left-to-right
+columns in lifecycle order. The existing statuses cover Product Manager
+(`idea`), Software Architect (`proposed`), Delivery Manager (`ready`), Software
+Engineer (`implementing`), QA Engineer (`verifying`), Head of Engineering / CTO
+(`done`), and Engineering Manager / human escalation (`blocked`). The additional
+role statuses SHALL be `ux_researcher` (UX Researcher), `product_designer`
+(Product Designer), `frontend_engineer` (Frontend Engineer), `data_engineer`
+(Data Engineer), `ai_ml_engineer` (AI/ML Engineer), `platform_engineer`
+(Platform Engineer), `security_engineer` (Security Engineer),
+`technical_writer` (Technical Writer), `devops_release_engineer` (DevOps /
+Release Engineer), `site_reliability_engineer` (Site Reliability Engineer),
+`support_engineer` (Support Engineer), and `privacy_compliance_engineer`
+(Privacy & Compliance Engineer). Each ticket SHALL render as a card in its
+current status column.
 
 #### Scenario: Board loads with tickets
 - **WHEN** a user opens the dashboard
-- **THEN** all configured columns appear in pipeline order and every active ticket is rendered as a card in its status column
+- **THEN** all nineteen columns appear in lifecycle order and every active ticket is rendered as a card in its status column
+
+#### Scenario: Role statuses have readable labels
+- **WHEN** the board renders the new role columns
+- **THEN** each column title shows the role's human-readable job title (for example `UX Researcher`, `AI/ML Engineer`, and `Privacy & Compliance Engineer`) while its `data-column` attribute remains the snake_case status slug
 
 #### Scenario: Empty board
 - **WHEN** no tickets exist
-- **THEN** the board renders all columns with an empty-state hint explaining how to create the first ticket
+- **THEN** the board renders all nineteen columns with an empty-state hint explaining how to create the first ticket
+
+### Requirement: New role statuses do not alter the automated pipeline
+
+The twelve added role statuses SHALL be valid persisted and wire statuses with
+no default agent role, and SHALL NOT be inserted into the automatic
+`idea -> proposed -> ready -> implementing -> verifying -> done` transition
+chain. Advancing a ticket SHALL continue to follow that existing pipeline
+sequence.
+
+#### Scenario: Existing pipeline remains unchanged
+- **WHEN** a ticket advances from a pipeline status
+- **THEN** the available next status is the existing pipeline successor, never an adjacent role column
+
+#### Scenario: Role status without configured role
+- **WHEN** a ticket occupies one of the new role statuses
+- **THEN** no agent is invoked and the ticket waits until a role is configured; manual pipeline advances are unsupported because these statuses have no pipeline successor and the board offers no advance action for them
 
 ### Requirement: Board updates live
 
@@ -340,3 +373,33 @@ specified.
 
 - **WHEN** a transcript contains a system prompt message
 - **THEN** the pane presents it as a collapsed detail block that the user can expand
+
+### Requirement: The board shows only the active project's stories and lets the operator switch projects
+
+The board SHALL render tickets belonging to the active factory project only.
+Tickets stamped to another project (or legacy tickets whose boot-fallback
+project is not active) SHALL NOT appear on the board. The project strip SHALL
+list the existing projects under the projects root and SHALL let the operator
+activate another project, after which the board refetches and shows that
+project's own stories. The project path referenced in the project strip SHALL
+be the same project whose tickets and code work are active.
+
+#### Scenario: Create a new project and see an empty independent board
+- **WHEN** the operator creates a second project after tickets existed in the first project
+- **THEN** the board refetches to the second project's path and shows no tickets from the first project
+
+#### Scenario: New ticket appears only in its own project's board
+- **WHEN** the operator creates a ticket while a project is active
+- **THEN** the ticket is stamped to that active project, reserved inside that project's OpenSpec changes, and appears on that project's board only
+
+#### Scenario: Switch to an existing project shows its own stories
+- **WHEN** the operator activates another existing project from the project strip
+- **THEN** the board refetches and displays only that project's tickets, and ticket actions operate on that project's tickets
+
+#### Scenario: Stale cross-project action is refused
+- **WHEN** a ticket action targets a ticket that is not in the active project
+- **THEN** the action is refused with a clear project mismatch error and no code or status mutation happens in the other project
+
+#### Scenario: Project list in board data
+- **WHEN** the board payload is read while a projects root is configured
+- **THEN** it includes the existing project names and paths alongside the active project path

@@ -14,10 +14,10 @@
 //!
 //! Deployment knobs are environment-only and resolved before any backing
 //! service is touched: `UNICRON_PG_MAX_CONNECTIONS`,
-//! `UNICRON_RUNNER_POLL_MS`, and
-//! `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` (positive integer character
-//! count, default 12,000). An unparsable or zero value refuses startup naming
-//! the variable.
+//! `UNICRON_RUNNER_POLL_MS`, `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS`
+//! (positive integer character count, default 12,000), and `UNICRON_TERMINAL`
+//! (opt-in host terminal, disabled unless explicitly enabled). An unparsable
+//! or zero value refuses startup naming the variable.
 //!
 //! What runs beside the board:
 //!
@@ -49,7 +49,7 @@ use futures_util::future::BoxFuture;
 use tracing::{debug, error, info, warn};
 use unicron_config::{
     Config, ProcessEnv, ROLES, ValueSource, load_sidecar, pg_max_connections, piece_budget_chars,
-    runner_poll_ms,
+    runner_poll_ms, terminal_enabled as resolve_terminal_enabled,
 };
 use unicron_core::gate::{
     GateKind, GateResult, check_definition_of_done, check_definition_of_ready,
@@ -158,6 +158,8 @@ pub async fn start(
     let max_connections = pg_max_connections(&ProcessEnv)?;
     let poll_interval = runner_poll_ms(&ProcessEnv, DEFAULT_RUNNER_POLL_MS)?;
     let piece_budget = piece_budget_chars(&ProcessEnv, DEFAULT_PIECE_BUDGET_CHARS)?;
+    let terminal_enabled = resolve_terminal_enabled(&ProcessEnv)?;
+    let terminal_allowed_hosts = crate::state::terminal_host_allowlist(config);
     let sidecar = load_sidecar(config.sidecar_source())
         .map_err(|error| anyhow::anyhow!("loading configured bestpractices sidecar: {error}"))?;
     let library = Arc::new(sidecar.library);
@@ -243,6 +245,8 @@ pub async fn start(
                 as Arc<dyn crate::prd::PrdProofVerifier>
         }),
         best_practices_library: Some(library.clone()),
+        terminal_enabled,
+        terminal_allowed_hosts,
     };
 
     // The shutdown watch stays open for the process lifetime: the sender
@@ -590,6 +594,18 @@ pub async fn reconcile_once(
         chrono::Duration::from_std(interval).unwrap_or_else(|_| chrono::Duration::seconds(1));
     let now = chrono::Utc::now();
     for mut ticket in tickets {
+        // Scope each ticket to the live active project (design D5) under the
+        // binding lock: B may have activated while tickets were loading or an
+        // earlier ticket was processed, and the whole per-ticket pass (disk
+        // refresh/attachment, persistence, bootstrap, trigger) must stay on
+        // one binding so a switch cannot invalidate the checked context.
+        let _guard = services.lock_binding().await;
+        let Some(active) = services.project.get() else {
+            continue;
+        };
+        if !services.ticket_in_project(&ticket, &active) {
+            continue;
+        }
         if matches!(ticket.status, Status::Done | Status::Blocked) {
             continue;
         }
@@ -602,7 +618,7 @@ pub async fn reconcile_once(
                 .latest_gate_result(GateKind::DefinitionOfReady)
                 .is_some_and(|result| !result.approved)
         {
-            match services.refresh_ready_inputs(ticket.id).await {
+            match services.refresh_ready_inputs_locked(ticket.id).await {
                 Ok(Some(refreshed)) => ticket = refreshed,
                 Ok(None) => {}
                 Err(error) => {
@@ -649,7 +665,7 @@ pub async fn reconcile_once(
                         )
                     })
             {
-                match services.attach_drafted_proposal(ticket.id).await {
+                match services.attach_drafted_proposal_locked(ticket.id).await {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => {
@@ -685,7 +701,10 @@ pub async fn reconcile_once(
             debug!(ticket = %ticket.id, %role, "step session is in flight; the trigger waits");
             continue;
         }
-        if let Err(error) = services.ensure_ticket_project_bootstrapped(&ticket).await {
+        if let Err(error) = services
+            .ensure_ticket_project_bootstrapped_locked(&ticket)
+            .await
+        {
             warn!(
                 ticket = %ticket.id,
                 "project bootstrap refused the work trigger: {error}"

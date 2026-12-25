@@ -32,12 +32,13 @@ impl ApiError {
 
     fn from_action(error: MutationError) -> Self {
         let status = match error.code.as_str() {
-            "ticket_not_found" | "not_found" => StatusCode::NOT_FOUND,
+            "ticket_not_found" | "not_found" | "project_not_found" => StatusCode::NOT_FOUND,
             // Conflicts with the instance's state: a refused gate, an illegal
-            // move, an existing project folder, or no bound project to create
-            // a ticket in (a retry after creating one can succeed).
+            // move, an existing project folder, a pending project creation, a
+            // ticket outside the active project, or no bound project to
+            // create a ticket in (a retry after creating one can succeed).
             "gate_refused" | "illegal_transition" | "invalid_state" | "project_exists"
-            | "no_project" => StatusCode::CONFLICT,
+            | "project_pending" | "no_project" | "wrong_project" => StatusCode::CONFLICT,
             "invalid_input" | "invalid_status" | "invalid_case" | "invalid_name" => {
                 StatusCode::BAD_REQUEST
             }
@@ -90,6 +91,16 @@ pub async fn health() -> &'static str {
 
 pub async fn board(State(services): State<AppServices>) -> ApiResult<BoardData> {
     Ok(Json(services.board().await.map_err(ApiError::from_action)?))
+}
+
+/// The projects available under the configured projects root (design D6).
+pub async fn list_projects(State(services): State<AppServices>) -> ApiResult<Vec<ProjectData>> {
+    Ok(Json(
+        services
+            .available_projects()
+            .await
+            .map_err(ApiError::from_action)?,
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -174,6 +185,20 @@ pub async fn create_project(
         .await
         .map_err(ApiError::from_action)?;
     Ok((StatusCode::CREATED, Json(project)))
+}
+
+/// Activate an existing project under the projects root, restoring its own
+/// story set on the board (design D6).
+pub async fn activate_project(
+    State(services): State<AppServices>,
+    Path(name): Path<String>,
+) -> ApiResult<ProjectData> {
+    Ok(Json(
+        services
+            .activate_project(&name)
+            .await
+            .map_err(ApiError::from_action)?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]

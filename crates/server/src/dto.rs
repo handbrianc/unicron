@@ -111,15 +111,39 @@ pub struct IntakeInfo {
     pub acceptance: Vec<String>,
 }
 
-/// Board columns in pipeline order (matches `unicron_core::Status::ALL`).
-pub const COLUMNS: [&str; 7] = [
+/// Board columns in left-to-right lifecycle order, covering all nineteen
+/// bestpractices job-role statuses (matches `unicron_core::Status::ALL`).
+pub const COLUMNS: [&str; 19] = [
+    "idea",
+    "ux_researcher",
+    "product_designer",
+    "proposed",
+    "ready",
+    "implementing",
+    "frontend_engineer",
+    "data_engineer",
+    "ai_ml_engineer",
+    "platform_engineer",
+    "security_engineer",
+    "technical_writer",
+    "verifying",
+    "devops_release_engineer",
+    "site_reliability_engineer",
+    "support_engineer",
+    "privacy_compliance_engineer",
+    "done",
+    "blocked",
+];
+
+/// The automated pipeline sequence a ticket advances through left to right.
+/// Role-lane columns inserted into [`COLUMNS`] do not change this sequence.
+pub const PIPELINE: [&str; 6] = [
     "idea",
     "proposed",
     "ready",
     "implementing",
     "verifying",
     "done",
-    "blocked",
 ];
 
 #[cfg(all(test, feature = "ssr"))]
@@ -136,6 +160,14 @@ mod tests {
             .map(|status| status.to_string())
             .collect();
         assert_eq!(super::COLUMNS.as_slice(), expected.as_slice());
+
+        let mut pipeline = vec![Status::Idea.to_string()];
+        let mut current = Status::Idea;
+        while let Some(next) = current.next_pipeline() {
+            pipeline.push(next.to_string());
+            current = next;
+        }
+        assert_eq!(super::PIPELINE.as_slice(), pipeline.as_slice());
     }
 
     #[test]
@@ -655,6 +687,17 @@ pub struct BoardData {
     /// creation is pending.
     #[serde(default)]
     pub project_creation: Option<ProjectCreationProgress>,
+    /// Projects available under the configured projects root (design D6),
+    /// sorted by name; the board's project strip lists them as switch
+    /// controls. Empty when no root is configured; serde-defaulted for
+    /// compatibility with older payloads.
+    #[serde(default)]
+    pub projects: Vec<ProjectData>,
+    /// Whether the opt-in host terminal is enabled (`UNICRON_TERMINAL`); the
+    /// board only renders its terminal control when true. Serde-defaulted so
+    /// older payloads stay compatible.
+    #[serde(default)]
+    pub terminal_enabled: bool,
 }
 
 /// A created factory project (design D5): the name is the top-level folder
@@ -708,8 +751,9 @@ pub struct MutationError(Box<MutationErrorInner>);
 pub struct MutationErrorInner {
     /// `ticket_not_found` | `gate_refused` | `illegal_transition` |
     /// `invalid_state` | `invalid_status` | `invalid_case` | `invalid_input`
-    /// | `no_project` | `invalid_name` | `project_exists` |
-    /// `no_projects_root` | `storage` | `gateway` | `internal`.
+    /// | `no_project` | `wrong_project` | `invalid_name` | `project_exists` |
+    /// `project_not_found` | `no_projects_root` | `project_bootstrap` |
+    /// `storage` | `gateway` | `internal`.
     pub code: String,
     pub message: String,
     /// Gate slug for `gate_refused` (`proposal`, `definition_of_ready`,

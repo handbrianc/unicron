@@ -41,6 +41,9 @@ tokio-tungstenite = { version = "0.29", optional = true, features = [
     "rustls-tls-webpki-roots",
 ] }
 base64 = { version = "0.22", optional = true }
+# The opt-in host terminal's PTY allocation/spawn/resize. Pinned in workspace
+# dependencies; only the native `ssr` server needs it (not the WASM hydrate build).
+portable-pty = { workspace = true, optional = true }
 
 # --- real stack (ssr only): the NATS orchestrator lane (task 8.1) ---
 async-nats = { version = "0.53", optional = true }
@@ -93,6 +96,7 @@ ssr = [
     "dep:reqwest",
     "dep:tokio-tungstenite",
     "dep:base64",
+    "dep:portable-pty",
     # The persisted stack: Postgres ports + NATS orchestrator.
     "unicron-core/postgres",
     "dep:unicron-orchestrator",
@@ -114,6 +118,8 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
 ] }
 tempfile = "3"
+# Executable Gherkin scenarios for the project-isolation OpenSpec change.
+cucumber = "0.23"
 
 # The stub OpenCode server the Playwright suite points unicron at. It lives in
 # dev-dependencies so the example binary pulls no extra deps into the release
