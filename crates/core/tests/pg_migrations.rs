@@ -116,7 +116,21 @@ async fn migrations_create_the_baseline_schema() {
         );
     }
 
-    // The status column is constrained to the seven domain statuses.
+    // The status column is constrained to the nineteen role-backed domain
+    // statuses.
+    let accepted = sqlx::query(
+        "INSERT INTO tickets (id, title, status, created_at, updated_at,
+             consecutive_failures, failure_history, gate_results)
+         VALUES ($1, 'role lane', 'ux_researcher', now(), now(), 0, '[]'::jsonb, '[]'::jsonb)",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .execute(&pool)
+    .await;
+    assert!(
+        accepted.is_ok(),
+        "the status CHECK constraint must accept role-backed statuses: {accepted:?}"
+    );
+
     let bogus = sqlx::query(
         "INSERT INTO tickets (id, title, status, created_at, updated_at,
              consecutive_failures, failure_history, gate_results)

@@ -668,7 +668,7 @@ mod tests {
                     .expect("definition of done is met");
                     save_and_publish(stack, &mut ticket).await;
                 }
-                Status::Done | Status::Blocked => {
+                _ => {
                     panic!("no work trigger is published for {trigger:?}");
                 }
             }

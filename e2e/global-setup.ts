@@ -192,15 +192,52 @@ export async function globalSetup() {
         UNICRON_PROJECTS_ROOT: projectsRoot,
         OPENCODE_BASE_URL: `http://127.0.0.1:${stub.port}`,
         RUST_LOG: "warn",
+        // The host terminal is opt-in: this profile enables it for the
+        // terminal spec while the disabled profile below leaves it off.
+        UNICRON_TERMINAL: "1",
       },
       /unicron dashboard listening on http:\/\/127\.0\.0\.1:(\d+)/,
       "unicron server",
       children,
     );
 
+    // 4. The disabled dashboard: a separate fixture copy with an ephemeral
+    // port and UNICRON_TERMINAL explicitly empty so the terminal UI/endpoint
+    // must stay absent even when the parent environment sets the knob.
+    const factoryDisabledDir = path.join(here, ".factory-disabled");
+    fs.rmSync(factoryDisabledDir, { recursive: true, force: true });
+    fs.cpSync(fixtureDir, factoryDisabledDir, { recursive: true });
+    seedBootstrapMarkers(factoryDisabledDir);
+    const projectsDisabledRoot = path.join(here, ".projects-disabled");
+    fs.rmSync(projectsDisabledRoot, { recursive: true, force: true });
+    fs.mkdirSync(projectsDisabledRoot, { recursive: true });
+    const disabledServer = await waitLine(
+      path.join(repoRoot, "target/debug/examples/test_server"),
+      [],
+      factoryDisabledDir,
+      {
+        UNICRON_BIND: "127.0.0.1:0",
+        UNICRON_PROJECTS_ROOT: projectsDisabledRoot,
+        OPENCODE_BASE_URL: `http://127.0.0.1:${stub.port}`,
+        RUST_LOG: "warn",
+        UNICRON_TERMINAL: "",
+      },
+      /unicron dashboard listening on http:\/\/127\.0\.0\.1:(\d+)/,
+      "unicron disabled server",
+      children,
+    );
+
     fs.writeFileSync(
       stateFile,
-      JSON.stringify({ stubPort: stub.port, serverPort: server.port }, null, 2),
+      JSON.stringify(
+        {
+          stubPort: stub.port,
+          serverPort: server.port,
+          disabledServerPort: disabledServer.port,
+        },
+        null,
+        2,
+      ),
     );
 
     // Hand the handles to teardown (it kills them).

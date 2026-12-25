@@ -25,6 +25,28 @@
   --space-4: 16px;
   --font: system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  /* Host terminal palette (xterm.js) matched to the light appearance. */
+  --term-bg: #ffffff;
+  --term-fg: #1d2430;
+  --term-cursor: #2f6fed;
+  --term-selection: rgba(47, 111, 237, 0.24);
+  --term-black: #1d2430;
+  --term-red: #b42318;
+  --term-green: #12805c;
+  --term-yellow: #7a4b00;
+  --term-blue: #2f6fed;
+  --term-magenta: #8b3fb3;
+  --term-cyan: #0d7483;
+  --term-white: #57606a;
+  --term-bright-black: #4b5563;
+  --term-bright-red: #d92d20;
+  --term-bright-green: #17915f;
+  --term-bright-yellow: #a16207;
+  --term-bright-blue: #4b83f5;
+  --term-bright-magenta: #a855c7;
+  --term-bright-cyan: #0e91a3;
+  --term-bright-white: #1d2430;
 }
 
 /* Explicit light wins over a dark OS preference: the dark media block below
@@ -53,6 +75,28 @@
     --active-ring: rgba(63, 185, 80, 0.35);
     --focus-ring: #8ab4ff;
     --shadow: rgba(0, 0, 0, 0.55);
+
+    /* Host terminal palette (xterm.js) matched to the dark appearance. */
+    --term-bg: #0f1419;
+    --term-fg: #e7edf4;
+    --term-cursor: #7aa7ff;
+    --term-selection: rgba(122, 167, 255, 0.3);
+    --term-black: #6e7681;
+    --term-red: #ff7b72;
+    --term-green: #3fb950;
+    --term-yellow: #d29922;
+    --term-blue: #79c0ff;
+    --term-magenta: #d2a8ff;
+    --term-cyan: #56d4dd;
+    --term-white: #b1bac4;
+    --term-bright-black: #8b949e;
+    --term-bright-red: #ffa198;
+    --term-bright-green: #56d364;
+    --term-bright-yellow: #e3b341;
+    --term-bright-blue: #a5d6ff;
+    --term-bright-magenta: #e2c5ff;
+    --term-bright-cyan: #76e3ea;
+    --term-bright-white: #f0f6fc;
   }
 }
 
@@ -73,6 +117,28 @@
   --active-ring: rgba(63, 185, 80, 0.35);
   --focus-ring: #8ab4ff;
   --shadow: rgba(0, 0, 0, 0.55);
+
+  /* Host terminal palette (xterm.js) matched to the dark appearance. */
+  --term-bg: #0f1419;
+  --term-fg: #e7edf4;
+  --term-cursor: #7aa7ff;
+  --term-selection: rgba(122, 167, 255, 0.3);
+  --term-black: #6e7681;
+  --term-red: #ff7b72;
+  --term-green: #3fb950;
+  --term-yellow: #d29922;
+  --term-blue: #79c0ff;
+  --term-magenta: #d2a8ff;
+  --term-cyan: #56d4dd;
+  --term-white: #b1bac4;
+  --term-bright-black: #8b949e;
+  --term-bright-red: #ffa198;
+  --term-bright-green: #56d364;
+  --term-bright-yellow: #e3b341;
+  --term-bright-blue: #a5d6ff;
+  --term-bright-magenta: #e2c5ff;
+  --term-bright-cyan: #76e3ea;
+  --term-bright-white: #f0f6fc;
 }
 
 body {
@@ -104,8 +170,18 @@ body {
   letter-spacing: 0.02em;
 }
 
-.topbar-theme {
+.topbar-actions {
   margin-left: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.topbar-theme {
   flex: 0 0 auto;
 }
 

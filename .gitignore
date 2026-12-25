@@ -12,7 +12,9 @@ e2e/.browser-libs/
 e2e/.browser-libs
 e2e/.compose-factory/
 e2e/.factory/
+e2e/.factory-disabled/
 e2e/.projects/
+e2e/.projects-disabled/
 unicron.toml
 .env
 docker-compose.override.yml

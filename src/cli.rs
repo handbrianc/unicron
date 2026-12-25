@@ -242,7 +242,7 @@ fn render_table(rows: &[[String; 5]]) -> String {
         .join("\n")
 }
 
-/// The board section of `status`: counts per column in `Status::ALL` (pipeline)
+/// The board section of `status`: counts per column in `Status::ALL` (board)
 /// order, then the blocked tickets with their escalation case + reason;
 /// `board: no tickets` when the board has none.
 fn format_board_section(board: &Value) -> String {
@@ -390,8 +390,13 @@ mod tests {
         let section = format_board_section(&board);
         assert!(
             section.contains(
-                "board:\n  idea: 1  proposed: 0  ready: 0  implementing: 0  \
-                 verifying: 0  done: 1  blocked: 1"
+                "board:\n  idea: 1  ux_researcher: 0  product_designer: 0  \
+                 proposed: 0  ready: 0  implementing: 0  frontend_engineer: 0  \
+                 data_engineer: 0  ai_ml_engineer: 0  platform_engineer: 0  \
+                 security_engineer: 0  technical_writer: 0  verifying: 0  \
+                 devops_release_engineer: 0  site_reliability_engineer: 0  \
+                 support_engineer: 0  privacy_compliance_engineer: 0  \
+                 done: 1  blocked: 1"
             ),
             "{section}"
         );
@@ -523,8 +528,13 @@ mod tests {
         let section = format_board_section(&board);
         assert!(
             section.contains(
-                "board:\n  idea: 0  proposed: 0  ready: 0  implementing: 0  \
-                 verifying: 0  done: 0  blocked: 1"
+                "board:\n  idea: 0  ux_researcher: 0  product_designer: 0  \
+                 proposed: 0  ready: 0  implementing: 0  frontend_engineer: 0  \
+                 data_engineer: 0  ai_ml_engineer: 0  platform_engineer: 0  \
+                 security_engineer: 0  technical_writer: 0  verifying: 0  \
+                 devops_release_engineer: 0  site_reliability_engineer: 0  \
+                 support_engineer: 0  privacy_compliance_engineer: 0  \
+                 done: 0  blocked: 1"
             ),
             "{section}"
         );
