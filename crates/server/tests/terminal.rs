@@ -71,9 +71,9 @@ async fn send_input(socket: &mut TestSocket, input: &str) {
         .expect("send terminal input");
 }
 
-async fn send_control(socket: &mut TestSocket, text: &'static str) {
+async fn send_control(socket: &mut TestSocket, text: &str) {
     socket
-        .send(TsMessage::Text(text.into()))
+        .send(TsMessage::Text(text.to_string().into()))
         .await
         .expect("send control message");
 }
@@ -219,6 +219,70 @@ async fn missing_malformed_and_cross_origin_upgrades_are_refused() {
             other => panic!("expected an HTTP 403 refusal for {origin:?}, got {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn untrusted_matching_host_and_origin_are_refused_unless_configured() {
+    let addr = spawn_router(services(true)).await;
+
+    for host in [
+        "evil.example",
+        "evil.example:8080",
+        "127.0.0.1.evil.example",
+    ] {
+        let origin = format!("http://{host}");
+        let mut request = format!("ws://{addr}/api/terminal")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("host", host.parse().expect("valid test Host"));
+        request
+            .headers_mut()
+            .insert("origin", origin.parse().expect("valid test Origin"));
+        let error = tokio_tungstenite::connect_async(request)
+            .await
+            .expect_err("untrusted same-origin host must be refused");
+        match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                assert_eq!(response.status().as_u16(), 403, "host {host}");
+                let body = response
+                    .body()
+                    .as_ref()
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                    .unwrap_or_default();
+                let lowered = body.to_ascii_lowercase();
+                assert!(
+                    lowered.contains("allowlist") || lowered.contains("same-origin"),
+                    "refusal explains the trusted-host gate: {body}"
+                );
+            }
+            other => panic!("expected an HTTP 403 refusal for {host}, got {other:?}"),
+        }
+    }
+
+    // The allowlist is server-configured, independent of request headers.
+    let mut configured = services(true);
+    configured
+        .terminal_allowed_hosts
+        .push("dashboard.example".to_string());
+    let addr = spawn_router(configured).await;
+    let mut request = format!("ws://{addr}/api/terminal")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("host", "dashboard.example:8080".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("origin", "http://dashboard.example:8080".parse().unwrap());
+    let (mut socket, _response) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("allowlisted host upgrade succeeds");
+    send_input(&mut socket, "exit 0\n").await;
+    let notice = read_exit_and_close(&mut socket).await;
+    assert_eq!(notice["type"], "exit");
+    assert_eq!(notice["code"], 0);
 }
 
 #[tokio::test]
@@ -368,6 +432,90 @@ async fn closing_websocket_terminates_and_reaps_the_shell() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn large_output_backpressures_on_ack_and_resumes_losslessly() {
+    // Server cap for unacknowledged output (MAX_UNACKED_OUTPUT in terminal.rs).
+    const UNACKED_CAP: usize = 1024 * 1024;
+    let addr = spawn_router(services(true)).await;
+    let mut socket = connect_same_origin(addr).await;
+
+    // Emit ~1.5 MiB then a marker; compose the marker so command echo does not
+    // contain the full marker itself.
+    send_input(
+        &mut socket,
+        "head -c 1572864 /dev/zero | tr '\\0' a; printf 'FLOW-%s\\n' MARK\n",
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut received = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out before output stalled");
+        match tokio::time::timeout(Duration::from_millis(750), socket.next()).await {
+            Ok(Some(Ok(TsMessage::Binary(bytes)))) => {
+                received.extend_from_slice(&bytes);
+                assert!(
+                    !received
+                        .windows(b"FLOW-MARK".len())
+                        .any(|w| w == b"FLOW-MARK"),
+                    "marker arrived before any acknowledgement; flow control did not stall"
+                );
+            }
+            Ok(Some(Ok(TsMessage::Text(text)))) => {
+                panic!("unexpected notice before expected output: {text}")
+            }
+            Ok(Some(Ok(TsMessage::Close(frame)))) => {
+                panic!("terminal closed before acknowledgement: {frame:?}")
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(error))) => panic!("WebSocket error: {error}"),
+            Ok(None) => panic!("WebSocket ended before acknowledgement"),
+            Err(_) => {
+                if received.len() >= UNACKED_CAP / 2 {
+                    break;
+                }
+            }
+        }
+    }
+
+    assert!(
+        received.len() <= UNACKED_CAP + 16 * 1024,
+        "relay sent {} bytes without acknowledgement (cap {UNACKED_CAP})",
+        received.len()
+    );
+    assert!(
+        received.len() >= UNACKED_CAP / 2,
+        "expected output to fill the unacknowledged window, saw {} bytes",
+        received.len()
+    );
+    let stalled_bytes = received.len();
+
+    // Acknowledge consumed bytes, then the remaining output must flow through
+    // and end with the marker.
+    send_control(
+        &mut socket,
+        &format!(r#"{{"type":"ack","bytes":{stalled_bytes}}}"#),
+    )
+    .await;
+    let marker = b"FLOW-MARK";
+    let rest = read_binary_until(&mut socket, |bytes| {
+        bytes.windows(marker.len()).any(|window| window == marker)
+    })
+    .await;
+    assert!(
+        rest.windows(marker.len()).any(|window| window == marker),
+        "remaining output after ack was not lossless: saw {} bytes",
+        rest.len()
+    );
+
+    send_input(&mut socket, "exit 0\n").await;
+    let notice = read_exit_and_close(&mut socket).await;
+    assert_eq!(notice["type"], "exit");
+    assert_eq!(notice["code"], 0);
 }
 
 #[cfg(target_os = "linux")]

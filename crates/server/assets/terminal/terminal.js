@@ -4,8 +4,9 @@
  * WebSocket. No external network requests, no build step.
  *
  * Wire protocol (mirrored by the Rust endpoint):
- *   client -> server binary: raw UTF-8 terminal input bytes
- *   client -> server text:   {"type":"resize","cols":N,"rows":N}
+ *   client -> server binary: raw terminal input bytes
+ *   client -> server text:   {"type":"resize","cols":N,"rows":N} /
+ *                            {"type":"ack","bytes":N}
  *   server -> client binary: raw PTY output bytes
  *   server -> client text:   {"type":"error","message":"..."} / {"type":"exit","code":N|null}
  */
@@ -438,16 +439,30 @@
         applyTheme();
       });
 
-      term.onData(function (data) {
+      function sendTerminalInput(payload) {
         if (!socket || socket.readyState !== 1) {
           return;
         }
-        var payload = encoder ? encoder.encode(data) : data;
         try {
           socket.send(payload);
         } catch (error) {
           // Socket closed concurrently; onclose/status handles the state.
         }
+      }
+
+      term.onData(function (data) {
+        sendTerminalInput(encoder ? encoder.encode(data) : data);
+      });
+
+      // Default-encoded mouse reports come through onBinary as characters whose
+      // code points are single byte values; send them as bytes directly rather
+      // than UTF-8 re-encoding them.
+      term.onBinary(function (data) {
+        var payload = new Uint8Array(data.length);
+        for (var i = 0; i < data.length; i += 1) {
+          payload[i] = data.charCodeAt(i) & 0xff;
+        }
+        sendTerminalInput(payload);
       });
 
       term.onResize(function (size) {
@@ -486,6 +501,28 @@
         term.focus();
         sendResize(term.cols, term.rows);
       };
+
+      function writeOutput(bytes) {
+        if (!term || token !== sessionToken) {
+          return;
+        }
+        try {
+          term.write(bytes, function () {
+            // Acknowledge only after xterm has consumed (parsed) the chunk so
+            // the Rust relay can bound its unacknowledged output window.
+            if (socket !== ws || token !== sessionToken || ws.readyState !== 1) {
+              return;
+            }
+            try {
+              ws.send(JSON.stringify({ type: "ack", bytes: bytes.length }));
+            } catch (error) {
+              // Socket closed concurrently; onclose/status handles the state.
+            }
+          });
+        } catch (error) {
+          // Bounded server outstanding output stays well below xterm's limit.
+        }
+      }
 
       ws.onmessage = function (event) {
         if (socket !== ws || token !== sessionToken) {
@@ -529,15 +566,15 @@
           return;
         }
         if (data instanceof ArrayBuffer) {
-          if (term && token === sessionToken) {
-            term.write(new Uint8Array(data));
+          if (term && socket === ws && token === sessionToken) {
+            writeOutput(new Uint8Array(data));
           }
           return;
         }
         if (typeof Blob !== "undefined" && data instanceof Blob) {
           data.arrayBuffer().then(function (buffer) {
             if (term && socket === ws && token === sessionToken) {
-              term.write(new Uint8Array(buffer));
+              writeOutput(new Uint8Array(buffer));
             }
           });
         }

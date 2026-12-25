@@ -5,9 +5,11 @@
 //! WebSocket protocol (mirrored by `crates/server/assets/terminal/terminal.js`):
 //! - Client -> server binary frames: raw terminal input bytes (xterm `onData`
 //!   UTF-8 encoded), written verbatim to the PTY.
-//! - Client -> server text frames: JSON control messages, currently
+//! - Client -> server text frames: JSON control messages:
 //!   `{"type":"resize","cols":<u16>,"rows":<u16>}`. Container dimensions must
 //!   be in `1..=1000`; invalid dimensions and unknown messages are ignored.
+//!   `{"type":"ack","bytes":<u32>}` acknowledges consumed PTY output bytes so
+//!   the relay can bound browser-side xterm write backpressure.
 //! - Server -> client binary frames: raw PTY output bytes, never converted to
 //!   text.
 //! - Server -> client text frames: JSON notices, e.g.
@@ -15,11 +17,15 @@
 //!   `{"type":"exit","code":<i32|null>}` before closing when the shell exits.
 //!
 //! The endpoint is disabled unless `UNICRON_TERMINAL` enables it (fail-closed),
-//! refuses missing/cross-origin browsers with `403` before allocating a PTY,
-//! and cleans up the child, PTY reader/writer tasks, and child reap task when
-//! either side exits or disconnects.
+//! refuses missing/cross-origin/untrusted browsers with `403` before allocating
+//! a PTY (trusted Host/Origin allowlist independent of request headers,
+//! defaulting to loopback names/IPs plus configured hosts), and cleans up the
+//! child, PTY reader/writer tasks, and child reap task when either side exits
+//! or disconnects.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::extract::State;
@@ -52,13 +58,27 @@ const MAX_DIMENSION: u16 = 1000;
 /// PTY reader chunk size.
 const READ_CHUNK: usize = 8 * 1024;
 
-/// Bounded input/output channels: the relay awaits sends, so PTY output is
-/// lossless while memory stays bounded.
+/// Bounded input/output channels: the relay forwards sends without blocking
+/// output/control processing, so PTY output is lossless while memory stays
+/// bounded.
 const INPUT_CAPACITY: usize = 64;
 const OUTPUT_CAPACITY: usize = 128;
 
+/// Bound locally buffered client input while the PTY writer is blocked (for
+/// example a large paste into a raw-mode program that is not reading).
+const MAX_PENDING_INPUT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Browser-side xterm queues parses asynchronously (with a 50 MB pending-write
+/// limit); cap unacknowledged output handed to it far below that limit.
+const MAX_UNACKED_OUTPUT: usize = 1024 * 1024;
+
+/// Queue between the relay loop and the dedicated socket writer task.
+const OUTBOUND_CAPACITY: usize = 16;
+
 /// After the child exits, let already-buffered PTY output flush before the
-/// exit notice and close frame are sent.
+/// exit notice and close frame are sent. This is an idle-only window: it
+/// starts only once all queued output has been forwarded and acknowledged, so
+/// it never counts time blocked on WebSocket sends or discards queued output.
 const DRAIN_WINDOW: Duration = Duration::from_millis(100);
 
 /// Bound waiting for the reaped child after a client-initiated close so a
@@ -143,12 +163,15 @@ impl PtySession {
 enum ClientControl {
     #[serde(rename = "resize")]
     Resize { cols: u16, rows: u16 },
+    #[serde(rename = "ack")]
+    Ack { bytes: u32 },
 }
 
 /// A validated control message parsed from a client text frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Control {
     Resize { cols: u16, rows: u16 },
+    Ack { bytes: u32 },
 }
 
 fn parse_control(text: &str) -> Option<Control> {
@@ -159,6 +182,7 @@ fn parse_control(text: &str) -> Option<Control> {
                 && (MIN_DIMENSION..=MAX_DIMENSION).contains(&rows);
             valid.then_some(Control::Resize { cols, rows })
         }
+        ClientControl::Ack { bytes } => (bytes > 0).then_some(Control::Ack { bytes }),
     }
 }
 
@@ -176,10 +200,107 @@ fn notice_json(notice: &ServerNotice) -> String {
     serde_json::to_string(notice).expect("terminal notices serialize")
 }
 
+/// Canonical comparison form for a host name or IP literal (lowercase, IP
+/// parsed/canonicalized, brackets and a trailing DNS dot removed).
+fn canonical_host(raw: &str) -> Option<String> {
+    let host = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(ip.to_string());
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+/// Canonical host from a bare HTTP authority (`host`, `host:port`,
+/// `[ipv6]:port`). Rejects paths/queries/userinfo so a malformed header cannot
+/// smuggle a different authority past the allowlist check.
+fn canonical_host_from_authority(authority: &str) -> Option<String> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // A bare IPv6 literal without brackets is parsed directly.
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip.to_string());
+    }
+    let url = reqwest::Url::parse(&format!("http://{trimmed}")).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return None;
+    }
+    canonical_host(url.host_str()?)
+}
+
+/// Canonical host from a browser `Origin` (`http`/`https` only).
+fn canonical_origin_host(origin: &str) -> Option<String> {
+    let url = reqwest::Url::parse(origin.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    canonical_host(url.host_str()?)
+}
+
+/// Canonical host from a configured allowlist entry (hostname/IP, optionally
+/// with a port or full origin URL; the port is not part of the host match).
+fn canonical_allowed_entry(entry: &str) -> Option<String> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(host) = canonical_host_from_authority(trimmed) {
+        return Some(host);
+    }
+    if trimmed.contains("://")
+        && let Ok(url) = reqwest::Url::parse(trimmed)
+    {
+        return canonical_host(url.host_str()?);
+    }
+    None
+}
+
+fn host_is_loopback(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4().is_some_and(|mapped| mapped.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+fn host_is_trusted(host: &str, trusted_hosts: &[String]) -> bool {
+    if host_is_loopback(host) {
+        return true;
+    }
+    trusted_hosts
+        .iter()
+        .filter_map(|entry| canonical_allowed_entry(entry))
+        .any(|allowed| allowed == host)
+}
+
 /// Validate the same-origin browser gate: require a `Host` header and a
 /// present, valid `Origin` whose authority matches it (using the proxy's
-/// normalization). Returns a clear refusal explanation on failure.
-pub(crate) fn validate_same_origin(headers: &HeaderMap) -> Result<(), String> {
+/// normalization), and require both hosts to be in the server-configured
+/// trusted allowlist (loopback names/IPs by default). Checking the allowlist
+/// independent of the request headers blocks DNS-rebinding origins that match
+/// on both headers. Returns a clear refusal explanation on failure.
+pub(crate) fn validate_same_origin(
+    headers: &HeaderMap,
+    trusted_hosts: &[String],
+) -> Result<(), String> {
     let host = match headers.get(header::HOST) {
         Some(value) => match value.to_str() {
             Ok(host) if !host.trim().is_empty() => host.trim(),
@@ -229,9 +350,30 @@ pub(crate) fn validate_same_origin(headers: &HeaderMap) -> Result<(), String> {
             );
         }
     };
+    let host_name = canonical_host_from_authority(host).ok_or_else(|| {
+        format!("host terminal refused: malformed Host `{host}`; same-origin request required")
+    })?;
+    let origin_name = canonical_origin_host(origin).ok_or_else(|| {
+        format!(
+            "host terminal refused: malformed Origin `{origin}`; the terminal requires a \
+             same-origin browser Origin"
+        )
+    })?;
     if !crate::proxy::origin_matches_host(origin, host) {
         return Err(format!(
             "host terminal refused: Origin `{origin}` is not same-origin with Host `{host}`"
+        ));
+    }
+    if !host_is_trusted(&host_name, trusted_hosts) {
+        return Err(format!(
+            "host terminal refused: Host `{host}` is not in the trusted host allowlist; \
+             the terminal is limited to loopback names/IPs and configured hosts"
+        ));
+    }
+    if !host_is_trusted(&origin_name, trusted_hosts) {
+        return Err(format!(
+            "host terminal refused: Origin `{origin}` is not in the trusted host allowlist; \
+             the terminal is limited to loopback names/IPs and configured hosts"
         ));
     }
     Ok(())
@@ -254,8 +396,8 @@ pub async fn terminal_socket(
     }
 
     // Same-origin gate before accepting the upgrade: no PTY is allocated for
-    // a missing, malformed, or cross-origin browser request.
-    if let Err(refusal) = validate_same_origin(&headers) {
+    // a missing, malformed, cross-origin, or untrusted-host browser request.
+    if let Err(refusal) = validate_same_origin(&headers, &services.terminal_allowed_hosts) {
         return (StatusCode::FORBIDDEN, refusal).into_response();
     }
 
@@ -289,8 +431,20 @@ async fn fail_socket(mut socket: WebSocket, message: String) {
     let _ = socket.flush().await;
 }
 
+/// Outbound socket messages handled by the dedicated socket writer task.
+enum Outbound {
+    Binary(Vec<u8>),
+    Text(String),
+    Close(CloseFrame),
+}
+
 /// Relay raw WebSocket/PTY bytes and control messages until the shell exits
 /// or the client closes, then tear down the child and PTY resources.
+///
+/// Pending input forwarding, output acknowledgement backpressure, and output
+/// flushing are all independently selectable alongside PTY events and client
+/// reads, so a stalled PTY writer or slow browser socket cannot stop close
+/// frame handling or discard queued output.
 async fn relay_session(socket: WebSocket, session: PtySession) {
     let PtySession {
         master,
@@ -325,7 +479,7 @@ async fn relay_session(socket: WebSocket, session: PtySession) {
         let _ = reader_tx.blocking_send(PtyEvent::ReaderDone);
     });
 
-    let writer_task = tokio::task::spawn_blocking(move || {
+    let pty_writer_task = tokio::task::spawn_blocking(move || {
         let mut writer = writer;
         while let Some(chunk) = input_rx.blocking_recv() {
             if writer.write_all(&chunk).is_err() || writer.flush().is_err() {
@@ -348,46 +502,108 @@ async fn relay_session(socket: WebSocket, session: PtySession) {
         let _ = wait_tx.blocking_send(PtyEvent::Exit(code));
     });
 
-    let (mut sender, mut receiver) = socket.split();
+    let (sender, mut receiver) = socket.split();
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Outbound>(OUTBOUND_CAPACITY);
+    let mut socket_writer_task = tokio::spawn(async move {
+        let mut sender = sender;
+        while let Some(outbound) = outbound_rx.recv().await {
+            let message = match outbound {
+                Outbound::Binary(bytes) => Message::Binary(bytes.into()),
+                Outbound::Text(text) => Message::Text(text.into()),
+                Outbound::Close(frame) => Message::Close(Some(frame)),
+            };
+            if sender.send(message).await.is_err() {
+                break;
+            }
+        }
+        let _ = sender.flush().await;
+    });
+
     let mut exit_code: Option<Option<i32>> = None;
     let mut reader_done = false;
     let mut drain_deadline: Option<tokio::time::Instant> = None;
+    let mut pending_output: Option<Vec<u8>> = None;
+    let mut outstanding_output: usize = 0;
+    let mut pending_input: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut pending_input_bytes: usize = 0;
 
     loop {
         tokio::select! {
-            event = output_rx.recv() => {
+            event = output_rx.recv(), if pending_output.is_none() => {
                 match event {
                     Some(PtyEvent::Output(bytes)) => {
-                        if sender.send(Message::Binary(bytes.into())).await.is_err() {
-                            break;
-                        }
+                        pending_output = Some(bytes);
                     }
                     Some(PtyEvent::ReaderDone) => {
                         reader_done = true;
                     }
                     Some(PtyEvent::Exit(code)) => {
                         exit_code = Some(code);
-                        drain_deadline =
-                            Some(tokio::time::Instant::now() + DRAIN_WINDOW);
                     }
                     None => break,
+                }
+            }
+            permit = outbound_tx.reserve(), if pending_output.as_ref().is_some_and(|bytes| {
+                outstanding_output.saturating_add(bytes.len()) <= MAX_UNACKED_OUTPUT
+            }) => {
+                match permit {
+                    Ok(permit) => {
+                        let bytes = pending_output.take().expect("pending output exists");
+                        outstanding_output = outstanding_output.saturating_add(bytes.len());
+                        permit.send(Outbound::Binary(bytes));
+                    }
+                    Err(_) => break,
+                }
+            }
+            permit = input_tx.reserve(), if pending_input_bytes > 0 => {
+                match permit {
+                    Ok(permit) => {
+                        let chunk = pending_input.pop_front().expect("pending input exists");
+                        pending_input_bytes -= chunk.len();
+                        permit.send(chunk);
+                    }
+                    Err(_) => break,
                 }
             }
             message = receiver.next() => {
                 match message {
                     Some(Ok(Message::Binary(bytes))) => {
-                        if input_tx.send(bytes.to_vec()).await.is_err() {
+                        let chunk = bytes.to_vec();
+                        if pending_input.is_empty() {
+                            match input_tx.try_send(chunk) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(chunk)) => {
+                                    pending_input_bytes =
+                                        pending_input_bytes.saturating_add(chunk.len());
+                                    pending_input.push_back(chunk);
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
+                        } else {
+                            pending_input_bytes =
+                                pending_input_bytes.saturating_add(chunk.len());
+                            pending_input.push_back(chunk);
+                        }
+                        if pending_input_bytes > MAX_PENDING_INPUT_BYTES {
                             break;
                         }
                     }
                     Some(Ok(Message::Text(text))) => {
-                        if let Some(Control::Resize { cols, rows }) = parse_control(text.as_str()) {
-                            let _ = master.resize(PtySize {
-                                rows,
-                                cols,
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            });
+                        if let Some(control) = parse_control(text.as_str()) {
+                            match control {
+                                Control::Resize { cols, rows } => {
+                                    let _ = master.resize(PtySize {
+                                        rows,
+                                        cols,
+                                        pixel_width: 0,
+                                        pixel_height: 0,
+                                    });
+                                }
+                                Control::Ack { bytes } => {
+                                    outstanding_output =
+                                        outstanding_output.saturating_sub(bytes as usize);
+                                }
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
@@ -401,28 +617,56 @@ async fn relay_session(socket: WebSocket, session: PtySession) {
                 } else {
                     std::future::pending::<()>().await;
                 }
-            }, if drain_deadline.is_some() => {
+            }, if drain_deadline.is_some()
+                && pending_output.is_none()
+                && outstanding_output == 0
+                && output_rx.is_empty() => {
                 break;
             }
+            _ = outbound_tx.closed() => break,
         }
-        if exit_code.is_some() && reader_done {
+        if exit_code.is_some() && reader_done && pending_output.is_none() {
             break;
+        }
+        // Idle-only drain window: only arm once the child has exited, the PTY
+        // reader is still draining, and no output is queued, pending, or
+        // unacknowledged. Activity clears it again next iteration.
+        let drain_idle = exit_code.is_some()
+            && !reader_done
+            && pending_output.is_none()
+            && outstanding_output == 0
+            && output_rx.is_empty();
+        if drain_idle {
+            if drain_deadline.is_none() {
+                drain_deadline = Some(tokio::time::Instant::now() + DRAIN_WINDOW);
+            }
+        } else {
+            drain_deadline = None;
         }
     }
 
     if let Some(code) = exit_code {
         let notice = notice_json(&ServerNotice::Exit { code });
-        let _ = sender.send(Message::Text(notice.into())).await;
-        let _ = sender
-            .send(Message::Close(Some(CloseFrame {
-                code: close_code::NORMAL,
-                reason: "".into(),
-            })))
-            .await;
-        let _ = sender.flush().await;
+        let _ = tokio::time::timeout(CLEANUP_TIMEOUT, async {
+            let _ = outbound_tx.send(Outbound::Text(notice)).await;
+            let _ = outbound_tx
+                .send(Outbound::Close(CloseFrame {
+                    code: close_code::NORMAL,
+                    reason: "".into(),
+                }))
+                .await;
+        })
+        .await;
+    }
+    drop(outbound_tx);
+    if tokio::time::timeout(CLEANUP_TIMEOUT, &mut socket_writer_task)
+        .await
+        .is_err()
+    {
+        socket_writer_task.abort();
     }
 
-    // Teardown: dropping the input sender stops the writer task; kill the
+    // Teardown: dropping the input sender stops the PTY writer task; kill the
     // shell if it did not exit on its own; dropping the master hangs up the
     // PTY foreground process group; let the blocking wait task reap the child.
     drop(input_tx);
@@ -435,7 +679,7 @@ async fn relay_session(socket: WebSocket, session: PtySession) {
     // The blocking reader/writer tasks finish on their own once the PTY slave
     // closes / the input channel disconnects; detach their handles.
     drop(reader_task);
-    drop(writer_task);
+    drop(pty_writer_task);
 }
 
 #[cfg(test)]
@@ -456,23 +700,53 @@ mod tests {
 
     #[test]
     fn same_origin_gate_requires_matching_host_and_origin() {
+        for (host, origin) in [
+            ("127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("localhost:8080", "http://localhost:8080"),
+            ("[::1]:8080", "http://[::1]:8080"),
+        ] {
+            assert!(
+                validate_same_origin(&headers(Some(host), Some(origin)), &[]).is_ok(),
+                "expected loopback trust for {host:?}/{origin:?}"
+            );
+        }
+        // Non-loopback hosts require explicit server-side allowlisting, even
+        // when Host and Origin agree (DNS-rebinding defense).
         assert!(
-            validate_same_origin(&headers(
-                Some("127.0.0.1:8080"),
-                Some("http://127.0.0.1:8080")
-            ))
+            validate_same_origin(
+                &headers(Some("example.com"), Some("https://example.com")),
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_same_origin(
+                &headers(Some("evil.example"), Some("http://evil.example")),
+                &[]
+            )
+            .is_err()
+        );
+        let trusted = vec!["example.com".to_string()];
+        assert!(
+            validate_same_origin(
+                &headers(Some("example.com"), Some("https://example.com:443")),
+                &trusted
+            )
             .is_ok()
         );
         assert!(
-            validate_same_origin(&headers(
-                Some("example.com"),
-                Some("https://example.com:443")
-            ))
+            validate_same_origin(
+                &headers(Some("example.com"), Some("https://example.com")),
+                &trusted
+            )
             .is_ok()
         );
         assert!(
-            validate_same_origin(&headers(Some("example.com"), Some("https://example.com")))
-                .is_ok()
+            validate_same_origin(
+                &headers(Some("sub.example.com"), Some("https://sub.example.com")),
+                &trusted
+            )
+            .is_err()
         );
 
         for (host, origin) in [
@@ -482,11 +756,29 @@ mod tests {
             (Some("127.0.0.1:8080"), Some("http://evil.example")),
             (Some("127.0.0.1:8080"), Some("http://127.0.0.1:8081")),
             (Some("127.0.0.1:8080"), Some("https://127.0.0.1")),
+            (Some("127.0.0.1:8080"), Some("ftp://127.0.0.1:8080")),
+            (Some("evil.example:8080"), Some("http://evil.example:8080")),
             (None, None),
         ] {
-            let result = validate_same_origin(&headers(host, origin));
+            let result = validate_same_origin(&headers(host, origin), &[]);
             assert!(result.is_err(), "expected refusal for {host:?}/{origin:?}");
         }
+    }
+
+    #[test]
+    fn allowed_host_entries_ignore_ports_and_match_ips_and_hostnames() {
+        let trusted = vec![
+            "dashboard.example:8443".to_string(),
+            "192.168.0.26".to_string(),
+            "[::1]:9000".to_string(),
+            "https://full.example".to_string(),
+        ];
+        assert!(host_is_trusted("dashboard.example", &trusted));
+        assert!(!host_is_trusted("dashboard.example", &[]));
+        assert!(host_is_trusted("192.168.0.26", &trusted));
+        assert!(host_is_trusted("::1", &trusted));
+        assert!(host_is_trusted("full.example", &trusted));
+        assert!(!host_is_trusted("evil.example", &trusted));
     }
 
     #[test]
@@ -505,6 +797,10 @@ mod tests {
                 rows: 1000
             })
         );
+        assert_eq!(
+            parse_control(r#"{"type":"ack","bytes":8192}"#),
+            Some(Control::Ack { bytes: 8192 })
+        );
         for text in [
             r#"{"type":"resize","cols":0,"rows":40}"#,
             r#"{"type":"resize","cols":120,"rows":0}"#,
@@ -512,6 +808,10 @@ mod tests {
             r#"{"type":"resize","cols":120,"rows":1001}"#,
             r#"{"type":"resize","cols":-1,"rows":40}"#,
             r#"{"type":"resize","cols":120}"#,
+            r#"{"type":"ack","bytes":0}"#,
+            r#"{"type":"ack","bytes":-1}"#,
+            r#"{"type":"ack","bytes":"8192"}"#,
+            r#"{"type":"ack"}"#,
             r#"{"type":"other","cols":120,"rows":40}"#,
             r#"{"type":"resize","cols":"120","rows":40}"#,
             r#"not json"#,

@@ -10,9 +10,10 @@
 //! them, like `UNICRON_RECONCILE_MS`): `UNICRON_PG_MAX_CONNECTIONS` (Postgres
 //! pool size), `UNICRON_RUNNER_POLL_MS` (role-runner poll interval),
 //! `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` (per-step bestpractices piece
-//! character budget), and `UNICRON_TERMINAL` (opt-in host terminal, disabled
-//! by default); an unparsable value for any is a startup error naming the
-//! variable.
+//! character budget), `UNICRON_TERMINAL` (opt-in host terminal, disabled
+//! by default), and `UNICRON_TERMINAL_ALLOWED_HOSTS` (extra trusted Host/Origin
+//! hosts beyond loopback defaults); an unparsable value for any is a startup
+//! error naming the variable.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -87,6 +88,11 @@ pub const ENV_BESTPRACTICES_PIECE_BUDGET_CHARS: &str = "UNICRON_BESTPRACTICES_PI
 /// `true`, `yes`, or `on` enable it, while `0`, `false`, `no`, or `off`
 /// leave it disabled. Any other value refuses startup.
 pub const ENV_TERMINAL: &str = "UNICRON_TERMINAL";
+
+/// Environment knob adding trusted Host/Origin authorities to the opt-in host
+/// terminal's allowlist beyond the built-in loopback names/IPs. Comma-separated
+/// hostnames or IPs (an optional `:port` is ignored); environment-only.
+pub const ENV_TERMINAL_ALLOWED_HOSTS: &str = "UNICRON_TERMINAL_ALLOWED_HOSTS";
 
 /// Where an effective value came from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -850,6 +856,21 @@ pub fn terminal_enabled(env: &dyn EnvSource) -> Result<bool, ConfigError> {
     }
 }
 
+/// Additional trusted hostnames/IPs for the opt-in host terminal
+/// (`UNICRON_TERMINAL_ALLOWED_HOSTS`), parsed from a comma-separated list.
+/// Blank entries are ignored; an unset or empty variable yields no extra
+/// entries (the server still trusts loopback names/IPs by default).
+pub fn terminal_allowed_hosts(env: &dyn EnvSource) -> Vec<String> {
+    let Some(raw) = env.get(ENV_TERMINAL_ALLOWED_HOSTS) else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The startup error for an environment knob whose value cannot be used:
 /// names the variable and the expected format (the spec requires startup to
 /// refuse with both).
@@ -1251,6 +1272,30 @@ source = \"/tmp/bestpractices\"
             assert!(message.contains("yes"), "{message}");
             assert!(message.contains("on"), "{message}");
         }
+    }
+
+    #[test]
+    fn terminal_allowed_hosts_parses_comma_separated_entries() {
+        assert!(
+            terminal_allowed_hosts(&StaticEnv(&[])).is_empty(),
+            "unset allowlist has no extras"
+        );
+        assert!(
+            terminal_allowed_hosts(&OneEnv(ENV_TERMINAL_ALLOWED_HOSTS, " , ")).is_empty(),
+            "blank entries are ignored"
+        );
+        let hosts = terminal_allowed_hosts(&OneEnv(
+            ENV_TERMINAL_ALLOWED_HOSTS,
+            " dashboard.example , 192.168.0.26:8080,[::1]:9000 ,, ",
+        ));
+        assert_eq!(
+            hosts,
+            vec![
+                "dashboard.example".to_string(),
+                "192.168.0.26:8080".to_string(),
+                "[::1]:9000".to_string()
+            ]
+        );
     }
 
     #[test]

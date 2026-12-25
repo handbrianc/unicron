@@ -159,6 +159,7 @@ pub async fn start(
     let poll_interval = runner_poll_ms(&ProcessEnv, DEFAULT_RUNNER_POLL_MS)?;
     let piece_budget = piece_budget_chars(&ProcessEnv, DEFAULT_PIECE_BUDGET_CHARS)?;
     let terminal_enabled = resolve_terminal_enabled(&ProcessEnv)?;
+    let terminal_allowed_hosts = crate::state::terminal_host_allowlist(config);
     let sidecar = load_sidecar(config.sidecar_source())
         .map_err(|error| anyhow::anyhow!("loading configured bestpractices sidecar: {error}"))?;
     let library = Arc::new(sidecar.library);
@@ -239,6 +240,7 @@ pub async fn start(
         project_bootstrapper,
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         terminal_enabled,
+        terminal_allowed_hosts,
     };
 
     // The shutdown watch stays open for the process lifetime: the sender

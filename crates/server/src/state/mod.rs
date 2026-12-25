@@ -253,6 +253,23 @@ pub struct AppServices {
     pub bootstrap_lock: Arc<tokio::sync::Mutex<()>>,
     /// Whether the opt-in host terminal (`UNICRON_TERMINAL`) is enabled.
     pub terminal_enabled: bool,
+    /// Server-configured trusted Host/Origin authorities for the host terminal
+    /// allowlist (`UNICRON_TERMINAL_ALLOWED_HOSTS` plus the configured bind
+    /// host). Loopback names/IPs are always trusted in addition to these.
+    pub terminal_allowed_hosts: Vec<String>,
+}
+
+/// Resolves the terminal Host/Origin allowlist from the environment plus the
+/// configured bind IP, independent of request headers.
+pub(crate) fn terminal_host_allowlist(config: &Config) -> Vec<String> {
+    let mut hosts = unicron_config::terminal_allowed_hosts(&unicron_config::ProcessEnv);
+    if let Ok(bind) = config.bind_addr().parse::<std::net::SocketAddr>() {
+        let host = bind.ip().to_string();
+        if !hosts.iter().any(|entry| entry.eq_ignore_ascii_case(&host)) {
+            hosts.push(host);
+        }
+    }
+    hosts
 }
 
 impl AppServices {
@@ -269,6 +286,7 @@ impl AppServices {
         // the example test server honors `UNICRON_TERMINAL`; tests can still
         // overwrite the public field after construction.
         let terminal_enabled = unicron_config::terminal_enabled(&unicron_config::ProcessEnv)?;
+        let terminal_allowed_hosts = terminal_host_allowlist(config);
         let project_bootstrapper: crate::bootstrap::SharedProjectBootstrapper = Arc::new(
             SystemProjectBootstrapper::from_config(config, client.clone())
                 .map_err(|error| anyhow::anyhow!("configuring project bootstrap: {error}"))?,
@@ -298,6 +316,7 @@ impl AppServices {
             project_bootstrapper,
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
             terminal_enabled,
+            terminal_allowed_hosts,
         })
     }
 

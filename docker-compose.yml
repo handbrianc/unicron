@@ -119,6 +119,10 @@ services:
       # arbitrary command execution to anyone who can reach the dashboard
       # port; keep the default off on untrusted networks.
       UNICRON_TERMINAL: ${UNICRON_TERMINAL:-}
+      # Extra trusted Host/Origin hosts for the terminal allowlist beyond the
+      # default loopback names/IPs, comma-separated (needed when the browser
+      # reaches the dashboard through a LAN hostname/IP).
+      UNICRON_TERMINAL_ALLOWED_HOSTS: ${UNICRON_TERMINAL_ALLOWED_HOSTS:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

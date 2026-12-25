@@ -291,10 +291,14 @@ the topbar terminal control opens an interactive `bash` PTY in the environment
 of the Unicron server process itself — the local machine for `unicron serve`,
 or the `app` container under Compose — as the Unicron user, inheriting its
 working directory and environment. It is off by default and requires a
-same-origin browser WebSocket (``/api/terminal``); when the dashboard binds a
-non-loopback address, startup warns that anyone reaching it can execute
-arbitrary commands as the Unicron user. The dashboard has no authentication in
-v0, so enable this only on a trusted/loopback deployment. The terminal panel
+same-origin browser WebSocket (``/api/terminal``) whose `Host` and `Origin`
+are in the server's trusted-host allowlist: loopback names/IPs (and the
+configured bind IP) by default, plus comma-separated hosts from
+`UNICRON_TERMINAL_ALLOWED_HOSTS` when the dashboard is reached through a LAN
+hostname/IP. When the dashboard binds a non-loopback address, startup warns
+that anyone reaching it can execute arbitrary commands as the Unicron user.
+The dashboard has no authentication in v0, so enable this only on a
+trusted/loopback deployment. The terminal panel
 uses locally vendored xterm.js assets served by the dashboard (no external
 network); closing the panel terminates its shell. This is not a shell on the
 Docker host outside the container — use the host toolchain/OpenCode route above
