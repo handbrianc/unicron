@@ -580,17 +580,20 @@ pub async fn reconcile_once(
     services: &AppServices,
     interval: Duration,
 ) -> Result<(), unicron_core::StorageError> {
-    // Scope every reconcile pass to the live active project (design D5): an
-    // unbound instance reconciles nothing, and tickets belonging to another
-    // project are skipped before any refresh, draft attach, or trigger work.
-    let Some(active) = services.project.get() else {
-        return Ok(());
-    };
     let tickets = services.tickets.list().await?;
     let interval =
         chrono::Duration::from_std(interval).unwrap_or_else(|_| chrono::Duration::seconds(1));
     let now = chrono::Utc::now();
     for mut ticket in tickets {
+        // Scope each ticket to the live active project (design D5) under the
+        // binding lock: B may have activated while tickets were loading or an
+        // earlier ticket was processed, and the whole per-ticket pass (disk
+        // refresh/attachment, persistence, bootstrap, trigger) must stay on
+        // one binding so a switch cannot invalidate the checked context.
+        let _guard = services.lock_binding().await;
+        let Some(active) = services.project.get() else {
+            continue;
+        };
         if !services.ticket_in_project(&ticket, &active) {
             continue;
         }
@@ -606,7 +609,7 @@ pub async fn reconcile_once(
                 .latest_gate_result(GateKind::DefinitionOfReady)
                 .is_some_and(|result| !result.approved)
         {
-            match services.refresh_ready_inputs(ticket.id).await {
+            match services.refresh_ready_inputs_locked(ticket.id).await {
                 Ok(Some(refreshed)) => ticket = refreshed,
                 Ok(None) => {}
                 Err(error) => {
@@ -653,7 +656,7 @@ pub async fn reconcile_once(
                         )
                     })
             {
-                match services.attach_drafted_proposal(ticket.id).await {
+                match services.attach_drafted_proposal_locked(ticket.id).await {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => {
@@ -689,7 +692,10 @@ pub async fn reconcile_once(
             debug!(ticket = %ticket.id, %role, "step session is in flight; the trigger waits");
             continue;
         }
-        if let Err(error) = services.ensure_ticket_project_bootstrapped(&ticket).await {
+        if let Err(error) = services
+            .ensure_ticket_project_bootstrapped_locked(&ticket)
+            .await
+        {
             warn!(
                 ticket = %ticket.id,
                 "project bootstrap refused the work trigger: {error}"

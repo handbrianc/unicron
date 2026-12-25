@@ -31,11 +31,11 @@ impl ApiError {
         let status = match error.code.as_str() {
             "ticket_not_found" | "project_not_found" => StatusCode::NOT_FOUND,
             // Conflicts with the instance's state: a refused gate, an illegal
-            // move, an existing project folder, a ticket outside the active
-            // project, or no bound project to create a ticket in (a retry
-            // after creating one can succeed).
+            // move, an existing project folder, a pending project creation, a
+            // ticket outside the active project, or no bound project to
+            // create a ticket in (a retry after creating one can succeed).
             "gate_refused" | "illegal_transition" | "invalid_state" | "project_exists"
-            | "no_project" | "wrong_project" => StatusCode::CONFLICT,
+            | "project_pending" | "no_project" | "wrong_project" => StatusCode::CONFLICT,
             "invalid_input" | "invalid_status" | "invalid_case" | "invalid_name" => {
                 StatusCode::BAD_REQUEST
             }

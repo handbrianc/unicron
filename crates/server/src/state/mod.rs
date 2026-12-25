@@ -186,10 +186,13 @@ impl ProjectHandle {
     }
 }
 
-/// Serializes project creation and exposes the current attempt to board reads.
+/// Serializes project binding changes (`create_project` / `activate_project`)
+/// against each other and against binding-sensitive work, and exposes the
+/// current creation attempt to board reads. The mutex is an `Arc` so a work
+/// admission can carry an owned guard through session start.
 #[derive(Default)]
 pub struct ProjectCreationLock {
-    lock: tokio::sync::Mutex<()>,
+    lock: Arc<tokio::sync::Mutex<()>>,
     active: std::sync::RwLock<Option<String>>,
 }
 
@@ -232,12 +235,18 @@ pub struct AppServices {
     /// project's documents. `None` when the instance booted unbound; never
     /// rewritten after boot.
     pub boot_binding: Option<PathBuf>,
-    /// Serializes [`Self::create_project`] including its persist+swap tail (design
-    /// D5): the atomic `create_dir` only makes same-name races produce one
-    /// winner, so two creates with different names could otherwise
-    /// interleave persist A, persist B, swap B, swap A — the live binding
-    /// disagreeing with the persisted one until the next restart re-binds
-    /// (design D2's `persisted` tier).
+    /// Serializes project creation and activation (`create_project`,
+    /// `activate_project`) including their persist+swap tails and every
+    /// binding-sensitive operation (work admission, session opening, reconcile
+    /// refreshes, ready-input refresh and draft attachment): the atomic
+    /// `create_dir` only makes same-name races produce one winner, so two
+    /// creates with different names could otherwise interleave persist A,
+    /// persist B, swap B, swap A — the live binding disagreeing with the
+    /// persisted one until the next restart re-binds (design D2's
+    /// `persisted` tier). Binding-sensitive work holds the same lock from its
+    /// active-project check through disk access, persistence, and (for a work
+    /// admission) session start, so a switch cannot invalidate a checked
+    /// context mid-operation.
     pub binding_lock: Arc<ProjectCreationLock>,
     /// The configured projects root (design D1) — where
     /// [`Self::create_project`] builds new projects. Static per boot.
@@ -316,6 +325,14 @@ impl AppServices {
             })
     }
 
+    /// Acquires the project binding lock and returns an owned guard. All
+    /// binding changes and binding-sensitive operations serialize on this
+    /// lock; callers holding it must use the `*_locked` helpers so the
+    /// non-reentrant mutex is never locked twice on the same future.
+    pub(crate) async fn lock_binding(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.binding_lock.lock.clone().lock_owned().await
+    }
+
     /// The effective project a ticket belongs to (design D1): its own project
     /// stamp when present, else the boot binding for legacy rows. `None` when
     /// neither exists.
@@ -383,6 +400,31 @@ impl AppServices {
     /// project before bootstrapping (design D1), so role steps, trigger
     /// preparation, and reconcile never touch another project.
     pub async fn ensure_ticket_project_bootstrapped(
+        &self,
+        ticket: &Ticket,
+    ) -> Result<BootstrapReport, MutationError> {
+        let _guard = self.lock_binding().await;
+        self.ensure_ticket_project_bootstrapped_locked(ticket).await
+    }
+
+    /// Work admission for the orchestrator's [`WorkGate`]: holds the binding
+    /// lock from the active-project check through bootstrap preparation and
+    /// returns the owned guard as the admission token. The runner keeps the
+    /// token until the role session has opened, so activation cannot swap the
+    /// binding between the check and session start.
+    pub(crate) async fn admit_ticket_project_bootstrapped(
+        &self,
+        ticket: &Ticket,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, MutationError> {
+        let guard = self.lock_binding().await;
+        self.ensure_ticket_project_bootstrapped_locked(ticket)
+            .await?;
+        Ok(guard)
+    }
+
+    /// The body of [`Self::ensure_ticket_project_bootstrapped`] for callers
+    /// already holding [`Self::binding_lock`].
+    pub(crate) async fn ensure_ticket_project_bootstrapped_locked(
         &self,
         ticket: &Ticket,
     ) -> Result<BootstrapReport, MutationError> {
@@ -977,7 +1019,19 @@ impl AppServices {
     /// waits for human input, design D6). `Err` is reserved for storage and
     /// unknown-ticket problems.
     pub async fn attach_drafted_proposal(&self, id: TicketId) -> Result<bool, MutationError> {
+        let _guard = self.lock_binding().await;
+        self.attach_drafted_proposal_locked(id).await
+    }
+
+    /// The body of [`Self::attach_drafted_proposal`] for callers already
+    /// holding [`Self::binding_lock`] (reconcile holds it across the whole
+    /// ticket pass so the check, disk read, and persistence are one unit).
+    pub(crate) async fn attach_drafted_proposal_locked(
+        &self,
+        id: TicketId,
+    ) -> Result<bool, MutationError> {
         let mut ticket = self.ticket(id).await?;
+        self.ensure_ticket_in_active_project(&ticket)?;
         if ticket.status != Status::Idea {
             return Ok(false);
         }
@@ -1029,7 +1083,7 @@ impl AppServices {
                     ?unmet_criteria,
                     "the proposal gate refused after the draft was attached"
                 );
-                self.save_and_publish(&mut ticket).await?;
+                self.save_and_publish_locked(&mut ticket).await?;
                 return Ok(false);
             }
             Err(unicron_core::TransitionError::IllegalTransition { from, to, allowed }) => {
@@ -1047,7 +1101,7 @@ impl AppServices {
                 return Err(MutationError::new("invalid_state", message));
             }
         }
-        self.save_and_publish(&mut ticket).await?;
+        self.save_and_publish_locked(&mut ticket).await?;
         Ok(true)
     }
 
@@ -1060,7 +1114,19 @@ impl AppServices {
         &self,
         id: TicketId,
     ) -> Result<Option<Ticket>, MutationError> {
+        let _guard = self.lock_binding().await;
+        self.refresh_ready_inputs_locked(id).await
+    }
+
+    /// The body of [`Self::refresh_ready_inputs`] for callers already holding
+    /// [`Self::binding_lock`]: the active-project check, disk reads, and save
+    /// form one binding-consistent unit.
+    pub(crate) async fn refresh_ready_inputs_locked(
+        &self,
+        id: TicketId,
+    ) -> Result<Option<Ticket>, MutationError> {
         let mut ticket = self.ticket(id).await?;
+        self.ensure_ticket_in_active_project(&ticket)?;
         if ticket.status != Status::Ready {
             return Ok(None);
         }
@@ -1078,7 +1144,7 @@ impl AppServices {
         if before == after {
             return Ok(None);
         }
-        self.save_and_publish(&mut ticket).await?;
+        self.save_and_publish_locked(&mut ticket).await?;
         Ok(Some(ticket))
     }
 
@@ -1258,7 +1324,7 @@ impl AppServices {
             )
         })?;
         let target = root.join(name);
-        let _guard = self.binding_lock.lock.lock().await;
+        let _guard = self.lock_binding().await;
         let exists = tokio::fs::symlink_metadata(&target)
             .await
             .is_ok_and(|metadata| metadata.is_dir());
@@ -1266,6 +1332,18 @@ impl AppServices {
             return Err(MutationError::new(
                 "project_not_found",
                 format!("no project named `{name}` exists under the projects root"),
+            ));
+        }
+        let marker = root.join(pending_project_marker_name(name));
+        let pending = tokio::fs::symlink_metadata(&marker)
+            .await
+            .is_ok_and(|metadata| metadata.is_file());
+        if pending {
+            return Err(MutationError::new(
+                "project_pending",
+                format!(
+                    "project `{name}` has an interrupted creation; resume it by creating the                      same project name again"
+                ),
             ));
         }
         unicron_config::install_agent_definitions(&target, false)
@@ -1333,7 +1411,7 @@ impl AppServices {
         // OpenCode `/init` must never see unicron's internal bootstrap state
         // when it inspects the new project for `AGENTS.md`.
         let marker = root.join(pending_project_marker_name(name));
-        let _guard = self.binding_lock.lock.lock().await;
+        let _guard = self.lock_binding().await;
         let created = match tokio::fs::create_dir(&target).await {
             Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1437,6 +1515,10 @@ impl AppServices {
         model: Option<String>,
     ) -> Result<SessionInfo, MutationError> {
         let ticket = self.ticket(id).await?;
+        // Hold the binding lock from the active-project check through the
+        // bootstrap wait and session open: activation cannot swap the binding
+        // between the check and the gateway call.
+        let _guard = self.lock_binding().await;
         self.ensure_ticket_in_active_project(&ticket)?;
         let role = role.or_else(|| ticket.status.default_role());
         let Some(role) = role else {
@@ -1746,6 +1828,13 @@ impl AppServices {
     }
 
     async fn save_and_publish(&self, ticket: &mut Ticket) -> Result<(), MutationError> {
+        let _guard = self.lock_binding().await;
+        self.save_and_publish_locked(ticket).await
+    }
+
+    /// The body of [`Self::save_and_publish`] for callers already holding
+    /// [`Self::binding_lock`].
+    async fn save_and_publish_locked(&self, ticket: &mut Ticket) -> Result<(), MutationError> {
         // The prior status decides whether the change delegates to an agent:
         // triggers publish only on status changes (a repeated trigger would
         // run the same step twice). A failed prior read is a real storage
@@ -1760,7 +1849,8 @@ impl AppServices {
             // A transition that delegates to an agent works the ticket's
             // project: backfill any missing bootstrap pieces first and refuse
             // the transition if that fails, before anything is persisted.
-            self.ensure_ticket_project_bootstrapped(ticket).await?;
+            self.ensure_ticket_project_bootstrapped_locked(ticket)
+                .await?;
         }
         self.tickets
             .save(ticket)

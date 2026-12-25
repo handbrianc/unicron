@@ -1193,8 +1193,28 @@ fn build_task_prompt(
 /// OpenSpec, CodeGraph, and project `AGENTS.md`). A refusal consumes the
 /// trigger without opening a session or touching the ticket; the reconcile
 /// loop re-derives the trigger once the project becomes ready.
+///
+/// A successful check returns an admission token the runner keeps until the
+/// role session has opened. Providers that coordinate admission with a live
+/// project binding can put a lock guard in the token, keeping the checked
+/// context valid through session start.
 pub trait WorkGate: Send + Sync {
-    fn ensure_ready<'a>(&'a self, ticket: &'a Ticket) -> BoxFuture<'a, Result<(), String>>;
+    fn ensure_ready<'a>(
+        &'a self,
+        ticket: &'a Ticket,
+    ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>>;
+}
+
+/// Opaque proof that a [`WorkGate`] admitted a ticket; held by the runner
+/// until the role session opens and dropped afterwards. Blanket-implemented
+/// for every `Send + Sync + 'static` value, so tests can return `()` and a
+/// production gate can return a lock guard.
+pub trait WorkAdmission: Send + Sync {}
+impl<T: Send + Sync + 'static> WorkAdmission for T {}
+impl std::fmt::Debug for dyn WorkAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkAdmission(..)")
+    }
 }
 
 /// Debug-friendly shared handle around a [`WorkGate`]; `RunnerOptions` keeps
@@ -1670,9 +1690,14 @@ where
             );
             return Ok(());
         }
+        // The gate's admission token stays alive through the pre-dispatch
+        // rechecks and the session open below; it drops only once the session
+        // has started (or the trigger aborts before dispatch).
+        let mut admission: Option<Box<dyn WorkAdmission>> = None;
         if let Some(gate) = &self.work_gate {
             match gate.0.ensure_ready(&ticket).await {
-                Ok(()) => {
+                Ok(guard) => {
+                    admission = Some(guard);
                     let Some(fresh) = self.repo.get(trigger.ticket_id).await? else {
                         debug!(
                             ticket = %trigger.ticket_id,
@@ -1796,7 +1821,7 @@ where
         };
 
         let outcome = self
-            .run_step(&ticket, role, config_role, change_snapshot)
+            .run_step_admitted(&ticket, role, config_role, change_snapshot, admission)
             .await;
 
         // Snapshot the session transcript after the step, before applying the
@@ -2458,17 +2483,35 @@ where
             .or_else(|| self.factory_root.clone())
     }
 
-    /// Runs one role step: open the session (role agent definition + the
-    /// role's effective model, in the ticket's project directory — the
-    /// stamp, else the boot-time root), deliver the prompt, read the
-    /// transcript, parse the verdict. Gateway failures become failed
-    /// outcomes — they are escalation input, not orchestrator errors.
+    /// Runs one role step without a work-gate admission token (direct test
+    /// calls).
+    #[cfg(test)]
     async fn run_step(
         &self,
         ticket: &Ticket,
         role: ActorRole,
         config_role: Role,
         change_snapshot: Option<HashSet<String>>,
+    ) -> RoleOutcome {
+        self.run_step_admitted(ticket, role, config_role, change_snapshot, None)
+            .await
+    }
+
+    /// Runs one role step with an optional work-gate admission token: open
+    /// the session (role agent definition + the role's effective model, in
+    /// the ticket's project directory — the stamp, else the boot-time root),
+    /// deliver the prompt, read the transcript, parse the verdict. Gateway
+    /// failures become failed outcomes — they are escalation input, not
+    /// orchestrator errors. The admission token is dropped immediately after
+    /// the session open returns, so a provider's binding lock is held through
+    /// session start but not for the whole step.
+    async fn run_step_admitted(
+        &self,
+        ticket: &Ticket,
+        role: ActorRole,
+        config_role: Role,
+        change_snapshot: Option<HashSet<String>>,
+        admission: Option<Box<dyn WorkAdmission>>,
     ) -> RoleOutcome {
         let mut audit = BestPracticesAudit::new(role, self.piece_budget_chars);
         let model = match self.models.for_actor(role) {
@@ -2501,7 +2544,9 @@ where
                 .root_for(ticket)
                 .map(|root| root.to_string_lossy().into_owned()),
         };
-        let handle = match self.gateway.open(request).await {
+        let open_result = self.gateway.open(request).await;
+        drop(admission);
+        let handle = match open_result {
             Ok(handle) => handle,
             Err(error) => {
                 audit.failure_stage = Some("session_open".to_string());
@@ -3448,7 +3493,7 @@ mod tests {
             fn ensure_ready<'a>(
                 &'a self,
                 _ticket: &'a Ticket,
-            ) -> BoxFuture<'a, Result<(), String>> {
+            ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>> {
                 Box::pin(async { Err("project bootstrap failed".to_string()) })
             }
         }
@@ -3505,11 +3550,11 @@ mod tests {
             fn ensure_ready<'a>(
                 &'a self,
                 _ticket: &'a Ticket,
-            ) -> BoxFuture<'a, Result<(), String>> {
+            ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>> {
                 Box::pin(async move {
                     self.started.notify_one();
                     self.release.notified().await;
-                    Ok(())
+                    Ok(Box::new(()) as Box<dyn WorkAdmission>)
                 })
             }
         }
@@ -3571,11 +3616,11 @@ mod tests {
             fn ensure_ready<'a>(
                 &'a self,
                 _ticket: &'a Ticket,
-            ) -> BoxFuture<'a, Result<(), String>> {
+            ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>> {
                 Box::pin(async move {
                     self.started.notify_one();
                     self.release.notified().await;
-                    Ok(())
+                    Ok(Box::new(()) as Box<dyn WorkAdmission>)
                 })
             }
         }
@@ -3625,6 +3670,109 @@ mod tests {
         );
         let saved = runner.repo().get(id).await.unwrap().unwrap();
         assert_eq!(saved.project.as_deref(), Some("/different/project"));
+    }
+
+    /// A work-gate admission token stays alive until the role session has
+    /// opened, then drops before the rest of the step: the provider's
+    /// binding lock protects the check through session start without being
+    /// held for minutes-long agent work.
+    #[tokio::test]
+    async fn work_gate_admission_is_held_through_session_open() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct AdmissionGuard(Arc<AtomicBool>);
+        impl Drop for AdmissionGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        struct HoldingGate {
+            live: Arc<AtomicBool>,
+        }
+        impl WorkGate for HoldingGate {
+            fn ensure_ready<'a>(
+                &'a self,
+                _ticket: &'a Ticket,
+            ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>> {
+                let live = self.live.clone();
+                Box::pin(async move {
+                    live.store(true, Ordering::SeqCst);
+                    Ok(Box::new(AdmissionGuard(live)) as Box<dyn WorkAdmission>)
+                })
+            }
+        }
+
+        struct AdmissionCheckingGateway {
+            inner: StubSessionGateway,
+            live: Arc<AtomicBool>,
+            opened_while_held: Arc<AtomicBool>,
+        }
+        impl SessionGateway for AdmissionCheckingGateway {
+            async fn open(&self, request: SessionRequest) -> Result<SessionHandle, GatewayError> {
+                self.opened_while_held
+                    .store(self.live.load(Ordering::SeqCst), Ordering::SeqCst);
+                SessionGateway::open(&self.inner, request).await
+            }
+
+            async fn send_prompt(
+                &self,
+                session_id: &str,
+                prompt: String,
+            ) -> Result<(), GatewayError> {
+                SessionGateway::send_prompt(&self.inner, session_id, prompt).await
+            }
+
+            async fn transcript(
+                &self,
+                session_id: &str,
+            ) -> Result<Vec<TranscriptEntry>, GatewayError> {
+                SessionGateway::transcript(&self.inner, session_id).await
+            }
+
+            async fn close(&self, session_id: &str) -> Result<(), GatewayError> {
+                SessionGateway::close(&self.inner, session_id).await
+            }
+        }
+
+        let live = Arc::new(AtomicBool::new(false));
+        let opened_while_held = Arc::new(AtomicBool::new(false));
+        let gateway = AdmissionCheckingGateway {
+            inner: StubSessionGateway::new(),
+            live: live.clone(),
+            opened_while_held: opened_while_held.clone(),
+        };
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            gateway,
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                work_gate: Some(SharedWorkGate::new(Arc::new(HoldingGate {
+                    live: live.clone(),
+                }))),
+                ..RunnerOptions::default()
+            },
+        );
+        let mut ticket = ticket_in(Status::Verifying);
+        let id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(id, Status::Verifying))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        assert!(
+            opened_while_held.load(Ordering::SeqCst),
+            "the gate's admission token must still be alive when the session opens"
+        );
+        assert!(
+            !live.load(Ordering::SeqCst),
+            "the admission token drops once the session has opened"
+        );
     }
 
     #[tokio::test]

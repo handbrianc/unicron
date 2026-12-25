@@ -1005,12 +1005,13 @@ impl unicron_orchestrator::WorkGate for crate::state::AppServices {
     fn ensure_ready<'a>(
         &'a self,
         ticket: &'a unicron_core::Ticket,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    ) -> BoxFuture<'a, Result<Box<dyn unicron_orchestrator::WorkAdmission>, String>> {
         Box::pin(async move {
-            self.ensure_ticket_project_bootstrapped(ticket)
+            let guard = self
+                .admit_ticket_project_bootstrapped(ticket)
                 .await
-                .map(|_| ())
-                .map_err(|error| format!("{}: {}", error.code, error.message))
+                .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            Ok(Box::new(guard) as Box<dyn unicron_orchestrator::WorkAdmission>)
         })
     }
 }

@@ -178,6 +178,20 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
         transcript,
         transcript_refresh.clone(),
     );
+    // Every project switch — a local activation, a create through "New
+    // project", or another tab's switch reflected by a board refetch — must
+    // close the old project's panes and invalidate their in-flight requests,
+    // not only the local activation button's success path.
+    #[cfg(feature = "hydrate")]
+    watch_board_project(
+        board,
+        detail,
+        detail_refresh.clone(),
+        transcript_session,
+        transcript_ticket,
+        transcript,
+        transcript_refresh.clone(),
+    );
     let project_board_refresh = board_refresh.clone();
     let create_board_refresh = board_refresh.clone();
     let cards_board_refresh = board_refresh.clone();
@@ -1323,6 +1337,47 @@ fn connect_events(
     _transcript: RwSignal<Option<TranscriptData>>,
     _refresh: Arc<TranscriptRefreshState>,
 ) {
+}
+
+/// Observe the board's active project and clear both panes (plus invalidate
+/// their in-flight open/refresh requests) whenever it changes. The initial
+/// render seeds the observed value so hydration does not clear anything until
+/// an actual project switch arrives.
+#[cfg(feature = "hydrate")]
+#[allow(clippy::too_many_arguments)]
+fn watch_board_project(
+    board: RwSignal<BoardData>,
+    detail: RwSignal<Option<TicketDetail>>,
+    detail_refresh: Arc<DetailRefreshState>,
+    transcript_session: RwSignal<Option<String>>,
+    transcript_ticket: RwSignal<Option<String>>,
+    transcript: RwSignal<Option<TranscriptData>>,
+    transcript_refresh: Arc<TranscriptRefreshState>,
+) {
+    let observed = Arc::new(Mutex::new(board.get_untracked().project));
+    Effect::new(move |_| {
+        let current = board.get().project;
+        let changed = {
+            let mut previous = observed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *previous == current {
+                false
+            } else {
+                *previous = current;
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        detail_refresh.invalidate_open();
+        detail.set(None);
+        transcript_refresh.next_generation();
+        transcript_session.set(None);
+        transcript_ticket.set(None);
+        transcript.set(None);
+    });
 }
 
 fn refetch_board(board: RwSignal<BoardData>, refresh: Arc<BoardRefreshState>) {
