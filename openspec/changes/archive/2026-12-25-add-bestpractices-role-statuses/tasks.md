@@ -17,4 +17,4 @@
 - [x] 3.1 Update the kanban-board and ticket-management specs with the role-status column contract and delta evidence.
 - [x] 3.2 Update browser E2E column expectations from seven to nineteen columns, including labels/data-column slugs.
 - [x] 3.3 Run `openspec validate add-bestpractices-role-statuses --strict`, workspace tests, workspace/hydrate clippy, fmt, and a local SSR render check of all nineteen columns.
-- [ ] 3.4 After the operator reviews the outcome, sync/archive the change, commit on the change branch, push, and open a PR (no push or PR before review).
+- [x] 3.4 After the operator reviews the outcome, sync the delta specs into `openspec/specs/`, archive the change, commit on the change branch, push, and open a PR.

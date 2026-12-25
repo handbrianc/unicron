@@ -47,4 +47,4 @@ sequence.
 
 #### Scenario: Role status without configured role
 - **WHEN** a ticket occupies one of the new role statuses
-- **THEN** no agent is invoked and the ticket waits until a human advances or a role is configured
+- **THEN** no agent is invoked and the ticket waits until a role is configured; manual pipeline advances are unsupported because these statuses have no pipeline successor and the board offers no advance action for them
