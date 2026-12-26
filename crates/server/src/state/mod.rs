@@ -1064,24 +1064,25 @@ impl AppServices {
 
     /// The drafted-proposal link-back (design D3): the reconcile loop's path
     /// from "the planner finished and the proposal gate refused" to "the
-    /// change is linked and the ticket is proposed". The runner has no
-    /// filesystem or project access by design — it judges only the transcript
-    /// verdict — so the proposal the planner drafted into the change
-    /// directory never reaches the ticket on its own, and this is the one
-    /// production caller of [`Ticket::attach_openspec`]: the project path
-    /// lives here (reconcile already holds it), `derive_ready_inputs` is
-    /// server-side, and re-running the planner to link its own draft would
-    /// re-pay a full agent session per ticket.
+    /// change is linked and the ticket advances to its next lifecycle status,
+    /// `ux_researcher`". The runner has no filesystem or project access by
+    /// design — it judges only the transcript verdict — so the proposal the
+    /// planner drafted into the change directory never reaches the ticket on
+    /// its own, and this is the one production caller of
+    /// [`Ticket::attach_openspec`]: the project path lives here (reconcile
+    /// already holds it), `derive_ready_inputs` is server-side, and re-running
+    /// the planner to link its own draft would re-pay a full agent session
+    /// per ticket.
     ///
     /// `Ok(true)` means the draft was found and attached, the
     /// Definition-of-Ready inputs derived, and the ticket advanced
-    /// idea → proposed as the system and saved — the status change publishes
-    /// the gatekeeper trigger. `Ok(false)` means there was nothing to do (the
-    /// ticket is not a raw idea, links no change, already carries the
-    /// proposal text, or the linked change's `proposal.md` is not on disk
-    /// yet) — the caller keeps its current behavior (reconcile: the ticket
-    /// waits for human input, design D6). `Err` is reserved for storage and
-    /// unknown-ticket problems.
+    /// idea → ux_researcher as the system and saved — the status change
+    /// publishes the `ux_researcher` trigger. `Ok(false)` means there was
+    /// nothing to do (the ticket is not a raw idea, links no change, already
+    /// carries the proposal text, or the linked change's `proposal.md` is not
+    /// on disk yet) — the caller keeps its current behavior (reconcile: the
+    /// ticket waits for human input, design D6). `Err` is reserved for
+    /// storage and unknown-ticket problems.
     pub async fn attach_drafted_proposal(&self, id: TicketId) -> Result<bool, MutationError> {
         let _guard = self.lock_binding().await;
         self.attach_drafted_proposal_locked(id).await
@@ -1127,7 +1128,7 @@ impl AppServices {
 
         match advance(
             &mut ticket,
-            Status::Proposed,
+            Status::UxResearcher,
             Actor::system(),
             &RuleBasedGateDecider,
         ) {

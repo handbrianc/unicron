@@ -28,7 +28,7 @@ Each ticket SHALL link to an OpenSpec change containing its proposal and supplem
 
 #### Scenario: Drafted proposal links back
 - **WHEN** the planner completes for the current idea status and a proposal exists on disk for the ticket's reserved change
-- **THEN** the ticket links the proposal content and advances to proposed for human review
+- **THEN** the proposal gate on leaving `idea` passes, the ticket links the proposal content, and the ticket advances to the next lifecycle status (`ux_researcher`) for the next status agent rather than directly to `proposed`
 
 ### Requirement: Definition of Ready gates implementation
 

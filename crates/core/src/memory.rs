@@ -558,7 +558,7 @@ mod tests {
                     );
                     advance(
                         &mut ticket,
-                        Status::Proposed,
+                        Status::UxResearcher,
                         Actor::agent(ActorRole::Planner, &session.session_id),
                         &decider,
                     )
@@ -637,7 +637,7 @@ mod tests {
                     );
                     advance(
                         &mut ticket,
-                        Status::Verifying,
+                        Status::FrontendEngineer,
                         Actor::agent(ActorRole::Implementer, &session.session_id),
                         &decider,
                     )
@@ -653,7 +653,6 @@ mod tests {
                     sessions.push(session.clone());
                     ticket.attach_test_results(passing_results(false));
                     ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
-                    ticket.record_lifecycle(crate::test_support::passing_lifecycle(CHANGE_ID));
                     ticket.record_agent_action(
                         Actor::agent(ActorRole::Verifier, &session.session_id),
                         "run test suites",
@@ -661,15 +660,48 @@ mod tests {
                     );
                     advance(
                         &mut ticket,
-                        Status::Done,
+                        Status::DevopsReleaseEngineer,
                         Actor::agent(ActorRole::Verifier, &session.session_id),
                         &decider,
                     )
-                    .expect("definition of done is met");
+                    .expect("verifying to devops release is ungated");
                     save_and_publish(stack, &mut ticket).await;
                 }
-                _ => {
-                    panic!("no work trigger is published for {trigger:?}");
+                other => {
+                    let role = other
+                        .default_role()
+                        .unwrap_or_else(|| panic!("no work trigger is published for {trigger:?}"));
+                    let session = stack
+                        .gateway
+                        .open(session_request(ticket_id, role))
+                        .await
+                        .unwrap();
+                    sessions.push(session.clone());
+                    stack
+                        .gateway
+                        .send_prompt(
+                            &session.session_id,
+                            format!("perform the {} role work", other),
+                        )
+                        .await
+                        .unwrap();
+                    if other == Status::PrivacyComplianceEngineer {
+                        ticket.record_lifecycle(crate::test_support::passing_lifecycle(CHANGE_ID));
+                    }
+                    ticket.record_agent_action(
+                        Actor::agent(role, &session.session_id),
+                        "perform role work",
+                        ActionOutcome::Succeeded,
+                    );
+                    let next = other.next_status().expect("non-terminal successor");
+                    advance(
+                        &mut ticket,
+                        next,
+                        Actor::agent(role, &session.session_id),
+                        &decider,
+                    )
+                    .expect("gate satisfied for the lifecycle successor");
+                    save_and_publish(stack, &mut ticket).await;
                 }
             }
         }
@@ -694,16 +726,28 @@ mod tests {
         let reloaded = stack.repo.get(ticket_id).await.unwrap().unwrap();
         assert_eq!(reloaded, ticket);
 
-        // Every agent invocation is auditable per ticket, in order.
+        // Every agent invocation is auditable per ticket, in lifecycle order.
         let roles: Vec<ActorRole> = ticket.agent_activity().map(|e| e.actor.role).collect();
         assert_eq!(
             roles,
             vec![
                 ActorRole::Planner,
+                ActorRole::UxResearcher,
+                ActorRole::ProductDesigner,
                 ActorRole::Gatekeeper,
                 ActorRole::Implementer,
                 ActorRole::Implementer,
+                ActorRole::FrontendEngineer,
+                ActorRole::DataEngineer,
+                ActorRole::AiMlEngineer,
+                ActorRole::PlatformEngineer,
+                ActorRole::SecurityEngineer,
+                ActorRole::TechnicalWriter,
                 ActorRole::Verifier,
+                ActorRole::DevopsReleaseEngineer,
+                ActorRole::SiteReliabilityEngineer,
+                ActorRole::SupportEngineer,
+                ActorRole::PrivacyComplianceEngineer,
             ]
         );
         assert!(ticket.agent_activity().all(|e| matches!(
@@ -721,8 +765,8 @@ mod tests {
         }
 
         // Sessions were opened per role with transcripts retained.
-        assert_eq!(sessions.len(), 5);
-        assert_eq!(stack.gateway.active_sessions().len(), 5);
+        assert_eq!(sessions.len(), 17);
+        assert_eq!(stack.gateway.active_sessions().len(), 17);
         let planner_prompt = stack
             .gateway
             .transcript(&sessions[0].session_id)
@@ -741,7 +785,8 @@ mod tests {
         let ticket_id = ticket.id;
         stack.repo.save(&mut ticket).await.unwrap();
 
-        // Verification runs failing suites: the DoD gate refuses ...
+        // Verification runs failing suites: the failure is recorded and the
+        // failing-tests escalation moves the ticket to blocked.
         ticket.attach_test_results(TestResults {
             unit: Some(passing_suite("12 passed")),
             integration: Some(failing_suite("2 failed", Some("run://42".to_string()))),
@@ -753,24 +798,9 @@ mod tests {
             "run test suites",
             ActionOutcome::Failed,
         );
-        let error = advance(
-            &mut ticket,
-            Status::Done,
-            Actor::agent(ActorRole::Verifier, "verifier-session"),
-            &RuleBasedGateDecider,
-        )
-        .expect_err("definition of done is unmet");
-        assert!(matches!(
-            error,
-            crate::machine::TransitionError::GateRefused { .. }
-        ));
-        stack.repo.save(&mut ticket).await.unwrap();
-
-        // ... the failure is recorded, and the failing-tests escalation
-        // moves the ticket to blocked.
         record_failure(
             &mut ticket,
-            "definition of done refused: integration tests fail",
+            "failing tests: integration tests fail",
             vec!["session:verifier-session".to_string()],
             Actor::agent(ActorRole::Verifier, "verifier-session"),
         )
@@ -795,6 +825,22 @@ mod tests {
         assert_eq!(ticket.consecutive_failures, 0);
         assert_eq!(ticket.failure_history.len(), 1);
 
+        // The ticket walks the late lifecycle statuses; the DoD gate at the
+        // final transition still refuses the failing results.
+        crate::test_support::walk_to(&mut ticket, Status::PrivacyComplianceEngineer);
+        let error = advance(
+            &mut ticket,
+            Status::Done,
+            Actor::agent(ActorRole::PrivacyComplianceEngineer, "privacy-session"),
+            &RuleBasedGateDecider,
+        )
+        .expect_err("definition of done is unmet");
+        assert!(matches!(
+            error,
+            crate::machine::TransitionError::GateRefused { .. }
+        ));
+        assert_eq!(ticket.status, Status::PrivacyComplianceEngineer);
+
         // Re-verification passes and the ticket completes.
         ticket.attach_test_results(passing_results(false));
         ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
@@ -802,7 +848,7 @@ mod tests {
         advance(
             &mut ticket,
             Status::Done,
-            Actor::agent(ActorRole::Verifier, "verifier-session"),
+            Actor::agent(ActorRole::PrivacyComplianceEngineer, "privacy-session"),
             &RuleBasedGateDecider,
         )
         .expect("definition of done is met");

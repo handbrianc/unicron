@@ -1,22 +1,25 @@
-//! Factory project bootstrap: before any ticket work runs, a project has git,
-//! an initialized OpenSpec workspace, a CodeGraph index and MCP configuration,
-//! the `oh-my-opencode-slim` plugin registered in its OpenCode config, and a
-//! project-specific `AGENTS.md` written by OpenCode's `/init` command.
+//! Factory project bootstrap: before any ticket work runs, a project has the
+//! sixteen role agent definitions, git, an initialized OpenSpec workspace, a
+//! CodeGraph index and MCP configuration, the `oh-my-opencode-slim` plugin
+//! registered in its OpenCode config, and a project-specific `AGENTS.md`
+//! written by OpenCode's `/init` command.
 //!
-//! [`project_is_bootstrapped`] detects the six markers, and
+//! [`project_is_bootstrapped`] detects the seven markers, and
 //! [`SystemProjectBootstrapper::ensure`] backfills only what is missing, in
 //! dependency order:
 //!
-//! 1. `git init` (`.git`)
-//! 2. `openspec init --tools opencode --no-animation --force .`
+//! 1. Install missing role agent definitions in `.opencode/agents/<role>.md`
+//!    (existing hand-tuned definitions are preserved)
+//! 2. `git init` (`.git`)
+//! 3. `openspec init --tools opencode --no-animation --force .`
 //!    (`openspec/config.yaml`)
-//! 3. OpenCode session + `/init` command (`AGENTS.md`)
-//! 4. `codegraph init --yes` (`.codegraph`) — built before any OpenCode config
+//! 4. OpenCode session + `/init` command (`AGENTS.md`)
+//! 5. `codegraph init --yes` (`.codegraph`) — built before any OpenCode config
 //!    change that would make OpenCode spawn the CodeGraph MCP server and open
 //!    the fresh database while the initial index is still being written
-//! 5. `codegraph install --yes --target opencode --location local`
+//! 6. `codegraph install --yes --target opencode --location local`
 //!    (CodeGraph MCP entry in `opencode.json`/`opencode.jsonc`)
-//! 6. Register `oh-my-opencode-slim` in the project's OpenCode config
+//! 7. Register `oh-my-opencode-slim` in the project's OpenCode config
 //!    (`plugins` or deprecated `plugin` array); OpenCode installs the package
 //!    from npm into its cache when the project location loads
 //!
@@ -30,6 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use unicron_config::{ROLES, install_agent_definitions};
 use unicron_opencode_client::{CreateSessionRequest, ModelRef, OpenCodeClient, RunCommandRequest};
 
 /// Prefix of the sibling marker file that records a pending project creation;
@@ -63,6 +67,7 @@ const OUTPUT_EXCERPT_LIMIT: usize = 2000;
 /// are skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BootstrapStep {
+    RoleAgents,
     GitInit,
     OpenspecInit,
     OpencodeInit,
@@ -75,6 +80,7 @@ impl BootstrapStep {
     /// Human-readable step name used in error messages and logs.
     pub fn label(self) -> &'static str {
         match self {
+            Self::RoleAgents => "role agent definitions",
             Self::GitInit => "git init",
             Self::OpenspecInit => "openspec init",
             Self::OpencodeInit => "opencode /init",
@@ -430,6 +436,20 @@ impl ProjectBootstrapper for SystemProjectBootstrapper {
             }
             let mut report = BootstrapReport::default();
 
+            if !has_role_agents_marker(project) {
+                install_agent_definitions(project, false).map_err(|error| {
+                    BootstrapError::new(BootstrapStep::RoleAgents, error.to_string())
+                })?;
+                if !has_role_agents_marker(project) {
+                    return Err(BootstrapError::new(
+                        BootstrapStep::RoleAgents,
+                        "installing role agent definitions did not create all sixteen \
+                         `.opencode/agents/<role>.md` files",
+                    ));
+                }
+                report.performed.push(BootstrapStep::RoleAgents);
+            }
+
             if !has_git_marker(project) {
                 self.run_tool(BootstrapStep::GitInit, &self.git_bin, &["init"], project)
                     .await?;
@@ -561,7 +581,8 @@ impl ProjectBootstrapper for SystemProjectBootstrapper {
 
 /// Whether a project already carries every bootstrap marker.
 pub fn project_is_bootstrapped(project: &Path) -> bool {
-    has_git_marker(project)
+    has_role_agents_marker(project)
+        && has_git_marker(project)
         && has_openspec_marker(project)
         && has_agents_marker(project)
         && has_codegraph_mcp_marker(project)
@@ -616,6 +637,9 @@ pub(crate) fn project_creation_step(project: &Path) -> &'static str {
     if !has_agents_marker(project) {
         return "opencode_init";
     }
+    if !has_role_agents_marker(project) {
+        return "role_agents";
+    }
     let index_complete =
         project_pending_marker(project).is_none_or(|marker| pending_index_complete(&marker));
     if !has_codegraph_index_marker(project) || !index_complete {
@@ -647,6 +671,15 @@ fn has_codegraph_agents_block(project: &Path) -> bool {
     std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE))
         .map(|content| content.contains(CODEGRAPH_AGENTS_MARKER))
         .unwrap_or(false)
+}
+
+/// Whether every `unicron_config::ROLES` role has its OpenCode agent
+/// definition installed under `.opencode/agents/<role>.md`.
+fn has_role_agents_marker(project: &Path) -> bool {
+    let agents_dir = project.join(unicron_config::AGENT_DIR);
+    ROLES
+        .iter()
+        .all(|role| agents_dir.join(format!("{}.md", role.as_str())).is_file())
 }
 
 fn has_git_marker(project: &Path) -> bool {
@@ -1262,6 +1295,7 @@ esac
         assert_eq!(
             report.performed,
             vec![
+                BootstrapStep::RoleAgents,
                 BootstrapStep::GitInit,
                 BootstrapStep::OpenspecInit,
                 BootstrapStep::OpencodeInit,
@@ -1271,6 +1305,12 @@ esac
             ]
         );
         assert!(project_is_bootstrapped(&project));
+        for role in unicron_config::ROLES {
+            let path = project
+                .join(unicron_config::AGENT_DIR)
+                .join(format!("{}.md", role.as_str()));
+            assert!(path.is_file(), "fresh bootstrap installs {path:?}");
+        }
         assert!(project.join(".git").is_dir());
         assert!(project.join("openspec/config.yaml").is_file());
         assert!(project.join(".codegraph/codegraph.db").is_file());
@@ -1324,6 +1364,7 @@ esac
         std::fs::create_dir(project.join("openspec")).unwrap();
         std::fs::write(project.join("openspec/config.yaml"), "config").unwrap();
         std::fs::write(project.join(PROJECT_AGENTS_FILE), "# Guidance").unwrap();
+        install_agent_definitions(&project, false).unwrap();
         let marker = root.path().join(pending_project_marker_name("project"));
         std::fs::write(&marker, "").unwrap();
         let bin = root.path().join("bin");
@@ -1393,6 +1434,7 @@ esac
             "# Existing project guidance\n\nKeep me.\n",
         )
         .unwrap();
+        install_agent_definitions(&project, false).unwrap();
         let bin = root.path().join("bin");
         let log = root.path().join("tool.log");
         write_tool_scripts(&bin, &log, false);
@@ -1504,6 +1546,108 @@ esac
             }
             assert_eq!(fake.delete_calls.lock().unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn project_is_bootstrapped_requires_all_role_agent_definitions() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join(".codegraph")).unwrap();
+        std::fs::create_dir_all(dir.join("openspec")).unwrap();
+        std::fs::write(dir.join("openspec/config.yaml"), "config\n").unwrap();
+        std::fs::write(
+            dir.join("opencode.jsonc"),
+            r#"{"plugins":["oh-my-opencode-slim"],"mcp":{"codegraph":{"type":"local"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(PROJECT_AGENTS_FILE),
+            "# Project guidance\n\n<!-- CODEGRAPH_START -->\n<!-- CODEGRAPH_END -->\n",
+        )
+        .unwrap();
+        install_agent_definitions(dir, false).unwrap();
+        assert!(project_is_bootstrapped(dir));
+
+        for role in unicron_config::ROLES {
+            let path = dir
+                .join(unicron_config::AGENT_DIR)
+                .join(format!("{}.md", role.as_str()));
+            std::fs::remove_file(&path).unwrap();
+            assert!(
+                !project_is_bootstrapped(dir),
+                "missing `{}` must fail the bootstrap marker",
+                role.as_str()
+            );
+            install_agent_definitions(dir, false).unwrap();
+            assert!(project_is_bootstrapped(dir));
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_backfills_only_missing_role_definitions_and_preserves_hand_tuned() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(project.join("openspec")).unwrap();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(project.join(".codegraph")).unwrap();
+        std::fs::write(project.join("openspec/config.yaml"), "existing\n").unwrap();
+        std::fs::write(
+            project.join(PROJECT_AGENTS_FILE),
+            "# Project guidance\n\n<!-- CODEGRAPH_START -->\n<!-- CODEGRAPH_END -->\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("opencode.jsonc"),
+            r#"{"plugins":["oh-my-opencode-slim"],"mcp":{"codegraph":{"type":"local"}}}"#,
+        )
+        .unwrap();
+        install_agent_definitions(&project, false).unwrap();
+
+        // Hand-tune one specialist definition and remove two others.
+        let hand_tuned = project
+            .join(unicron_config::AGENT_DIR)
+            .join("security_engineer.md");
+        std::fs::write(&hand_tuned, "hand-tuned security engineer\n").unwrap();
+        let removed = ["privacy_compliance_engineer", "ux_researcher"];
+        for slug in removed {
+            std::fs::remove_file(
+                project
+                    .join(unicron_config::AGENT_DIR)
+                    .join(format!("{slug}.md")),
+            )
+            .unwrap();
+        }
+        assert!(!project_is_bootstrapped(&project));
+
+        let bin = root.path().join("bin");
+        let log = root.path().join("tool.log");
+        write_tool_scripts(&bin, &log, false);
+        let fake = FakeOpencode::new(1, true, false);
+        let base_url = spawn_fake_opencode(fake).await;
+        let bootstrap = bootstrapper(&base_url, &bin);
+
+        let report = bootstrap.ensure(&project).await.expect("backfill");
+        assert_eq!(report.performed, vec![BootstrapStep::RoleAgents]);
+        assert!(project_is_bootstrapped(&project));
+        assert_eq!(
+            std::fs::read_to_string(&hand_tuned).unwrap(),
+            "hand-tuned security engineer\n",
+            "existing hand-tuned definition must be preserved"
+        );
+        for slug in removed {
+            let path = project
+                .join(unicron_config::AGENT_DIR)
+                .join(format!("{slug}.md"));
+            let content = std::fs::read_to_string(&path).expect("backfilled definition");
+            assert!(content.starts_with("---"), "{path:?} lacks frontmatter");
+        }
+        let second = bootstrap.ensure(&project).await.expect("idempotent");
+        assert!(second.performed.is_empty(), "{second:?}");
+        assert_eq!(
+            std::fs::read_to_string(&hand_tuned).unwrap(),
+            "hand-tuned security engineer\n"
+        );
     }
 
     #[test]
@@ -1701,6 +1845,7 @@ esac
             "# Project guidance\n\n<!-- CODEGRAPH_START -->\n<!-- CODEGRAPH_END -->\n",
         )
         .unwrap();
+        install_agent_definitions(&project, false).unwrap();
         std::fs::write(
             project.join("opencode.jsonc"),
             r#"{
@@ -1813,6 +1958,8 @@ esac
         assert_eq!(step(root.path()), "opencode_init");
 
         std::fs::write(project.join(PROJECT_AGENTS_FILE), "# Project guidance\n").unwrap();
+        assert_eq!(step(root.path()), "role_agents");
+        install_agent_definitions(&project, false).unwrap();
         assert_eq!(step(root.path()), "codegraph_index");
 
         std::fs::create_dir_all(project.join(".codegraph")).unwrap();

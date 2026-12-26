@@ -63,7 +63,7 @@
 //! which the runner attaches to the ticket before the advance attempt
 //! (D3–D5).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -73,6 +73,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use unicron_config::{Role, SidecarLibrary, SidecarSection};
@@ -203,6 +204,10 @@ pub enum Verdict {
     FailingTests { summary: String },
     /// `unicron-verdict: contradictory-requirements: <reason>` (gatekeeper)
     ContradictoryRequirements { reason: String },
+    /// `unicron-verdict: not-needed: <reason>`: the agent judged the ticket
+    /// not needed for its role and skipped the role work without modifying
+    /// files (design D3).
+    NotNeeded { reason: String },
 }
 
 /// Parses the step's verdict out of a transcript: the run's terminal idle
@@ -287,6 +292,9 @@ fn parse_verdict_line(line: &str) -> Option<Verdict> {
         }),
         "contradictory-requirements" => Some(Verdict::ContradictoryRequirements {
             reason: detail.unwrap_or_else(|| "agent reported contradictory requirements".into()),
+        }),
+        head if head.eq_ignore_ascii_case("not-needed") => Some(Verdict::NotNeeded {
+            reason: detail.unwrap_or_else(|| "agent reported the ticket is not needed".into()),
         }),
         _ => None,
     }
@@ -532,8 +540,208 @@ fn step_action(role: ActorRole) -> &'static str {
         ActorRole::Implementer => "implement change",
         ActorRole::Verifier => "verify implementation",
         ActorRole::Gatekeeper => "review readiness",
+        ActorRole::UxResearcher => "research users",
+        ActorRole::ProductDesigner => "design product experience",
+        ActorRole::FrontendEngineer => "implement frontend",
+        ActorRole::DataEngineer => "engineer data",
+        ActorRole::AiMlEngineer => "engineer AI/ML",
+        ActorRole::PlatformEngineer => "engineer platform",
+        ActorRole::SecurityEngineer => "engineer security",
+        ActorRole::TechnicalWriter => "write technical docs",
+        ActorRole::DevopsReleaseEngineer => "engineer release",
+        ActorRole::SiteReliabilityEngineer => "engineer reliability",
+        ActorRole::SupportEngineer => "support engineering",
+        ActorRole::PrivacyComplianceEngineer => "engineer privacy compliance",
         ActorRole::Human | ActorRole::System => "manual step",
     }
+}
+
+/// Whether `status` is the final non-terminal status before `Done`
+/// (`privacy_compliance_engineer`): its step owns the Definition of Done
+/// transition and the post-Done project lifecycle (design D4).
+fn is_final_status(status: Status) -> bool {
+    status.next_status() == Some(Status::Done)
+}
+
+/// The statuses after `verifying` whose roles produce records,
+/// specifications, plans, documentation, and evidence only: they must not
+/// change behavior that verification already covered.
+fn is_post_verification_status(status: Status) -> bool {
+    matches!(
+        status,
+        Status::DevopsReleaseEngineer
+            | Status::SiteReliabilityEngineer
+            | Status::SupportEngineer
+            | Status::PrivacyComplianceEngineer
+    )
+}
+
+/// Transient, build, and VCS directories excluded from the post-verification
+/// repository snapshot.
+const POST_VERIFICATION_SNAPSHOT_EXCLUDED_DIRS: &[&str] = &[
+    ".git",
+    ".codegraph",
+    "target",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    "dist",
+    "coverage",
+    ".next",
+    ".turbo",
+];
+
+/// Shared restriction appended to post-verification step asks.
+const POST_VERIFICATION_RESTRICTION: &str = "Post-verification deliverables are records, specifications, plans, documentation, and evidence only; never modify application implementation, tests, runtime configuration, or verification artifacts (`test-results.json`, `intent-proof.json`, `verification-plan.json`, `proofs/`, `evidence/built_code.rs`, `evidence/test_code.rs`) after verification.";
+
+/// Snapshots every regular file under `root` as relative path -> SHA-256
+/// content digest, excluding transient/build/VCS directories and skipping
+/// non-regular files and symlinks. Returns `None` when `root` is missing or
+/// not a directory so the guard can be skipped.
+fn snapshot_project_files(root: &Path) -> Option<BTreeMap<String, String>> {
+    let metadata = std::fs::metadata(root).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    let mut files = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if POST_VERIFICATION_SNAPSHOT_EXCLUDED_DIRS.contains(&name) {
+                    continue;
+                }
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                let Ok(bytes) = std::fs::read(entry.path()) else {
+                    continue;
+                };
+                let mut hasher = Sha256::new();
+                hasher.update(&bytes);
+                let digest = format!("{:x}", hasher.finalize());
+                let path = entry.path();
+                let Ok(relative) = path.strip_prefix(root) else {
+                    continue;
+                };
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                files.insert(relative, digest);
+            }
+        }
+    }
+    Some(files)
+}
+
+/// Whether a post-verification change to `relative_path` is allowed:
+/// markdown documentation anywhere, plus non-protected artifacts under the
+/// ticket's linked change directory (or markdown only when unlinked).
+fn post_verification_change_allowed(relative_path: &str, change_id: Option<&str>) -> bool {
+    let is_markdown = Path::new(relative_path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
+    if let Some(change_id) = change_id {
+        let prefix = format!("openspec/changes/{change_id}/");
+        if let Some(inner) = relative_path.strip_prefix(&prefix) {
+            let protected = matches!(
+                inner,
+                "test-results.json"
+                    | "intent-proof.json"
+                    | "verification-plan.json"
+                    | "evidence/built_code.rs"
+                    | "evidence/test_code.rs"
+            ) || inner.starts_with("proofs/");
+            if protected {
+                return false;
+            }
+            return true;
+        }
+    }
+    is_markdown
+}
+
+/// Compares two repository snapshots and returns the deterministic sorted
+/// violation list (`added|modified|removed: <path>`) for disallowed changes.
+fn post_verification_violations(
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+    change_id: Option<&str>,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (path, digest) in before {
+        match after.get(path) {
+            None => {
+                if !post_verification_change_allowed(path, change_id) {
+                    violations.push(format!("removed: {path}"));
+                }
+            }
+            Some(after_digest) if after_digest != digest => {
+                if !post_verification_change_allowed(path, change_id) {
+                    violations.push(format!("modified: {path}"));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    for path in after.keys() {
+        if !before.contains_key(path) && !post_verification_change_allowed(path, change_id) {
+            violations.push(format!("added: {path}"));
+        }
+    }
+    violations.sort();
+    violations
+}
+
+/// Converts a completed or skipped post-verification outcome into a failed
+/// step when the step changed protected repository files after verification.
+/// Non-handoff outcomes pass through unchanged.
+fn enforce_post_verification_guard(
+    ticket: &Ticket,
+    role: ActorRole,
+    outcome: RoleOutcome,
+    root: &Path,
+    before: &BTreeMap<String, String>,
+) -> RoleOutcome {
+    if !matches!(
+        outcome.kind,
+        OutcomeKind::Completed | OutcomeKind::Skipped { .. }
+    ) {
+        return outcome;
+    }
+    let Some(after) = snapshot_project_files(root) else {
+        return outcome;
+    };
+    let change_id = ticket.openspec.as_ref().map(|link| link.change_id.as_str());
+    let violations = post_verification_violations(before, &after, change_id);
+    if violations.is_empty() {
+        return outcome;
+    }
+    let audit = outcome.audit.clone().map(|mut audit| {
+        audit.outcome = StepOutcome::Failed;
+        audit.failure_stage = Some("post_verification_change".to_string());
+        audit
+    });
+    let summary = format!(
+        "post-verification {role} step modified protected files; reverification is required before handoff: {}",
+        violations.join(", ")
+    );
+    let mut failed = RoleOutcome::failed(outcome.session_id.clone(), summary, violations);
+    if let Some(audit) = audit {
+        failed = failed.with_audit(audit);
+    }
+    failed
 }
 
 /// Conflict re-applies before an agent outcome becomes a persistence failure.
@@ -621,6 +829,36 @@ const VERIFICATION_PLAN_SHAPE: &str = r#"Write verification-plan.json in exactly
 {"unit":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"integration":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"e2e":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"environment":"<plain-string execution environment summary>"}
 Include the e2e suite when the ticket is dashboard-facing; for a non-dashboard ticket omit e2e or record it with runnable:false and evidence explaining why it is not applicable, and keep any listed test_paths repository-relative. Use snake_case keys (test_paths, evidence, e2e, environment), never camelCase aliases such as testPaths/capabilityEvidence/browser_e2e, and never an object environment."#;
 
+/// Builds a specialist status ask whose deliverable artifacts belong in the
+/// linked OpenSpec change directory or repository docs/evidence (design D5);
+/// `/tmp` is never an acceptable evidence location.
+fn specialist_ask(change_id: Option<&str>, deliverable: &str, artifact: &str) -> String {
+    match change_id {
+        Some(change_id) => format!(
+            "{deliverable} Save the artifacts in the linked OpenSpec change directory \
+             `openspec/changes/{change_id}/` (for example \
+             `openspec/changes/{change_id}/{artifact}`) or repository docs/evidence; keep all \
+             paths repository-relative and never use `/tmp`."
+        ),
+        None => format!(
+            "{deliverable} Save the artifacts in the linked OpenSpec change directory or \
+             repository docs/evidence (for example `{artifact}`); keep all paths \
+             repository-relative and never use `/tmp`."
+        ),
+    }
+}
+
+/// Post-verification specialist ask: artifact/documentation/evidence
+/// deliverables only, with the shared restriction forbidding code, test,
+/// runtime configuration, and verification-artifact changes after
+/// verification.
+fn post_verification_ask(change_id: Option<&str>, deliverable: &str, artifact: &str) -> String {
+    format!(
+        "{} {POST_VERIFICATION_RESTRICTION}",
+        specialist_ask(change_id, deliverable, artifact)
+    )
+}
+
 /// What the role is asked to do for the ticket's current status. The idea
 /// ask names the ticket's linked OpenSpec change as the write target when
 /// one is linked (design D4); without a link it stays path-independent.
@@ -676,6 +914,93 @@ fn step_ask(status: Status, role: ActorRole, change_id: Option<&str>) -> String 
              evidence. Unicron handles the post-Done project lifecycle (archive, guidance, \
              commit); do not archive or commit yourself."
                 .to_string()
+        }
+        (Status::UxResearcher, ActorRole::UxResearcher) => specialist_ask(
+            change_id,
+            "Research the users and their needs for this ticket: write user findings with \
+             provenance (source references and concrete evidence) that inform the proposal.",
+            "ux-research.md",
+        ),
+        (Status::ProductDesigner, ActorRole::ProductDesigner) => specialist_ask(
+            change_id,
+            "Design the product experience for this ticket: write the user journey, state, \
+             design token, and accessibility specifications.",
+            "product-design.md",
+        ),
+        (Status::FrontendEngineer, ActorRole::FrontendEngineer) => specialist_ask(
+            change_id,
+            "Implement the frontend user interface for this ticket, add component and E2E \
+             tests in the repository, and save UI evidence logs.",
+            "evidence/frontend.md",
+        ),
+        (Status::DataEngineer, ActorRole::DataEngineer) => specialist_ask(
+            change_id,
+            "Engineer the data changes for this ticket: implement data pipelines, schemas, \
+             migrations, dataset contracts, and data-quality assertions, with repeatable \
+             tests and evidence.",
+            "evidence/data.md",
+        ),
+        (Status::AiMlEngineer, ActorRole::AiMlEngineer) => specialist_ask(
+            change_id,
+            "Engineer the AI/ML changes for this ticket: implement prompts, configuration, \
+             evaluations, model contracts, and telemetry, saving evaluation and test \
+             evidence.",
+            "evidence/ai-ml.md",
+        ),
+        (Status::PlatformEngineer, ActorRole::PlatformEngineer) => specialist_ask(
+            change_id,
+            "Engineer the platform changes for this ticket: define golden paths, \
+             infrastructure as code, offering contracts, and SLOs, with repeatable \
+             verification evidence.",
+            "evidence/platform.md",
+        ),
+        (Status::SecurityEngineer, ActorRole::SecurityEngineer) => specialist_ask(
+            change_id,
+            "Engineer security for this ticket: produce the threat model, security \
+             requirements, implemented controls, and in-pipeline verification, saving \
+             security evidence.",
+            "security.md",
+        ),
+        (Status::TechnicalWriter, ActorRole::TechnicalWriter) => specialist_ask(
+            change_id,
+            "Write and update the technical documentation for this ticket — README, API \
+             docs, and runbooks — in repository docs, recording documentation evidence \
+             with the change.",
+            "docs.md",
+        ),
+        (Status::DevopsReleaseEngineer, ActorRole::DevopsReleaseEngineer) => post_verification_ask(
+            change_id,
+            "Engineer the release records and plan for this ticket: write the release \
+                 record, proposed pipeline and environment promotion definitions or plan, \
+                 and the rehearsed reversal and rollback plan as documentation and \
+                 evidence only.",
+            "release.md",
+        ),
+        (Status::SiteReliabilityEngineer, ActorRole::SiteReliabilityEngineer) => {
+            post_verification_ask(
+                change_id,
+                "Engineer reliability records for this ticket: define SLOs, error-budget \
+                 policy, runbooks, telemetry and readiness plans, and verification evidence \
+                 as records and plans only.",
+                "reliability.md",
+            )
+        }
+        (Status::SupportEngineer, ActorRole::SupportEngineer) => post_verification_ask(
+            change_id,
+            "Support engineering for this ticket: write triage notes, reproduction steps, \
+             decision-ready defect reports, and knowledge-base or documentation updates as \
+             documentation and evidence only.",
+            "support.md",
+        ),
+        (Status::PrivacyComplianceEngineer, ActorRole::PrivacyComplianceEngineer) => {
+            post_verification_ask(
+                change_id,
+                "Engineer privacy and compliance records for this ticket: maintain the \
+                 obligation register, data-classification and minimization decisions, \
+                 consent-flow requirements and specifications, and audit evidence as records \
+                 and specifications only; do not implement consent-handling code.",
+                "privacy-compliance.md",
+            )
         }
         (status, role) => format!(
             "Complete the {role} step for this ticket in status {status} and report the outcome."
@@ -882,6 +1207,7 @@ fn model_effort(model: &str) -> String {
 fn audit_step_outcome(kind: &OutcomeKind) -> StepOutcome {
     match kind {
         OutcomeKind::Completed => StepOutcome::Completed,
+        OutcomeKind::Skipped { .. } => StepOutcome::Skipped,
         OutcomeKind::Failed { .. } => StepOutcome::Failed,
         OutcomeKind::FailingTests { .. } => StepOutcome::FailingTests,
         OutcomeKind::ContradictoryRequirements { .. } => StepOutcome::ContradictoryRequirements,
@@ -935,10 +1261,30 @@ fn verdict_protocol_block() -> &'static str {
     "## Verdict protocol\n\
      End your final message with a machine-readable verdict line \
      (`unicron-verdict: ok`, `unicron-verdict: failed: <summary>`, \
-     `unicron-verdict: failing-tests: <summary>`, or \
-     `unicron-verdict: contradictory-requirements: <reason>`). \
+     `unicron-verdict: failing-tests: <summary>`, \
+     `unicron-verdict: contradictory-requirements: <reason>`, or, only when \
+     the ticket is not needed for your role and you perform no work and make \
+     no file changes, `unicron-verdict: not-needed: <reason>`). \
      Write the verdict on its own final plain line with no backticks, code \
      fences, or surrounding markup.\n"
+}
+
+/// Role-invariant needfulness instruction block (design D3): every task
+/// prompt states the definition of needed, the evaluate-before-work rule, the
+/// not-needed protocol, and the no-file-changes rule on a skip.
+fn needfulness_block() -> &'static str {
+    "## Needfulness evaluation\n\
+     Before doing any work, evaluate whether this ticket is needed for your \
+     role. Needed means valuable outcomes will occur if you work through to \
+     conclusion of your role's goal before the ticket hands off to the next \
+     status on the board. If you judge the ticket not needed — there is no \
+     value for your role or it is not worth proceeding — do not modify files \
+     and end your final message with `unicron-verdict: not-needed: <reason>` \
+     on its own final plain line instead of the normal verdict lines. If the \
+     ticket is needed, proceed with your role goal and end with the existing \
+     verdict lines (`unicron-verdict: ok`, `unicron-verdict: failed: <summary>`, \
+     `unicron-verdict: failing-tests: <summary>`, or \
+     `unicron-verdict: contradictory-requirements: <reason>`).\n"
 }
 
 /// Role-invariant operating rules block: the second stable leading prefix of
@@ -1016,7 +1362,21 @@ fn push_role_version_guidance(prompt: &mut String, role: ActorRole) {
              plugins, and named toolchain commands in `design.md`, or the project-provided \
              exact version-resolution rule when no pin is chosen.\n",
         ),
-        ActorRole::Implementer | ActorRole::Verifier | ActorRole::Gatekeeper => {
+        ActorRole::Implementer
+        | ActorRole::Verifier
+        | ActorRole::Gatekeeper
+        | ActorRole::UxResearcher
+        | ActorRole::ProductDesigner
+        | ActorRole::FrontendEngineer
+        | ActorRole::DataEngineer
+        | ActorRole::AiMlEngineer
+        | ActorRole::PlatformEngineer
+        | ActorRole::SecurityEngineer
+        | ActorRole::TechnicalWriter
+        | ActorRole::DevopsReleaseEngineer
+        | ActorRole::SiteReliabilityEngineer
+        | ActorRole::SupportEngineer
+        | ActorRole::PrivacyComplianceEngineer => {
             prompt.push_str(&format!(
                 "\nAs the {role}, use the pinned versions from the design or proposal and do not \
                  re-research latest versions unless a pin is missing or incompatible.\n"
@@ -1164,6 +1524,7 @@ fn build_task_prompt(
             ticket.openspec.as_ref().map(|link| link.change_id.as_str())
         )
     ));
+    prompt.push_str(needfulness_block());
     if role == ActorRole::Planner {
         prompt.push_str(&format!(
             "\nAs the planner, end with `{VERDICT_PREFIX} ok: <change-id>` instead of a \
@@ -1820,9 +2181,26 @@ where
             _ => None,
         };
 
+        // Post-verification roles may add or change documentation and linked
+        // change artifacts only: snapshot the ticket project's regular files
+        // before the step so a completed or skipped outcome that changed
+        // protected files can be converted into a failed step before apply.
+        let post_verification_snapshot = if is_post_verification_status(ticket.status) {
+            self.root_for(&ticket)
+                .and_then(|root| snapshot_project_files(&root).map(|snapshot| (root, snapshot)))
+        } else {
+            None
+        };
+
         let outcome = self
             .run_step_admitted(&ticket, role, config_role, change_snapshot, admission)
             .await;
+        let outcome = match &post_verification_snapshot {
+            Some((root, before)) => {
+                enforce_post_verification_guard(&ticket, role, outcome, root, before)
+            }
+            None => outcome,
+        };
 
         // Snapshot the session transcript after the step, before applying the
         // step outcome (audit-factory-runs design D3). Best-effort: a snapshot
@@ -2155,7 +2533,11 @@ where
         outcome: &RoleOutcome,
         lifecycle_checkpoint: &mut Option<LifecycleCheckpoint>,
     ) -> bool {
-        let completed = matches!(outcome.kind, OutcomeKind::Completed);
+        let handoff = matches!(
+            outcome.kind,
+            OutcomeKind::Completed | OutcomeKind::Skipped { .. }
+        );
+        let final_status = is_final_status(ticket.status);
 
         // Audit: which role acted, when, and with what result (spec).
         let actor = Actor::agent(
@@ -2168,10 +2550,10 @@ where
         ticket.record_agent_action(
             actor.clone(),
             step_action(role),
-            if completed {
-                ActionOutcome::Succeeded
-            } else {
-                ActionOutcome::Failed
+            match outcome.kind {
+                OutcomeKind::Completed => ActionOutcome::Succeeded,
+                OutcomeKind::Skipped { .. } => ActionOutcome::Skipped,
+                _ => ActionOutcome::Failed,
             },
         );
         if let Some(audit) = &outcome.audit {
@@ -2183,9 +2565,12 @@ where
         // the escalation engine and the advance attempt — failing recorded
         // suites then escalate through the engine's completed-step branch,
         // and the DoD gate evaluates recorded results on the same completion
-        // flow that records the verdict. A missing or malformed file clears
+        // flow that records the verdict. A completed or skipped final-status
+        // handoff refreshes the same inputs from disk before the lifecycle
+        // finalizer and DoD gate, so repaired verifier artifacts are picked
+        // up on retries and human resumes. A missing or malformed file clears
         // previously attached results rather than leaving stale gate inputs.
-        if role == ActorRole::Verifier {
+        if role == ActorRole::Verifier || (handoff && final_status) {
             if let Some(link) = ticket.openspec.clone()
                 && let Some(root) = self.root_for(ticket)
             {
@@ -2224,27 +2609,26 @@ where
             }
         }
 
-        let reused_lifecycle_checkpoint =
-            if completed && role == ActorRole::Verifier && ticket.status == Status::Verifying {
-                let root = self.root_for(ticket);
-                let reusable = lifecycle_checkpoint.as_ref().filter(|checkpoint| {
-                    root.as_deref() == Some(checkpoint.root.as_path())
-                        && ticket
-                            .openspec
-                            .as_ref()
-                            .is_some_and(|link| link.change_id == checkpoint.report.change_id)
-                        && (ticket.lifecycle == checkpoint.previous
-                            || ticket.lifecycle.as_ref() == Some(&checkpoint.report))
-                });
-                if let Some(checkpoint) = reusable {
-                    ticket.record_lifecycle(checkpoint.report.clone());
-                    true
-                } else {
-                    false
-                }
+        let reused_lifecycle_checkpoint = if handoff && final_status {
+            let root = self.root_for(ticket);
+            let reusable = lifecycle_checkpoint.as_ref().filter(|checkpoint| {
+                root.as_deref() == Some(checkpoint.root.as_path())
+                    && ticket
+                        .openspec
+                        .as_ref()
+                        .is_some_and(|link| link.change_id == checkpoint.report.change_id)
+                    && (ticket.lifecycle == checkpoint.previous
+                        || ticket.lifecycle.as_ref() == Some(&checkpoint.report))
+            });
+            if let Some(checkpoint) = reusable {
+                ticket.record_lifecycle(checkpoint.report.clone());
+                true
             } else {
                 false
-            };
+            }
+        } else {
+            false
+        };
 
         // Escalation engine: failures, failing tests, and contradictions move
         // the ticket to blocked through the core state machine.
@@ -2279,13 +2663,14 @@ where
             apply_change_artifacts(ticket, change_id, &artifacts);
         }
 
-        // Post-Done project lifecycle (harden-factory-run-quality D3): when a
-        // completed verifier step satisfies every Definition-of-Done input
+        // Post-Done project lifecycle (harden-factory-run-quality D3,
+        // generalized to the final status by design D4): when a completed or
+        // skipped final-status step satisfies every Definition-of-Done input
         // except the lifecycle report, run the port once before the advance
         // attempt and record either its report or a failed report. An
         // already-completed lifecycle for this change is reused on conflict
         // re-apply so the side effect is not replayed.
-        if completed && role == ActorRole::Verifier && ticket.status == Status::Verifying {
+        if handoff && final_status {
             let change_id = ticket
                 .openspec
                 .as_ref()
@@ -2338,28 +2723,29 @@ where
             }
         }
 
-        // On a completed step, advance the pipeline: the new status's role
-        // is invoked via a fresh work trigger once the save lands ("agents
-        // delegate to each other"). Gate refusals are recorded on the ticket
-        // and wait for a human or later gate input — they are not step
-        // failures.
+        // On a completed or skipped step, advance to the next board status:
+        // the new status's role is invoked via a fresh work trigger once the
+        // save lands ("agents delegate to each other"). Gate refusals are
+        // recorded on the ticket and wait for a human or later gate input —
+        // except a refused Definition of Done, which fails the final-status
+        // step.
         let mut delegated = false;
-        if completed
+        if handoff
             && !ticket.is_blocked()
-            && let Some(next) = ticket.status.next_pipeline()
+            && let Some(next) = ticket.status.next_status()
         {
             match machine::advance(ticket, next, actor.clone(), &RuleBasedGateDecider) {
                 Ok(_) => delegated = true,
                 Err(TransitionError::GateRefused {
                     gate: GateKind::DefinitionOfDone,
                     unmet_criteria,
-                }) if role == ActorRole::Verifier => {
-                    // record-test-results D3: a verifier's ok whose evidence
-                    // the DoD gate rejects is a failed step, not a silent
-                    // stall. The refusal is already recorded on the ticket;
-                    // the failed step feeds the escalation engine, so the
-                    // failure is visible on the board and counts toward the
-                    // threshold.
+                }) if final_status => {
+                    // record-test-results D3, generalized to the final status
+                    // (design D4): a final-status step whose evidence the DoD
+                    // gate rejects is a failed step, not a silent stall. The
+                    // refusal is already recorded on the ticket; the failed
+                    // step feeds the escalation engine, so the failure is
+                    // visible on the board and counts toward the threshold.
                     ticket.record_agent_action(
                         actor.clone(),
                         step_action(role),
@@ -2884,6 +3270,7 @@ where
 
         let outcome = match parse_verdict(task_transcript) {
             Verdict::Completed { change_id } => {
+                audit.needed = Some(true);
                 // The planner's drafted change rides the verdict line (D3);
                 // when the verdict carries no id, the directory diff decides
                 // (D4). Every other role ignores the detail. Resolution
@@ -2904,13 +3291,21 @@ where
                     None => RoleOutcome::completed(&handle.session_id),
                 }
             }
+            Verdict::NotNeeded { reason } => {
+                audit.needed = Some(false);
+                audit.needfulness_reason = Some(reason.clone());
+                RoleOutcome::skipped(&handle.session_id, reason)
+            }
             Verdict::Failed { summary } => {
+                audit.needed = Some(true);
                 RoleOutcome::failed(Some(handle.session_id), summary, Vec::new())
             }
             Verdict::FailingTests { summary } => {
+                audit.needed = Some(true);
                 RoleOutcome::failing_tests(handle.session_id, summary, Vec::new())
             }
             Verdict::ContradictoryRequirements { reason } => {
+                audit.needed = Some(true);
                 RoleOutcome::contradictory_requirements(handle.session_id, reason, Vec::new())
             }
         };
@@ -3255,12 +3650,33 @@ mod tests {
         while ticket.status != status {
             let next = ticket
                 .status
-                .next_pipeline()
+                .next_status()
                 .expect("target is on the pipeline");
             advance(&mut ticket, next, Actor::system(), &RuleBasedGateDecider)
                 .expect("fixture ticket passes every gate");
         }
         ticket
+    }
+
+    /// A fixture ticket at the final non-terminal status with every DoD input
+    /// except the lifecycle report already attached.
+    fn final_status_ticket() -> Ticket {
+        let mut ticket = ticket_in(Status::PrivacyComplianceEngineer);
+        ticket.attach_test_results(unicron_core::test_support::passing_results(false));
+        ticket.attach_intent_proof(unicron_core::test_support::passing_intent_proof(
+            "add-login",
+        ));
+        ticket
+    }
+
+    /// Seeds a project root with a valid verifier `test-results.json`, which
+    /// the final-status handoff refreshes from disk before the lifecycle
+    /// finalizer and Definition of Done gate.
+    fn seed_passing_test_results(root: &Path) {
+        let change = root.join("openspec/changes/add-login");
+        std::fs::create_dir_all(&change).expect("create change directory");
+        std::fs::write(change.join("test-results.json"), honest_results_pass())
+            .expect("seed passing test results");
     }
 
     fn assistant_entry(content: &str) -> TranscriptEntry {
@@ -3409,6 +3825,87 @@ mod tests {
         )
     }
 
+    /// A gateway whose "agent" writes arbitrary files relative to the project
+    /// root during `send_prompt`, used to prove the post-verification file
+    /// guard sees real on-disk changes.
+    struct FileWritingGateway {
+        inner: StubSessionGateway,
+        root: PathBuf,
+        writes: Vec<(String, String)>,
+    }
+
+    impl FileWritingGateway {
+        fn set_transcript(&self, transcript: Vec<TranscriptEntry>) {
+            self.inner.set_transcript(transcript);
+        }
+    }
+
+    impl SessionGateway for FileWritingGateway {
+        async fn open(&self, request: SessionRequest) -> Result<SessionHandle, GatewayError> {
+            self.inner.open(request).await
+        }
+
+        async fn send_prompt_without_tools(
+            &self,
+            session_id: &str,
+            prompt: String,
+        ) -> Result<(), GatewayError> {
+            self.inner
+                .send_prompt_without_tools(session_id, prompt)
+                .await
+        }
+
+        async fn send_prompt(&self, session_id: &str, prompt: String) -> Result<(), GatewayError> {
+            for (relative, content) in &self.writes {
+                let path = self.root.join(relative);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).expect("create file parent");
+                }
+                std::fs::write(path, content).expect("write step file");
+            }
+            self.inner.send_prompt(session_id, prompt).await
+        }
+
+        async fn switch_model(&self, session_id: &str, model: &str) -> Result<(), GatewayError> {
+            self.inner.switch_model(session_id, model).await
+        }
+
+        async fn transcript(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, GatewayError> {
+            self.inner.transcript(session_id).await
+        }
+
+        async fn close(&self, session_id: &str) -> Result<(), GatewayError> {
+            self.inner.close(session_id).await
+        }
+    }
+
+    type WritingRunner = RoleRunner<
+        InMemoryWorkQueue,
+        FileWritingGateway,
+        InMemoryTicketRepository,
+        CollectorFanout,
+    >;
+
+    fn writing_runner(root: &Path, writes: Vec<(String, String)>) -> WritingRunner {
+        RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            FileWritingGateway {
+                inner: StubSessionGateway::new(),
+                root: root.to_path_buf(),
+                writes,
+            },
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                factory_root: Some(root.to_path_buf()),
+                proof_verifier: Some(fake_verified_proof),
+                lifecycle: passing_lifecycle_option(),
+                ..RunnerOptions::default()
+            },
+        )
+    }
+
     /// The draft files a believable planner leaves behind: proposal,
     /// checklist (atomicity evidence), and design (current-state seed).
     fn draft_files() -> Vec<(&'static str, &'static str)> {
@@ -3431,7 +3928,7 @@ mod tests {
             .await
             .unwrap();
 
-        runner.run_until_idle(4).await.unwrap();
+        runner.run_once().await.unwrap();
 
         // One session, opened for the verifier with ITS resolved model.
         let requests = runner.gateway().requests();
@@ -3455,24 +3952,17 @@ mod tests {
         assert!(prompt.contains("failing-tests"), "{prompt}");
         assert!(prompt.contains(VERDICT_PREFIX), "{prompt}");
 
-        // The step is auditable and fanned out: the run succeeded, and the
-        // unmet DoD (no recorded results) is a failed step
-        // (record-test-results D3).
+        // The verifier completion advanced the board to the next lifecycle
+        // status (devops_release_engineer) and is auditable and fanned out.
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::DevopsReleaseEngineer);
         let activity: Vec<_> = saved.agent_activity().collect();
-        assert_eq!(activity.len(), 2);
+        assert_eq!(activity.len(), 1);
         assert_eq!(activity[0].actor.role, ActorRole::Verifier);
         assert!(matches!(
             activity[0].kind,
             EventKind::AgentAction {
                 outcome: ActionOutcome::Succeeded,
-                ..
-            }
-        ));
-        assert!(matches!(
-            activity[1].kind,
-            EventKind::AgentAction {
-                outcome: ActionOutcome::Failed,
                 ..
             }
         ));
@@ -3958,7 +4448,11 @@ mod tests {
         assert!(runner.run_once().await.unwrap());
 
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
-        assert_eq!(saved.status, Status::Verifying);
+        assert_eq!(
+            saved.status,
+            Status::FrontendEngineer,
+            "the implementer step completed after the fresh Ready gate passed"
+        );
         assert!(
             runner
                 .gateway()
@@ -4221,7 +4715,11 @@ mod tests {
         assert!(runner.run_once().await.unwrap());
 
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
-        assert_eq!(saved.status, Status::Verifying);
+        assert_eq!(
+            saved.status,
+            Status::FrontendEngineer,
+            "the implementer step completed after the DoR gate moved Ready to Implementing"
+        );
         assert!(
             saved
                 .latest_gate_result(GateKind::DefinitionOfReady)
@@ -4250,25 +4748,31 @@ mod tests {
             .await
             .unwrap();
 
-        runner.run_until_idle(4).await.unwrap();
+        assert!(runner.run_once().await.unwrap());
 
-        // The implementer completed: implementing -> verifying (ungated) and
-        // the delegated verifier trigger was picked up and processed in the
-        // same idle loop — the delegation chain is visible as the verifier's
-        // own session.
+        // The implementer completed: implementing -> frontend_engineer
+        // (ungated), and a fresh trigger delegates to the next status role.
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
-        assert_eq!(saved.status, Status::Verifying);
+        assert_eq!(saved.status, Status::FrontendEngineer);
         let requests = runner.gateway().requests();
-        assert_eq!(requests.len(), 2, "implementer + delegated verifier");
+        assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].role, ActorRole::Implementer);
-        assert_eq!(requests[1].role, ActorRole::Verifier);
+        let delegated = runner
+            .queue()
+            .receive()
+            .await
+            .unwrap()
+            .expect("delegated trigger");
+        assert_eq!(delegated.ticket_id, ticket_id);
+        assert_eq!(delegated.status, Status::FrontendEngineer);
+        assert_eq!(delegated.role, Some(ActorRole::FrontendEngineer));
         assert!(runner.queue().receive().await.unwrap().is_none());
         // The status change reached the fan-out (board moves without reload).
         assert!(runner.fanout().events().iter().any(|event| matches!(
             event.kind,
             EventKind::StatusChanged {
                 from: Status::Implementing,
-                to: Status::Verifying,
+                to: Status::FrontendEngineer,
             }
         )));
     }
@@ -4382,24 +4886,27 @@ mod tests {
     #[tokio::test]
     async fn a_gate_refusal_is_recorded_and_the_ticket_waits() {
         let runner = test_runner();
-        let mut ticket = ticket_in(Status::Verifying);
+        let mut ticket = ticket_in(Status::PrivacyComplianceEngineer);
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
         runner
             .queue()
-            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::PrivacyComplianceEngineer,
+            ))
             .await
             .unwrap();
 
-        runner.run_until_idle(4).await.unwrap();
+        runner.run_once().await.unwrap();
 
-        // The verifier's step completed, but the DoD is unmet (no test
-        // results recorded): the refusal is on the audit trail and —
-        // record-test-results D3 — the step is recorded as failed, counted
-        // toward the threshold. The ticket stays in verifying: nothing is
-        // delegated until a human advances or a resume re-runs the step.
+        // The final-status step completed, but the DoD is unmet (no test
+        // results recorded): the refusal is on the audit trail and the step
+        // is recorded as failed, counted toward the threshold. The ticket
+        // stays in privacy_compliance_engineer: nothing is delegated until a
+        // human advances or a resume re-runs the step.
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
-        assert_eq!(saved.status, Status::Verifying);
+        assert_eq!(saved.status, Status::PrivacyComplianceEngineer);
         let refused = saved
             .latest_gate_result(GateKind::DefinitionOfDone)
             .expect("gate evaluated");
@@ -4636,7 +5143,7 @@ mod tests {
             .await
             .unwrap();
 
-        runner.run_until_idle(4).await.unwrap();
+        runner.run_until_idle(5).await.unwrap();
 
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         // The draft is linked with its on-disk artifacts, and the gate
@@ -4651,14 +5158,15 @@ mod tests {
             Some("current state: ad hoc")
         );
 
-        // The same completion flow advanced the ticket off idea: the
-        // proposal gate passed, the gatekeeper was delegated, and the unmet
-        // DoR (no human approval yet) blocked the ticket for review.
+        // The same completion flow advanced the ticket off idea to the next
+        // lifecycle status: the proposal gate passed, ux_researcher was
+        // delegated, and the chain reached ready where the unmet DoR (no
+        // human approval yet) blocked the ticket for review.
         assert!(saved.events.iter().any(|event| matches!(
             event.kind,
             EventKind::StatusChanged {
                 from: Status::Idea,
-                to: Status::Proposed,
+                to: Status::UxResearcher,
                 ..
             }
         )));
@@ -4688,7 +5196,7 @@ mod tests {
             .await
             .unwrap();
 
-        runner.run_until_idle(4).await.unwrap();
+        runner.run_until_idle(5).await.unwrap();
 
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         let link = saved.openspec.as_ref().expect("the draft was found");
@@ -4797,7 +5305,7 @@ mod tests {
             .await
             .unwrap();
 
-        runner.run_until_idle(4).await.unwrap();
+        runner.run_until_idle(5).await.unwrap();
 
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         let link = saved.openspec.as_ref().expect("the stamped draft linked");
@@ -4850,7 +5358,7 @@ mod tests {
             .await
             .unwrap();
 
-        runner.run_until_idle(4).await.unwrap();
+        runner.run_until_idle(5).await.unwrap();
 
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         let results = saved.test_results.as_ref().expect("stamped results");
@@ -4896,13 +5404,57 @@ mod tests {
             .await
             .unwrap();
 
-        runner.run_until_idle(4).await.unwrap();
+        runner.run_once().await.unwrap();
 
+        // The verifier's failed proof is attached before advancing the board
+        // to the next lifecycle status; it does not fail this verifier step.
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
-        assert_eq!(saved.status, Status::Verifying);
+        assert_eq!(saved.status, Status::DevopsReleaseEngineer);
         let proof = saved.intent_proof.as_ref().expect("failed proof attached");
         assert!(!proof.verified);
         assert!(proof.error.as_deref().unwrap().contains("test seam"));
+        assert_eq!(saved.consecutive_failures, 0);
+        // Drain the delegated devops-release trigger before moving the ticket
+        // manually to the final status (the fixture advances without running
+        // the intermediate specialist agents).
+        let delegated = runner
+            .queue()
+            .receive()
+            .await
+            .unwrap()
+            .expect("delegated trigger");
+        assert_eq!(delegated.status, Status::DevopsReleaseEngineer);
+
+        // At the final non-terminal status the Definition of Done gate
+        // refuses the transition into done because the attached proof is
+        // invalid; that refusal fails the final status step and counts.
+        let mut final_ticket = saved;
+        while final_ticket.status != Status::PrivacyComplianceEngineer {
+            let next = final_ticket
+                .status
+                .next_status()
+                .expect("final status reachable");
+            advance(
+                &mut final_ticket,
+                next,
+                Actor::system(),
+                &RuleBasedGateDecider,
+            )
+            .expect("intermediate transitions are ungated");
+        }
+        runner.repo().save(&mut final_ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::PrivacyComplianceEngineer,
+            ))
+            .await
+            .unwrap();
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::PrivacyComplianceEngineer);
         assert_eq!(saved.consecutive_failures, 1);
         let refused = saved
             .latest_gate_result(GateKind::DefinitionOfDone)
@@ -5028,7 +5580,7 @@ mod tests {
             .await
             .unwrap();
 
-        runner.run_until_idle(4).await.unwrap();
+        runner.run_until_idle(5).await.unwrap();
 
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         assert!(
@@ -5162,12 +5714,12 @@ mod tests {
             .await
             .unwrap();
 
-        runner.run_until_idle(4).await.unwrap();
+        runner.run_once().await.unwrap();
 
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         let link = saved.openspec.as_ref().expect("the fixture link stays");
         assert_eq!(link.change_id, "add-login", "no attach from a verifier");
-        assert_eq!(saved.status, Status::Verifying);
+        assert_eq!(saved.status, Status::DevopsReleaseEngineer);
     }
 
     #[tokio::test]
@@ -5192,12 +5744,12 @@ mod tests {
             .await
             .unwrap();
 
-        runner.run_until_idle(4).await.unwrap();
+        // The verifier plus the full remaining lifecycle chain (devops,
+        // SRE, support, privacy compliance) reach done: the verifier's
+        // attached results and proof feed the final Definition of Done gate.
+        runner.run_until_idle(5).await.unwrap();
 
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
-        // The verifier's file is the gate's input: attached before the
-        // advance attempt, the Definition-of-done gate passes and the
-        // ticket reaches done on the same completion flow.
         let results = saved.test_results.as_ref().expect("results attached");
         assert!(results.unit.as_ref().expect("unit").passed);
         assert!(results.integration.as_ref().expect("integration").passed);
@@ -5209,6 +5761,14 @@ mod tests {
             event.kind,
             EventKind::StatusChanged {
                 from: Status::Verifying,
+                to: Status::DevopsReleaseEngineer,
+                ..
+            }
+        )));
+        assert!(saved.events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::StatusChanged {
+                from: Status::PrivacyComplianceEngineer,
                 to: Status::Done,
                 ..
             }
@@ -5235,7 +5795,7 @@ mod tests {
                 .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
                 .await
                 .unwrap();
-            runner.run_until_idle(4).await.unwrap();
+            runner.run_once().await.unwrap();
             let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
             assert!(saved.test_results.is_some());
             assert_eq!(saved.status, Status::Verifying);
@@ -5253,20 +5813,14 @@ mod tests {
                 .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
                 .await
                 .unwrap();
-            runner.run_until_idle(4).await.unwrap();
+            runner.run_once().await.unwrap();
 
             let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
             assert!(saved.test_results.is_none(), "malformed: {malformed}");
-            assert_eq!(saved.status, Status::Verifying);
-            let refusal = saved
-                .latest_gate_result(GateKind::DefinitionOfDone)
-                .expect("gate refusal");
-            assert!(!refusal.approved);
-            assert!(
-                saved
-                    .failure_history
-                    .iter()
-                    .any(|failure| failure.summary.contains("definition-of-done gate refused"))
+            assert_eq!(
+                saved.status,
+                Status::DevopsReleaseEngineer,
+                "the ok verifier step handed off to the next board status"
             );
         }
     }
@@ -5307,30 +5861,30 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_done_gate_after_a_verifier_ok_fails_the_step() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        // No results file: the verifier's ok cannot clear the DoD gate.
-        let runner = drafting_runner(dir.path(), Vec::new());
-        runner
-            .gateway()
-            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
-        let mut ticket = ticket_in(Status::Verifying);
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::PrivacyComplianceEngineer);
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
-        // The escalation blocks past the threshold (more than 3 consecutive
-        // failures), so one round past the limit proves the counting.
+        // No results file or attached DoD inputs: the final-status ok cannot
+        // clear the DoD gate. The escalation blocks past the threshold (more
+        // than 3 consecutive failures), so one round past the limit proves
+        // the counting.
         for _ in 0..(DEFAULT_FAILURE_THRESHOLD + 1) {
             runner
                 .queue()
-                .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+                .publish(WorkTrigger::for_status(
+                    ticket_id,
+                    Status::PrivacyComplianceEngineer,
+                ))
                 .await
                 .unwrap();
-            runner.run_until_idle(4).await.unwrap();
+            runner.run_once().await.unwrap();
             ticket = runner.repo().get(ticket_id).await.unwrap().unwrap();
         }
 
-        // The refusal is a failed step every time: visible in the failure
-        // history with the gate's unmet criteria, counted by the threshold,
-        // and blocking for a human past the limit.
+        // The refusal is a failed final-status step every time: visible in
+        // the failure history with the gate's unmet criteria, counted by the
+        // threshold, and blocking for a human past the limit.
         assert_eq!(ticket.consecutive_failures, DEFAULT_FAILURE_THRESHOLD + 1);
         assert_eq!(ticket.status, Status::Blocked);
         assert_eq!(
@@ -5554,17 +6108,14 @@ mod tests {
         );
         // The step is auditable on the moved ticket (visible, not
         // destructive — design D2), but nothing delegated or advanced. The
-        // step's audit batch carries the run (succeeded) and the DoD
-        // refusal recorded as a failed step (record-test-results D3) —
-        // appended as audit only, so the failure count stays the human's.
+        // step was a verifier completion at a non-final status, so no DoD
+        // refusal fails it: its audit batch is the succeeded run and the
+        // structured bestpractices audit record, appended as audit only so
+        // the failure count stays the human's.
         let activity: Vec<_> = saved.agent_activity().collect();
-        assert_eq!(activity.len(), 2, "the step's audit events are recorded");
+        assert_eq!(activity.len(), 1, "the step's audit events are recorded");
         let published = runner.fanout().events();
-        // The audit append carries the step's agent actions and structured
-        // bestpractices audit record (the run, its audit, and the refused-gate
-        // failed step) — the failure record is the moved-on ticket's business,
-        // not the human block's.
-        assert_eq!(published.len(), 3);
+        assert_eq!(published.len(), 2);
         assert!(matches!(published[0].kind, EventKind::AgentAction { .. }));
         assert!(matches!(
             published[1].kind,
@@ -6008,6 +6559,52 @@ mod tests {
         );
         assert_eq!(
             parse_verdict(&[assistant_entry("unicron-verdict: ok: ../escape")]),
+            Verdict::Completed { change_id: None }
+        );
+    }
+
+    #[test]
+    fn not_needed_verdicts_parse_with_reason_backticks_and_fallback() {
+        assert_eq!(
+            parse_verdict(&[assistant_entry(
+                "no security surface changed\nunicron-verdict: not-needed: no security surface changed"
+            )]),
+            Verdict::NotNeeded {
+                reason: "no security surface changed".to_string()
+            }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry(
+                "`unicron-verdict: not-needed: docs already cover this`"
+            )]),
+            Verdict::NotNeeded {
+                reason: "docs already cover this".to_string()
+            }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry(
+                "unicron-verdict: NOT-NEEDED: skipped by uppercase key"
+            )]),
+            Verdict::NotNeeded {
+                reason: "skipped by uppercase key".to_string()
+            }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry("unicron-verdict: not-needed")]),
+            Verdict::NotNeeded {
+                reason: "agent reported the ticket is not needed".to_string()
+            }
+        );
+        // A malformed not-needed marker is still an unrecognized verdict
+        // failure, and existing verdicts keep their meanings.
+        assert_eq!(
+            parse_verdict(&[assistant_entry("unicron-verdict: not_needed: x")]),
+            Verdict::Failed {
+                summary: "the verdict line was not recognized".to_string()
+            }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry("unicron-verdict: ok")]),
             Verdict::Completed { change_id: None }
         );
     }
@@ -6829,12 +7426,10 @@ mod tests {
     #[test]
     fn task_prompts_include_operating_rules_and_version_directions() {
         let ticket = ticket_in(Status::Verifying);
-        for role in [
-            ActorRole::Planner,
-            ActorRole::Implementer,
-            ActorRole::Verifier,
-            ActorRole::Gatekeeper,
-        ] {
+        for role in ActorRole::ALL {
+            if matches!(role, ActorRole::Human | ActorRole::System) {
+                continue;
+            }
             for reuse in [false, true] {
                 let prompt = build_task_prompt(&ticket, role, &[], reuse);
                 assert!(prompt.contains("## Operating rules"), "{role}: {prompt}");
@@ -6893,6 +7488,58 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_status_role_prompt_carries_the_needfulness_definition_and_not_needed_protocol() {
+        for status in Status::ALL {
+            let Some(role) = status.default_role() else {
+                continue;
+            };
+            let mut ticket = unicron_core::test_support::fully_loaded_ticket();
+            unicron_core::test_support::walk_to(&mut ticket, status);
+            let prompt = build_task_prompt(&ticket, role, &[], false);
+            assert!(
+                prompt.starts_with("## Verdict protocol"),
+                "{status}/{role}: static prefix leads: {prompt}"
+            );
+            assert!(
+                prompt.contains("## Needfulness evaluation"),
+                "{status}/{role}: missing needfulness section: {prompt}"
+            );
+            assert!(
+                prompt.contains(
+                    "Needed means valuable outcomes will occur if you work through to conclusion \
+                     of your role's goal before the ticket hands off to the next status on the \
+                     board"
+                ),
+                "{status}/{role}: missing definition of needed: {prompt}"
+            );
+            assert!(
+                prompt.contains("Before doing any work, evaluate whether this ticket is needed"),
+                "{status}/{role}: missing evaluate-before-work rule: {prompt}"
+            );
+            assert!(
+                prompt.contains("do not modify files"),
+                "{status}/{role}: missing no-file-changes rule: {prompt}"
+            );
+            assert!(
+                prompt.contains("`unicron-verdict: not-needed: <reason>`"),
+                "{status}/{role}: missing not-needed protocol: {prompt}"
+            );
+            let step = prompt.find("## Your step").expect("step ask");
+            let needfulness = prompt
+                .find("## Needfulness evaluation")
+                .expect("needfulness block");
+            assert!(
+                step < needfulness,
+                "{status}/{role}: needfulness follows the step ask in the dynamic part"
+            );
+            assert!(
+                prompt.contains("`unicron-verdict: failed: <summary>`"),
+                "{status}/{role}: existing verdict lines remain: {prompt}"
+            );
         }
     }
 
@@ -8033,6 +8680,24 @@ mod tests {
         assert_eq!(audit.kept_pieces.len(), 1);
     }
 
+    #[tokio::test]
+    async fn early_infrastructure_failures_leave_needfulness_unrecorded() {
+        let runner = test_runner();
+        runner
+            .gateway()
+            .fail_open(GatewayError::Backend("opencode is down".into()));
+        let ticket = ticket_in(Status::Verifying);
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert!(matches!(outcome.kind, OutcomeKind::Failed { .. }));
+        let audit = outcome.audit.as_ref().expect("step audit attached");
+        assert_eq!(audit.failure_stage.as_deref(), Some("session_open"));
+        assert_eq!(audit.outcome, StepOutcome::Failed);
+        assert!(audit.needed.is_none());
+        assert!(audit.needfulness_reason.is_none());
+    }
+
     #[test]
     fn practice_attestations_and_qa_lines_parse_from_the_final_assistant_message() {
         let kept = vec![
@@ -8177,6 +8842,8 @@ mod tests {
         let audit = outcome.audit.as_ref().expect("audit attached");
         assert_eq!(audit.role, ActorRole::Verifier);
         assert_eq!(audit.outcome, StepOutcome::Completed);
+        assert_eq!(audit.needed, Some(true));
+        assert!(audit.needfulness_reason.is_none());
         assert_eq!(audit.task_model.as_deref(), Some("other/verifier-model"));
         assert_eq!(audit.task_effort.as_deref(), Some("default"));
         assert_eq!(
@@ -8543,18 +9210,27 @@ mod tests {
         runner
             .gateway()
             .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
-        let mut ticket = ticket_in(Status::Verifying);
+        let mut ticket = ticket_in(Status::PrivacyComplianceEngineer);
+        ticket.attach_test_results(
+            unicron_core::read_test_results(dir.path(), "add-login").expect("fixture results"),
+        );
+        ticket.attach_intent_proof(unicron_core::test_support::passing_intent_proof(
+            "add-login",
+        ));
         let id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
         runner
             .queue()
-            .publish(WorkTrigger::for_status(id, Status::Verifying))
+            .publish(WorkTrigger::for_status(
+                id,
+                Status::PrivacyComplianceEngineer,
+            ))
             .await
             .unwrap();
         runner.run_once().await.unwrap();
 
         let failed = runner.repo().get(id).await.unwrap().unwrap();
-        assert_eq!(failed.status, Status::Verifying);
+        assert_eq!(failed.status, Status::PrivacyComplianceEngineer);
         assert_eq!(
             failed.lifecycle.as_ref().unwrap().error.as_deref(),
             Some("guidance failed")
@@ -8562,7 +9238,10 @@ mod tests {
         assert_archived_suite_refs(&failed, dir.path());
         runner
             .queue()
-            .publish(WorkTrigger::for_status(id, Status::Verifying))
+            .publish(WorkTrigger::for_status(
+                id,
+                Status::PrivacyComplianceEngineer,
+            ))
             .await
             .unwrap();
         runner.run_once().await.unwrap();
@@ -8634,12 +9313,21 @@ mod tests {
             runner
                 .gateway()
                 .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
-            let mut ticket = ticket_in(Status::Verifying);
+            let mut ticket = ticket_in(Status::PrivacyComplianceEngineer);
+            ticket.attach_test_results(
+                unicron_core::read_test_results(dir.path(), "add-login").expect("fixture results"),
+            );
+            ticket.attach_intent_proof(unicron_core::test_support::passing_intent_proof(
+                "add-login",
+            ));
             let id = ticket.id;
             runner.repo().save(&mut ticket).await.unwrap();
             runner
                 .queue()
-                .publish(WorkTrigger::for_status(id, Status::Verifying))
+                .publish(WorkTrigger::for_status(
+                    id,
+                    Status::PrivacyComplianceEngineer,
+                ))
                 .await
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(3), runner.run_once())
@@ -8650,7 +9338,7 @@ mod tests {
             assert_eq!(
                 saved.status,
                 if fail_first {
-                    Status::Verifying
+                    Status::PrivacyComplianceEngineer
                 } else {
                     Status::Done
                 }
@@ -8669,23 +9357,26 @@ mod tests {
             calls: calls.clone(),
             outcome: LifecycleOutcome::Completed,
         });
-        // No test-results file: the DoD inputs other than lifecycle are
+        // No DoD test-results inputs: the inputs other than lifecycle are
         // incomplete, so the lifecycle port must not be invoked.
         let runner = drafting_runner_with_lifecycle(dir.path(), Vec::new(), lifecycle);
         runner.gateway().set_transcript(vec![assistant_entry(
             "verification incomplete\nunicron-verdict: ok",
         )]);
-        let mut ticket = ticket_in(Status::Verifying);
+        let mut ticket = ticket_in(Status::PrivacyComplianceEngineer);
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
         runner
             .queue()
-            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::PrivacyComplianceEngineer,
+            ))
             .await
             .unwrap();
         runner.run_once().await.unwrap();
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
-        assert_eq!(saved.status, Status::Verifying);
+        assert_eq!(saved.status, Status::PrivacyComplianceEngineer);
         assert_eq!(*calls.lock().unwrap(), 0);
         assert!(saved.lifecycle.is_none());
     }
@@ -8698,23 +9389,20 @@ mod tests {
             calls: calls.clone(),
             outcome: LifecycleOutcome::Error("openspec archive exited 1".to_string()),
         });
-        let runner = drafting_runner_with_lifecycle(
-            dir.path(),
-            vec![(
-                "add-login".to_string(),
-                vec![("test-results.json", honest_results_pass())],
-            )],
-            lifecycle,
-        );
+        seed_passing_test_results(dir.path());
+        let runner = drafting_runner_with_lifecycle(dir.path(), Vec::new(), lifecycle);
         runner
             .gateway()
-            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
-        let mut ticket = ticket_in(Status::Verifying);
+            .set_transcript(vec![assistant_entry("final check\nunicron-verdict: ok")]);
+        let mut ticket = final_status_ticket();
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
         runner
             .queue()
-            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::PrivacyComplianceEngineer,
+            ))
             .await
             .unwrap();
         runner.run_once().await.unwrap();
@@ -8723,7 +9411,7 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), 1);
         assert_eq!(
             saved.status,
-            Status::Verifying,
+            Status::PrivacyComplianceEngineer,
             "failed lifecycle refuses Done"
         );
         let report = saved
@@ -8759,30 +9447,27 @@ mod tests {
             calls: calls.clone(),
             outcome: LifecycleOutcome::FailedReport("archive directory missing".to_string()),
         });
-        let runner = drafting_runner_with_lifecycle(
-            dir.path(),
-            vec![(
-                "add-login".to_string(),
-                vec![("test-results.json", honest_results_pass())],
-            )],
-            lifecycle,
-        );
+        seed_passing_test_results(dir.path());
+        let runner = drafting_runner_with_lifecycle(dir.path(), Vec::new(), lifecycle);
         runner
             .gateway()
-            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
-        let mut ticket = ticket_in(Status::Verifying);
+            .set_transcript(vec![assistant_entry("final check\nunicron-verdict: ok")]);
+        let mut ticket = final_status_ticket();
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
         runner
             .queue()
-            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::PrivacyComplianceEngineer,
+            ))
             .await
             .unwrap();
         runner.run_once().await.unwrap();
 
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         assert_eq!(*calls.lock().unwrap(), 1);
-        assert_eq!(saved.status, Status::Verifying);
+        assert_eq!(saved.status, Status::PrivacyComplianceEngineer);
         let report = saved.lifecycle.as_ref().expect("failed report recorded");
         assert!(!report.completed);
         assert_eq!(report.error.as_deref(), Some("archive directory missing"));
@@ -8796,23 +9481,20 @@ mod tests {
             calls: calls.clone(),
             outcome: LifecycleOutcome::Completed,
         });
-        let runner = drafting_runner_with_lifecycle(
-            dir.path(),
-            vec![(
-                "add-login".to_string(),
-                vec![("test-results.json", honest_results_pass())],
-            )],
-            lifecycle,
-        );
+        seed_passing_test_results(dir.path());
+        let runner = drafting_runner_with_lifecycle(dir.path(), Vec::new(), lifecycle);
         runner
             .gateway()
-            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
-        let mut ticket = ticket_in(Status::Verifying);
+            .set_transcript(vec![assistant_entry("final check\nunicron-verdict: ok")]);
+        let mut ticket = final_status_ticket();
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
         runner
             .queue()
-            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::PrivacyComplianceEngineer,
+            ))
             .await
             .unwrap();
         runner.run_once().await.unwrap();
@@ -8838,24 +9520,21 @@ mod tests {
             calls: calls.clone(),
             outcome: LifecycleOutcome::Completed,
         });
-        let runner = drafting_runner_with_lifecycle(
-            dir.path(),
-            vec![(
-                "add-login".to_string(),
-                vec![("test-results.json", honest_results_pass())],
-            )],
-            lifecycle,
-        );
+        seed_passing_test_results(dir.path());
+        let runner = drafting_runner_with_lifecycle(dir.path(), Vec::new(), lifecycle);
         runner
             .gateway()
-            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
-        let mut ticket = ticket_in(Status::Verifying);
+            .set_transcript(vec![assistant_entry("final check\nunicron-verdict: ok")]);
+        let mut ticket = final_status_ticket();
         ticket.record_lifecycle(unicron_core::test_support::passing_lifecycle("add-login"));
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
         runner
             .queue()
-            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::PrivacyComplianceEngineer,
+            ))
             .await
             .unwrap();
         runner.run_once().await.unwrap();
@@ -8863,6 +9542,128 @@ mod tests {
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         assert_eq!(*calls.lock().unwrap(), 0, "completed lifecycle is reused");
         assert_eq!(saved.status, Status::Done);
+    }
+
+    #[tokio::test]
+    async fn final_status_retry_refreshes_repaired_verifier_inputs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        seed_passing_test_results(dir.path());
+        std::fs::write(dir.path().join("verify-here.marker"), "repaired").unwrap();
+        let runner = drafting_runner_with_proof_hook(dir.path(), Vec::new(), marker_verified_proof);
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("final check\nunicron-verdict: ok")]);
+        let mut ticket = ticket_in(Status::PrivacyComplianceEngineer);
+        ticket.attach_intent_proof(IntentProofResult::failed(
+            "add-login",
+            "stale proof failure",
+        ));
+        assert!(ticket.test_results.is_none());
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::PrivacyComplianceEngineer,
+            ))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        let results = saved
+            .test_results
+            .as_ref()
+            .expect("final-status handoff refreshed results from disk");
+        assert!(results.unit.as_ref().expect("unit").passed);
+        assert!(results.integration.as_ref().expect("integration").passed);
+        assert_eq!(results.unit.as_ref().unwrap().summary, "42 passed");
+        assert!(
+            saved
+                .intent_proof
+                .as_ref()
+                .is_some_and(|proof| proof.verified),
+            "repaired proof is re-verified at final handoff"
+        );
+        assert!(
+            saved
+                .lifecycle
+                .as_ref()
+                .is_some_and(|report| report.completed),
+            "lifecycle sees refreshed inputs and completes"
+        );
+        assert_eq!(saved.status, Status::Done);
+        assert_eq!(saved.consecutive_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn final_handoff_missing_or_malformed_results_clears_stale_results_and_refuses_done() {
+        for malformed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let calls = Arc::new(Mutex::new(0usize));
+            let lifecycle = Arc::new(RecordingLifecycle {
+                calls: calls.clone(),
+                outcome: LifecycleOutcome::Completed,
+            });
+            if malformed {
+                let change = dir.path().join("openspec/changes/add-login");
+                std::fs::create_dir_all(&change).unwrap();
+                std::fs::write(change.join("test-results.json"), "{not json").unwrap();
+            }
+            let runner = drafting_runner_with_lifecycle(dir.path(), Vec::new(), lifecycle);
+            runner
+                .gateway()
+                .set_transcript(vec![assistant_entry("final check\nunicron-verdict: ok")]);
+            let mut ticket = final_status_ticket();
+            assert!(ticket.test_results.is_some());
+            let ticket_id = ticket.id;
+            runner.repo().save(&mut ticket).await.unwrap();
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(
+                    ticket_id,
+                    Status::PrivacyComplianceEngineer,
+                ))
+                .await
+                .unwrap();
+
+            runner.run_once().await.unwrap();
+
+            let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+            assert!(
+                saved.test_results.is_none(),
+                "stale attached results cleared (malformed={malformed})"
+            );
+            assert_eq!(
+                *calls.lock().unwrap(),
+                0,
+                "lifecycle must not run when refreshed DoD inputs fail"
+            );
+            assert_eq!(saved.status, Status::PrivacyComplianceEngineer);
+            assert_eq!(saved.consecutive_failures, 1);
+            let refused = saved
+                .latest_gate_result(GateKind::DefinitionOfDone)
+                .expect("DoD refusal recorded");
+            assert!(!refused.approved);
+            assert!(
+                refused
+                    .unmet_criteria
+                    .iter()
+                    .any(|criterion| criterion.contains("test results")),
+                "{:?}",
+                refused.unmet_criteria
+            );
+            assert!(
+                saved
+                    .failure_history
+                    .iter()
+                    .any(|failure| failure.summary.contains("definition-of-done gate refused")),
+                "{:?}",
+                saved.failure_history
+            );
+        }
     }
 
     #[tokio::test]
@@ -8900,7 +9701,7 @@ mod tests {
         runner.run_once().await.unwrap();
 
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
-        assert_eq!(saved.status, Status::Verifying);
+        assert_eq!(saved.status, Status::FrontendEngineer);
         assert_eq!(*calls.lock().unwrap(), 0);
         assert!(saved.lifecycle.is_none());
     }
@@ -8973,6 +9774,947 @@ mod tests {
         );
     }
 
+    #[test]
+    fn specialist_step_asks_name_concrete_deliverables_in_the_change_or_repository() {
+        let expected = [
+            (
+                Status::UxResearcher,
+                ActorRole::UxResearcher,
+                "ux-research.md",
+                "provenance",
+            ),
+            (
+                Status::ProductDesigner,
+                ActorRole::ProductDesigner,
+                "product-design.md",
+                "accessibility",
+            ),
+            (
+                Status::FrontendEngineer,
+                ActorRole::FrontendEngineer,
+                "evidence/frontend.md",
+                "component and E2E tests",
+            ),
+            (
+                Status::DataEngineer,
+                ActorRole::DataEngineer,
+                "evidence/data.md",
+                "dataset contracts",
+            ),
+            (
+                Status::AiMlEngineer,
+                ActorRole::AiMlEngineer,
+                "evidence/ai-ml.md",
+                "evaluations",
+            ),
+            (
+                Status::PlatformEngineer,
+                ActorRole::PlatformEngineer,
+                "evidence/platform.md",
+                "golden paths",
+            ),
+            (
+                Status::SecurityEngineer,
+                ActorRole::SecurityEngineer,
+                "security.md",
+                "threat model",
+            ),
+            (
+                Status::TechnicalWriter,
+                ActorRole::TechnicalWriter,
+                "docs.md",
+                "runbooks",
+            ),
+            (
+                Status::DevopsReleaseEngineer,
+                ActorRole::DevopsReleaseEngineer,
+                "release.md",
+                "reversal and rollback plan",
+            ),
+            (
+                Status::SiteReliabilityEngineer,
+                ActorRole::SiteReliabilityEngineer,
+                "reliability.md",
+                "telemetry",
+            ),
+            (
+                Status::SupportEngineer,
+                ActorRole::SupportEngineer,
+                "support.md",
+                "defect reports",
+            ),
+            (
+                Status::PrivacyComplianceEngineer,
+                ActorRole::PrivacyComplianceEngineer,
+                "privacy-compliance.md",
+                "obligation register",
+            ),
+        ];
+        for (status, role, artifact, deliverable) in expected {
+            assert_eq!(status.default_role(), Some(role));
+            let linked = step_ask(status, role, Some("add-login"));
+            assert!(
+                linked.contains("openspec/changes/add-login/"),
+                "{status}: linked ask names the change directory: {linked}"
+            );
+            assert!(
+                linked.contains(artifact),
+                "{status}: linked ask names {artifact}: {linked}"
+            );
+            assert!(
+                linked.contains(deliverable),
+                "{status}: linked ask names {deliverable}: {linked}"
+            );
+            assert!(linked.contains("never use `/tmp`"), "{linked}");
+            let unlinked = step_ask(status, role, None);
+            assert!(
+                unlinked.contains("repository docs/evidence"),
+                "{status}: unlinked ask names repository docs/evidence: {unlinked}"
+            );
+            assert!(unlinked.contains(artifact), "{status}: {unlinked}");
+            assert!(unlinked.contains("never use `/tmp`"), "{unlinked}");
+            assert!(!unlinked.contains("openspec/changes/"), "{unlinked}");
+            if is_post_verification_status(status) {
+                for ask in [&linked, &unlinked] {
+                    assert!(
+                        ask.contains(POST_VERIFICATION_RESTRICTION),
+                        "{status}: post-verification restriction missing: {ask}"
+                    );
+                    assert!(
+                        ask.contains(
+                            "records, specifications, plans, documentation, and evidence only"
+                        ),
+                        "{status}: post-verification artifact-only framing missing: {ask}"
+                    );
+                    assert!(
+                        ask.contains(
+                            "never modify application implementation, tests, runtime configuration, or verification artifacts"
+                        ),
+                        "{status}: post-verification code/test/config ban missing: {ask}"
+                    );
+                }
+            } else {
+                assert!(
+                    !linked.contains(POST_VERIFICATION_RESTRICTION),
+                    "{status}: earlier-role ask must remain unchanged: {linked}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn post_verification_step_asks_name_concrete_artifacts_and_forbid_code_changes() {
+        let expected = [
+            (
+                Status::DevopsReleaseEngineer,
+                "release.md",
+                [
+                    "release record",
+                    "pipeline",
+                    "environment promotion",
+                    "reversal and rollback plan",
+                ]
+                .as_slice(),
+            ),
+            (
+                Status::SiteReliabilityEngineer,
+                "reliability.md",
+                [
+                    "SLOs",
+                    "error-budget policy",
+                    "runbooks",
+                    "telemetry",
+                    "readiness",
+                ]
+                .as_slice(),
+            ),
+            (
+                Status::SupportEngineer,
+                "support.md",
+                [
+                    "triage notes",
+                    "reproduction steps",
+                    "defect reports",
+                    "knowledge-base",
+                ]
+                .as_slice(),
+            ),
+            (
+                Status::PrivacyComplianceEngineer,
+                "privacy-compliance.md",
+                [
+                    "obligation register",
+                    "data-classification",
+                    "consent-flow requirements and specifications",
+                    "audit evidence",
+                ]
+                .as_slice(),
+            ),
+        ];
+        for (status, artifact, required) in expected {
+            let role = status.default_role().expect("post-verification role");
+            let ask = step_ask(status, role, Some("add-login"));
+            assert_eq!(status.default_role(), Some(role));
+            assert!(
+                ask.contains(&format!("openspec/changes/add-login/{artifact}")),
+                "{status}: missing concrete change-dir artifact: {ask}"
+            );
+            for phrase in required {
+                assert!(
+                    ask.contains(phrase),
+                    "{status}: missing deliverable `{phrase}`: {ask}"
+                );
+            }
+            assert!(
+                ask.contains(
+                    "never modify application implementation, tests, runtime configuration, or verification artifacts"
+                ),
+                "{status}: missing post-verification restriction: {ask}"
+            );
+            assert!(
+                ask.contains("test-results.json")
+                    && ask.contains("intent-proof.json")
+                    && ask.contains("verification-plan.json")
+                    && ask.contains("proofs/")
+                    && ask.contains("evidence/built_code.rs")
+                    && ask.contains("evidence/test_code.rs"),
+                "{status}: protected verification artifacts not named: {ask}"
+            );
+            assert!(
+                ask.contains("after verification"),
+                "{status}: restriction must apply after verification: {ask}"
+            );
+        }
+        let privacy = step_ask(
+            Status::PrivacyComplianceEngineer,
+            ActorRole::PrivacyComplianceEngineer,
+            Some("add-login"),
+        );
+        assert!(
+            privacy.contains("do not implement consent-handling code"),
+            "{privacy}"
+        );
+        let devops = step_ask(
+            Status::DevopsReleaseEngineer,
+            ActorRole::DevopsReleaseEngineer,
+            Some("add-login"),
+        );
+        assert!(
+            !devops.contains("implement the deployment and release pipeline"),
+            "{devops}"
+        );
+    }
+
+    #[test]
+    fn is_post_verification_status_matches_only_the_four_post_verifying_statuses() {
+        for status in [
+            Status::DevopsReleaseEngineer,
+            Status::SiteReliabilityEngineer,
+            Status::SupportEngineer,
+            Status::PrivacyComplianceEngineer,
+        ] {
+            assert!(is_post_verification_status(status), "{status}");
+        }
+        for status in [
+            Status::Idea,
+            Status::Verifying,
+            Status::TechnicalWriter,
+            Status::SecurityEngineer,
+            Status::Implementing,
+            Status::Done,
+        ] {
+            assert!(!is_post_verification_status(status), "{status}");
+        }
+    }
+
+    #[test]
+    fn post_verification_allowed_path_rules_cover_docs_change_artifacts_and_protected_files() {
+        assert!(post_verification_change_allowed("README.md", None));
+        assert!(post_verification_change_allowed("docs/runbook.md", None));
+        assert!(post_verification_change_allowed(
+            "docs/runbook.md",
+            Some("add-login")
+        ));
+        assert!(!post_verification_change_allowed("src/lib.rs", None));
+        assert!(!post_verification_change_allowed("Cargo.toml", None));
+        assert!(!post_verification_change_allowed("tests/flow.rs", None));
+        assert!(!post_verification_change_allowed("config/app.yaml", None));
+        assert!(!post_verification_change_allowed(
+            "src/lib.rs",
+            Some("add-login")
+        ));
+        assert!(post_verification_change_allowed(
+            "openspec/changes/add-login/release.md",
+            Some("add-login")
+        ));
+        assert!(post_verification_change_allowed(
+            "openspec/changes/add-login/evidence/unit.log",
+            Some("add-login")
+        ));
+        for protected in [
+            "openspec/changes/add-login/test-results.json",
+            "openspec/changes/add-login/intent-proof.json",
+            "openspec/changes/add-login/verification-plan.json",
+            "openspec/changes/add-login/proofs/IntentProofs.lean",
+            "openspec/changes/add-login/proofs/README.md",
+            "openspec/changes/add-login/evidence/built_code.rs",
+            "openspec/changes/add-login/evidence/test_code.rs",
+        ] {
+            assert!(
+                !post_verification_change_allowed(protected, Some("add-login")),
+                "{protected}"
+            );
+        }
+        // Other changes' non-markdown artifacts are outside the linked change
+        // allowance.
+        assert!(!post_verification_change_allowed(
+            "openspec/changes/other-change/test-results.json",
+            Some("add-login")
+        ));
+        assert!(!post_verification_change_allowed(
+            "openspec/changes/other-change/evidence/unit.log",
+            Some("add-login")
+        ));
+        // Without a linked change id only markdown changes are allowed, even
+        // under a change directory.
+        assert!(post_verification_change_allowed(
+            "openspec/changes/add-login/release.md",
+            None
+        ));
+        assert!(!post_verification_change_allowed(
+            "openspec/changes/add-login/evidence/unit.log",
+            None
+        ));
+    }
+
+    #[test]
+    fn post_verification_snapshot_hashes_regular_files_and_skips_excluded_or_missing_roots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("docs/readme.md"), "# docs").unwrap();
+        for excluded in [
+            ".git",
+            ".codegraph",
+            "target",
+            "node_modules",
+            ".venv",
+            "__pycache__",
+            "dist",
+            "coverage",
+            ".next",
+            ".turbo",
+        ] {
+            let path = root.join(excluded);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("ignored.txt"), "ignored").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("src/main.rs"), root.join("link.rs")).unwrap();
+
+        let first = snapshot_project_files(root).expect("snapshot");
+        assert!(first.contains_key("src/main.rs"), "{first:?}");
+        assert!(first.contains_key("docs/readme.md"), "{first:?}");
+        assert!(
+            first.keys().all(|path| {
+                !path.starts_with(".git/")
+                    && !path.starts_with("target/")
+                    && !path.starts_with("node_modules/")
+                    && !path.starts_with(".codegraph/")
+                    && !path.starts_with("dist/")
+                    && !path.starts_with("coverage/")
+            }),
+            "{first:?}"
+        );
+        assert!(!first.contains_key("link.rs"), "{first:?}");
+        assert_eq!(first["src/main.rs"].len(), 64, "{first:?}");
+
+        std::fs::write(root.join("src/main.rs"), "fn main() { changed }").unwrap();
+        let second = snapshot_project_files(root).expect("snapshot");
+        assert_ne!(first["src/main.rs"], second["src/main.rs"]);
+
+        assert!(snapshot_project_files(&root.join("missing")).is_none());
+        let file_root = root.join("src/main.rs");
+        assert!(snapshot_project_files(&file_root).is_none());
+    }
+
+    #[test]
+    fn post_verification_violations_flag_protected_source_test_and_config_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let write = |relative: &str, content: &str| {
+            let path = root.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, content).unwrap();
+        };
+        write("docs/old.md", "old docs");
+        write("openspec/changes/add-login/intent-proof.json", "{}");
+        write("openspec/changes/add-login/release.md", "old release");
+        write("openspec/changes/add-login/test-results.json", "{}");
+        write("openspec/changes/add-login/evidence/built_code.rs", "old");
+        write("openspec/changes/add-login/evidence/unit.log", "old log");
+        write("src/main.rs", "old main");
+        write("src/removed.rs", "removed");
+        write("tests/unit.rs", "old test");
+        write("Cargo.toml", "[package]");
+        let before = snapshot_project_files(root).expect("before snapshot");
+
+        // Allowed: markdown docs, linked-change markdown and non-protected
+        // evidence logs.
+        write("docs/note.md", "new docs");
+        write("openspec/changes/add-login/release.md", "new release");
+        write("openspec/changes/add-login/evidence/unit.log", "new log");
+        write("openspec/changes/other-change/release.md", "other docs");
+
+        // Violations: protected verification artifacts, source/test/config
+        // files, and non-markdown artifacts outside the linked change.
+        std::fs::remove_file(root.join("openspec/changes/add-login/intent-proof.json")).unwrap();
+        write(
+            "openspec/changes/add-login/test-results.json",
+            "{\"changed\":true}",
+        );
+        write("openspec/changes/add-login/evidence/built_code.rs", "new");
+        write("openspec/changes/add-login/evidence/test_code.rs", "new");
+        write(
+            "openspec/changes/add-login/proofs/IntentProofs.lean",
+            "theorem",
+        );
+        write("openspec/changes/other-change/test-results.json", "{}");
+        write("src/main.rs", "changed main");
+        std::fs::remove_file(root.join("src/removed.rs")).unwrap();
+        write("src/new.rs", "new source");
+        write("tests/unit.rs", "changed test");
+        write("Cargo.toml", "[workspace]");
+        let after = snapshot_project_files(root).expect("after snapshot");
+
+        let violations = post_verification_violations(&before, &after, Some("add-login"));
+        let mut expected = vec![
+            "added: openspec/changes/add-login/evidence/test_code.rs".to_string(),
+            "added: openspec/changes/add-login/proofs/IntentProofs.lean".to_string(),
+            "added: openspec/changes/other-change/test-results.json".to_string(),
+            "added: src/new.rs".to_string(),
+            "modified: Cargo.toml".to_string(),
+            "modified: openspec/changes/add-login/evidence/built_code.rs".to_string(),
+            "modified: openspec/changes/add-login/test-results.json".to_string(),
+            "modified: src/main.rs".to_string(),
+            "modified: tests/unit.rs".to_string(),
+            "removed: openspec/changes/add-login/intent-proof.json".to_string(),
+            "removed: src/removed.rs".to_string(),
+        ];
+        expected.sort();
+        assert_eq!(violations, expected, "{violations:?}");
+        assert!(
+            violations.windows(2).all(|pair| pair[0] <= pair[1]),
+            "violations are deterministically sorted: {violations:?}"
+        );
+
+        // Without a linked change id, the linked change's non-markdown
+        // evidence log is also disallowed.
+        let mut unlinked_expected = expected;
+        unlinked_expected
+            .push("modified: openspec/changes/add-login/evidence/unit.log".to_string());
+        unlinked_expected.sort();
+        let unlinked = post_verification_violations(&before, &after, None);
+        assert_eq!(unlinked, unlinked_expected, "{unlinked:?}");
+    }
+
+    #[tokio::test]
+    async fn post_verification_protected_file_change_fails_the_step_without_advance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = writing_runner(
+            dir.path(),
+            vec![(
+                "src/protected.rs".to_string(),
+                "pub fn changed() {}".to_string(),
+            )],
+        );
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "release prepared\nunicron-verdict: ok",
+        )]);
+        let mut ticket = ticket_in(Status::DevopsReleaseEngineer);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::DevopsReleaseEngineer,
+            ))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::DevopsReleaseEngineer);
+        assert_eq!(saved.consecutive_failures, 1);
+        let failure = saved
+            .failure_history
+            .iter()
+            .find(|failure| failure.summary.contains("post-verification"))
+            .expect("post-verification failure recorded");
+        assert!(
+            failure.summary.contains("post-verification")
+                && failure
+                    .summary
+                    .contains("reverification is required before handoff")
+                && failure.summary.contains("src/protected.rs"),
+            "{}",
+            failure.summary
+        );
+        assert!(
+            failure
+                .evidence
+                .contains(&"added: src/protected.rs".to_string()),
+            "{:?}",
+            failure.evidence
+        );
+        let audit = saved
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::BestPracticesAudit { audit } => Some(audit),
+                _ => None,
+            })
+            .expect("audit recorded");
+        assert_eq!(audit.outcome, StepOutcome::Failed);
+        assert_eq!(
+            audit.failure_stage.as_deref(),
+            Some("post_verification_change")
+        );
+        assert!(
+            runner.queue().receive().await.unwrap().is_none(),
+            "failed post-verification step delegates nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_verification_allowed_markdown_and_change_artifacts_advance_normally() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = writing_runner(
+            dir.path(),
+            vec![
+                (
+                    "openspec/changes/add-login/release.md".to_string(),
+                    "release record".to_string(),
+                ),
+                ("docs/note.md".to_string(), "documentation note".to_string()),
+            ],
+        );
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "release documented\nunicron-verdict: ok",
+        )]);
+        let mut ticket = ticket_in(Status::DevopsReleaseEngineer);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::DevopsReleaseEngineer,
+            ))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::SiteReliabilityEngineer);
+        assert_eq!(saved.consecutive_failures, 0);
+        let activity: Vec<_> = saved.agent_activity().collect();
+        assert!(matches!(
+            &activity[0].kind,
+            EventKind::AgentAction {
+                action,
+                outcome: ActionOutcome::Succeeded,
+            } if action == "engineer release"
+        ));
+        let audit = saved
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::BestPracticesAudit { audit } => Some(audit),
+                _ => None,
+            })
+            .expect("audit recorded");
+        assert_eq!(audit.outcome, StepOutcome::Completed);
+        assert_eq!(audit.failure_stage, None);
+    }
+
+    #[test]
+    fn step_actions_cover_all_agent_roles() {
+        let expected = [
+            (ActorRole::Planner, "draft proposal"),
+            (ActorRole::Implementer, "implement change"),
+            (ActorRole::Verifier, "verify implementation"),
+            (ActorRole::Gatekeeper, "review readiness"),
+            (ActorRole::UxResearcher, "research users"),
+            (ActorRole::ProductDesigner, "design product experience"),
+            (ActorRole::FrontendEngineer, "implement frontend"),
+            (ActorRole::DataEngineer, "engineer data"),
+            (ActorRole::AiMlEngineer, "engineer AI/ML"),
+            (ActorRole::PlatformEngineer, "engineer platform"),
+            (ActorRole::SecurityEngineer, "engineer security"),
+            (ActorRole::TechnicalWriter, "write technical docs"),
+            (ActorRole::DevopsReleaseEngineer, "engineer release"),
+            (ActorRole::SiteReliabilityEngineer, "engineer reliability"),
+            (ActorRole::SupportEngineer, "support engineering"),
+            (
+                ActorRole::PrivacyComplianceEngineer,
+                "engineer privacy compliance",
+            ),
+            (ActorRole::Human, "manual step"),
+            (ActorRole::System, "manual step"),
+        ];
+        for (role, action) in expected {
+            assert_eq!(step_action(role), action, "{role}");
+        }
+        for role in ActorRole::ALL {
+            assert!(!step_action(role).is_empty(), "{role}");
+        }
+    }
+
+    #[tokio::test]
+    async fn not_needed_skip_advances_without_counting_a_failure() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::SecurityEngineer);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "reviewed the change\nunicron-verdict: not-needed: no security surface changed",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::SecurityEngineer))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(
+            saved.status,
+            Status::TechnicalWriter,
+            "the skipped specialist hands off to the next board status"
+        );
+        assert_eq!(saved.consecutive_failures, 0);
+        assert!(saved.failure_history.is_empty());
+        let activity: Vec<_> = saved.agent_activity().collect();
+        assert_eq!(
+            activity.len(),
+            1,
+            "only the skipped role action is recorded"
+        );
+        assert_eq!(activity[0].actor.role, ActorRole::SecurityEngineer);
+        assert!(matches!(
+            &activity[0].kind,
+            EventKind::AgentAction {
+                action,
+                outcome: ActionOutcome::Skipped,
+            } if action == "engineer security"
+        ));
+        let audit = saved
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::BestPracticesAudit { audit } => Some(audit),
+                _ => None,
+            })
+            .expect("bestpractices audit recorded");
+        assert_eq!(audit.role, ActorRole::SecurityEngineer);
+        assert_eq!(audit.outcome, StepOutcome::Skipped);
+        assert_eq!(audit.needed, Some(false));
+        assert_eq!(
+            audit.needfulness_reason.as_deref(),
+            Some("no security surface changed")
+        );
+        let delegated = runner
+            .queue()
+            .receive()
+            .await
+            .unwrap()
+            .expect("next role trigger");
+        assert_eq!(delegated.status, Status::TechnicalWriter);
+        assert_eq!(delegated.role, Some(ActorRole::TechnicalWriter));
+        assert!(runner.queue().receive().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn not_needed_skip_at_idea_is_refused_by_the_proposal_gate() {
+        let runner = test_runner();
+        let mut ticket = Ticket::new("raw idea");
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "no proposal value\nunicron-verdict: not-needed: not worth drafting a proposal",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Idea))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(
+            saved.status,
+            Status::Idea,
+            "the proposal gate refuses the skip"
+        );
+        let refused = saved
+            .latest_gate_result(GateKind::Proposal)
+            .expect("proposal gate evaluated");
+        assert!(!refused.approved);
+        assert_eq!(saved.consecutive_failures, 0);
+        assert!(saved.failure_history.is_empty());
+        let activity: Vec<_> = saved.agent_activity().collect();
+        assert_eq!(activity.len(), 1);
+        assert!(matches!(
+            &activity[0].kind,
+            EventKind::AgentAction {
+                action,
+                outcome: ActionOutcome::Skipped,
+            } if action == "draft proposal"
+        ));
+        let audit = saved
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::BestPracticesAudit { audit } => Some(audit),
+                _ => None,
+            })
+            .expect("audit recorded");
+        assert_eq!(audit.outcome, StepOutcome::Skipped);
+        assert_eq!(audit.needed, Some(false));
+        assert_eq!(
+            audit.needfulness_reason.as_deref(),
+            Some("not worth drafting a proposal")
+        );
+        assert!(runner.queue().receive().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn specialist_completion_advances_to_the_next_column_and_triggers_next_role() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::FrontendEngineer);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::FrontendEngineer))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::DataEngineer);
+        let activity: Vec<_> = saved.agent_activity().collect();
+        assert_eq!(activity.len(), 1);
+        assert!(matches!(
+            &activity[0].kind,
+            EventKind::AgentAction {
+                action,
+                outcome: ActionOutcome::Succeeded,
+            } if action == "implement frontend"
+        ));
+        let audit = saved
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::BestPracticesAudit { audit } => Some(audit),
+                _ => None,
+            })
+            .expect("audit recorded");
+        assert_eq!(audit.outcome, StepOutcome::Completed);
+        assert_eq!(audit.needed, Some(true));
+        assert!(audit.needfulness_reason.is_none());
+        let delegated = runner
+            .queue()
+            .receive()
+            .await
+            .unwrap()
+            .expect("next role trigger");
+        assert_eq!(delegated.status, Status::DataEngineer);
+        assert_eq!(delegated.role, Some(ActorRole::DataEngineer));
+    }
+
+    #[tokio::test]
+    async fn not_needed_skip_at_final_status_runs_lifecycle_and_reaches_done() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let calls = Arc::new(Mutex::new(0usize));
+        let lifecycle = Arc::new(RecordingLifecycle {
+            calls: calls.clone(),
+            outcome: LifecycleOutcome::Completed,
+        });
+        seed_passing_test_results(dir.path());
+        let runner = drafting_runner_with_lifecycle(dir.path(), Vec::new(), lifecycle);
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "nothing left for privacy\nunicron-verdict: not-needed: no privacy obligation changed",
+        )]);
+        let mut ticket = final_status_ticket();
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::PrivacyComplianceEngineer,
+            ))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Done);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "lifecycle ran on the skipped final step"
+        );
+        let report = saved.lifecycle.as_ref().expect("lifecycle recorded");
+        assert!(report.completed);
+        assert_eq!(saved.consecutive_failures, 0);
+        let activity: Vec<_> = saved.agent_activity().collect();
+        assert_eq!(activity.len(), 1);
+        assert!(matches!(
+            &activity[0].kind,
+            EventKind::AgentAction {
+                action,
+                outcome: ActionOutcome::Skipped,
+            } if action == "engineer privacy compliance"
+        ));
+        let audit = saved
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::BestPracticesAudit { audit } => Some(audit),
+                _ => None,
+            })
+            .expect("audit recorded");
+        assert_eq!(audit.outcome, StepOutcome::Skipped);
+        assert_eq!(audit.needed, Some(false));
+        assert_eq!(
+            audit.needfulness_reason.as_deref(),
+            Some("no privacy obligation changed")
+        );
+    }
+
+    #[tokio::test]
+    async fn skipped_final_step_with_unmet_dod_is_refused_and_counts_a_failure() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::PrivacyComplianceEngineer);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "not needed\nunicron-verdict: not-needed: no privacy obligation changed",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::PrivacyComplianceEngineer,
+            ))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::PrivacyComplianceEngineer);
+        assert_eq!(saved.consecutive_failures, 1);
+        let refused = saved
+            .latest_gate_result(GateKind::DefinitionOfDone)
+            .expect("DoD refusal recorded");
+        assert!(!refused.approved);
+        assert!(
+            saved
+                .failure_history
+                .iter()
+                .any(|failure| failure.summary.contains("definition-of-done gate refused"))
+        );
+        let activity: Vec<_> = saved.agent_activity().collect();
+        assert_eq!(activity.len(), 2, "skipped action plus failed final step");
+        assert!(matches!(
+            activity[0].kind,
+            EventKind::AgentAction {
+                outcome: ActionOutcome::Skipped,
+                ..
+            }
+        ));
+        assert!(matches!(
+            activity[1].kind,
+            EventKind::AgentAction {
+                outcome: ActionOutcome::Failed,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_finalizer_runs_only_at_final_status() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let calls = Arc::new(Mutex::new(0usize));
+        let lifecycle = Arc::new(RecordingLifecycle {
+            calls: calls.clone(),
+            outcome: LifecycleOutcome::Completed,
+        });
+        let runner = drafting_runner_with_lifecycle(
+            dir.path(),
+            vec![(
+                "add-login".to_string(),
+                vec![("test-results.json", honest_results_pass())],
+            )],
+            lifecycle,
+        );
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::DevopsReleaseEngineer);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            0,
+            "earlier status never runs lifecycle"
+        );
+        assert!(saved.lifecycle.is_none());
+        assert!(
+            saved
+                .test_results
+                .as_ref()
+                .is_some_and(|results| results.unit.as_ref().is_some_and(|suite| suite.passed))
+        );
+        assert!(
+            saved
+                .intent_proof
+                .as_ref()
+                .is_some_and(|proof| proof.verified)
+        );
+    }
+
     type FinalizerRunner<G = StubSessionGateway> =
         RoleRunner<InMemoryWorkQueue, G, LoggingRepo, CollectorFanout>;
 
@@ -9020,7 +10762,7 @@ mod tests {
         runner.run_once().await.unwrap();
 
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
-        assert_eq!(saved.status, Status::Verifying);
+        assert_eq!(saved.status, Status::DevopsReleaseEngineer);
         let entries = log.lock().unwrap().clone();
         let snapshot = entries
             .iter()
@@ -9182,7 +10924,9 @@ mod tests {
             .await
             .unwrap();
 
-        runner.run_until_idle(4).await.unwrap();
+        // Verifier -> devops release -> SRE -> support -> privacy compliance
+        // -> done: the full chain now runs before the terminal finalization.
+        runner.run_until_idle(10).await.unwrap();
 
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         assert_eq!(saved.status, Status::Done);

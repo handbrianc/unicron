@@ -360,20 +360,71 @@ E2E can never be inapplicable. The verifier prompt directs repeatable tests
 and evidence logs into repository paths (for example
 `openspec/changes/<id>/evidence/`), never `/tmp`.
 
-When a verifier's completed step satisfies every Definition-of-Done input
-except the project lifecycle, Unicron runs an idempotent post-Done lifecycle
-before advancing: it removes verified ELF core-dump files under the project
-root (never evidence), runs `openspec archive <change-id> --yes --json` and
-verifies the archived change/synced specs, verifies every Lean intent proof in
-the project (active and dated archived changes carrying intent-proof
-artifacts), updates the project's CodeGraph index (`codegraph sync`, or
-`codegraph init --yes` when absent), refreshes project guidance by running
-OpenCode `/init` against the project root and preserving/updating the managed
-`<!-- unicron:lifecycle:start -->` block in `AGENTS.md`, and commits the
-result with the Unicron identity. The lifecycle report is stored on the
-ticket, shown in the drill-down (including verified proof change ids and the
-CodeGraph update state), and any failure refuses Done and becomes a failed
-verifier step. The instance
+Every non-terminal, non-blocked status has a governing agent role, and tickets
+advance left to right through the board's full lifecycle chain:
+`idea` → `ux_researcher` → `product_designer` → `proposed` → `ready` →
+`implementing` → `frontend_engineer` → `data_engineer` → `ai_ml_engineer` →
+`platform_engineer` → `security_engineer` → `technical_writer` → `verifying` →
+`devops_release_engineer` → `site_reliability_engineer` → `support_engineer` →
+`privacy_compliance_engineer` → `done`. `blocked` stays the human-escalation
+lane and `done` is terminal; neither invokes an autonomous agent. The factory
+has sixteen agent roles: the four existing roles (`planner`, `implementer`,
+`verifier`, `gatekeeper`) and twelve specialist status agents named for their
+columns (`ux_researcher`, `product_designer`, `frontend_engineer`,
+`data_engineer`, `ai_ml_engineer`, `platform_engineer`, `security_engineer`,
+`technical_writer`, `devops_release_engineer`, `site_reliability_engineer`,
+`support_engineer`, `privacy_compliance_engineer`), with per-role model
+configuration, installed agent definitions, and NATS durable consumers.
+
+Every status agent evaluates whether the ticket is **needed** for its role
+before doing work: needed means valuable outcomes will occur if the agent
+works through to conclusion of its role's goal before handoff to the next
+status on the board. When a role judges the ticket not needed (or not worth
+proceeding), it must not modify files and ends with
+`unicron-verdict: not-needed: <reason>`; the runner records the needfulness
+decision and reason in the step audit, counts no failure, and advances the
+ticket to the next status without performing that role's deliverable. A
+completed or failed verdict records the step as needed. Gates stay at their
+stage boundaries: the Proposal gate on leaving `idea`, the Definition of Ready
+on `ready` → `implementing`, and the Definition of Done on
+`privacy_compliance_engineer` → `done`; a skip cannot cross an unmet gate.
+
+The four statuses after `verifying` (`devops_release_engineer`,
+`site_reliability_engineer`, `support_engineer`, `privacy_compliance_engineer`)
+are artifact/documentation stages: their agents produce records,
+specifications, plans, docs, and evidence only, and must not modify
+application implementation, tests, runtime configuration, or verification
+artifacts after verification, so the verified suites stay valid. The runner
+enforces this by snapshotting protected project files around each
+post-verification step; a completed or skipped step that changes protected
+files (or `test-results.json`, `intent-proof.json`, `verification-plan.json`,
+`proofs/`, `evidence/built_code.rs`, or `evidence/test_code.rs`) fails as a
+`post_verification_change` step instead of advancing. Allowed changes are
+markdown documentation and non-protected artifacts under the ticket's linked
+change directory.
+
+When the final non-terminal status step (`privacy_compliance_engineer`)
+completes or skips with every Definition-of-Done input except the project
+lifecycle satisfied, Unicron runs an idempotent post-Done lifecycle before
+advancing into `done`: it removes verified ELF core-dump files under the
+project root (never evidence), runs `openspec archive <change-id> --yes
+--json` and verifies the archived change/synced specs, verifies every Lean
+intent proof in the project (active and dated archived changes carrying
+intent-proof artifacts), updates the project's CodeGraph index (`codegraph
+sync`, or `codegraph init --yes` when absent), refreshes project guidance by
+running OpenCode `/init` against the project root and
+preserving/updating the managed `<!-- unicron:lifecycle:start -->` block in
+`AGENTS.md`, and commits the result with the Unicron identity. The lifecycle
+report is stored on the ticket, shown in the drill-down (including verified
+proof change ids and the CodeGraph update state), and any failure refuses
+`done` and becomes a failed final-status step. The verifier step in
+`verifying` attaches recorded suite results and verifies the change's intent
+proof before handing off along the chain; every completed or skipped final
+status step refreshes `test-results.json` and re-verifies the intent proof from
+the ticket's project root before lifecycle and the Definition of Done gate,
+so repaired artifacts unblock final-status retries and human resumes and
+missing or invalid inputs fail closed. The Definition of Done gate evaluates
+those refreshed inputs at the final transition into `done`. The instance
 default model is a third: `UNICRON_DEFAULT_MODEL` overrides `[defaults]`
 `model` in `unicron.toml` (an empty value means unset); `unicron config
 check` reports which layer — environment, file, or built-in default —
@@ -453,8 +504,9 @@ refused naming both surfaces. Projects are created with the dashboard's
 create-project form or `unicron project create <name>`: the name is the
 top-level folder under the root, validated (`A-Za-z0-9._-`, no leading
 separator) and refused when the folder exists. Each created project is
-bootstrapped before it binds: `.opencode/agents/` role definitions, an
-initialized OpenSpec workspace (`openspec/config.yaml`, commands/skills),
+bootstrapped before it binds: `.opencode/agents/` with the sixteen role
+definitions, an initialized OpenSpec workspace (`openspec/config.yaml`,
+commands/skills),
 `.git/`, `.codegraph/` (index) with a CodeGraph MCP entry in
 `opencode.jsonc`/`opencode.json`, the `oh-my-opencode-slim` plugin registered
 in that project OpenCode config's `plugins` array (added only when absent,
@@ -509,11 +561,12 @@ when its direct URL is not published on this machine, they check it
 through the dashboard's proxy instead.
 
 `unicron init` writes `unicron.toml` (project binding, per-role models,
-optional selection models, endpoints), installs the role agent definitions
-into the project's `.opencode/agents/` (fresh definitions deny unused media
-generation, browser control, interactive questions, and subagents while
-keeping read/search/edit/shell/skill/web/Code Mode/MCP tools; existing
-hand-tuned definitions are preserved unless `--force` is given), and
+optional selection models, endpoints), installs the sixteen role agent
+definitions into the project's `.opencode/agents/` (fresh definitions deny
+unused media generation, browser control, interactive questions, and
+subagents while keeping read/search/edit/shell/skill/web/Code Mode/MCP tools;
+existing hand-tuned definitions are preserved unless `--force` is given; a
+missing definition is backfilled before ticket work during bootstrap), and
 bootstraps the project (git, OpenSpec, CodeGraph,
 the `oh-my-opencode-slim` plugin registration, and OpenCode `/init` for
 `AGENTS.md`); it therefore needs the toolchain
@@ -542,9 +595,10 @@ title (de-collided against existing changes), reserves
 `openspec/changes/<id>/` for the ticket, and hands the reserved change plus
 that intake to the planner, which drafts `proposal.md` (INVEST format), the
 atomic task breakdown, and any supplemental documentation there. Once the
-draft lands on disk, the ticket links it and advances to proposed for human
-review — approval stays with you at the Definition-of-Ready gate. The CLI's
-`ticket create` still creates title-only tickets.
+draft lands on disk, the ticket links it and advances to `ux_researcher` so
+each status agent can evaluate needfulness in turn; approval stays with you at
+the Definition-of-Ready gate. The CLI's `ticket create` still creates
+title-only tickets.
 
 
 ### PRD discovery
@@ -600,7 +654,7 @@ in-memory test harness injects the structural predicate verifier instead.
 
 ## Architecture
 
-- `crates/core` — domain types, pipeline state machine, DoR/DoD gates, persistence
+- `crates/core` — domain types, lifecycle routing state machine, DoR/DoD gates, persistence
 - `crates/config` — `unicron.toml` configuration (project binding, per-role models)
 - `crates/opencode-client` — typed client for the OpenCode HTTP API
 - `crates/orchestrator` — NATS JetStream orchestration, agent roles, escalations

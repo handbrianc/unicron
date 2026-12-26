@@ -46,6 +46,9 @@ pub struct RoleOutcome {
 pub enum OutcomeKind {
     /// The step ran to completion with no failure reported.
     Completed,
+    /// The agent judged the ticket not needed for its role and skipped the
+    /// role work without modifying files (design D3).
+    Skipped { reason: String },
     /// The step failed: a session/gateway error or an agent-reported failure.
     Failed {
         summary: String,
@@ -69,6 +72,19 @@ impl RoleOutcome {
         Self {
             session_id: Some(session_id.into()),
             kind: OutcomeKind::Completed,
+            change_id: None,
+            audit: None,
+        }
+    }
+
+    /// A skipped role step: the agent reported the ticket not needed for its
+    /// role, stating why, and performed no role work.
+    pub fn skipped(session_id: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            session_id: Some(session_id.into()),
+            kind: OutcomeKind::Skipped {
+                reason: reason.into(),
+            },
             change_id: None,
             audit: None,
         }
@@ -194,6 +210,7 @@ impl EscalationEngine {
                 }
                 Ok(Vec::new())
             }
+            OutcomeKind::Skipped { .. } => Ok(Vec::new()),
             OutcomeKind::Failed { summary, evidence } => {
                 let mut evidence = evidence.clone();
                 evidence.extend(outcome.session_evidence());
@@ -247,27 +264,10 @@ mod tests {
         ticket.write_current_state_doc("current state: auth is ad hoc");
         ticket
             .attach_verification_plan(unicron_core::test_support::passing_verification_plan(false));
-        advance(
-            &mut ticket,
-            Status::Ready,
-            Actor::system(),
-            &RuleBasedGateDecider,
-        )
-        .unwrap();
-        advance(
-            &mut ticket,
-            Status::Implementing,
-            Actor::system(),
-            &RuleBasedGateDecider,
-        )
-        .unwrap();
-        advance(
-            &mut ticket,
-            Status::Verifying,
-            Actor::system(),
-            &RuleBasedGateDecider,
-        )
-        .unwrap();
+        while ticket.status != Status::Verifying {
+            let next = ticket.status.next_status().expect("reaches verifying");
+            advance(&mut ticket, next, Actor::system(), &RuleBasedGateDecider).unwrap();
+        }
         ticket
     }
 
@@ -303,6 +303,24 @@ mod tests {
         assert!(events.is_empty());
         assert_eq!(ticket.status, Status::Verifying);
         assert_eq!(ticket.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn skipped_outcomes_are_non_failures_and_never_escalate() {
+        let mut ticket = verifying_ticket();
+        let engine = EscalationEngine::new(1);
+        let events = engine
+            .apply(
+                &mut ticket,
+                &RoleOutcome::skipped("impl-1", "no UI surface changed"),
+                impler(),
+            )
+            .expect("skipped is not a failure");
+        assert!(events.is_empty());
+        assert_eq!(ticket.status, Status::Verifying);
+        assert_eq!(ticket.consecutive_failures, 0);
+        assert!(ticket.failure_history.is_empty());
+        assert!(ticket.blocked.is_none());
     }
 
     #[test]

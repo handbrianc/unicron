@@ -25,6 +25,7 @@ fn default_role() -> ActorRole {
 pub enum StepOutcome {
     #[default]
     Completed,
+    Skipped,
     Failed,
     FailingTests,
     ContradictoryRequirements,
@@ -231,6 +232,13 @@ pub struct BestPracticesAudit {
     pub role: ActorRole,
     #[serde(default)]
     pub outcome: StepOutcome,
+    /// Whether the ticket was judged needed for the step's role; `None` when
+    /// the step ended before a verdict was parsed.
+    #[serde(default)]
+    pub needed: Option<bool>,
+    /// The agent's reason when it judged the ticket not needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needfulness_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,6 +281,8 @@ impl Default for BestPracticesAudit {
         Self {
             role: default_role(),
             outcome: StepOutcome::default(),
+            needed: None,
+            needfulness_reason: None,
             task_model: None,
             task_effort: None,
             selection_model: None,
@@ -327,6 +337,7 @@ mod tests {
     fn audit_records_round_trip_and_legacy_payloads_default() {
         let mut audit = BestPracticesAudit::new(ActorRole::Verifier, 6);
         audit.outcome = StepOutcome::Completed;
+        audit.needed = Some(true);
         audit.task_model = Some("provider/task-model#high".to_string());
         audit.task_effort = Some("high".to_string());
         audit.selection_model = Some("provider/selection-model".to_string());
@@ -357,10 +368,28 @@ mod tests {
         let legacy: BestPracticesAudit = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.role, ActorRole::System);
         assert_eq!(legacy.outcome, StepOutcome::Completed);
+        assert!(legacy.needed.is_none());
+        assert!(legacy.needfulness_reason.is_none());
         assert!(legacy.kept_pieces.is_empty());
         assert!(legacy.selection_skipped_reason.is_none());
         assert!(!legacy.selection_reused);
         assert!(legacy.qa_adherence.is_none());
+
+        // The skipped outcome and needfulness decision serialize in snake_case
+        // and round-trip.
+        audit.outcome = StepOutcome::Skipped;
+        audit.needed = Some(false);
+        audit.needfulness_reason = Some("no privacy surface changed".to_string());
+        let json = serde_json::to_string(&audit).unwrap();
+        assert!(json.contains(r#""outcome":"skipped""#), "{json}");
+        let back: BestPracticesAudit = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, audit);
+        assert_eq!(back.outcome, StepOutcome::Skipped);
+        assert_eq!(back.needed, Some(false));
+        assert_eq!(
+            back.needfulness_reason.as_deref(),
+            Some("no privacy surface changed")
+        );
 
         let kept: KeptPieceAudit =
             serde_json::from_str(r#"{"id":"doc#piece","document_id":"doc","chars":7}"#).unwrap();

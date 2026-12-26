@@ -15,9 +15,21 @@ use crate::error::OrchestrationError;
 pub fn config_role(role: ActorRole) -> Option<Role> {
     match role {
         ActorRole::Planner => Some(Role::Planner),
-        ActorRole::Implementer => Some(Role::Implementer),
-        ActorRole::Verifier => Some(Role::Verifier),
+        ActorRole::UxResearcher => Some(Role::UxResearcher),
+        ActorRole::ProductDesigner => Some(Role::ProductDesigner),
         ActorRole::Gatekeeper => Some(Role::Gatekeeper),
+        ActorRole::Implementer => Some(Role::Implementer),
+        ActorRole::FrontendEngineer => Some(Role::FrontendEngineer),
+        ActorRole::DataEngineer => Some(Role::DataEngineer),
+        ActorRole::AiMlEngineer => Some(Role::AiMlEngineer),
+        ActorRole::PlatformEngineer => Some(Role::PlatformEngineer),
+        ActorRole::SecurityEngineer => Some(Role::SecurityEngineer),
+        ActorRole::TechnicalWriter => Some(Role::TechnicalWriter),
+        ActorRole::Verifier => Some(Role::Verifier),
+        ActorRole::DevopsReleaseEngineer => Some(Role::DevopsReleaseEngineer),
+        ActorRole::SiteReliabilityEngineer => Some(Role::SiteReliabilityEngineer),
+        ActorRole::SupportEngineer => Some(Role::SupportEngineer),
+        ActorRole::PrivacyComplianceEngineer => Some(Role::PrivacyComplianceEngineer),
         ActorRole::Human | ActorRole::System => None,
     }
 }
@@ -77,6 +89,16 @@ mod tests {
     use super::*;
     use unicron_config::{DefaultsConfig, ProjectConfig, RoleConfig, RolesConfig};
 
+    fn role_override(overrides: &[(&str, &str)], name: &str) -> Option<RoleConfig> {
+        overrides
+            .iter()
+            .find(|(role, _)| *role == name)
+            .map(|(_, model)| RoleConfig {
+                model: Some(model.to_string()),
+                selection_model: None,
+            })
+    }
+
     fn config_with(defaults: Option<&str>, overrides: &[(&str, &str)]) -> Config {
         Config {
             project: ProjectConfig {
@@ -87,33 +109,25 @@ mod tests {
                 selection_model: None,
             },
             roles: RolesConfig {
-                planner: overrides
-                    .iter()
-                    .find(|(role, _)| *role == "planner")
-                    .map(|(_, model)| RoleConfig {
-                        model: Some(model.to_string()),
-                        selection_model: None,
-                    }),
-                implementer: overrides
-                    .iter()
-                    .find(|(role, _)| *role == "implementer")
-                    .map(|(_, model)| RoleConfig {
-                        model: Some(model.to_string()),
-                        selection_model: None,
-                    }),
-                verifier: overrides.iter().find(|(role, _)| *role == "verifier").map(
-                    |(_, model)| RoleConfig {
-                        model: Some(model.to_string()),
-                        selection_model: None,
-                    },
+                planner: role_override(overrides, "planner"),
+                ux_researcher: role_override(overrides, "ux_researcher"),
+                product_designer: role_override(overrides, "product_designer"),
+                gatekeeper: role_override(overrides, "gatekeeper"),
+                implementer: role_override(overrides, "implementer"),
+                frontend_engineer: role_override(overrides, "frontend_engineer"),
+                data_engineer: role_override(overrides, "data_engineer"),
+                ai_ml_engineer: role_override(overrides, "ai_ml_engineer"),
+                platform_engineer: role_override(overrides, "platform_engineer"),
+                security_engineer: role_override(overrides, "security_engineer"),
+                technical_writer: role_override(overrides, "technical_writer"),
+                verifier: role_override(overrides, "verifier"),
+                devops_release_engineer: role_override(overrides, "devops_release_engineer"),
+                site_reliability_engineer: role_override(overrides, "site_reliability_engineer"),
+                support_engineer: role_override(overrides, "support_engineer"),
+                privacy_compliance_engineer: role_override(
+                    overrides,
+                    "privacy_compliance_engineer",
                 ),
-                gatekeeper: overrides
-                    .iter()
-                    .find(|(role, _)| *role == "gatekeeper")
-                    .map(|(_, model)| RoleConfig {
-                        model: Some(model.to_string()),
-                        selection_model: None,
-                    }),
             },
             ..Config::default()
         }
@@ -155,6 +169,43 @@ mod tests {
             models.for_actor(ActorRole::Implementer),
             Some("opencode/deepseek-v4.1-flash-free")
         );
+    }
+
+    #[test]
+    fn specialist_role_overrides_and_default_fallback_resolve() {
+        let config = config_with(
+            Some("opencode/task-default"),
+            &[
+                ("security_engineer", "anthropic/claude-sonnet-4"),
+                ("privacy_compliance_engineer", "other/privacy-model#high"),
+            ],
+        );
+        let models = RoleModels::from_config(&config).expect("all roles resolved");
+        assert_eq!(
+            models.model_for(Role::SecurityEngineer),
+            Some("anthropic/claude-sonnet-4")
+        );
+        assert_eq!(
+            models.for_actor(ActorRole::SecurityEngineer),
+            Some("anthropic/claude-sonnet-4")
+        );
+        assert_eq!(
+            models.for_actor(ActorRole::PrivacyComplianceEngineer),
+            Some("other/privacy-model#high")
+        );
+        assert_eq!(
+            models.for_actor(ActorRole::UxResearcher),
+            Some("opencode/task-default")
+        );
+        for role in ActorRole::ALL {
+            let expected = match role {
+                ActorRole::Human | ActorRole::System => None,
+                ActorRole::SecurityEngineer => Some("anthropic/claude-sonnet-4"),
+                ActorRole::PrivacyComplianceEngineer => Some("other/privacy-model#high"),
+                _ => Some("opencode/task-default"),
+            };
+            assert_eq!(models.for_actor(role), expected, "{role}");
+        }
     }
 
     #[test]

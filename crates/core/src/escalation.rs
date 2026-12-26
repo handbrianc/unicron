@@ -570,6 +570,7 @@ mod tests {
         ticket.record_lifecycle(crate::test_support::passing_lifecycle(
             crate::test_support::CHANGE_ID,
         ));
+        crate::test_support::walk_to(&mut ticket, Status::PrivacyComplianceEngineer);
         crate::advance(
             &mut ticket,
             Status::Done,
@@ -707,6 +708,7 @@ mod tests {
         done.record_lifecycle(crate::test_support::passing_lifecycle(
             crate::test_support::CHANGE_ID,
         ));
+        crate::test_support::walk_to(&mut done, Status::PrivacyComplianceEngineer);
         crate::advance(
             &mut done,
             Status::Done,

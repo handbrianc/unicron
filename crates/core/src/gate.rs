@@ -16,11 +16,11 @@ use crate::ticket::{PlannedSuite, SuiteResult, Ticket, is_repo_relative_path};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateKind {
-    /// `idea -> proposed`: the ticket links an OpenSpec proposal.
+    /// `idea -> ux_researcher`: the ticket links an OpenSpec proposal.
     Proposal,
     /// `ready -> implementing`: the Definition of Ready.
     DefinitionOfReady,
-    /// `verifying -> done`: the Definition of Done.
+    /// `privacy_compliance_engineer -> done`: the Definition of Done.
     DefinitionOfDone,
 }
 
@@ -115,7 +115,7 @@ impl GateDecider for RuleBasedGateDecider {
     }
 }
 
-/// `idea -> proposed`: the ticket cannot advance until a proposal exists.
+/// `idea -> ux_researcher`: the ticket cannot advance until a proposal exists.
 pub fn check_proposal_present(ticket: &Ticket) -> GateVerdict {
     let mut unmet = Vec::new();
     match &ticket.openspec {

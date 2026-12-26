@@ -154,6 +154,7 @@ pub(crate) fn outcome_name(outcome: ActionOutcome) -> &'static str {
         ActionOutcome::Failed => "failed",
         ActionOutcome::Refused => "refused",
         ActionOutcome::Escalated => "escalated",
+        ActionOutcome::Skipped => "skipped",
     }
 }
 
@@ -171,15 +172,7 @@ mod tests {
 
     #[test]
     fn roles_round_trip_through_their_column_names() {
-        let roles = [
-            ActorRole::Planner,
-            ActorRole::Implementer,
-            ActorRole::Verifier,
-            ActorRole::Gatekeeper,
-            ActorRole::Human,
-            ActorRole::System,
-        ];
-        for role in roles {
+        for role in ActorRole::ALL {
             assert_eq!(role_from_str(role_name(role)).unwrap(), role);
         }
         assert!(role_from_str("manager").is_err());
@@ -200,6 +193,7 @@ mod tests {
             (ActionOutcome::Failed, "failed"),
             (ActionOutcome::Refused, "refused"),
             (ActionOutcome::Escalated, "escalated"),
+            (ActionOutcome::Skipped, "skipped"),
         ];
         for (outcome, name) in pairs {
             let expected = serde_json::to_value(outcome).unwrap();

@@ -33,12 +33,12 @@ pub enum TransitionError {
     InvalidState(String),
 }
 
-/// The gate evaluated on the direct pipeline transition `from -> to`, if any.
+/// The gate evaluated on the direct lifecycle transition `from -> to`, if any.
 pub fn gate_for(from: Status, to: Status) -> Option<GateKind> {
     match (from, to) {
-        (Status::Idea, Status::Proposed) => Some(GateKind::Proposal),
+        (Status::Idea, Status::UxResearcher) => Some(GateKind::Proposal),
         (Status::Ready, Status::Implementing) => Some(GateKind::DefinitionOfReady),
-        (Status::Verifying, Status::Done) => Some(GateKind::DefinitionOfDone),
+        (Status::PrivacyComplianceEngineer, Status::Done) => Some(GateKind::DefinitionOfDone),
         _ => None,
     }
 }
@@ -74,7 +74,7 @@ pub fn advance(
                 .map(|blocked| vec![blocked.prior_status])
                 .unwrap_or_default()
         } else {
-            from.next_pipeline().into_iter().collect()
+            from.next_status().into_iter().collect()
         };
         return Err(TransitionError::IllegalTransition { from, to, allowed });
     }
@@ -124,17 +124,17 @@ mod tests {
     use crate::ticket::Ticket;
 
     #[test]
-    fn idea_advances_to_proposed_with_a_linked_proposal() {
+    fn idea_advances_to_ux_researcher_with_a_linked_proposal() {
         let mut ticket = Ticket::new("raw idea");
         ticket.attach_openspec("add-login", PROPOSAL_TEXT, vec!["notes.md".to_string()]);
         let events = advance(
             &mut ticket,
-            Status::Proposed,
+            Status::UxResearcher,
             Actor::agent(ActorRole::Planner, "planner-session"),
             &RuleBasedGateDecider,
         )
         .expect("proposal gate passes");
-        assert_eq!(ticket.status, Status::Proposed);
+        assert_eq!(ticket.status, Status::UxResearcher);
         assert!(matches!(
             events[0].kind,
             EventKind::GateApproved {
@@ -145,17 +145,17 @@ mod tests {
             events[1].kind,
             EventKind::StatusChanged {
                 from: Status::Idea,
-                to: Status::Proposed
+                to: Status::UxResearcher
             }
         ));
     }
 
     #[test]
-    fn idea_to_proposed_refused_without_a_proposal_and_lists_the_criterion() {
+    fn idea_to_ux_researcher_refused_without_a_proposal_and_lists_the_criterion() {
         let mut ticket = Ticket::new("raw idea");
         let error = advance(
             &mut ticket,
-            Status::Proposed,
+            Status::UxResearcher,
             Actor::human("alice"),
             &RuleBasedGateDecider,
         )
@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn implementing_advances_to_verifying_without_a_gate() {
+    fn implementing_advances_to_frontend_engineer_without_a_gate() {
         let mut ticket = dor_ready_ticket();
         advance(
             &mut ticket,
@@ -243,31 +243,31 @@ mod tests {
         .unwrap();
         advance(
             &mut ticket,
-            Status::Verifying,
+            Status::FrontendEngineer,
             Actor::agent(ActorRole::Implementer, "i"),
             &RuleBasedGateDecider,
         )
         .expect("ungated");
-        assert_eq!(ticket.status, Status::Verifying);
+        assert_eq!(ticket.status, Status::FrontendEngineer);
     }
 
-    /// Advance a fixture ticket along the pipeline to `target`.
+    /// Advance a fixture ticket along the lifecycle to `target`.
     fn walk(ticket: &mut Ticket, target: Status) {
         while ticket.status != target {
-            let next = ticket.status.next_pipeline().expect("reaches target");
+            let next = ticket.status.next_status().expect("reaches target");
             advance(ticket, next, Actor::system(), &RuleBasedGateDecider)
                 .expect("fixture ticket satisfies every gate");
         }
     }
 
     #[test]
-    fn verifying_advances_to_done_when_the_definition_of_done_is_met() {
+    fn privacy_compliance_engineer_advances_to_done_when_the_definition_of_done_is_met() {
         let mut ticket = fully_loaded_ticket();
-        walk(&mut ticket, Status::Verifying);
+        walk(&mut ticket, Status::PrivacyComplianceEngineer);
         let events = advance(
             &mut ticket,
             Status::Done,
-            Actor::agent(ActorRole::Verifier, "verifier-session"),
+            Actor::agent(ActorRole::PrivacyComplianceEngineer, "privacy-session"),
             &RuleBasedGateDecider,
         )
         .expect("definition of done is met");
@@ -322,14 +322,14 @@ mod tests {
     }
 
     #[test]
-    fn dod_refusal_keeps_the_ticket_in_verifying_and_records_the_criteria() {
+    fn dod_refusal_keeps_the_ticket_in_privacy_compliance_engineer_and_records_the_criteria() {
         let mut ticket = fully_loaded_ticket();
-        walk(&mut ticket, Status::Verifying);
+        walk(&mut ticket, Status::PrivacyComplianceEngineer);
         ticket.test_results = None;
         let error = advance(
             &mut ticket,
             Status::Done,
-            Actor::agent(ActorRole::Verifier, "v"),
+            Actor::agent(ActorRole::PrivacyComplianceEngineer, "p"),
             &RuleBasedGateDecider,
         )
         .expect_err("no test results recorded");
@@ -340,7 +340,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(ticket.status, Status::Verifying);
+        assert_eq!(ticket.status, Status::PrivacyComplianceEngineer);
         assert_eq!(
             ticket
                 .latest_gate_result(GateKind::DefinitionOfDone)
@@ -355,13 +355,13 @@ mod tests {
     fn every_non_pipeline_transition_is_refused_with_allowed_targets_listed() {
         let legal_pairs: Vec<(Status, Status)> = Status::ALL
             .iter()
-            .filter_map(|from| from.next_pipeline().map(|to| (*from, to)))
+            .filter_map(|from| from.next_status().map(|to| (*from, to)))
             .collect();
 
-        let pipeline_reachable: Vec<Status> = {
+        let lifecycle_reachable: Vec<Status> = {
             let mut statuses = vec![Status::Idea];
             let mut current = Status::Idea;
-            while let Some(next) = current.next_pipeline() {
+            while let Some(next) = current.next_status() {
                 statuses.push(next);
                 current = next;
             }
@@ -378,10 +378,10 @@ mod tests {
                     );
                     crate::escalate(&mut ticket, escalation, Actor::human("bob"))
                         .expect("fixture escalates");
-                } else if pipeline_reachable.contains(&from) {
-                    // Walk the pipeline up to `from`.
+                } else if lifecycle_reachable.contains(&from) {
+                    // Walk the lifecycle up to `from`.
                     while ticket.status != from {
-                        let Some(next) = ticket.status.next_pipeline() else {
+                        let Some(next) = ticket.status.next_status() else {
                             panic!(
                                 "fixture walk stuck at {:?} heading for {from:?}",
                                 ticket.status
@@ -391,8 +391,6 @@ mod tests {
                             .expect("fixture ticket satisfies every gate");
                     }
                 } else {
-                    // Role-lane statuses sit outside the pipeline; place the
-                    // ticket there directly and prove advances stay illegal.
                     ticket.status = from;
                 }
 
@@ -411,7 +409,7 @@ mod tests {
                             assert_eq!(f, from);
                             assert_eq!(t, to);
                             let expected_allowed: Vec<Status> =
-                                from.next_pipeline().into_iter().collect();
+                                from.next_status().into_iter().collect();
                             if from != Status::Blocked && to != Status::Blocked {
                                 assert_eq!(allowed, expected_allowed, "from {from}");
                             }
@@ -468,7 +466,7 @@ mod tests {
     fn terminal_done_refuses_further_transitions() {
         let mut ticket = fully_loaded_ticket();
         while ticket.status != Status::Done {
-            let next = ticket.status.next_pipeline().expect("reaches done");
+            let next = ticket.status.next_status().expect("reaches done");
             advance(&mut ticket, next, Actor::system(), &RuleBasedGateDecider).unwrap();
         }
         let error = advance(
@@ -498,7 +496,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(events[0].actor, Actor::human("alice"));
-        assert_eq!(events[0].sequence, 3); // ticket_created and the idea->proposed entry are 1..2
+        assert_eq!(events[0].sequence, 3); // ticket_created and the idea->ux_researcher entry are 1..2
         assert_eq!(
             events[0].subject(),
             format!("factory.ticket.{}.status_changed", ticket.id)

@@ -1075,6 +1075,7 @@ fn creation_step_label(step: &str) -> String {
         "preparing" => "Preparing project folder and initializing git".to_string(),
         "openspec_init" => "Initializing OpenSpec workspace".to_string(),
         "opencode_init" => "Running OpenCode /init to generate AGENTS.md".to_string(),
+        "role_agents" => "Installing role agent definitions".to_string(),
         "codegraph_setup" => "Configuring CodeGraph MCP server".to_string(),
         "oh_my_opencode_slim" => "Registering the oh-my-opencode-slim plugin".to_string(),
         "codegraph_index" => "Indexing the project with CodeGraph".to_string(),
@@ -1962,8 +1963,8 @@ fn column_label(column: &str) -> String {
     }
 }
 
-/// The next automated pipeline column after `status`, if the ticket can still
-/// flow. Role-lane columns are not part of this sequence.
+/// The next lifecycle column after `status`, if the ticket can still flow.
+/// `blocked` and `done` have no successor.
 fn next_column(status: &str) -> Option<&'static str> {
     let index = PIPELINE.iter().position(|column| *column == status)?;
     PIPELINE.get(index + 1).copied()
@@ -2622,6 +2623,8 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
     let BestPracticesAuditInfo {
         role,
         outcome,
+        needed,
+        needfulness_reason,
         task_model,
         task_effort,
         selection_model,
@@ -2675,6 +2678,27 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
     let failure = failure_stage.map(|stage| {
         view! { <div class="audit-meta audit-failure-stage">"Failure stage: "{stage}</div> }
     });
+    let needfulness = match needed {
+        Some(true) => Some(
+            view! {
+                <div class="audit-meta audit-needfulness">"Needed for this role"</div>
+            }
+            .into_any(),
+        ),
+        Some(false) => Some(
+            view! {
+                <div class="audit-meta audit-needfulness">
+                    "Not needed"
+                    {needfulness_reason
+                        .map(|reason| {
+                            view! { <span class="audit-needfulness-reason">{format!(": {reason}")}</span> }
+                        })}
+                </div>
+            }
+            .into_any(),
+        ),
+        None => None,
+    };
     let qa_row = qa_adherence.map(qa_adherence_view);
     let outcome_class = format!("chip audit-outcome audit-outcome-{outcome}");
     view! {
@@ -2740,6 +2764,7 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
             </div>
             {selection_skipped}
             {failure}
+            {needfulness}
             {qa_row}
         </article>
     }
@@ -3644,6 +3669,7 @@ mod tests {
                 "opencode_init",
                 "Running OpenCode /init to generate AGENTS.md",
             ),
+            ("role_agents", "Installing role agent definitions"),
             ("codegraph_setup", "Configuring CodeGraph MCP server"),
             (
                 "oh_my_opencode_slim",
@@ -3687,7 +3713,7 @@ mod tests {
     }
 
     #[test]
-    fn role_columns_have_readable_labels_and_stay_out_of_the_advance_chain() {
+    fn role_columns_have_readable_labels_and_advance_along_the_lifecycle_chain() {
         assert_eq!(column_label("ux_researcher"), "UX Researcher");
         assert_eq!(column_label("ai_ml_engineer"), "AI/ML Engineer");
         assert_eq!(
@@ -3696,12 +3722,21 @@ mod tests {
         );
         assert_eq!(column_label("idea"), "Idea");
 
-        assert_eq!(next_column("idea"), Some("proposed"));
+        assert_eq!(next_column("idea"), Some("ux_researcher"));
+        assert_eq!(next_column("ux_researcher"), Some("product_designer"));
+        assert_eq!(next_column("product_designer"), Some("proposed"));
         assert_eq!(next_column("proposed"), Some("ready"));
-        assert_eq!(next_column("verifying"), Some("done"));
+        assert_eq!(next_column("ready"), Some("implementing"));
+        assert_eq!(next_column("implementing"), Some("frontend_engineer"));
+        assert_eq!(next_column("security_engineer"), Some("technical_writer"));
+        assert_eq!(next_column("verifying"), Some("devops_release_engineer"));
+        assert_eq!(next_column("privacy_compliance_engineer"), Some("done"));
         assert_eq!(next_column("done"), None);
-        assert_eq!(next_column("ux_researcher"), None);
-        assert_eq!(next_column("support_engineer"), None);
+        assert_eq!(next_column("blocked"), None);
+        assert_eq!(
+            next_column("support_engineer"),
+            Some("privacy_compliance_engineer")
+        );
     }
 
     #[test]
@@ -3782,6 +3817,8 @@ mod tests {
             BestPracticesAuditInfo {
                 role: "implementer".to_string(),
                 outcome: "completed".to_string(),
+                needed: Some(true),
+                needfulness_reason: None,
                 task_model: Some("litellm/deepseek-ai/DeepSeek-V4-Flash#high".to_string()),
                 task_effort: Some("high".to_string()),
                 selection_model: Some("provider/selector".to_string()),
@@ -3833,7 +3870,9 @@ mod tests {
             },
             BestPracticesAuditInfo {
                 role: "verifier".to_string(),
-                outcome: "failed".to_string(),
+                outcome: "skipped".to_string(),
+                needed: Some(false),
+                needfulness_reason: Some("no privacy surface changed".to_string()),
                 qa_adherence: Some(QaAdherenceInfo {
                     status: "fail".to_string(),
                     detail: Some("missing integration tests".to_string()),
@@ -3860,14 +3899,34 @@ mod tests {
             "over budget",
             "unknown",
             "Budget: 53 / 100 chars",
+            "Needed for this role",
             "verifier",
+            "skipped",
+            "Not needed",
+            "no privacy surface changed",
             "QA adherence:",
-            "failed",
             "missing integration tests",
         ] {
             assert!(html.contains(expected), "missing {expected:?} in {html}");
         }
         assert!(html.contains("audit-attestation-missing"), "{html}");
+    }
+
+    #[test]
+    fn legacy_audit_record_without_needfulness_renders_without_decision() {
+        let audit = BestPracticesAuditInfo {
+            role: "implementer".to_string(),
+            outcome: "completed".to_string(),
+            timestamp: "2026-12-22T00:00:00+00:00".to_string(),
+            ..Default::default()
+        };
+        let html =
+            Owner::new().with(|| best_practices_audit_view(vec![audit]).into_any().to_html());
+        assert!(html.contains("implementer"), "{html}");
+        assert!(html.contains("completed"), "{html}");
+        assert!(!html.contains("audit-needfulness"), "{html}");
+        assert!(!html.contains("Needed for this role"), "{html}");
+        assert!(!html.contains("Not needed"), "{html}");
     }
 
     fn render_prd_panel() -> String {
