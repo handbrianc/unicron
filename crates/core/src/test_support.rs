@@ -34,35 +34,34 @@ pub fn dor_ready_ticket() -> Ticket {
     ticket
 }
 
-/// A `dor_ready` ticket advanced into `verifying`.
+/// Advance a fixture ticket along the lifecycle to `target`, relying on its
+/// gate inputs being satisfied.
+pub fn walk_to(ticket: &mut Ticket, target: Status) {
+    while ticket.status != target {
+        let next = ticket.status.next_status().unwrap_or_else(|| {
+            panic!(
+                "no lifecycle successor from {} heading to {target}",
+                ticket.status
+            )
+        });
+        advance(ticket, next, Actor::system(), &RuleBasedGateDecider).unwrap_or_else(|error| {
+            panic!(
+                "fixture ticket must satisfy the gate from {} to {next}: {error}",
+                ticket.status
+            )
+        });
+    }
+}
+
+/// A `dor_ready` ticket advanced along the lifecycle into `verifying`.
 pub fn verifying_ticket() -> Ticket {
     let mut ticket = dor_ready_ticket();
-    advance(
-        &mut ticket,
-        Status::Ready,
-        Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
-        &RuleBasedGateDecider,
-    )
-    .expect("proposed to ready is ungated");
-    advance(
-        &mut ticket,
-        Status::Implementing,
-        Actor::agent(ActorRole::Implementer, "implementer-session"),
-        &RuleBasedGateDecider,
-    )
-    .expect("definition of ready is met");
-    advance(
-        &mut ticket,
-        Status::Verifying,
-        Actor::agent(ActorRole::Implementer, "implementer-session"),
-        &RuleBasedGateDecider,
-    )
-    .expect("implementing to verifying is ungated");
+    walk_to(&mut ticket, Status::Verifying);
     ticket
 }
 
 /// A ticket satisfying every gate input, still in `idea` — so tests can walk
-/// the whole pipeline from the start.
+/// the whole lifecycle from the start.
 pub fn fully_loaded_ticket() -> Ticket {
     let mut ticket = Ticket::new("Ship login");
     ticket.attach_openspec(CHANGE_ID, PROPOSAL_TEXT, Vec::new());

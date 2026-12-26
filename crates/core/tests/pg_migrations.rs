@@ -118,17 +118,78 @@ async fn migrations_create_the_baseline_schema() {
 
     // The status column is constrained to the nineteen role-backed domain
     // statuses.
+    let role_lane_id = uuid::Uuid::now_v7();
     let accepted = sqlx::query(
         "INSERT INTO tickets (id, title, status, created_at, updated_at,
              consecutive_failures, failure_history, gate_results)
          VALUES ($1, 'role lane', 'ux_researcher', now(), now(), 0, '[]'::jsonb, '[]'::jsonb)",
     )
-    .bind(uuid::Uuid::now_v7())
+    .bind(role_lane_id)
     .execute(&pool)
     .await;
     assert!(
         accepted.is_ok(),
         "the status CHECK constraint must accept role-backed statuses: {accepted:?}"
+    );
+
+    // Migration 0009 widens the role constraints on ticket_events and sessions
+    // to every domain actor role and accepts the skipped action outcome.
+    for (index, role) in unicron_core::ActorRole::ALL.into_iter().enumerate() {
+        let slug = role.as_str();
+        sqlx::query(
+            "INSERT INTO sessions (id, ticket_id, role, model, state, opened_at)
+             VALUES ($1, $2, $3, NULL, 'open', now())",
+        )
+        .bind(format!("role-session-{index}"))
+        .bind(role_lane_id)
+        .bind(slug)
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("sessions.role must accept `{slug}` after migration 0009: {error}")
+        });
+
+        let sequence = i64::try_from(index + 1).unwrap();
+        let outcome = (index == 0).then_some("skipped");
+        sqlx::query(
+            "INSERT INTO ticket_events
+                 (ticket_id, sequence, ts, role, actor_name, event, action, outcome, payload)
+             VALUES ($1, $2, now(), $3, $4, 'agent_action', 'role work', $5, '{}'::jsonb)",
+        )
+        .bind(role_lane_id)
+        .bind(sequence)
+        .bind(slug)
+        .bind(format!("actor-{index}"))
+        .bind(outcome)
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("ticket_events role/outcome must accept `{slug}`/skipped: {error}")
+        });
+    }
+
+    let bogus_role = sqlx::query(
+        "INSERT INTO sessions (id, ticket_id, role, model, state, opened_at)
+         VALUES ('bogus-role', $1, 'manager', NULL, 'open', now())",
+    )
+    .bind(role_lane_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        bogus_role.is_err(),
+        "the sessions role CHECK must refuse roles outside the domain enum"
+    );
+    let bogus_outcome = sqlx::query(
+        "INSERT INTO ticket_events
+             (ticket_id, sequence, ts, role, actor_name, event, action, outcome, payload)
+         VALUES ($1, 100, now(), 'system', 'outside', 'agent_action', NULL, 'vanished', '{}'::jsonb)",
+    )
+    .bind(role_lane_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        bogus_outcome.is_err(),
+        "the ticket_events outcome CHECK must refuse outcomes outside the domain enum"
     );
 
     let bogus = sqlx::query(

@@ -52,7 +52,7 @@ fn implementing_ticket() -> Ticket {
     ticket.attach_verification_plan(unicron_core::test_support::passing_verification_plan(false));
     let mut status = ticket.status;
     while status != Status::Implementing {
-        let next = status.next_pipeline().expect("fixture pipeline");
+        let next = status.next_status().expect("fixture pipeline");
         unicron_core::advance(
             &mut ticket,
             next,
@@ -178,14 +178,14 @@ async fn status_changes_fan_out_to_a_plain_nats_subscriber() {
     )
     .await
     .expect("implementer queue");
-    let verifier_queue = NatsWorkQueue::connect_scoped(
+    let next_queue = NatsWorkQueue::connect_scoped(
         &nats_url(),
         STREAM_NAME,
         &format!("test-fanout-v-{}", common::unique_suffix()),
-        &format!("factory.ticket.{ticket_id}.trigger.verifier"),
+        &format!("factory.ticket.{ticket_id}.trigger.frontend_engineer"),
     )
     .await
-    .expect("verifier queue");
+    .expect("frontend engineer queue");
 
     // The board-side observer: a PLAIN NATS subscriber (no JetStream).
     let observer = async_nats::connect(&nats_url())
@@ -213,23 +213,23 @@ async fn status_changes_fan_out_to_a_plain_nats_subscriber() {
         .expect("publish");
     runner.run_until_idle(4).await.expect("run");
 
-    // The step completed: the pipeline advanced and the verifier was
-    // delegated a fresh trigger on the queue.
+    // The step completed: the board advanced to the next lifecycle status
+    // and the frontend engineer was delegated a fresh trigger on the queue.
     let saved = runner
         .repo()
         .get(ticket_id)
         .await
         .expect("get")
         .expect("ticket");
-    assert_eq!(saved.status, Status::Verifying);
-    let delegated = verifier_queue
+    assert_eq!(saved.status, Status::FrontendEngineer);
+    let delegated = next_queue
         .receive()
         .await
         .expect("fetch")
         .expect("delegated trigger");
     assert_eq!(delegated.ticket_id, ticket_id);
-    assert_eq!(delegated.status, Status::Verifying);
-    assert_eq!(delegated.role, Some(ActorRole::Verifier));
+    assert_eq!(delegated.status, Status::FrontendEngineer);
+    assert_eq!(delegated.role, Some(ActorRole::FrontendEngineer));
 
     // The observer sees the status change on its design-D2 subject, payload
     // = the domain event (trigger messages on the same wildcard are skipped).
@@ -250,7 +250,7 @@ async fn status_changes_fan_out_to_a_plain_nats_subscriber() {
             event.kind,
             EventKind::StatusChanged {
                 from: Status::Implementing,
-                to: Status::Verifying,
+                to: Status::FrontendEngineer,
             }
         ) {
             assert_eq!(
@@ -281,15 +281,15 @@ async fn a_completed_step_delegates_and_fans_out_over_the_queue() {
     .await
     .expect("queue connects");
     // DeliverPolicy::New consumers only see messages published after their
-    // creation, so the verifier's consumer is up before the run delegates.
-    let verifier = NatsWorkQueue::connect_scoped(
+    // creation, so the next role's consumer is up before the run delegates.
+    let next_role = NatsWorkQueue::connect_scoped(
         &nats_url(),
         STREAM_NAME,
         &format!("test-delegate-v-{}", common::unique_suffix()),
-        &format!("factory.ticket.{ticket_id}.trigger.verifier"),
+        &format!("factory.ticket.{ticket_id}.trigger.frontend_engineer"),
     )
     .await
-    .expect("verifier queue");
+    .expect("frontend engineer queue");
 
     let runner = RoleRunner::new(
         queue,
@@ -308,10 +308,16 @@ async fn a_completed_step_delegates_and_fans_out_over_the_queue() {
 
     // The delegation trigger went through the real JetStream subject scheme:
     // it is durably captured in the stream (retrievable through a consumer
-    // for the verifier role) — the broker-side proof of "agents delegate".
-    until(|| async { verifier.consumer_info().await.expect("info").num_pending == 1 }).await;
-    let delegated = verifier.receive().await.expect("fetch").expect("delegated");
-    assert_eq!(delegated.status, Status::Verifying);
+    // for the frontend engineer role) — the broker-side proof of "agents
+    // delegate".
+    until(|| async { next_role.consumer_info().await.expect("info").num_pending == 1 }).await;
+    let delegated = next_role
+        .receive()
+        .await
+        .expect("fetch")
+        .expect("delegated");
+    assert_eq!(delegated.status, Status::FrontendEngineer);
+    assert_eq!(delegated.role, Some(ActorRole::FrontendEngineer));
 
     // The step's audit trail was fanned out event by event.
     let names: Vec<_> = runner

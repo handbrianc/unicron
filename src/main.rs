@@ -437,18 +437,18 @@ fn print_config_summary(config: &Config) -> Vec<String> {
         let (selection_model, selection_source) = config.selection_model_with_source(role);
         match config.effective_model_with_source(role) {
             Ok((model, source)) => {
-                println!("  {role:<12} {model} ({})", source.describe());
+                println!("  {role:<28} {model} ({})", source.describe());
                 let effective_selection = selection_model.unwrap_or(model);
                 println!(
-                    "  {role:<12} selection: {effective_selection} ({})",
+                    "  {role:<28} selection: {effective_selection} ({})",
                     selection_source.describe()
                 );
             }
             Err(error) => {
-                println!("  {role:<12} NOT CONFIGURED");
+                println!("  {role:<28} NOT CONFIGURED");
                 if let Some(selection) = selection_model {
                     println!(
-                        "  {role:<12} selection: {selection} ({})",
+                        "  {role:<28} selection: {selection} ({})",
                         selection_source.describe()
                     );
                 }

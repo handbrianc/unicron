@@ -10,17 +10,24 @@
  * resumes (→ ready, and the pre-dispatch gate moves the ticket straight on
  * to implementing); the stub implementer fails three consecutive steps (→
  * blocked, repeatedly-failing-loop case). A second resume lets the
- * implementer succeed (implementing → verifying), where the stub verifier
- * records the suites it ran into the change directory; the runner attaches
- * them before the advance attempt and the Definition-of-done gate passes
- * (→ done).
+ * implementer succeed and hand off through the specialist role chain
+ * (frontend_engineer → data_engineer → ai_ml_engineer → platform_engineer →
+ * security_engineer → technical_writer) to `verifying`, where the stub
+ * verifier records the suites it ran and its intent proof into the change
+ * directory; the runner attaches them before the advance attempt. The ticket
+ * continues through devops_release_engineer → site_reliability_engineer →
+ * support_engineer → privacy_compliance_engineer, where the final status step
+ * runs the post-Done lifecycle and the Definition-of-done gate passes (→
+ * done).
  *
  * The `ready` and `implementing` passes between escalations last under a
  * second (the pre-dispatch gate and the stub's failures are instant), so the
  * spec asserts them through their recorded evidence — the escalation's
  * prior_status and the session list — instead of catching the transient
- * column. The final `verifying` stage is widened by STUB_OK_DELAY_MS=1500 so
- * the live board card and open drill-down can be asserted there directly.
+ * column. The `verifying` stage is widened by STUB_OK_DELAY_MS=1500 so the
+ * live board card and open drill-down can be asserted there directly; each
+ * other successful status agent also takes 1.5s, so the whole role chain
+ * advances deterministically.
  */
 
 import { expect, test } from "@playwright/test";
@@ -215,8 +222,8 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     // Second human unblock: the approval is already recorded, so only the
     // resume is needed — the runner dispatches the implementer again (the
     // pre-dispatch gate only guards the transition out of ready), the stub
-    // succeeds, and the step hands over to the verifier (implementing →
-    // verifying).
+    // succeeds, and the ticket hands off along the specialist status chain
+    // (frontend_engineer → … → technical_writer → verifying).
     await detailPane.getByRole("button", { name: "Resume" }).click();
     // Live stage assertions while the original board page and open drill-down
     // stay in place. STUB_OK_DELAY_MS=1500 holds `verifying` open long enough
@@ -238,8 +245,8 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     const roles = finalDetail.sessions.map((session) => session.role);
     expect(roles).toContain("gatekeeper");
     expect(roles).toContain("verifier");
-    // Three failed steps + the post-resume success (implementing →
-    // verifying).
+    // Three failed steps + the post-resume success (implementing, handing off
+    // to the specialist chain).
     expect(roles.filter((role) => role === "implementer").length).toBeGreaterThanOrEqual(4);
 
     // The already-open drawer and board card follow the final transition to
@@ -251,8 +258,10 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
 
     // The stub verifier records the suites it ran into the change directory
     // (record-test-results D1); the runner attaches them before the advance
-    // attempt, the Definition-of-done gate passes, and the ticket reaches
-    // done on the same completion flow that recorded the verdict.
+    // attempt from verifying to devops_release_engineer. After the remaining
+    // status agents evaluate and hand off, the final status
+    // (privacy_compliance_engineer) runs the lifecycle and the
+    // Definition-of-done gate passes into done.
     const doneDetail = await waitForStatus(ticket.id, "done", 60_000);
     expect(doneDetail.blocked).toBeNull();
     const results = doneDetail.test_results;
@@ -340,7 +349,7 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     await expect(detailPane).toContainText("unit, integration");
   });
 
-  test("a verifier ok without recorded results fails the step and blocks at the threshold", async ({
+  test("a verifier ok without recorded results is refused at the final status and blocks at the threshold", async ({
     page,
   }) => {
     test.setTimeout(240_000);
@@ -372,14 +381,15 @@ test.describe("8.1 — the full factory flow on the Compose stack", () => {
     await api("POST", `/api/tickets/${ticket.id}/resume`, {});
 
     // The verifier answers ok with nothing recorded: the runner attaches
-    // nothing, the DoD gate refuses, and the refusal is a failed step
-    // (record-test-results D3). The reconcile loop re-derives the trigger —
-    // a refused DoD never waits for human input — so the verifier re-runs
-    // until the consecutive-failure threshold blocks the ticket for a
-    // human.
+    // nothing and hands off along the chain. The DoD gate refuses the final
+    // transition from privacy_compliance_engineer to done, and that refused
+    // final-status step is recorded as failed (record-test-results D3). The
+    // reconcile loop re-derives the final-status trigger — a refused DoD
+    // never waits for human input — so the final status step retries until
+    // the consecutive-failure threshold blocks the ticket for a human.
     const blocked = await waitForStatus(ticket.id, "blocked", 120_000);
     expect(blocked.blocked?.case).toBe("repeatedly_failing_loop");
-    expect(blocked.blocked?.prior_status).toBe("verifying");
+    expect(blocked.blocked?.prior_status).toBe("privacy_compliance_engineer");
     // The refusal's unmet criteria ride as the failures' evidence: the
     // blocked card names what the gate found missing.
     expect(blocked.blocked?.evidence).toContain("unit test results are recorded");

@@ -12,7 +12,7 @@ use unicron_core::gate::RuleBasedGateDecider;
 use unicron_core::pg::PgTicketRepository;
 use unicron_core::ports::TicketRepository;
 use unicron_core::test_support::{
-    CHANGE_ID, PROPOSAL_TEXT, failing_intent_proof, passing_intent_proof,
+    CHANGE_ID, PROPOSAL_TEXT, failing_intent_proof, passing_intent_proof, walk_to,
 };
 use unicron_core::ticket::{Intake, SuiteResult, TestResults};
 use unicron_core::{
@@ -68,27 +68,7 @@ fn dor_ready_ticket(title: &str) -> Ticket {
 
 fn verifying_ticket(title: &str) -> Ticket {
     let mut ticket = dor_ready_ticket(title);
-    advance(
-        &mut ticket,
-        Status::Ready,
-        Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
-        &RuleBasedGateDecider,
-    )
-    .expect("proposed to ready is ungated");
-    advance(
-        &mut ticket,
-        Status::Implementing,
-        Actor::agent(ActorRole::Implementer, "implementer-session"),
-        &RuleBasedGateDecider,
-    )
-    .expect("definition of ready is met");
-    advance(
-        &mut ticket,
-        Status::Verifying,
-        Actor::agent(ActorRole::Implementer, "implementer-session"),
-        &RuleBasedGateDecider,
-    )
-    .expect("implementing to verifying is ungated");
+    walk_to(&mut ticket, Status::Verifying);
     ticket
 }
 
@@ -184,10 +164,11 @@ async fn saved_ticket_round_trips_every_field() {
     resume(&mut ticket, Actor::human("carol")).unwrap();
     ticket.attach_test_results(passing_results(true));
     ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+    walk_to(&mut ticket, Status::PrivacyComplianceEngineer);
     advance(
         &mut ticket,
         Status::Done,
-        Actor::agent(ActorRole::Verifier, "verifier-session"),
+        Actor::agent(ActorRole::PrivacyComplianceEngineer, "privacy-session"),
         &RuleBasedGateDecider,
     )
     .expect("definition of done is met");
@@ -286,8 +267,9 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
     microsecond_precision(&mut ticket);
     repo.save(&mut ticket).await.unwrap();
 
-    // idea -> proposed: proposal gate; then a human approval and the
-    // gatekeeper's DoR inputs; then implementing -> verifying -> done.
+    // idea -> ux_researcher: proposal gate; then the lifecycle statuses to
+    // proposed, a human approval and the gatekeeper's DoR inputs; then the
+    // lifecycle to verifying and finally done through privacy compliance.
     ticket.record_agent_action(
         Actor::agent(ActorRole::Planner, "planner-session"),
         "draft proposal",
@@ -295,7 +277,7 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
     );
     advance(
         &mut ticket,
-        Status::Proposed,
+        Status::UxResearcher,
         Actor::agent(ActorRole::Planner, "planner-session"),
         &RuleBasedGateDecider,
     )
@@ -304,8 +286,9 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
     repo.save(&mut ticket).await.unwrap();
     assert_eq!(
         repo.get(ticket.id).await.unwrap().unwrap().status,
-        Status::Proposed
+        Status::UxResearcher
     );
+    walk_to(&mut ticket, Status::Proposed);
 
     ticket.approve_proposal("alice");
     ticket.record_atomicity(
@@ -347,13 +330,7 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
         "implement the change",
         ActionOutcome::Succeeded,
     );
-    advance(
-        &mut ticket,
-        Status::Verifying,
-        Actor::agent(ActorRole::Implementer, "implementer-session"),
-        &RuleBasedGateDecider,
-    )
-    .unwrap();
+    walk_to(&mut ticket, Status::Verifying);
     microsecond_precision(&mut ticket);
     repo.save(&mut ticket).await.unwrap();
 
@@ -365,10 +342,11 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
         "run test suites",
         ActionOutcome::Succeeded,
     );
+    walk_to(&mut ticket, Status::PrivacyComplianceEngineer);
     advance(
         &mut ticket,
         Status::Done,
-        Actor::agent(ActorRole::Verifier, "verifier-session"),
+        Actor::agent(ActorRole::PrivacyComplianceEngineer, "privacy-session"),
         &RuleBasedGateDecider,
     )
     .expect("definition of done is met");

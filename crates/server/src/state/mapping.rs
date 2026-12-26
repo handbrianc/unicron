@@ -141,6 +141,7 @@ pub(super) fn intent_proof(proof: &IntentProofResult) -> IntentProofDto {
 fn step_outcome_slug(outcome: StepOutcome) -> &'static str {
     match outcome {
         StepOutcome::Completed => "completed",
+        StepOutcome::Skipped => "skipped",
         StepOutcome::Failed => "failed",
         StepOutcome::FailingTests => "failing_tests",
         StepOutcome::ContradictoryRequirements => "contradictory_requirements",
@@ -152,6 +153,8 @@ fn best_practices_audit(audit: &BestPracticesAudit) -> BestPracticesAuditInfo {
     BestPracticesAuditInfo {
         role: role_slug(audit.role).to_string(),
         outcome: step_outcome_slug(audit.outcome).to_string(),
+        needed: audit.needed,
+        needfulness_reason: audit.needfulness_reason.clone(),
         task_model: audit.task_model.clone(),
         task_effort: audit.task_effort.clone(),
         selection_model: audit.selection_model.clone(),
@@ -2097,6 +2100,29 @@ mod tests {
         audit.selection_reused = true;
         let audit_dto = best_practices_audit(&audit);
         assert!(audit_dto.selection_reused);
+        assert_eq!(audit_dto.needed, None);
+        assert_eq!(audit_dto.needfulness_reason, None);
+
+        let mut skipped = BestPracticesAudit::new(ActorRole::PrivacyComplianceEngineer, 10);
+        skipped.outcome = StepOutcome::Skipped;
+        skipped.needed = Some(false);
+        skipped.needfulness_reason = Some("no privacy surface changed".to_string());
+        let skipped_dto = best_practices_audit(&skipped);
+        assert_eq!(skipped_dto.role, "privacy_compliance_engineer");
+        assert_eq!(skipped_dto.outcome, "skipped");
+        assert_eq!(skipped_dto.needed, Some(false));
+        assert_eq!(
+            skipped_dto.needfulness_reason.as_deref(),
+            Some("no privacy surface changed")
+        );
+
+        skipped.outcome = StepOutcome::Completed;
+        skipped.needed = Some(true);
+        skipped.needfulness_reason = None;
+        let needed_dto = best_practices_audit(&skipped);
+        assert_eq!(needed_dto.outcome, "completed");
+        assert_eq!(needed_dto.needed, Some(true));
+        assert_eq!(needed_dto.needfulness_reason, None);
     }
 
     #[test]

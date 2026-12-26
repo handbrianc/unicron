@@ -571,12 +571,13 @@ async fn create_raw_idea_and_gate_refusal_payload() {
     assert_eq!(ticket["has_proposal"], false);
     let id = ticket["id"].as_str().unwrap().to_string();
 
-    // Advancing a raw idea to `proposed` is refused by the proposal gate —
-    // the refusal payload is the API contract (gate + unmet criteria).
+    // Advancing a raw idea to its lifecycle successor `ux_researcher` is
+    // refused by the proposal gate — the refusal payload is the API contract
+    // (gate + unmet criteria).
     let (status, refusal) = post(
         &app,
         &format!("/api/tickets/{id}/advance"),
-        json!({"to": "proposed"}),
+        json!({"to": "ux_researcher"}),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
@@ -600,7 +601,7 @@ async fn create_raw_idea_and_gate_refusal_payload() {
     assert_eq!(refusal["code"], "illegal_transition");
     assert_eq!(refusal["from"], "idea");
     assert_eq!(refusal["to"], "done");
-    assert_eq!(refusal["allowed"], json!(["proposed"]));
+    assert_eq!(refusal["allowed"], json!(["ux_researcher"]));
 
     // Unknown statuses are a 400.
     let (status, refusal) = post(
@@ -4532,6 +4533,10 @@ async fn done_transition_finalizes_open_sessions() {
     ticket.record_lifecycle(unicron_core::test_support::passing_lifecycle(
         unicron_core::test_support::CHANGE_ID,
     ));
+    unicron_core::test_support::walk_to(
+        &mut ticket,
+        unicron_core::Status::PrivacyComplianceEngineer,
+    );
     ticket.project = Some(project.to_string_lossy().into_owned());
     app.services.tickets.save(&mut ticket).await.unwrap();
     let id = ticket.id.to_string();

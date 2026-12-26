@@ -33,17 +33,41 @@ pub enum ActorRole {
     Implementer,
     Verifier,
     Gatekeeper,
+    UxResearcher,
+    ProductDesigner,
+    FrontendEngineer,
+    DataEngineer,
+    AiMlEngineer,
+    PlatformEngineer,
+    SecurityEngineer,
+    TechnicalWriter,
+    DevopsReleaseEngineer,
+    SiteReliabilityEngineer,
+    SupportEngineer,
+    PrivacyComplianceEngineer,
     Human,
     System,
 }
 
 impl ActorRole {
     /// Every role, in definition order.
-    pub const ALL: [ActorRole; 6] = [
+    pub const ALL: [ActorRole; 18] = [
         ActorRole::Planner,
         ActorRole::Implementer,
         ActorRole::Verifier,
         ActorRole::Gatekeeper,
+        ActorRole::UxResearcher,
+        ActorRole::ProductDesigner,
+        ActorRole::FrontendEngineer,
+        ActorRole::DataEngineer,
+        ActorRole::AiMlEngineer,
+        ActorRole::PlatformEngineer,
+        ActorRole::SecurityEngineer,
+        ActorRole::TechnicalWriter,
+        ActorRole::DevopsReleaseEngineer,
+        ActorRole::SiteReliabilityEngineer,
+        ActorRole::SupportEngineer,
+        ActorRole::PrivacyComplianceEngineer,
         ActorRole::Human,
         ActorRole::System,
     ];
@@ -56,6 +80,18 @@ impl ActorRole {
             ActorRole::Implementer => "implementer",
             ActorRole::Verifier => "verifier",
             ActorRole::Gatekeeper => "gatekeeper",
+            ActorRole::UxResearcher => "ux_researcher",
+            ActorRole::ProductDesigner => "product_designer",
+            ActorRole::FrontendEngineer => "frontend_engineer",
+            ActorRole::DataEngineer => "data_engineer",
+            ActorRole::AiMlEngineer => "ai_ml_engineer",
+            ActorRole::PlatformEngineer => "platform_engineer",
+            ActorRole::SecurityEngineer => "security_engineer",
+            ActorRole::TechnicalWriter => "technical_writer",
+            ActorRole::DevopsReleaseEngineer => "devops_release_engineer",
+            ActorRole::SiteReliabilityEngineer => "site_reliability_engineer",
+            ActorRole::SupportEngineer => "support_engineer",
+            ActorRole::PrivacyComplianceEngineer => "privacy_compliance_engineer",
             ActorRole::Human => "human",
             ActorRole::System => "system",
         }
@@ -132,6 +168,7 @@ pub enum ActionOutcome {
     Failed,
     Refused,
     Escalated,
+    Skipped,
 }
 
 /// The payload of a domain event. Tagged with `event` so the serialized form
@@ -228,7 +265,7 @@ mod tests {
     use crate::escalation::{Escalation, EscalationCase, escalate, record_failure, resume};
     use crate::machine::advance;
     use crate::status::Status;
-    use crate::test_support::{passing_results, verifying_ticket};
+    use crate::test_support::{passing_results, verifying_ticket, walk_to};
     use crate::ticket::Ticket;
 
     #[test]
@@ -257,10 +294,11 @@ mod tests {
         ticket.record_lifecycle(crate::test_support::passing_lifecycle(
             crate::test_support::CHANGE_ID,
         ));
+        walk_to(&mut ticket, Status::PrivacyComplianceEngineer);
         advance(
             &mut ticket,
             Status::Done,
-            Actor::agent(ActorRole::Verifier, "v1"),
+            Actor::agent(ActorRole::PrivacyComplianceEngineer, "p1"),
             &crate::gate::RuleBasedGateDecider,
         )
         .unwrap();
@@ -285,7 +323,7 @@ mod tests {
             Actor::system(),
             EventKind::StatusChanged {
                 from: Status::Idea,
-                to: Status::Proposed,
+                to: Status::UxResearcher,
             },
         );
         assert_eq!(event.kind.name(), "status_changed");
@@ -342,5 +380,55 @@ mod tests {
         for (kind, name) in names.iter().zip(expected) {
             assert_eq!(kind.name(), name);
         }
+    }
+
+    #[test]
+    fn actor_roles_and_action_outcomes_use_their_snake_case_spellings() {
+        let expected = [
+            (ActorRole::Planner, "planner"),
+            (ActorRole::Implementer, "implementer"),
+            (ActorRole::Verifier, "verifier"),
+            (ActorRole::Gatekeeper, "gatekeeper"),
+            (ActorRole::UxResearcher, "ux_researcher"),
+            (ActorRole::ProductDesigner, "product_designer"),
+            (ActorRole::FrontendEngineer, "frontend_engineer"),
+            (ActorRole::DataEngineer, "data_engineer"),
+            (ActorRole::AiMlEngineer, "ai_ml_engineer"),
+            (ActorRole::PlatformEngineer, "platform_engineer"),
+            (ActorRole::SecurityEngineer, "security_engineer"),
+            (ActorRole::TechnicalWriter, "technical_writer"),
+            (ActorRole::DevopsReleaseEngineer, "devops_release_engineer"),
+            (
+                ActorRole::SiteReliabilityEngineer,
+                "site_reliability_engineer",
+            ),
+            (ActorRole::SupportEngineer, "support_engineer"),
+            (
+                ActorRole::PrivacyComplianceEngineer,
+                "privacy_compliance_engineer",
+            ),
+            (ActorRole::Human, "human"),
+            (ActorRole::System, "system"),
+        ];
+        assert_eq!(ActorRole::ALL.len(), expected.len());
+        assert_eq!(ActorRole::ALL.len(), 18);
+        for (role, name) in expected {
+            assert!(ActorRole::ALL.contains(&role));
+            assert_eq!(role.as_str(), name);
+            assert_eq!(role.to_string(), name);
+            assert_eq!(name.parse::<ActorRole>().unwrap(), role);
+            let json = serde_json::to_string(&role).unwrap();
+            assert_eq!(json, format!("\"{name}\""));
+            assert_eq!(serde_json::from_str::<ActorRole>(&json).unwrap(), role);
+        }
+        assert!(ActorRole::ALL.contains(&ActorRole::UxResearcher));
+        assert!("manager".parse::<ActorRole>().is_err());
+
+        let skipped = serde_json::to_string(&ActionOutcome::Skipped).unwrap();
+        assert_eq!(skipped, "\"skipped\"");
+        assert_eq!(
+            serde_json::from_str::<ActionOutcome>(&skipped).unwrap(),
+            ActionOutcome::Skipped
+        );
     }
 }

@@ -50,8 +50,9 @@ context: |
   ## Integrations
   - OpenCode: sessions drive implementation; the board shows live inline transcripts
     (via the OpenCode HTTP API) plus deep links.
-  - LLMs: per-role model configuration managed by unicron (planner, coder, reviewer,
-    gatekeeper, ...). Will move decision gates to system-1 models later.
+  - LLMs: per-role model configuration managed by unicron (planner, the twelve
+    specialist status roles, implementer, verifier, gatekeeper). Will move
+    decision gates to system-1 models later.
   - Git platform: GitHub (PRs, high-risk PR human review).
   - Guardrails: the bestpractices project (https://github.com/handbrianc/bestpractices)
     is a sidecar that owns all process guidance, best practices, and guardrails for
@@ -67,7 +68,11 @@ context: |
   - Workspace: crates `core` (framework-free domain; persistence behind the
     `postgres` feature), `config`, `opencode-client`, `orchestrator`, `server`,
     plus the `unicron` CLI bin.
-  - Roles: planner, implementer, verifier, gatekeeper. Per-role models in
+  - Roles: sixteen agent roles — planner, ux_researcher, product_designer,
+    gatekeeper, implementer, frontend_engineer, data_engineer, ai_ml_engineer,
+    platform_engineer, security_engineer, technical_writer, verifier,
+    devops_release_engineer, site_reliability_engineer, support_engineer,
+    privacy_compliance_engineer. Per-role models in
     `unicron.toml` (`[roles.<role>] model`) with `[defaults] model` fallback;
     env overrides beat file values. Model references accept an optional
     `#<variant>` suffix (OpenCode V2 model variants). Optional
@@ -86,8 +91,26 @@ context: |
     built-in default) and each role's selection model provenance (role
     override / instance default / role model fallback).
   - `serve` wiring: the persisted stack is the only serve stack — Postgres +
-    NATS + four role runners + the transcript mirror + a reconcile loop
+    NATS + sixteen role runners + the transcript mirror + a reconcile loop
     (`UNICRON_RECONCILE_MS`); the in-memory services are the test harness.
+  - Status-governing agents (status-governing-agents): every non-terminal,
+    non-blocked status has a governing agent role and the board's full
+    lifecycle order (idea → ux_researcher → product_designer → proposed →
+    ready → implementing → frontend_engineer → data_engineer → ai_ml_engineer
+    → platform_engineer → security_engineer → technical_writer → verifying →
+    devops_release_engineer → site_reliability_engineer → support_engineer →
+    privacy_compliance_engineer → done) is the routing chain; blocked and done
+    invoke no autonomous agent. Every status agent evaluates whether the
+    ticket is needed for its role before doing work (needed = valuable
+    outcomes will occur by working the role's goal to conclusion before
+    handing off) and reports `unicron-verdict: not-needed: <reason>` without
+    modifying files; the runner records the needfulness decision and reason in
+    the step audit and advances to the next status with no failure counted.
+    Gates stay on leaving `idea` (Proposal), `ready` → `implementing`
+    (Definition of Ready), and `privacy_compliance_engineer` → `done`
+    (Definition of Done). Sixteen role agent definitions are seeded and
+    backfilled before ticket work; migration 0009 widens role/outcome CHECKs
+    for the new role slugs and `skipped`.
   - Runtime tuning knobs are environment-only (no file sections), following
     the `UNICRON_RECONCILE_MS` idiom: `UNICRON_PG_MAX_CONNECTIONS` (Postgres
     connection-pool size, default 5), `UNICRON_RUNNER_POLL_MS` (role-runner
@@ -110,8 +133,9 @@ context: |
     (goal, constraints, acceptance); with no change id given the server
     derives one from the title, reserves `openspec/changes/<id>/`, and the
     planner drafts the proposal there — the reconcile loop links the draft
-    back and advances the ticket to proposed for human review (no
-    re-invocation while no draft exists).
+    back and advances the ticket to the next lifecycle status (`ux_researcher`)
+    for the next status agent (no re-invocation while no draft exists);
+    approval stays with the human at the Definition of Ready gate.
   - OpenCode client: optional basic auth, SSE `/api/event` stream, unknown
     event/message kinds pass through as `Unknown(Value)`.
   - Escalation tuning: `[orchestration] failure_threshold` (default 3).
@@ -119,11 +143,12 @@ context: |
     `test-results.json` (unit / integration / e2e, each `passed` + `summary`
     + optional `output_ref`) into the linked OpenSpec change directory; the
     runner attaches it on verifier completions and the Definition of Done
-    gate reads `passed`. A refused DoD after a verifier `ok` is a failed
-    step carrying the unmet criteria as evidence, and the reconcile loop
-    re-derives a refused DoD (every other refused gate still waits for
-    human input) so the escalation threshold bounds the retries. The
-    drill-down renders the recorded suites.
+    gate reads `passed`. A refused DoD after the final status step
+    (`privacy_compliance_engineer` → `done`, after the earlier verifier
+    attached results) is a failed step carrying the unmet criteria as
+    evidence, and the reconcile loop re-derives a refused DoD (every other
+    refused gate still waits for human input) so the escalation threshold
+    bounds the retries. The drill-down renders the recorded suites.
   - Intent proof with Lean (validate-intent-with-lean-proofs): each change
     carries `intent-proof.json` (claims binding proposal, built-code, and
     test-code artifacts by project-relative path plus required suites) and
@@ -219,7 +244,7 @@ context: |
     Projects are created by name from the board's create-project form (or
     `unicron project create <name>`): the name is validated
     (`A-Za-z0-9._-`, no leading separator/dot) and becomes the top-level
-    folder `<root>/<name>`, seeded with the four role agent definitions and
+    folder `<root>/<name>`, seeded with the sixteen role agent definitions and
     bootstrapped before binding: initialized git, initialized OpenSpec
     (`openspec/config.yaml`), CodeGraph index plus its OpenCode MCP entry,
     the `oh-my-opencode-slim` plugin registered in the project's OpenCode
@@ -537,7 +562,7 @@ context: |
     commits with the Unicron identity (`git add -A`; nothing-to-commit is a
     successful no-op). `LifecycleReport`/drill-down expose `proofs_verified`
     and `codegraph_updated` alongside archive/spec/cleanup/guidance/commit
-    state. Failures refuse Done and become a failed verifier step.
+    state. Failures refuse Done and become a failed final-status step.
   - Prompt/cache/tool-churn reduction: task prompts lead with the
     role-invariant verdict protocol and operating rules before dynamic pieces,
     ticket context, step asks, and role blocks; retry failure context is

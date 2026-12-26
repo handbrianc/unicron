@@ -563,10 +563,11 @@ fn lean_bin() -> PathBuf {
 ///
 /// Skipped:
 /// - terminal statuses (done/blocked delegate nothing),
-/// - tickets whose next gate was refused — they wait for human input (e.g.
-///   the Definition of Ready's human approval) — except the proposal gate:
-///   there the loop links the planner's drafted `proposal.md` back onto the
-///   ticket and advances it (design D3, [`AppServices::attach_drafted_proposal`]),
+/// - tickets whose next lifecycle transition was refused by a gate — they
+///   wait for human input (e.g. the Definition of Ready's human approval) —
+///   except the proposal gate on leaving `idea` (to `ux_researcher`): there
+///   the loop links the planner's drafted `proposal.md` back onto the ticket
+///   and advances it (design D3, [`AppServices::attach_drafted_proposal`]),
 /// - tickets touched within the interval: an agent is mid-step or a trigger
 ///   was just published; the debounce keeps one attempt in flight,
 /// - tickets whose role opened a session since the last save: the step may
@@ -629,7 +630,7 @@ pub async fn reconcile_once(
                 }
             }
         }
-        if let Some(next) = ticket.status.next_pipeline()
+        if let Some(next) = ticket.status.next_status()
             && let Some(gate) = machine::gate_for(ticket.status, next)
             && let Some(result) = ticket.latest_gate_result(gate)
             && refused_gate_waits(gate, &ticket, result)
@@ -826,9 +827,9 @@ mod reconcile_in_flight {
     }
 
     /// A refused Definition of Done never holds the ticket: the refusal is a
-    /// failed step (record-test-results D3) and the escalation engine bounds
-    /// the verifier's retries — re-deriving is how the loop reaches the
-    /// threshold instead of stalling silently.
+    /// failed final-status step (status-governing-agents D4) and the
+    /// escalation engine bounds the retries — re-deriving is how the loop
+    /// reaches the threshold instead of stalling silently.
     #[test]
     fn a_refused_definition_of_done_never_waits_for_human_input() {
         let ticket = Ticket::new("no results recorded");
@@ -856,6 +857,74 @@ mod reconcile_in_flight {
             GateKind::Proposal,
             &ready,
             &refused(GateKind::Proposal)
+        ));
+    }
+
+    #[test]
+    fn gate_boundaries_follow_the_lifecycle_chain() {
+        use unicron_core::machine::gate_for;
+
+        assert_eq!(Status::Idea.next_status(), Some(Status::UxResearcher));
+        assert_eq!(
+            gate_for(Status::Idea, Status::UxResearcher),
+            Some(GateKind::Proposal)
+        );
+        assert_eq!(Status::Ready.next_status(), Some(Status::Implementing));
+        assert_eq!(
+            gate_for(Status::Ready, Status::Implementing),
+            Some(GateKind::DefinitionOfReady)
+        );
+        assert_eq!(
+            Status::PrivacyComplianceEngineer.next_status(),
+            Some(Status::Done)
+        );
+        assert_eq!(
+            gate_for(Status::PrivacyComplianceEngineer, Status::Done),
+            Some(GateKind::DefinitionOfDone)
+        );
+        // Terminal and blocked statuses never route or advance.
+        assert_eq!(Status::Blocked.next_status(), None);
+        assert_eq!(Status::Done.next_status(), None);
+        assert_eq!(Status::Blocked.default_role(), None);
+        assert_eq!(Status::Done.default_role(), None);
+
+        let mut idea = Ticket::new("no draft");
+        let refusal = unicron_core::advance(
+            &mut idea,
+            Status::UxResearcher,
+            unicron_core::Actor::system(),
+            &unicron_core::RuleBasedGateDecider,
+        )
+        .expect_err("proposal gate refuses leaving idea");
+        assert!(matches!(
+            refusal,
+            unicron_core::TransitionError::GateRefused {
+                gate: GateKind::Proposal,
+                ..
+            }
+        ));
+        let mut privacy = Ticket::new("not done");
+        privacy.status = Status::PrivacyComplianceEngineer;
+        let refusal = unicron_core::advance(
+            &mut privacy,
+            Status::Done,
+            unicron_core::Actor::system(),
+            &unicron_core::RuleBasedGateDecider,
+        )
+        .expect_err("done gate refuses without inputs");
+        assert!(matches!(
+            refusal,
+            unicron_core::TransitionError::GateRefused {
+                gate: GateKind::DefinitionOfDone,
+                ..
+            }
+        ));
+        // A refused final DoD never waits; re-deriving is how escalation
+        // bounds the retries.
+        assert!(!refused_gate_waits(
+            GateKind::DefinitionOfDone,
+            &privacy,
+            &refused(GateKind::DefinitionOfDone)
         ));
     }
 }

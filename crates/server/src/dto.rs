@@ -135,14 +135,26 @@ pub const COLUMNS: [&str; 19] = [
     "blocked",
 ];
 
-/// The automated pipeline sequence a ticket advances through left to right.
-/// Role-lane columns inserted into [`COLUMNS`] do not change this sequence.
-pub const PIPELINE: [&str; 6] = [
+/// The ticket lifecycle routing chain, in board order, excluding `blocked`.
+/// Every non-terminal, non-blocked status advances to its successor.
+pub const PIPELINE: [&str; 18] = [
     "idea",
+    "ux_researcher",
+    "product_designer",
     "proposed",
     "ready",
     "implementing",
+    "frontend_engineer",
+    "data_engineer",
+    "ai_ml_engineer",
+    "platform_engineer",
+    "security_engineer",
+    "technical_writer",
     "verifying",
+    "devops_release_engineer",
+    "site_reliability_engineer",
+    "support_engineer",
+    "privacy_compliance_engineer",
     "done",
 ];
 
@@ -163,11 +175,13 @@ mod tests {
 
         let mut pipeline = vec![Status::Idea.to_string()];
         let mut current = Status::Idea;
-        while let Some(next) = current.next_pipeline() {
+        while let Some(next) = current.next_status() {
             pipeline.push(next.to_string());
             current = next;
         }
         assert_eq!(super::PIPELINE.as_slice(), pipeline.as_slice());
+        assert_eq!(Status::Done.next_status(), None);
+        assert_eq!(Status::Blocked.next_status(), None);
     }
 
     #[test]
@@ -216,6 +230,23 @@ mod tests {
         .expect("legacy test results payload");
         assert!(results.residual_risk.is_none());
         assert_eq!(results.unit.expect("unit").summary, "old unit");
+
+        let audit: super::BestPracticesAuditInfo = serde_json::from_value(serde_json::json!({
+            "role": "implementer",
+            "outcome": "completed",
+            "task_model": null,
+            "task_effort": null,
+            "selection_model": null,
+            "selection_effort": null,
+            "selection_skipped_reason": null,
+            "failure_stage": null,
+            "qa_adherence": null,
+            "timestamp": "2026-01-01T00:00:00+00:00"
+        }))
+        .expect("legacy audit payload");
+        assert!(audit.needed.is_none());
+        assert!(audit.needfulness_reason.is_none());
+        assert!(audit.selected_documents.is_empty());
 
         let part: super::TranscriptPart = serde_json::from_value(serde_json::json!({
             "type": "tool",
@@ -417,8 +448,16 @@ pub struct QaAdherenceInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct BestPracticesAuditInfo {
     pub role: String,
-    /// `completed`, `failed`, `failing_tests`, or `contradictory_requirements`.
+    /// `completed`, `skipped`, `failed`, `failing_tests`, or
+    /// `contradictory_requirements`.
     pub outcome: String,
+    /// Whether the ticket was judged needed for the step's role; `None` for
+    /// legacy records and early infrastructure failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needed: Option<bool>,
+    /// The agent's reason when it judged the ticket not needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needfulness_reason: Option<String>,
     pub task_model: Option<String>,
     pub task_effort: Option<String>,
     pub selection_model: Option<String>,
@@ -670,7 +709,7 @@ pub struct TranscriptData {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ProjectCreationProgress {
     pub name: String,
-    /// Stable step code: preparing | openspec_init | opencode_init | codegraph_index | codegraph_setup | oh_my_opencode_slim | finalizing
+    /// Stable step code: preparing | openspec_init | opencode_init | role_agents | codegraph_index | codegraph_setup | oh_my_opencode_slim | finalizing
     pub step: String,
     pub active: bool,
 }

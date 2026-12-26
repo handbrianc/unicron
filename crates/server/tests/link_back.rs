@@ -228,9 +228,10 @@ fn planner_transcript() -> Vec<TranscriptEntry> {
 
 /// The link-back happy path: a raw idea whose change was reserved at
 /// creation (no proposal.md yet) picks up the planner's draft from disk,
-/// advances to proposed, and publishes the gatekeeper trigger.
+/// advances to its lifecycle successor `ux_researcher`, and publishes the
+/// `ux_researcher` trigger.
 #[tokio::test]
-async fn attach_drafted_proposal_links_the_draft_and_advances_to_proposed() {
+async fn attach_drafted_proposal_links_the_draft_and_advances_to_ux_researcher() {
     let dir = tempfile::tempdir().expect("tempdir");
     let change_dir = dir.path().join("openspec/changes/draft-me");
     std::fs::create_dir_all(&change_dir).expect("change dir");
@@ -279,7 +280,7 @@ async fn attach_drafted_proposal_links_the_draft_and_advances_to_proposed() {
         .await
         .expect("get")
         .expect("stored");
-    assert_eq!(stored.status, Status::Proposed);
+    assert_eq!(stored.status, Status::UxResearcher);
     let link = stored.openspec.expect("link");
     assert_eq!(link.proposal.as_deref(), Some(DRAFTED_PROPOSAL));
     assert_eq!(
@@ -292,11 +293,11 @@ async fn attach_drafted_proposal_links_the_draft_and_advances_to_proposed() {
         stored.current_state_doc.as_deref(),
         Some("## Design\n\nthe design\n")
     );
-    // The status change delegated to the gatekeeper.
+    // The status change delegated to the next lifecycle status's agent.
     assert!(
         sink.triggers()
             .iter()
-            .any(|trigger| trigger.ticket_id == id && trigger.status == Status::Proposed),
+            .any(|trigger| trigger.ticket_id == id && trigger.status == Status::UxResearcher),
         "{:?}",
         sink.triggers()
     );
@@ -401,10 +402,10 @@ async fn attach_drafted_proposal_reports_nothing_to_do_without_a_draft() {
 /// The full loop without NATS/Postgres: creation publishes the planner
 /// triggers through the sink bridge, the runner's steps complete and record
 /// the proposal-gate refusals, the agent's draft lands on disk, and one
-/// reconcile tick attaches it and delegates to the gatekeeper — while the
+/// reconcile tick attaches it and delegates to `ux_researcher` — while the
 /// no-draft control stays in idea with no planner re-trigger.
 #[tokio::test]
-async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_the_gatekeeper() {
+async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_ux_researcher() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(dir.path().join("openspec/changes/draft-me")).expect("change dir");
     std::fs::create_dir_all(dir.path().join("openspec/changes/no-draft")).expect("change dir");
@@ -497,7 +498,7 @@ async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_the_gatekeeper
         .await
         .expect("get")
         .expect("stored");
-    assert_eq!(drafted.status, Status::Proposed);
+    assert_eq!(drafted.status, Status::UxResearcher);
     assert_eq!(
         drafted.openspec.as_ref().expect("link").proposal.as_deref(),
         Some(DRAFTED_PROPOSAL)
@@ -528,22 +529,24 @@ async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_the_gatekeeper
         .expect("stored");
     assert_eq!(control.status, Status::Idea, "no draft: the control waits");
 
-    // The queue holds exactly the gatekeeper trigger — no planner re-trigger
-    // for the control (its refusal keeps it skipped).
+    // The queue holds exactly the ux_researcher trigger — no planner
+    // re-trigger for the control (its refusal keeps it skipped).
     let trigger = queue
         .receive()
         .await
         .expect("queue receive")
-        .expect("the gatekeeper trigger was published");
+        .expect("the ux_researcher trigger was published");
     assert_eq!(trigger.ticket_id, drafted_id);
-    assert_eq!(trigger.status, Status::Proposed);
-    assert_eq!(trigger.role, Some(ActorRole::Gatekeeper));
+    assert_eq!(trigger.status, Status::UxResearcher);
+    assert_eq!(trigger.role, Some(ActorRole::UxResearcher));
     assert!(queue.is_empty(), "no planner re-trigger for the control");
 
-    services
-        .advance(drafted_id, Status::Ready)
-        .await
-        .expect("ready");
+    for status in [Status::ProductDesigner, Status::Proposed, Status::Ready] {
+        services
+            .advance(drafted_id, status)
+            .await
+            .expect("lifecycle advances to ready");
+    }
     assert!(
         services
             .advance(drafted_id, Status::Implementing)
@@ -577,7 +580,7 @@ async fn reconcile_waits_for_current_planner_completion() {
         .expect("create");
     let id: TicketId = summary.id.parse().expect("id");
     services
-        .advance(id, Status::Proposed)
+        .advance(id, Status::UxResearcher)
         .await
         .expect_err("no proposal");
     std::fs::write(change.join("proposal.md"), DRAFTED_PROPOSAL).expect("draft");
@@ -648,7 +651,7 @@ async fn reconcile_waits_for_current_planner_completion() {
         .await
         .unwrap();
     let ticket = services.tickets.get(id).await.unwrap().unwrap();
-    assert_eq!(ticket.status, Status::Proposed);
+    assert_eq!(ticket.status, Status::UxResearcher);
     assert!(ticket.atomicity.unwrap().rationale.contains("tasks.md"));
     assert_eq!(sink.triggers().len(), 2);
 }

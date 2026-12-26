@@ -802,6 +802,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn work_trigger_for_status_resolves_the_governing_role() {
+        let ticket_id = Ticket::new("trigger roles").id;
+        for status in Status::ALL {
+            let trigger = WorkTrigger::for_status(ticket_id, status);
+            assert_eq!(trigger.status, status);
+            assert_eq!(trigger.role, status.default_role(), "{status}");
+        }
+        assert_eq!(
+            WorkTrigger::for_status(ticket_id, Status::UxResearcher).role,
+            Some(ActorRole::UxResearcher)
+        );
+        assert_eq!(
+            WorkTrigger::for_status(ticket_id, Status::SecurityEngineer).role,
+            Some(ActorRole::SecurityEngineer)
+        );
+        assert_eq!(
+            WorkTrigger::for_status(ticket_id, Status::PrivacyComplianceEngineer).role,
+            Some(ActorRole::PrivacyComplianceEngineer)
+        );
+        assert_eq!(WorkTrigger::for_status(ticket_id, Status::Done).role, None);
+        assert_eq!(
+            WorkTrigger::for_status(ticket_id, Status::Blocked).role,
+            None
+        );
+    }
+
+    #[test]
     fn transcript_entry_without_tools_decodes_legacy_payloads() {
         let legacy = r#"{
             "speaker": "assistant",

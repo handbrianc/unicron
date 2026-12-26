@@ -268,11 +268,35 @@ pub struct RolesConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planner: Option<RoleConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ux_researcher: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product_designer: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gatekeeper: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub implementer: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frontend_engineer: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_engineer: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_ml_engineer: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform_engineer: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_engineer: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub technical_writer: Option<RoleConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verifier: Option<RoleConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub gatekeeper: Option<RoleConfig>,
+    pub devops_release_engineer: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_reliability_engineer: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub support_engineer: Option<RoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy_compliance_engineer: Option<RoleConfig>,
 }
 
 /// Settings for a single role.
@@ -571,9 +595,21 @@ impl Config {
     fn role_config(&self, role: Role) -> Option<&RoleConfig> {
         match role {
             Role::Planner => self.roles.planner.as_ref(),
-            Role::Implementer => self.roles.implementer.as_ref(),
-            Role::Verifier => self.roles.verifier.as_ref(),
+            Role::UxResearcher => self.roles.ux_researcher.as_ref(),
+            Role::ProductDesigner => self.roles.product_designer.as_ref(),
             Role::Gatekeeper => self.roles.gatekeeper.as_ref(),
+            Role::Implementer => self.roles.implementer.as_ref(),
+            Role::FrontendEngineer => self.roles.frontend_engineer.as_ref(),
+            Role::DataEngineer => self.roles.data_engineer.as_ref(),
+            Role::AiMlEngineer => self.roles.ai_ml_engineer.as_ref(),
+            Role::PlatformEngineer => self.roles.platform_engineer.as_ref(),
+            Role::SecurityEngineer => self.roles.security_engineer.as_ref(),
+            Role::TechnicalWriter => self.roles.technical_writer.as_ref(),
+            Role::Verifier => self.roles.verifier.as_ref(),
+            Role::DevopsReleaseEngineer => self.roles.devops_release_engineer.as_ref(),
+            Role::SiteReliabilityEngineer => self.roles.site_reliability_engineer.as_ref(),
+            Role::SupportEngineer => self.roles.support_engineer.as_ref(),
+            Role::PrivacyComplianceEngineer => self.roles.privacy_compliance_engineer.as_ref(),
         }
     }
 
@@ -705,9 +741,21 @@ impl Config {
 
 fn roles_are_default(roles: &RolesConfig) -> bool {
     roles.planner.is_none()
-        && roles.implementer.is_none()
-        && roles.verifier.is_none()
+        && roles.ux_researcher.is_none()
+        && roles.product_designer.is_none()
         && roles.gatekeeper.is_none()
+        && roles.implementer.is_none()
+        && roles.frontend_engineer.is_none()
+        && roles.data_engineer.is_none()
+        && roles.ai_ml_engineer.is_none()
+        && roles.platform_engineer.is_none()
+        && roles.security_engineer.is_none()
+        && roles.technical_writer.is_none()
+        && roles.verifier.is_none()
+        && roles.devops_release_engineer.is_none()
+        && roles.site_reliability_engineer.is_none()
+        && roles.support_engineer.is_none()
+        && roles.privacy_compliance_engineer.is_none()
 }
 
 fn validate_model(model: &str, key: &str) -> Result<(), ConfigError> {
@@ -2190,5 +2238,105 @@ source = \"/tmp/bestpractices\"
         let config = Config::load_from(&dir_unset).expect("load");
         let body = config.to_toml().expect("serialize");
         assert!(!body.contains("selection_model"), "{body}");
+    }
+
+    #[test]
+    fn specialist_models_resolve_overrides_defaults_and_selection() {
+        let dir = temp_dir("specialist-models");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/instance-default\"
+selection_model = \"opencode/instance-selection\"
+
+[roles.security_engineer]
+model = \"anthropic/claude-security\"
+selection_model = \"opencode/security-selection\"
+
+[roles.ai_ml_engineer]
+model = \"opencode/ai-task\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let config = Config::load_from(&dir).expect("load");
+
+        // A specialist role override is honored for task and selection models.
+        assert_eq!(
+            config
+                .effective_model_with_source(Role::SecurityEngineer)
+                .expect("security model"),
+            ("anthropic/claude-security", ModelSource::RoleOverride)
+        );
+        assert_eq!(
+            config.selection_model_with_source(Role::SecurityEngineer),
+            (
+                Some("opencode/security-selection"),
+                SelectionModelSource::RoleOverride
+            )
+        );
+        // A specialist with only a task model inherits the instance selection model.
+        assert_eq!(
+            config
+                .effective_model_with_source(Role::AiMlEngineer)
+                .expect("ai model"),
+            ("opencode/ai-task", ModelSource::RoleOverride)
+        );
+        assert_eq!(
+            config.selection_model_with_source(Role::AiMlEngineer),
+            (
+                Some("opencode/instance-selection"),
+                SelectionModelSource::InstanceDefault
+            )
+        );
+        // A specialist without an override falls back to the instance default.
+        assert_eq!(
+            config
+                .effective_model_with_source(Role::DataEngineer)
+                .expect("data model"),
+            ("opencode/instance-default", ModelSource::InstanceDefault)
+        );
+        assert_eq!(
+            config.selection_model_with_source(Role::DataEngineer),
+            (
+                Some("opencode/instance-selection"),
+                SelectionModelSource::InstanceDefault
+            )
+        );
+
+        // Without an instance selection model, a specialist falls back to its task model.
+        let dir_fallback = temp_dir("specialist-selection-fallback");
+        write_config(
+            &dir_fallback,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/instance-default\"
+
+[roles.support_engineer]
+model = \"opencode/support-task\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let fallback = Config::load_from(&dir_fallback).expect("load fallback");
+        assert_eq!(
+            fallback.selection_model_with_source(Role::SupportEngineer),
+            (None, SelectionModelSource::RoleModelFallback)
+        );
+        assert_eq!(
+            fallback
+                .effective_model(Role::SupportEngineer)
+                .expect("model"),
+            "opencode/support-task"
+        );
     }
 }

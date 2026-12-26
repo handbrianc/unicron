@@ -53,23 +53,20 @@ Creating or activating a project rebinds the instance to it immediately.
 
 ### Requirement: Per-role model configuration
 
-Configuration SHALL assign an LLM model to each agent role, and the
-orchestrator SHALL invoke each role with its configured model. Model references
-SHALL have the form `<provider>/<model>` with an optional `#variant` suffix
-selecting an OpenCode V2 model variant. Provider, model id, and variant (when
-present) SHALL be non-empty and contain no whitespace; a reference SHALL NOT
-contain more than one `#` separator. Configuration SHALL also accept an
-optional selection model for bestpractices selection turns, resolvable per role
-and as an instance default: a role selection-model override beats the instance
-default, and when neither is configured selection turns use the role model.
-`unicron config check` SHALL report where the effective selection model came
-from when one is configured.
+Configuration SHALL assign an LLM model to each agent role, and the orchestrator SHALL invoke each role with its configured model. The factory has sixteen agent roles: the four existing roles (`planner`, `implementer`, `verifier`, `gatekeeper`) and the twelve specialist status agents (`ux_researcher`, `product_designer`, `frontend_engineer`, `data_engineer`, `ai_ml_engineer`, `platform_engineer`, `security_engineer`, `technical_writer`, `devops_release_engineer`, `site_reliability_engineer`, `support_engineer`, `privacy_compliance_engineer`). Model references SHALL have the form `<provider>/<model>` with an optional `#variant` suffix selecting an OpenCode V2 model variant. Provider, model id, and variant (when present) SHALL be non-empty and contain no whitespace; a reference SHALL NOT contain more than one `#` separator. Configuration SHALL also accept an optional selection model for bestpractices selection turns, resolvable per role and as an instance default: a role selection-model override beats the instance default, and when neither is configured selection turns use the role model. `unicron config check` SHALL report where the effective selection model came from when one is configured.
 
 #### Scenario: Role override honored
+
 - **WHEN** configuration assigns a distinct model to the reviewer role
 - **THEN** reviewer sessions run with that model
 
+#### Scenario: Specialist role override honored
+
+- **WHEN** configuration assigns a distinct model to a specialist role such as `security_engineer`
+- **THEN** that specialist role's sessions run with its configured model
+
 #### Scenario: Role falls back to instance default
+
 - **WHEN** a role has no model configured
 - **THEN** it runs with the instance default model and the effective model is recorded on its sessions
 
@@ -369,7 +366,7 @@ the app container.
 
 - **WHEN** a project is created on the projects root
 - **THEN** its tree holds the project's own bootstrapped files (`openspec/`,
-  `.opencode/agents/` with the four role definitions, `.git/`, `.codegraph/`,
+  `.opencode/agents/` with the sixteen role definitions, `.git/`, `.codegraph/`,
   the CodeGraph MCP config in `opencode.json`/`opencode.jsonc` with the
   `oh-my-opencode-slim` plugin registered, and `AGENTS.md` from OpenCode
   `/init`), and nothing copied from the unicron repository or the bestpractices
@@ -820,3 +817,27 @@ An activation failure SHALL NOT change the active binding.
 #### Scenario: Activation bootstrap failure is refused
 - **WHEN** bootstrapping the activated project fails
 - **THEN** activation fails with `project_bootstrap` and the active binding stays on the previous project
+
+### Requirement: Status-governing agent definitions are installed and backfilled
+
+Every role-lane status that lacks an existing agent SHALL have an installed OpenCode agent definition for its role (`ux_researcher`, `product_designer`, `frontend_engineer`, `data_engineer`, `ai_ml_engineer`, `platform_engineer`, `security_engineer`, `technical_writer`, `devops_release_engineer`, `site_reliability_engineer`, `support_engineer`, `privacy_compliance_engineer`), so a bootstrapped project carries sixteen role definitions in total (the four existing roles plus the twelve specialist roles). Fresh specialist definitions SHALL deny unused high-cost capabilities (image generation, video generation, browser control, interactive questions, and subagent launch) while retaining read, search, edit, shell, skill, web, Code Mode, and MCP tools. Existing hand-tuned definitions SHALL be preserved unchanged; missing definitions SHALL be installed when a project is created, when an existing project is activated, and during bootstrap backfill before ticket work.
+
+#### Scenario: New project receives sixteen role definitions
+
+- **WHEN** a new factory project is created
+- **THEN** `.opencode/agents/` contains the four existing role definitions plus the twelve specialist status agent definitions, each with restricted permissions and a role duty description
+
+#### Scenario: Existing project backfills only missing specialist definitions
+
+- **WHEN** an existing bootstrapped project lacks one or more specialist role definitions
+- **THEN** bootstrap installs only the missing definitions, preserves every existing definition unchanged, and requires all sixteen definitions before ticket work proceeds
+
+#### Scenario: Existing hand-tuned definitions remain untouched
+
+- **WHEN** a project already carries a hand-tuned agent definition for a role, including a specialist role
+- **THEN** backfill without force leaves that definition untouched
+
+#### Scenario: Fresh specialist definitions carry restricted permissions
+
+- **WHEN** specialist role agent definitions are installed into a new project
+- **THEN** each denies image generation, video generation, browser, question, and subagent capabilities while retaining the working tools
