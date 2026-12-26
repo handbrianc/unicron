@@ -191,7 +191,7 @@ after verifying that the run has stopped.
 
 ### Requirement: Verification results reach the Definition of Done gate
 
-When the verifier completes its step, the runner SHALL attach the suite results the verifier recorded in the change directory (`openspec/changes/<change-id>/test-results.json`, in the ticket's `TestResults` shape) to the ticket before the advance attempt from `verifying` to the next board status. A missing or malformed results file SHALL attach nothing. The Definition of Done gate at the final transition into `done` SHALL evaluate the results attached to the ticket.
+When the verifier completes its step, the runner SHALL attach the suite results the verifier recorded in the change directory (`openspec/changes/<change-id>/test-results.json`, in the ticket's `TestResults` shape) to the ticket before the advance attempt from `verifying` to the next board status. A missing or malformed results file SHALL attach nothing. On every completed or skipped step in the final non-terminal status (`privacy_compliance_engineer`), the runner SHALL refresh these inputs from disk before running the lifecycle finalizer and the Definition of Done gate, so repaired artifacts are picked up on retries and human resumes. The Definition of Done gate at the final transition into `done` SHALL evaluate the refreshed results attached to the ticket.
 
 #### Scenario: Results file present and valid
 
@@ -203,10 +203,15 @@ When the verifier completes its step, the runner SHALL attach the suite results 
 - **WHEN** the verifier completes but the change directory holds no `test-results.json`, or one that does not parse
 - **THEN** nothing is attached, and the Definition of Done gate refuses the final transition into `done` with its unmet criteria recorded on the ticket
 
-#### Scenario: Final transition consumes attached verifier results
+#### Scenario: Final transition consumes refreshed verifier results
 
 - **WHEN** a ticket reaches the final non-terminal status and attempts the transition into `done`
-- **THEN** the Definition of Done gate evaluates the suite results attached by the verifier's earlier step
+- **THEN** the Definition of Done gate evaluates the suite results attached by the verifier's earlier step, refreshed from disk when the final status step completed or skipped
+
+#### Scenario: Final-status retry picks up repaired results
+
+- **WHEN** a final-status step retries after a prior refusal and the linked change directory now holds a valid `test-results.json`
+- **THEN** the runner refreshes the ticket's attached results before the final gate and the repaired results can satisfy the Definition of Done
 
 ### Requirement: The planner's draft links back and delegates
 
@@ -224,7 +229,7 @@ When the planner invoked for an idea completes and the proposal it drafted exist
 
 ### Requirement: Verifier intent proofs reach the Definition of Done gate
 
-When the verifier completes its step for a ticket linked to an OpenSpec change and a project root is available, the runner SHALL verify the change's Lean intent proof against that project's actual artifacts and the recorded `test-results.json`, attach the resulting `IntentProofResult` to the ticket before the advance attempt from `verifying` to the next board status, and clear any stale proof result when the current verification fails or no project root/link exists. The Definition of Done gate at the final transition into `done` SHALL evaluate the attached proof result. The verifier's step ask SHALL name the exact project-relative targets — `test-results.json`, `intent-proof.json`, and `proofs/IntentProofs.lean` under `openspec/changes/<change-id>/` — and state that a missing or misplaced file fails verification.
+When the verifier completes its step for a ticket linked to an OpenSpec change and a project root is available, the runner SHALL verify the change's Lean intent proof against that project's actual artifacts and the recorded `test-results.json`, attach the resulting `IntentProofResult` to the ticket before the advance attempt from `verifying` to the next board status, and clear any stale proof result when the current verification fails or no project root/link exists. On every completed or skipped step in the final non-terminal status (`privacy_compliance_engineer`), the runner SHALL re-verify the intent proof against the ticket's project root before the lifecycle finalizer and the Definition of Done gate, replacing a stale failed result when the proof was repaired and clearing a stale result when no root/link exists or verification fails. The Definition of Done gate at the final transition into `done` SHALL evaluate the refreshed proof result. The verifier's step ask SHALL name the exact project-relative targets — `test-results.json`, `intent-proof.json`, and `proofs/IntentProofs.lean` under `openspec/changes/<change-id>/` — and state that a missing or misplaced file fails verification.
 
 #### Scenario: Verifier prompt names the exact artifact paths
 
@@ -246,10 +251,15 @@ When the verifier completes its step for a ticket linked to an OpenSpec change a
 - **WHEN** a stamped ticket runs its verifier step
 - **THEN** the intent proof is verified against the ticket's stamped project directory, never another project or the boot-time fallback
 
-#### Scenario: Non-verifier steps never produce proof gate inputs
+#### Scenario: Non-verifier, non-final steps never produce proof gate inputs
 
-- **WHEN** a non-verifier step completes or fails
+- **WHEN** a non-verifier step outside the final non-terminal status completes or fails
 - **THEN** the runner does not verify or attach an intent proof result for that step
+
+#### Scenario: Final-status handoff refreshes a repaired proof
+
+- **WHEN** a completed or skipped final-status step runs after the on-disk intent proof artifacts were repaired
+- **THEN** the runner re-verifies the proof against the ticket's project root before the lifecycle and gate, replacing the stale failed result with the refreshed result
 
 ### Requirement: Role steps load task-relevant bestpractices sections
 
@@ -942,3 +952,32 @@ Every status step's bestpractices/audit record SHALL include the role's needfuln
 
 - **WHEN** a ticket carries audit records persisted before this change
 - **THEN** they decode and render without needfulness fields
+
+### Requirement: Post-verification status roles preserve verified behavior
+
+After `verifying`, the statuses `devops_release_engineer`, `site_reliability_engineer`, `support_engineer`, and `privacy_compliance_engineer` SHALL produce records, specifications, plans, documentation, and evidence artifacts only. Their step asks and installed agent definitions SHALL forbid modifying application implementation, tests, runtime configuration, or verification artifacts after verification. Before applying a completed or skipped outcome for a post-verification status, the runner SHALL compare the ticket project's protected repository files with a pre-step snapshot and SHALL fail the step when protected implementation, test, runtime, configuration, or verification files were added, modified, or deleted, so the step does not advance and the failure counts toward escalation. Changes limited to markdown documentation and the ticket's linked change artifacts — excluding `test-results.json`, `intent-proof.json`, `verification-plan.json`, `proofs/`, `evidence/built_code.rs`, and `evidence/test_code.rs` — SHALL be allowed.
+
+#### Scenario: Post-verification asks restrict deliverables to artifacts
+
+- **WHEN** a task prompt is built for a post-verification status role
+- **THEN** its step ask directs records, specifications, plans, documentation, or evidence into the linked change directory or repository docs and forbids modifying application implementation, tests, runtime configuration, or verification artifacts after verification
+
+#### Scenario: Post-verification code change fails the step
+
+- **WHEN** a completed or skipped post-verification step adds, modifies, or deletes a protected implementation, test, runtime, or configuration file
+- **THEN** the runner converts the outcome to a failed step naming the changed paths, the ticket does not advance, the failed audit records `post_verification_change`, and the failure counts toward the escalation threshold
+
+#### Scenario: Protected verification artifact change fails the step
+
+- **WHEN** a post-verification step modifies `test-results.json`, `intent-proof.json`, `verification-plan.json`, `proofs/`, `evidence/built_code.rs`, or `evidence/test_code.rs`
+- **THEN** the runner fails the step without handoff and records the changed artifact paths as failure evidence
+
+#### Scenario: Allowed artifact or documentation change advances
+
+- **WHEN** a post-verification step writes or updates markdown documentation or its linked-change artifact/evidence files other than the protected verification artifacts
+- **THEN** the step outcome applies normally and the ticket advances to the next board status
+
+#### Scenario: Pre-verification roles are unaffected by the post-verification guard
+
+- **WHEN** a status role before `verifying` adds or modifies application implementation or test files
+- **THEN** the post-verification file guard does not apply to that step

@@ -108,7 +108,18 @@ context: |
     the step audit and advances to the next status with no failure counted.
     Gates stay on leaving `idea` (Proposal), `ready` → `implementing`
     (Definition of Ready), and `privacy_compliance_engineer` → `done`
-    (Definition of Done). Sixteen role agent definitions are seeded and
+    (Definition of Done). Post-verification statuses (devops_release_engineer,
+    site_reliability_engineer, support_engineer, privacy_compliance_engineer)
+    are artifact/documentation stages only: their asks and agent definitions
+    forbid changing application implementation, tests, runtime configuration,
+    or verification artifacts after verification, and the runner fails a
+    post-verification step (`post_verification_change`) instead of advancing
+    when protected files or verification inputs change; allowed changes are
+    markdown documentation and non-protected linked-change artifacts. Every
+    completed/skipped final-status handoff refreshes `test-results.json` and
+    re-verifies the intent proof against the ticket's project root before
+    lifecycle and the Definition of Done gate, so repaired artifacts unblock
+    retries and resumes. Sixteen role agent definitions are seeded and
     backfilled before ticket work; migration 0009 widens role/outcome CHECKs
     for the new role slugs and `skipped`.
   - Runtime tuning knobs are environment-only (no file sections), following
@@ -161,8 +172,9 @@ context: |
     `/opt/lean`). Axioms outside `propext`, `Quot.sound`, and
     `Classical.choice` (`sorryAx`, custom axioms) are rejected. The verified
     `IntentProofResult` is persisted on the ticket, required by the
-    Definition of Done gate, refreshed only by verifier steps against the
-    ticket's own project root, and shown in the drill-down with claims,
+    Definition of Done gate, refreshed by verifier steps and re-verified on
+    completed or skipped final-status handoffs against the ticket's own
+    project root, and shown in the drill-down with claims,
     theorem names, artifact digests, required suites, or the failure reason.
     The verifier task prompt names the exact project-relative paths for
     `test-results.json`, `intent-proof.json`, and `proofs/IntentProofs.lean`

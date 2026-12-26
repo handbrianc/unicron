@@ -389,6 +389,20 @@ stage boundaries: the Proposal gate on leaving `idea`, the Definition of Ready
 on `ready` → `implementing`, and the Definition of Done on
 `privacy_compliance_engineer` → `done`; a skip cannot cross an unmet gate.
 
+The four statuses after `verifying` (`devops_release_engineer`,
+`site_reliability_engineer`, `support_engineer`, `privacy_compliance_engineer`)
+are artifact/documentation stages: their agents produce records,
+specifications, plans, docs, and evidence only, and must not modify
+application implementation, tests, runtime configuration, or verification
+artifacts after verification, so the verified suites stay valid. The runner
+enforces this by snapshotting protected project files around each
+post-verification step; a completed or skipped step that changes protected
+files (or `test-results.json`, `intent-proof.json`, `verification-plan.json`,
+`proofs/`, `evidence/built_code.rs`, or `evidence/test_code.rs`) fails as a
+`post_verification_change` step instead of advancing. Allowed changes are
+markdown documentation and non-protected artifacts under the ticket's linked
+change directory.
+
 When the final non-terminal status step (`privacy_compliance_engineer`)
 completes or skips with every Definition-of-Done input except the project
 lifecycle satisfied, Unicron runs an idempotent post-Done lifecycle before
@@ -404,9 +418,13 @@ preserving/updating the managed `<!-- unicron:lifecycle:start -->` block in
 report is stored on the ticket, shown in the drill-down (including verified
 proof change ids and the CodeGraph update state), and any failure refuses
 `done` and becomes a failed final-status step. The verifier step in
-`verifying` still attaches recorded suite results and verifies the change's
-intent proof before handing off along the chain; the Definition of Done gate
-evaluates those inputs at the final transition into `done`. The instance
+`verifying` attaches recorded suite results and verifies the change's intent
+proof before handing off along the chain; every completed or skipped final
+status step refreshes `test-results.json` and re-verifies the intent proof from
+the ticket's project root before lifecycle and the Definition of Done gate,
+so repaired artifacts unblock final-status retries and human resumes and
+missing or invalid inputs fail closed. The Definition of Done gate evaluates
+those refreshed inputs at the final transition into `done`. The instance
 default model is a third: `UNICRON_DEFAULT_MODEL` overrides `[defaults]`
 `model` in `unicron.toml` (an empty value means unset); `unicron config
 check` reports which layer — environment, file, or built-in default —

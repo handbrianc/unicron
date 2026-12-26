@@ -237,6 +237,35 @@ the new step.
   path, and the DoD refusal at `privacy_compliance_engineer→done` remains
   non-waiting.
 
+### D9 — Post-verification roles preserve verified behavior
+
+Statuses after `verifying` (`devops_release_engineer`,
+`site_reliability_engineer`, `support_engineer`,
+`privacy_compliance_engineer`) produce records, specifications, plans,
+documentation, and evidence artifacts only. Their step asks and installed
+agent definitions forbid modifying application implementation, tests, runtime
+configuration, or verification artifacts after verification. The runner
+snapshots protected project files before and after a post-verification step;
+on a completed or skipped outcome, any added, modified, or removed protected
+file converts the outcome to a failed step (`failure_stage =
+post_verification_change`) with the changed paths as evidence, so the step
+does not advance and the failure counts toward escalation. Allowed changes are
+markdown documentation and artifacts under the ticket's linked change
+directory except the protected verification inputs (`test-results.json`,
+`intent-proof.json`, `verification-plan.json`, `proofs/`,
+`evidence/built_code.rs`, `evidence/test_code.rs`).
+
+### D10 — Final-status handoff refreshes verification inputs
+
+Because the final status retries and human resumes happen after post-
+verification work, a completed or skipped final-status step refreshes the
+ticket's `TestResults` from `openspec/changes/<id>/test-results.json`
+(attaching valid results and clearing stale results when missing/malformed)
+and re-verifies the change's Lean intent proof against the ticket's project
+root before running the lifecycle finalizer and the Definition of Done gate.
+Repaired artifacts therefore unblock retries/resumes without re-running the
+verifier status, while missing or invalid inputs fail closed.
+
 ## Risks / Trade-offs
 
 - [Existing projects gain new auto-invoked agents] → Backfill installs
