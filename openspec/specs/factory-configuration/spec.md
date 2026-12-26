@@ -303,8 +303,8 @@ effective default model came from (environment, file, or built-in default).
 When a projects root is configured, the dashboard SHALL create a factory
 project from a name supplied by the operator: unicron SHALL create
 `<projects root>/<name>` as the project's top-level folder, install the role
-agent definitions, bootstrap the project before binding it (git initialized,
-OpenSpec initialized via `openspec init --tools opencode`, CodeGraph indexed
+agent definitions, bootstrap the project before binding it (git initialized on
+the `main` branch, OpenSpec initialized via `openspec init --tools opencode`, CodeGraph indexed
 and wired into the project's OpenCode MCP config, the `oh-my-opencode-slim`
 plugin registered in the project's OpenCode config, and a project-specific
 `AGENTS.md` created by OpenCode `/init`), persist it as the active project,
@@ -318,9 +318,10 @@ back and leave the binding and persisted state unchanged.
 
 - **WHEN** the operator submits a valid name in the create-project form
 - **THEN** the folder `<projects root>/<name>` exists, contains the role agent
-  definitions and the full bootstrap (git, initialized OpenSpec, CodeGraph
-  index and MCP config, `oh-my-opencode-slim` plugin registration, project
-  `AGENTS.md`), and the instance is bound to it
+  definitions and the full bootstrap (git initialized with its initial branch
+  set to `main`, initialized OpenSpec, CodeGraph index and MCP config,
+  `oh-my-opencode-slim` plugin registration, project `AGENTS.md`), and the
+  instance is bound to it
 
 #### Scenario: Project bootstrap failure rolls back creation
 

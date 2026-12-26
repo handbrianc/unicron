@@ -10,7 +10,7 @@
 //!
 //! 1. Install missing role agent definitions in `.opencode/agents/<role>.md`
 //!    (existing hand-tuned definitions are preserved)
-//! 2. `git init` (`.git`)
+//! 2. `git init -b main` (`.git` on the `main` branch)
 //! 3. `openspec init --tools opencode --no-animation --force .`
 //!    (`openspec/config.yaml`)
 //! 4. OpenCode session + `/init` command (`AGENTS.md`)
@@ -451,8 +451,13 @@ impl ProjectBootstrapper for SystemProjectBootstrapper {
             }
 
             if !has_git_marker(project) {
-                self.run_tool(BootstrapStep::GitInit, &self.git_bin, &["init"], project)
-                    .await?;
+                self.run_tool(
+                    BootstrapStep::GitInit,
+                    &self.git_bin,
+                    &["init", "-b", "main"],
+                    project,
+                )
+                .await?;
                 if !has_git_marker(project) {
                     return Err(BootstrapError::new(
                         BootstrapStep::GitInit,
@@ -1320,6 +1325,7 @@ esac
         // The initial index runs before the MCP config write that makes
         // OpenCode spawn the CodeGraph server for the project.
         let tool_log = std::fs::read_to_string(&log).unwrap();
+        assert!(tool_log.contains("git:init -b main"), "{tool_log}");
         let init_pos = tool_log
             .find("codegraph:init --yes")
             .expect("codegraph init ran");
