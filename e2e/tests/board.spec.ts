@@ -139,7 +139,7 @@ test.describe("7.3 — live updates over SSE", () => {
   test("a ticket created in the UI and moved via the API moves without reload", async ({
     page,
   }) => {
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
 
     // Create a ticket from the OpenSpec change (proposal on disk) via the UI.
     await page.getByTestId("create-title").fill("search bar");
@@ -405,7 +405,7 @@ test.describe("7.3 — live updates over SSE", () => {
   test("the active-work indicator tracks the session's generating state", async ({
     page,
   }) => {
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
 
     // Seed a ticket + an agent session through the API.
     const created = await api("POST", "/api/tickets", { title: "generating work" });
@@ -468,7 +468,7 @@ test.describe("3.1/6.1 — guided intake on create", () => {
   test("a create without intake still works and shows no intake section", async ({
     page,
   }) => {
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
 
     // No change id, no intake: the existing flow is unchanged.
     await page.getByTestId("create-title").fill("plain work");
@@ -491,7 +491,7 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
   test("drill-down shows proposal, supplemental docs, sessions and deep links", async ({
     page,
   }) => {
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
 
     const created = await api("POST", "/api/tickets", {
       title: "documented work",
@@ -557,7 +557,7 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
   });
 
   test("transcript shows model and effort and model switches", async ({ page }) => {
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
 
     const created = await api("POST", "/api/tickets", { title: "model effort transcript" });
     const { id } = (await created.json()) as { id: string };
@@ -621,7 +621,7 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
   });
 
   test("session rows show model, effort, and persisted closed state", async ({ page }) => {
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
 
     const created = await api("POST", "/api/tickets", { title: "session badges" });
     const { id } = (await created.json()) as { id: string };
@@ -676,7 +676,7 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
   });
 
   test("tool and subagent output stream into the transcript pane", async ({ page }) => {
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
 
     const created = await api("POST", "/api/tickets", { title: "streaming work" });
     const { id } = (await created.json()) as { id: string };
@@ -750,7 +750,7 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
   test("a ticket without a proposal shows the missing-proposal state", async ({
     page,
   }) => {
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
 
     const created = await api("POST", "/api/tickets", {
       title: "no proposal yet",
@@ -824,7 +824,7 @@ test.describe("project creation progress", () => {
       fs.mkdirSync(projectDir, { recursive: true });
       fs.writeFileSync(marker, "");
 
-      await page.goto(boardUrl());
+      await gotoHydratedBoard(page);
       // The fixture server boots bound; reveal the create-project form as an
       // operator would. The progress panel is visible regardless.
       const toggle = page.getByTestId("new-project-toggle");
@@ -968,7 +968,7 @@ test.describe("7.5 — blocked UX", () => {
   test("escalated tickets are distinct, show the case, and resume/stop work", async ({
     page,
   }) => {
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
 
     // Seed: ticket + session, then escalate via the API.
     const created = await api("POST", "/api/tickets", { title: "blocked work" });
@@ -1423,7 +1423,7 @@ test.describe("board theme", () => {
     page,
   }) => {
     await page.emulateMedia({ colorScheme: "light" });
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
     await waitForThemeHydration(page);
     const toggle = page.getByTestId("theme-toggle");
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
@@ -1456,7 +1456,7 @@ test.describe("board theme", () => {
   }) => {
     const context = await browser.newContext({ colorScheme: "dark" });
     const page = await context.newPage();
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
     await waitForThemeHydration(page);
     const toggle = page.getByTestId("theme-toggle");
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
@@ -1485,7 +1485,7 @@ test.describe("board theme", () => {
     page,
   }) => {
     await page.emulateMedia({ colorScheme: "light" });
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
     await waitForThemeHydration(page);
     const toggle = page.getByTestId("theme-toggle");
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
@@ -1577,7 +1577,7 @@ test.describe("board theme", () => {
       Storage.prototype.getItem = reject;
       Storage.prototype.setItem = reject;
     });
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
     await waitForThemeHydration(page);
     await expect
       .poll(() => page.evaluate(() => document.documentElement.getAttribute("data-theme")))

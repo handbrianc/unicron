@@ -14,15 +14,20 @@
 //!    verify the archive directory and validate that each archived delta's
 //!    canonical spec contains the delta's ADDED/MODIFIED requirements,
 //!    excludes REMOVED requirements, and handles RENAMED requirements.
-//!    Spec-free changes are allowed.
+//!    Spec-free changes are allowed. 2b. Reconcile archived outputs: rewrite
+//!    change-local active paths in archived/repository text artifacts to the
+//!    archive path, label archived verification plans as planning snapshots,
+//!    replace placeholder synced-spec purposes, and ensure non-empty project
+//!    context in `openspec/config.yaml`.
 //! 3. All project Lean proofs: discover every active and dated archived change
 //!    carrying `intent-proof.json` or `proofs/IntentProofs.lean` and verify
 //!    each through the isolated verifier (collecting every failure before
 //!    failing the lifecycle).
 //! 4. CodeGraph refresh: run `codegraph sync` when `.codegraph/` exists,
 //!    otherwise `codegraph init --yes`.
-//! 5. Guidance refresh: run OpenCode `/init` against the project root, then
-//!    update the managed block in `AGENTS.md`
+//! 5. Guidance refresh: run OpenCode `/init` against the project root,
+//!    normalize any generated `## Repo state` section to remove volatile git
+//!    claims, then update the managed block in `AGENTS.md`
 //!    (`<!-- unicron:lifecycle:start -->` … `<!-- unicron:lifecycle:end -->`)
 //!    with `- <change-id>: <title>`, preserving human content outside the block
 //!    and existing bullet entries inside it.
@@ -388,6 +393,7 @@ impl SystemProjectLifecycle {
                 ));
             }
         };
+        let after = normalize_repo_state_guidance(&after);
         let title = title.replace(['\n', '\r'], " ");
         let bullet = format!("- {change_id}: {title}");
         let updated = merge_guidance_content(after, &previous_entries, change_id, &bullet)?;
@@ -504,6 +510,378 @@ impl SystemProjectLifecycle {
     }
 }
 
+const REPO_STATE_NORMALIZED_SENTENCE: &str = "Git is authoritative for commit hashes, branch names, and working-tree status; do not duplicate volatile git state in this file.";
+
+async fn reconcile_archived_outputs(
+    project_root: &Path,
+    change_id: &str,
+    archive_path: &str,
+    specs_synced: &[String],
+) -> Result<(), String> {
+    rewrite_active_change_references(project_root, change_id, archive_path)
+        .await
+        .map_err(|error| format!("rebasing archived change references failed: {error}"))?;
+    annotate_archived_verification_plan(project_root, archive_path)
+        .await
+        .map_err(|error| format!("labelling archived verification plan failed: {error}"))?;
+    repair_synced_spec_purposes(project_root, specs_synced)
+        .await
+        .map_err(|error| format!("repairing synced specification purposes failed: {error}"))?;
+    ensure_project_config_context(project_root)
+        .await
+        .map_err(|error| format!("ensuring openspec project context failed: {error}"))?;
+    Ok(())
+}
+
+fn is_reference_rewrite_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "md" | "json" | "yaml" | "yml" | "txt"
+            )
+        })
+}
+
+fn rewrite_change_path_text(
+    content: &str,
+    active_base: &str,
+    archive_base: &str,
+) -> (String, usize) {
+    let mut rendered = String::with_capacity(content.len());
+    let mut rest = content;
+    let mut replacements = 0usize;
+    while let Some(index) = rest.find(active_base) {
+        let after = &rest[index + active_base.len()..];
+        let boundary = after.chars().next().is_none_or(|character| {
+            !(character.is_ascii_alphanumeric() || character == '-' || character == '_')
+        });
+        if boundary {
+            rendered.push_str(&rest[..index]);
+            rendered.push_str(archive_base);
+            replacements += 1;
+            rest = after;
+        } else {
+            let keep = index + active_base.len();
+            rendered.push_str(&rest[..keep]);
+            rest = &rest[keep..];
+        }
+    }
+    rendered.push_str(rest);
+    (rendered, replacements)
+}
+
+async fn rewrite_active_change_references(
+    project_root: &Path,
+    change_id: &str,
+    archive_path: &str,
+) -> Result<usize, String> {
+    let active_base = format!("openspec/changes/{}", change_id.trim_end_matches('/'));
+    let archive_base = archive_path.trim_end_matches('/').to_string();
+    let mut stack = vec![project_root.to_path_buf()];
+    let mut changed_files = 0usize;
+    while let Some(directory) = stack.pop() {
+        let mut entries = match tokio::fs::read_dir(&directory).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!("reading `{}`: {error}", directory.display()));
+            }
+        };
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| format!("reading `{}`: {error}", directory.display()))?
+        {
+            let file_type = entry
+                .file_type()
+                .await
+                .map_err(|error| format!("reading `{}`: {error}", entry.path().display()))?;
+            let path = entry.path();
+            if file_type.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if matches!(
+                    name.as_ref(),
+                    ".git" | "node_modules" | "target" | ".codegraph" | ".opencode"
+                ) {
+                    continue;
+                }
+                stack.push(path);
+            } else if file_type.is_file() && is_reference_rewrite_file(&path) {
+                let metadata = tokio::fs::metadata(&path)
+                    .await
+                    .map_err(|error| format!("reading `{}`: {error}", path.display()))?;
+                if metadata.len() > 2 * 1024 * 1024 {
+                    continue;
+                }
+                let Ok(content) = tokio::fs::read_to_string(&path).await else {
+                    continue;
+                };
+                let (updated, replacements) =
+                    rewrite_change_path_text(&content, &active_base, &archive_base);
+                if replacements > 0 {
+                    tokio::fs::write(&path, updated)
+                        .await
+                        .map_err(|error| format!("writing `{}`: {error}", path.display()))?;
+                    changed_files += 1;
+                }
+            }
+        }
+    }
+    Ok(changed_files)
+}
+
+async fn annotate_archived_verification_plan(
+    project_root: &Path,
+    archive_path: &str,
+) -> Result<(), String> {
+    let archive_dir = project_root.join(archive_path);
+    let plan_path = archive_dir.join("verification-plan.json");
+    let raw = match tokio::fs::read_to_string(&plan_path).await {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("reading `{}`: {error}", plan_path.display())),
+    };
+    let mut value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|error| format!("parsing `{}` as JSON failed: {error}", plan_path.display()))?;
+    let Some(object) = value.as_object_mut() else {
+        return Err(format!("`{}` is not a JSON object", plan_path.display()));
+    };
+    object.insert(
+        "planning_snapshot".to_string(),
+        serde_json::Value::Bool(true),
+    );
+    if tokio::fs::metadata(archive_dir.join("test-results.json"))
+        .await
+        .is_ok()
+    {
+        object.insert(
+            "final_results_ref".to_string(),
+            serde_json::Value::String(format!(
+                "{}/test-results.json",
+                archive_path.trim_end_matches('/')
+            )),
+        );
+    }
+    let mut rendered = serde_json::to_string_pretty(&value)
+        .map_err(|error| format!("serializing `{}`: {error}", plan_path.display()))?;
+    rendered.push('\n');
+    tokio::fs::write(&plan_path, rendered)
+        .await
+        .map_err(|error| format!("writing `{}`: {error}", plan_path.display()))?;
+    Ok(())
+}
+
+fn safe_capability_path(capability: &str) -> bool {
+    let trimmed = capability.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('\\')
+        && Path::new(trimmed)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+fn replace_tbd_purpose(content: &str, capability: &str) -> Option<String> {
+    let had_trailing_newline = content.ends_with('\n');
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let mut index = 0usize;
+    while index < lines.len() {
+        if lines[index].trim() == "## Purpose" {
+            let mut start = index + 1;
+            while start < lines.len() && lines[start].trim().is_empty() {
+                start += 1;
+            }
+            if start < lines.len() && !lines[start].trim_start().starts_with('#') {
+                let is_placeholder = lines[start]
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("tbd")
+                    || lines[start].contains("Update Purpose after archive");
+                if is_placeholder {
+                    let mut end = start + 1;
+                    while end < lines.len()
+                        && !lines[end].trim().is_empty()
+                        && !lines[end].trim_start().starts_with('#')
+                    {
+                        end += 1;
+                    }
+                    lines.splice(
+                        start..end,
+                        [format!(
+                            "Behavior contract for the `{capability}` capability."
+                        )],
+                    );
+                    let mut updated = lines.join("\n");
+                    if had_trailing_newline {
+                        updated.push('\n');
+                    }
+                    return Some(updated);
+                }
+            }
+            break;
+        }
+        index += 1;
+    }
+    None
+}
+
+async fn repair_synced_spec_purposes(
+    project_root: &Path,
+    specs_synced: &[String],
+) -> Result<(), String> {
+    for capability in specs_synced {
+        if !safe_capability_path(capability) {
+            return Err(format!("invalid synced capability path `{capability}`"));
+        }
+        let spec_path = project_root
+            .join("openspec")
+            .join("specs")
+            .join(capability)
+            .join("spec.md");
+        let raw = match tokio::fs::read_to_string(&spec_path).await {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("reading `{}`: {error}", spec_path.display())),
+        };
+        if let Some(updated) = replace_tbd_purpose(&raw, capability) {
+            tokio::fs::write(&spec_path, updated)
+                .await
+                .map_err(|error| format!("writing `{}`: {error}", spec_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn has_active_context(content: &str) -> bool {
+    let lines: Vec<&str> = content.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let Some(rest) = line.trim_start().strip_prefix("context:") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if !rest.is_empty() && rest != "|" && rest != ">" && rest != "|-" && rest != ">-" {
+            return !rest.starts_with('#');
+        }
+        for next in lines.iter().skip(index + 1) {
+            if next.trim().is_empty() || next.trim_start().starts_with('#') {
+                continue;
+            }
+            if !next.starts_with(' ') && !next.starts_with('\t') {
+                break;
+            }
+            let body = next.trim();
+            if !body.is_empty() && !body.starts_with('#') {
+                return true;
+            }
+        }
+        return false;
+    }
+    false
+}
+
+async fn ensure_project_config_context(project_root: &Path) -> Result<(), String> {
+    let config_path = project_root.join("openspec").join("config.yaml");
+    let raw = match tokio::fs::read_to_string(&config_path).await {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("reading `{}`: {error}", config_path.display())),
+    };
+    if has_active_context(&raw) {
+        return Ok(());
+    }
+    let project_name = project_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("project");
+    let mut updated = raw;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    if !updated.trim().is_empty() {
+        updated.push('\n');
+    }
+    updated.push_str("context: |\n");
+    updated.push_str(&format!("  Project: {project_name}\n"));
+    updated.push_str(
+        "  Stack and domain decisions: keep AGENTS.md and README.md authoritative and update this context as the project evolves.\n",
+    );
+    tokio::fs::write(&config_path, updated)
+        .await
+        .map_err(|error| format!("writing `{}`: {error}", config_path.display()))?;
+    Ok(())
+}
+
+fn markdown_heading_level(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed
+        .chars()
+        .take_while(|character| *character == '#')
+        .count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.is_empty() && !rest.starts_with(' ') {
+        return None;
+    }
+    Some(hashes)
+}
+
+fn repo_state_heading_level(line: &str) -> Option<usize> {
+    let level = markdown_heading_level(line)?;
+    if level < 2 {
+        return None;
+    }
+    let trimmed = line.trim_start();
+    let title = trimmed[level..].trim().trim_end_matches(':').trim();
+    (title.eq_ignore_ascii_case("repo state") || title.eq_ignore_ascii_case("repository state"))
+        .then_some(level)
+}
+
+fn normalize_repo_state_guidance(content: &str) -> String {
+    let had_trailing_newline = content.ends_with('\n');
+    let lines: Vec<&str> = content.lines().collect();
+    let mut rendered: Vec<String> = Vec::with_capacity(lines.len() + 2);
+    let mut index = 0usize;
+    let mut changed = false;
+    while index < lines.len() {
+        if let Some(level) = repo_state_heading_level(lines[index]) {
+            changed = true;
+            rendered.push(lines[index].to_string());
+            rendered.push(String::new());
+            rendered.push(REPO_STATE_NORMALIZED_SENTENCE.to_string());
+            index += 1;
+            while index < lines.len() {
+                let next = lines[index];
+                if next.trim_start().starts_with("<!--") {
+                    break;
+                }
+                if markdown_heading_level(next).is_some_and(|next_level| next_level <= level) {
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        rendered.push(lines[index].to_string());
+        index += 1;
+    }
+    if !changed {
+        return content.to_string();
+    }
+    let mut result = rendered.join("\n");
+    if had_trailing_newline {
+        result.push('\n');
+    }
+    result
+}
+
 impl Default for SystemProjectLifecycle {
     fn default() -> Self {
         Self::new()
@@ -610,18 +988,29 @@ impl ProjectLifecycle for SystemProjectLifecycle {
                     ));
                 }
             };
-            match collect_synced_specs(project_root, &archived_path).await {
-                Ok(specs) => {
-                    report.archived = true;
-                    report.archive_path = Some(archived_path);
-                    report.specs_synced = specs;
-                }
+            let synced_specs = match collect_synced_specs(project_root, &archived_path).await {
+                Ok(specs) => specs,
                 Err(error) => {
                     return Ok(fail(
                         report,
                         format!("verifying synced OpenSpec specs failed: {error}"),
                     ));
                 }
+            };
+            report.archived = true;
+            report.archive_path = Some(archived_path.clone());
+            report.specs_synced = synced_specs;
+
+            // Step 2b: reconcile archived references, labels, and project docs.
+            if let Err(error) = reconcile_archived_outputs(
+                project_root,
+                &change_id,
+                &archived_path,
+                &report.specs_synced,
+            )
+            .await
+            {
+                return Ok(fail(report, error));
             }
 
             // Step 3: verify every Lean intent proof in the project.
@@ -1288,12 +1677,16 @@ mod tests {
             r#"#!/bin/sh
 echo "openspec:$*" >> '{log}'
 mkdir -p "openspec/changes/archive/2026-12-23-$2"
+if [ -d "openspec/changes/$2" ]; then
+  cp -R "openspec/changes/$2/." "openspec/changes/archive/2026-12-23-$2/"
+  rm -rf "openspec/changes/$2"
+fi
 mkdir -p "openspec/changes/archive/2026-12-23-$2/specs/zeta" "openspec/changes/archive/2026-12-23-$2/specs/alpha"
 printf '## ADDED Requirements\n\n### Requirement: Zeta capability\n\nZeta SHALL remain synchronized.\n' > "openspec/changes/archive/2026-12-23-$2/specs/zeta/spec.md"
 printf '## ADDED Requirements\n\n### Requirement: Alpha capability\n\nAlpha SHALL remain synchronized.\n' > "openspec/changes/archive/2026-12-23-$2/specs/alpha/spec.md"
 mkdir -p openspec/specs/zeta openspec/specs/alpha openspec/specs/unrelated
-printf '## Requirements\n\n### Requirement: Zeta capability\n\nZeta SHALL remain synchronized.\n' > openspec/specs/zeta/spec.md
-printf '## Requirements\n\n### Requirement: Alpha capability\n\nAlpha SHALL remain synchronized.\n' > openspec/specs/alpha/spec.md
+printf '## Purpose\nTBD - created by archiving change $2. Update Purpose after archive.\n\n## Requirements\n\n### Requirement: Zeta capability\n\nZeta SHALL remain synchronized.\n' > openspec/specs/zeta/spec.md
+printf '## Purpose\nTBD - created by archiving change $2. Update Purpose after archive.\n\n## Requirements\n\n### Requirement: Alpha capability\n\nAlpha SHALL remain synchronized.\n' > openspec/specs/alpha/spec.md
 touch openspec/specs/unrelated/spec.md
 "#,
             log = log.display()
@@ -1467,10 +1860,41 @@ fi
         let project = root.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
         write_project_change(&project);
-        std::fs::write(project.join("README.md"), "hello\n").unwrap();
+        let change_dir = project.join("openspec").join("changes").join(CHANGE_ID);
+        std::fs::write(
+            project.join("README.md"),
+            "hello\n\nSee `openspec/changes/add-lifecycle/specs/alpha/spec.md`.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            change_dir.join("docs.md"),
+            "Evidence: `openspec/changes/add-lifecycle/evidence/unit.log`.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(change_dir.join("evidence")).unwrap();
+        std::fs::write(
+            change_dir.join("evidence").join("unit.log"),
+            "captured: openspec/changes/add-lifecycle/evidence/unit.log\n",
+        )
+        .unwrap();
+        std::fs::write(
+            change_dir.join("verification-plan.json"),
+            r#"{"unit":{"command":"cargo test","runnable":true,"evidence":"planning run","test_paths":["src/lib.rs"]},"integration":{"command":"cargo test --test it","runnable":true,"evidence":"planning run","test_paths":["tests/it.rs"]},"environment":"test"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            change_dir.join("test-results.json"),
+            r#"{"unit":{"passed":true,"summary":"final unit run","status":"executed","evidence":["openspec/changes/add-lifecycle/evidence/unit.log"],"output_ref":"openspec/changes/add-lifecycle/evidence/unit.log"},"integration":null,"e2e":null}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("openspec").join("config.yaml"),
+            "schema: spec-driven\n\n# context is unset\n",
+        )
+        .unwrap();
         std::fs::write(
             project.join("AGENTS.md"),
-            "# Project guidance\n\nHuman rules stay.\n",
+            "# Project guidance\n\nHuman rules stay.\n\n## Repo state\n\n- Git branch `master`; latest commit `1111111`. The second change has uncommitted files.\n\n<!-- CODEGRAPH_START -->\n## CodeGraph\nKeep this marker.\n<!-- CODEGRAPH_END -->\n",
         )
         .unwrap();
 
@@ -1585,9 +2009,92 @@ fi
         let agents = std::fs::read_to_string(project.join("AGENTS.md")).unwrap();
         assert!(agents.contains("# Project guidance"));
         assert!(agents.contains("Human rules stay."));
+        assert!(agents.contains(REPO_STATE_NORMALIZED_SENTENCE), "{agents}");
+        assert!(!agents.contains("1111111"), "{agents}");
+        assert!(agents.contains("<!-- CODEGRAPH_START -->"), "{agents}");
+        assert!(agents.contains("Keep this marker."), "{agents}");
         assert!(agents.contains(LIFECYCLE_BLOCK_START));
         assert!(agents.contains(LIFECYCLE_BLOCK_END));
         assert!(agents.contains(&format!("- {CHANGE_ID}: {TITLE}")));
+
+        let archive_dir = project
+            .join("openspec")
+            .join("changes")
+            .join("archive")
+            .join("2026-12-23-add-lifecycle");
+        let archived_docs = std::fs::read_to_string(archive_dir.join("docs.md")).unwrap();
+        assert!(
+            archived_docs
+                .contains("openspec/changes/archive/2026-12-23-add-lifecycle/evidence/unit.log"),
+            "{archived_docs}"
+        );
+        assert!(
+            !archived_docs.contains("openspec/changes/add-lifecycle/"),
+            "{archived_docs}"
+        );
+        let archived_log =
+            std::fs::read_to_string(archive_dir.join("evidence").join("unit.log")).unwrap();
+        assert!(
+            archived_log.contains("openspec/changes/add-lifecycle/evidence/unit.log"),
+            "evidence log bytes must remain verbatim: {archived_log}"
+        );
+        let archived_plan: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(archive_dir.join("verification-plan.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(archived_plan["planning_snapshot"], serde_json::json!(true));
+        assert_eq!(
+            archived_plan["final_results_ref"],
+            serde_json::json!(
+                "openspec/changes/archive/2026-12-23-add-lifecycle/test-results.json"
+            )
+        );
+        let parsed_plan: unicron_core::VerificationPlan =
+            serde_json::from_value(archived_plan).unwrap();
+        assert_eq!(
+            parsed_plan
+                .unit
+                .as_ref()
+                .map(|suite| suite.command.as_str()),
+            Some("cargo test")
+        );
+        let archived_results: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(archive_dir.join("test-results.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            archived_results["unit"]["evidence"][0],
+            serde_json::json!(
+                "openspec/changes/archive/2026-12-23-add-lifecycle/evidence/unit.log"
+            )
+        );
+        let readme = std::fs::read_to_string(project.join("README.md")).unwrap();
+        assert!(
+            readme
+                .contains("openspec/changes/archive/2026-12-23-add-lifecycle/specs/alpha/spec.md"),
+            "{readme}"
+        );
+        assert!(
+            !readme.contains("openspec/changes/add-lifecycle/"),
+            "{readme}"
+        );
+        let alpha_spec = std::fs::read_to_string(
+            project
+                .join("openspec")
+                .join("specs")
+                .join("alpha")
+                .join("spec.md"),
+        )
+        .unwrap();
+        assert!(
+            alpha_spec.contains("Behavior contract for the `alpha` capability."),
+            "{alpha_spec}"
+        );
+        assert!(!alpha_spec.contains("TBD"), "{alpha_spec}");
+        let config = std::fs::read_to_string(project.join("openspec").join("config.yaml")).unwrap();
+        assert!(config.contains("context: |"), "{config}");
+        assert!(config.contains("Project: project"), "{config}");
+        assert!(config.contains("AGENTS.md and README.md"), "{config}");
 
         let log_contents = std::fs::read_to_string(&log).unwrap();
         assert!(
@@ -1606,6 +2113,61 @@ fi
             git_output(&project, &["log", "-1", "--pretty=%an <%ae>"]),
             "Unicron <unicron@localhost>"
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_archived_verification_plan_refuses_the_lifecycle() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        std::fs::write(
+            project
+                .join("openspec")
+                .join("changes")
+                .join(CHANGE_ID)
+                .join("verification-plan.json"),
+            "{not json",
+        )
+        .unwrap();
+        std::fs::write(project.join("AGENTS.md"), "# Guidance\n").unwrap();
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+
+        let (guidance, _) = recording_guidance(InitBehavior::Leave);
+        let (proofs, _) = fake_proofs(HashMap::new());
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(!report.completed, "{report:?}");
+        assert!(!report.committed, "{report:?}");
+        let error = report.error.expect("failure reason");
+        assert!(
+            error.contains("verification-plan.json") || error.contains("verification plan"),
+            "{error}"
+        );
+        assert!(
+            !git_output(&project, &["status", "--porcelain"]).is_empty(),
+            "failed lifecycle must not commit repository state"
+        );
+    }
+
+    #[test]
+    fn repo_state_normalization_preserves_following_comment_blocks_and_is_idempotent() {
+        let content = "# Guidance\n\n## Repo state\n\n- latest commit `deadbeef`\n- dirty tree\n\n<!-- CODEGRAPH_START -->\n## CodeGraph\nKeep.\n<!-- CODEGRAPH_END -->\n";
+        let once = normalize_repo_state_guidance(content);
+        assert!(once.contains(REPO_STATE_NORMALIZED_SENTENCE), "{once}");
+        assert!(!once.contains("deadbeef"), "{once}");
+        assert!(once.contains("<!-- CODEGRAPH_START -->"), "{once}");
+        assert!(once.contains("Keep."), "{once}");
+        assert_eq!(normalize_repo_state_guidance(&once), once);
     }
 
     #[tokio::test]
@@ -1775,6 +2337,11 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
         std::fs::create_dir_all(&project).unwrap();
         write_project_change(&project);
         std::fs::write(project.join("AGENTS.md"), "# Guidance\n\nHuman section.\n").unwrap();
+        std::fs::write(
+            project.join("openspec").join("config.yaml"),
+            "schema: spec-driven\n\n# context is unset\n",
+        )
+        .unwrap();
         init_git(&project);
         let bin = root.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -1822,6 +2389,8 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
             1
         );
         assert!(agents_after_second.contains("Human section."));
+        let config = std::fs::read_to_string(project.join("openspec").join("config.yaml")).unwrap();
+        assert_eq!(config.matches("context: |").count(), 1, "{config}");
         assert_eq!(std::fs::read_to_string(&log).unwrap(), log_after_first);
         assert_eq!(
             git_output(&project, &["rev-parse", "HEAD"]),
@@ -2209,7 +2778,7 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
         write_script(&openspec, &fake_archive_script(&log));
 
         let (guidance, guidance_calls) = recording_guidance(InitBehavior::Rewrite(
-            "# New guidance\n\nUpdated by /init.\n".to_string(),
+            "# New guidance\n\nUpdated by /init.\n\n## Repo state\n\n- Latest commit `abcdef0` has uncommitted files.\n\n<!-- CODEGRAPH_START -->\n## CodeGraph\nKeep me.\n<!-- CODEGRAPH_END -->\n".to_string(),
         ));
         let (proofs, _) = fake_proofs(HashMap::new());
         let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
@@ -2227,6 +2796,10 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
         let agents = std::fs::read_to_string(project.join("AGENTS.md")).unwrap();
         assert!(agents.contains("# New guidance"));
         assert!(agents.contains("Updated by /init."));
+        assert!(agents.contains(REPO_STATE_NORMALIZED_SENTENCE), "{agents}");
+        assert!(!agents.contains("abcdef0"), "{agents}");
+        assert!(agents.contains("<!-- CODEGRAPH_START -->"), "{agents}");
+        assert!(agents.contains("Keep me."), "{agents}");
         assert!(
             agents.contains("- earlier-change: Earlier change"),
             "{agents}"
