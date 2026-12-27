@@ -107,18 +107,20 @@ runtime image target and SHALL build that single `unicron` image target and
 inspect it to verify that it excludes e2e/test artifacts and debug payloads.
 The verification SHALL fail the run when any runtime target other than
 `unicron` is required, when any Compose service references a different image,
-or when the built image contains forbidden payloads (the e2e stub binary, demo
-fixture, source maps/type declarations, unstripped oversized debug payloads,
-unpruned Lean libraries or `.ilean` files (minimal closure `.ir` files are
-allowed), LLVM JIT, or duplicate Node/CodeGraph payloads).
+when e2e Compose services are not gated behind the opt-in `e2e` profile, or
+when the built image contains forbidden payloads (the e2e stub binary, demo
+fixture, dependency test directories or test files, source maps/type
+declarations, unstripped oversized debug payloads, unpruned Lean libraries or
+`.ilean` files (minimal closure `.ir` files are allowed), LLVM JIT, or
+duplicate Node/CodeGraph payloads).
 
 #### Scenario: Compose uses one image target and no init/stub service
 - **WHEN** CI renders the default and e2e Compose configuration
-- **THEN** it fails unless every service builds or references the same `unicron` image, no `projects-init` service exists, no external `postgres`/`nats` images are referenced, and the required OpenCode named volumes remain configured
+- **THEN** it fails unless the default configuration excludes the e2e services, every service builds or references the same `unicron` image, the e2e services are behind the `e2e` profile, no `projects-init` service exists, no external `postgres`/`nats` images are referenced, and the required OpenCode named volumes remain configured
 
 #### Scenario: Runtime image contains no e2e or debug payload
 - **WHEN** CI builds the `unicron` image and inspects it
-- **THEN** the check fails if it finds `/usr/local/bin/stub_opencode`, `/app/factory`, CodeGraph's duplicate `tree-sitter-wasms` tree, `/usr/share/nodejs`, full Lean/Std libraries, Lean `.ilean` files, oversized unpruned Lean module/IR sets, LLVM JIT, or debug/type artifacts
+- **THEN** the check fails if it finds `/usr/local/bin/stub_opencode`, `/app/factory`, dependency test directories or test files under `node_modules`, CodeGraph's duplicate `tree-sitter-wasms` tree, `/usr/share/nodejs`, full Lean/Std libraries, Lean `.ilean` files, oversized unpruned Lean module/IR sets, LLVM JIT, or debug/type artifacts
 
 #### Scenario: Runtime image contains folded services
 - **WHEN** CI builds the `unicron` image

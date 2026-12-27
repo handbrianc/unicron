@@ -875,10 +875,15 @@ basic POSIX inspection utilities, the OpenCode v2 CLI, the pinned OpenSpec and
 CodeGraph CLIs with a single Node runtime, the pruned Lean 4.37.0 runtime, the
 minimal PostgreSQL 17 server/init/client payload, the NATS server binary, and
 the runtime entrypoints. It SHALL NOT contain e2e test fixtures, the stub
-OpenCode binary, test-only libraries or source maps, debug build artifacts,
-the unpruned full Lean library, `.ilean` files, compiler `.ir`/`.ir.sig` files
-outside the minimal closure needed to compile the embedded libraries, LLVM
-JIT, or duplicate Node/npm and CodeGraph WASM trees.
+OpenCode binary, dependency test suites or test files, test-only libraries or
+source maps, debug build artifacts, the unpruned full Lean library, `.ilean`
+files, compiler `.ir`/`.ir.sig` files outside the minimal closure needed to
+compile the embedded libraries, LLVM JIT, or duplicate Node/npm and CodeGraph
+WASM trees. The repository e2e directory SHALL be excluded from the Docker
+build context so no e2e harness or fixture enters any build stage. The
+`e2e-app` and `e2e-lean-verifier` Compose services SHALL be gated behind the
+opt-in `e2e` profile so the default Compose configuration contains only the
+production services (`app`, `postgres`, `nats`, `lean-verifier`).
 
 #### Scenario: One runtime target serves every Compose service
 
@@ -888,7 +893,12 @@ JIT, or duplicate Node/npm and CodeGraph WASM trees.
 #### Scenario: Runtime image omits e2e and debug payload
 
 - **WHEN** the built `unicron` image is inspected
-- **THEN** it contains no `stub_opencode` binary, no baked `/app/factory` demo fixture, no e2e test source or result files, no source maps or type-declaration files, and no debug symbols in bundled ELF binaries
+- **THEN** it contains no `stub_opencode` binary, no baked `/app/factory` demo fixture, no e2e test source or result files, no dependency test directories or test files, no source maps or type-declaration files, and no debug symbols in bundled ELF binaries
+
+#### Scenario: Compose e2e services are opt-in
+
+- **WHEN** `docker compose config` is rendered without enabling any profile
+- **THEN** it contains only `app`, `postgres`, `nats`, and `lean-verifier`; `e2e-app` and `e2e-lean-verifier` appear only under the `e2e` profile
 
 #### Scenario: Folded infrastructure and verifier binaries are present
 

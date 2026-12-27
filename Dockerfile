@@ -108,6 +108,8 @@ RUN set -eux; \
         "$cg_platform/lib/node_modules/web-tree-sitter/debug" \
         "$cg_platform/lib/node_modules/web-tree-sitter/src"; \
     find /usr/local/lib/node_modules \( -name '*.map' -o -name '*.d.ts' \) -delete; \
+    find /usr/local/lib/node_modules \( -type d \( -name tests -o -name test \) -prune -exec rm -rf {} + \); \
+    find /usr/local/lib/node_modules -type f \( -name 'test.js' -o -name 'tests.js' \) -delete; \
     strip "$cg_platform/node"; \
     ln -sf ../lib/node_modules/@colbymchenry/codegraph/node_modules/@colbymchenry/codegraph-linux-x64/node /usr/local/bin/node; \
     export PATH="/usr/local/bin:$PATH"; \

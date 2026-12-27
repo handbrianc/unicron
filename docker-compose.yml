@@ -278,6 +278,7 @@ services:
       timeout: 1s
       retries: 20
     restart: "no"
+    profiles: ["e2e"]
 
 volumes:
   pgdata:

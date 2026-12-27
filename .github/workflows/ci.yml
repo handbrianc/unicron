@@ -128,10 +128,24 @@ jobs:
       - name: Check single-image Compose and Dockerfile configuration
         run: |
           set -euo pipefail
+          docker compose config --format json > /tmp/compose-default.json
           docker compose --profile e2e config --format json > /tmp/compose.json
           python3 - <<'PY'
           import json
           import re
+
+          with open("/tmp/compose-default.json", encoding="utf-8") as f:
+              default_cfg = json.load(f)
+          default_services = default_cfg["services"]
+          expected_default_services = {
+              "app",
+              "postgres",
+              "nats",
+              "lean-verifier",
+          }
+          assert set(default_services) == expected_default_services, sorted(default_services)
+          assert "e2e-app" not in default_services
+          assert "e2e-lean-verifier" not in default_services
 
           with open("/tmp/compose.json", encoding="utf-8") as f:
               cfg = json.load(f)
@@ -148,6 +162,8 @@ jobs:
           assert set(services) == expected_services, sorted(services)
           assert "projects-init" not in services
           assert "stub-opencode" not in services
+          for e2e_service in ("e2e-app", "e2e-lean-verifier"):
+              assert "e2e" in (services[e2e_service].get("profiles") or []), e2e_service
 
           def volume_targets(service):
               return {
@@ -254,6 +270,9 @@ jobs:
             fi
             if find /usr/local/lib/node_modules \( -name "*.map" -o -name "*.d.ts" \) -print -quit | grep -q .; then
               echo "forbidden source map or type declaration in node_modules" >&2; exit 1
+            fi
+            if find /usr/local/lib/node_modules \( -type d \( -name tests -o -name test \) -o -type f \( -name "test.js" -o -name "tests.js" \) \) -print -quit | grep -q .; then
+              echo "forbidden dependency test payload in node_modules" >&2; exit 1
             fi
             if find /opt/lean -name "*.ilean" -print -quit | grep -q .; then
               echo "forbidden Lean .ilean payload" >&2; exit 1

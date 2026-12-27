@@ -113,10 +113,13 @@ The single image contains:
   initialization and privilege drop.
 
 The image deliberately excludes e2e payload: there is no `stub_opencode`
-binary, no baked `/app/factory` demo fixture, no test source/result files, no
-source maps or type declarations, no debug build artifacts/debug symbols, no
-duplicate CodeGraph `tree-sitter-wasms` tree, no unpruned Lean library, and no
-application-project SDKs such as OpenJDK or Maven. The built single image is
+binary, no baked `/app/factory` demo fixture, no e2e or dependency test
+source/result files, no source maps or type declarations, no debug build
+artifacts/debug symbols, no duplicate CodeGraph `tree-sitter-wasms` tree, no
+unpruned Lean library, and no application-project SDKs such as OpenJDK or
+Maven. The `e2e/` directory is excluded from the Docker build context, and the
+e2e Compose services live behind the opt-in `e2e` profile so a plain
+`docker compose up` never starts them. The built single image is
 about 1.0 GiB of rootfs content (~1.44 GB reported by Docker's image store),
 compared with the previous multi-image stack of several gigabytes.
 
@@ -188,9 +191,10 @@ at `/var/lib/postgresql/data` (the postgres entrypoint fixes that dedicated
 volume's ownership before dropping privileges); NATS persists JetStream data
 in `natsdata` at `/data`.
 
-The `e2e` Compose profile uses the same `unicron:local` image and separate
-named volumes `e2e-opencode-data` and `e2e-opencode-cache`, so e2e runs never
-share or corrupt the production OpenCode state. The stub OpenCode server is
+The opt-in `e2e` Compose profile uses the same `unicron:local` image and
+separate named volumes `e2e-opencode-data` and `e2e-opencode-cache`, so e2e
+runs never share or corrupt the production OpenCode state; neither e2e
+service starts under a plain `docker compose up -d`. The stub OpenCode server is
 not a Compose service or image: `e2e/compose-global-setup.ts` builds and runs
 `stub_opencode` on the host as the test runner, and the shared factory
 directory is mounted at the same absolute path (`E2E_FACTORY_DIR`, defaulting
