@@ -143,7 +143,11 @@ For every claim the checker SHALL verify that the authored theorem proves
 that the generated claim's literal id, outcome id, and statement match the
 manifest, that it has the claimed proposition over the generated evidence,
 and that no theorem in the proof depends on an axiom outside the Lean
-standard axioms (`propext`, `Quot.sound`, `Classical.choice`).
+standard axioms (`propext`, `Quot.sound`, `Classical.choice`). The generated
+checker SHALL prove those literal metadata bindings by definitional equality
+(`rfl`) rather than recursive `decide` evaluation, so claim metadata of any
+length cannot fail because of Lean's default recursion-depth limit, while
+mismatched literals still fail closed.
 
 #### Scenario: Valid Lean proof accepted
 - **WHEN** each authored theorem proves its generated claim over the
@@ -151,6 +155,13 @@ standard axioms (`propext`, `Quot.sound`, `Classical.choice`).
 - **THEN** the checker exits successfully, reports the verified change, and
   the verification result lists every verified claim with its theorem,
   artifacts, digests, and required suites
+
+#### Scenario: Long claim statement verifies without recursion failure
+- **WHEN** a valid manifest contains a long claim statement that exceeds
+  Lean's default `decide` recursion budget
+- **THEN** the generated checker closes the literal metadata bindings by
+  definitional equality, the authored proof and axiom reports verify, and
+  verification succeeds
 
 #### Scenario: Unproven or `sorry` proof rejected
 - **WHEN** an authored proof uses `sorry`, introduces an unproved axiom, or
@@ -203,7 +214,10 @@ standard axioms (`propext`, `Quot.sound`, `Classical.choice`).
 
 #### Scenario: Pruned Lean runtime verifies project-agnostic proofs
 - **WHEN** a valid proof is verified using the image's pruned Lean runtime
-- **THEN** the minimal Init closure (including its retained closure `.ir` files) compiles the embedded libraries, generated evidence, authored `by decide` proof, and checker, and the verifier emits success only after validating the reported allowed axioms
+- **THEN** the minimal Init closure (including its retained closure `.ir`
+  files) compiles the embedded libraries, generated evidence, authored
+  `by decide` proof, and checker, and the verifier emits success only after
+  validating the reported allowed axioms
 
 ### Requirement: Verified intent proof is a persisted gate input and visible result
 
