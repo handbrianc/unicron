@@ -55,6 +55,10 @@ enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Run the host-side tool bridge on the machine hosting Unicron
+    HostBridge(HostBridgeArgs),
+    /// Execute a command on the host through the configured host tool bridge
+    HostExec(HostExecArgs),
 }
 
 #[derive(clap::Args)]
@@ -117,6 +121,75 @@ enum ConfigCommand {
     Check,
 }
 
+#[derive(clap::Args)]
+struct HostBridgeArgs {
+    /// Unix socket path the bridge listens on (default
+    /// `~/.local/share/unicron-host-tools/bridge.sock`)
+    #[arg(long, value_name = "PATH")]
+    socket: Option<PathBuf>,
+
+    /// Container=host path prefix mapping for project commands (repeatable),
+    /// for example `--map /projects=/home/user/project`
+    #[arg(long = "map", value_name = "CONTAINER=HOST")]
+    maps: Vec<String>,
+
+    /// Colon-separated PATH prepended when resolving host tools (default adds
+    /// the bridge process PATH and `~/.local/bin`)
+    #[arg(long, value_name = "PATH")]
+    host_path: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct HostExecArgs {
+    /// Host command/tool name (for example `tar`, `zip`, `jar`, `java`)
+    tool: String,
+
+    /// Arguments passed verbatim to the host command
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
+}
+
+/// Default host-side socket path: `$HOME/.local/share/unicron-host-tools/bridge.sock`
+/// (or `/tmp/unicron-host-tools/bridge.sock` when HOME is unset). Compose
+/// mounts the host directory at `/run/unicron-host-tools`.
+fn default_host_bridge_socket() -> PathBuf {
+    match std::env::var_os("HOME") {
+        Some(home) if !home.is_empty() => {
+            PathBuf::from(home).join(".local/share/unicron-host-tools/bridge.sock")
+        }
+        _ => PathBuf::from("/tmp/unicron-host-tools/bridge.sock"),
+    }
+}
+
+fn parse_host_path_maps(raw: &[String]) -> anyhow::Result<Vec<(String, String)>> {
+    let mut maps = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let Some((container, host)) = entry.split_once('=') else {
+            bail!("invalid --map `{entry}`: expected CONTAINER=HOST");
+        };
+        let container = container.trim_end_matches('/');
+        let host = host.trim_end_matches('/');
+        if container.is_empty()
+            || host.is_empty()
+            || !container.starts_with('/')
+            || !host.starts_with('/')
+        {
+            bail!("invalid --map `{entry}`: both prefixes must be absolute paths");
+        }
+        maps.push((container.to_string(), host.to_string()));
+    }
+    Ok(maps)
+}
+
+async fn host_bridge(args: HostBridgeArgs) -> anyhow::Result<()> {
+    let socket = args.socket.unwrap_or_else(default_host_bridge_socket);
+    let maps = parse_host_path_maps(&args.maps)?;
+    eprintln!("unicron host-bridge listening on {}", socket.display());
+    unicron_server::hosttools::run_host_bridge(socket, maps, args.host_path)
+        .await
+        .map_err(|error| anyhow!(error))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -150,6 +223,11 @@ async fn main() -> anyhow::Result<()> {
         Command::Config { command } => match command {
             ConfigCommand::Check => config_check(),
         },
+        Command::HostBridge(args) => host_bridge(args).await,
+        Command::HostExec(args) => {
+            let code = unicron_server::hosttools::run_host_exec(args.tool, args.args).await;
+            std::process::exit(code);
+        }
     }
 }
 

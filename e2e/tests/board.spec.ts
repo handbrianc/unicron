@@ -1013,6 +1013,59 @@ test.describe("7.5 — blocked UX", () => {
     // Sanity: the session id was used above.
     expect(sessionId).toBeTruthy();
   });
+
+  test("host tool installation blocks with approve button and request-scoped sudo field", async ({
+    page,
+  }) => {
+    await gotoHydratedBoard(page);
+    const created = await api("POST", "/api/tickets", {
+      title: "host tool approval work",
+    });
+    const { id } = (await created.json()) as { id: string };
+    const escalated = await api("POST", `/api/tickets/${id}/escalate`, {
+      case: "host_tool_installation",
+      reason: "host tool `tar` requires installation approval",
+      evidence: ["host-tool:tar"],
+      host_tool: {
+        tool: "tar",
+        package_manager: "apt-get",
+        packages: ["tar"],
+        install_command: "sudo apt-get install -y --no-install-recommends tar",
+        requires_approval: true,
+        sudo_required: true,
+      },
+    });
+    expect(escalated.status).toBe(200);
+
+    const blockedCard = cardInColumn(page, id, "blocked");
+    await expect(blockedCard).toBeVisible();
+    await expect(blockedCard).toContainText("host tool installation");
+
+    await card(page, id).locator(".card-title").click();
+    const detail = page.locator(".detail");
+    const escalation = detail.locator(".escalation");
+    await expect(escalation).toContainText("Blocked — host tool installation");
+    const panel = detail.locator('[data-testid="host-tool-install"]');
+    await expect(panel).toBeVisible();
+    await expect(panel).toContainText("tar");
+    await expect(panel).toContainText("apt-get");
+    await expect(panel).toContainText("sudo apt-get install -y --no-install-recommends tar");
+    const password = panel.locator('[data-testid="host-tool-sudo-password"]');
+    await expect(password).toBeVisible();
+    await expect(password).toHaveAttribute("type", "password");
+
+    // The password is used only for this request and never stored or echoed.
+    await password.fill("e2e-sudo-pass");
+    await panel.locator('[data-testid="approve-host-tool"]').click();
+    await expect(cardInColumn(page, id, "idea")).toBeVisible();
+    await expect(cardInColumn(page, id, "blocked")).toHaveCount(0);
+    await expect(detail.locator(".escalation")).toHaveCount(0);
+
+    const detailResponse = await api("GET", `/api/tickets/${id}`);
+    const detailJson = (await detailResponse.json()) as { status: string };
+    expect(JSON.stringify(detailJson)).not.toContain("e2e-sudo-pass");
+    expect(detailJson.status).toBe("idea");
+  });
 });
 
 // --- audit-factory-runs — bestpractices audit ------------------------------

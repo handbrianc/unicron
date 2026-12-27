@@ -23,8 +23,9 @@ pub const DEFAULT_FAILURE_THRESHOLD: u32 = 3;
 /// capped, only the per-failure history).
 const FAILURE_HISTORY_CAP: usize = 20;
 
-/// The eight human-in-the-loop cases (config context). A ticket hits one of
-/// these and moves to blocked until a human resolves it.
+/// The nine human-in-the-loop cases (config context plus host tool
+/// installation). A ticket hits one of these and moves to blocked until a
+/// human resolves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EscalationCase {
@@ -44,10 +45,12 @@ pub enum EscalationCase {
     HighRiskPullRequest,
     /// 8. High-risk deployments (human review).
     HighRiskDeployment,
+    /// 9. Host tool installation requires human approval or sudo credentials.
+    HostToolInstallation,
 }
 
 impl EscalationCase {
-    pub const ALL: [EscalationCase; 8] = [
+    pub const ALL: [EscalationCase; 9] = [
         EscalationCase::ProposalApproval,
         EscalationCase::InitialArchitecture,
         EscalationCase::HighRiskArchitectureChange,
@@ -56,6 +59,7 @@ impl EscalationCase {
         EscalationCase::ContradictoryRequirements,
         EscalationCase::HighRiskPullRequest,
         EscalationCase::HighRiskDeployment,
+        EscalationCase::HostToolInstallation,
     ];
 
     /// Human-facing label, matching the spec's phrasing of the case.
@@ -69,8 +73,26 @@ impl EscalationCase {
             EscalationCase::ContradictoryRequirements => "contradictory requirements",
             EscalationCase::HighRiskPullRequest => "high-risk pull request",
             EscalationCase::HighRiskDeployment => "high-risk deployment",
+            EscalationCase::HostToolInstallation => "host tool installation",
         }
     }
+}
+
+/// A pending host tool installation request attached to a blocked ticket:
+/// what tool is missing, how the host would install it, and whether human
+/// approval or sudo credentials are required. Passwords are never stored here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostToolInstallRequest {
+    pub tool: String,
+    pub package_manager: String,
+    pub packages: Vec<String>,
+    pub install_command: String,
+    #[serde(default)]
+    pub requires_approval: bool,
+    #[serde(default)]
+    pub sudo_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// An escalation to be applied: the case, the human-readable reason, and any
@@ -80,6 +102,8 @@ pub struct Escalation {
     pub case: EscalationCase,
     pub reason: String,
     pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_tool: Option<HostToolInstallRequest>,
 }
 
 impl Escalation {
@@ -88,11 +112,17 @@ impl Escalation {
             case,
             reason: reason.into(),
             evidence: Vec::new(),
+            host_tool: None,
         }
     }
 
     pub fn with_evidence(mut self, evidence: Vec<String>) -> Self {
         self.evidence = evidence;
+        self
+    }
+
+    pub fn with_host_tool(mut self, host_tool: HostToolInstallRequest) -> Self {
+        self.host_tool = Some(host_tool);
         self
     }
 }
@@ -122,6 +152,7 @@ pub fn escalate(
         case: escalation.case,
         reason: escalation.reason.clone(),
         evidence: escalation.evidence.clone(),
+        host_tool: escalation.host_tool.clone(),
         prior_status: from,
         blocked_at: time::now(),
     });
@@ -513,6 +544,36 @@ mod tests {
             Status::Verifying,
             &events,
         );
+    }
+
+    #[test]
+    fn escalation_case_9_host_tool_installation_blocks_with_request() {
+        let mut ticket = verifying_ticket();
+        let request = HostToolInstallRequest {
+            tool: "zip".to_string(),
+            package_manager: "apt-get".to_string(),
+            packages: vec!["zip".to_string()],
+            install_command: "sudo apt-get install -y --no-install-recommends zip".to_string(),
+            requires_approval: true,
+            sudo_required: true,
+            reason: None,
+        };
+        let escalation = Escalation::new(
+            EscalationCase::HostToolInstallation,
+            "host tool `zip` requires installation approval",
+        )
+        .with_host_tool(request.clone());
+        let events = escalate(&mut ticket, escalation, Actor::system()).unwrap();
+        assert_blocked(
+            &ticket,
+            EscalationCase::HostToolInstallation,
+            Status::Verifying,
+            &events,
+        );
+        assert_eq!(ticket.blocked.as_ref().unwrap().host_tool, Some(request));
+        let json = serde_json::to_string(&ticket).unwrap();
+        let decoded: Ticket = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.blocked, ticket.blocked);
     }
 
     fn assert_blocked(

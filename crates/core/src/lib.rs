@@ -53,8 +53,8 @@ pub use audit::{
     PracticeAttestationStatus, QaAdherence, StepOutcome,
 };
 pub use escalation::{
-    DEFAULT_FAILURE_THRESHOLD, Escalation, EscalationCase, escalate, failing_tests, failure_loop,
-    proposal_awaiting_approval, record_failure, resume,
+    DEFAULT_FAILURE_THRESHOLD, Escalation, EscalationCase, HostToolInstallRequest, escalate,
+    failing_tests, failure_loop, proposal_awaiting_approval, record_failure, resume,
 };
 pub use event::{
     ActionOutcome, Actor, ActorRole, DomainEvent, EventKind, NATS_SUBJECT_PREFIX,

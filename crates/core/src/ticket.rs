@@ -510,6 +510,10 @@ pub struct BlockInfo {
     pub evidence: Vec<String>,
     pub prior_status: Status,
     pub blocked_at: DateTime<Utc>,
+    /// Typed host tool installation request when `case` is
+    /// `HostToolInstallation`; serde-defaulted for older stored blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_tool: Option<crate::escalation::HostToolInstallRequest>,
 }
 
 /// One recorded step failure: what failed and links to the failing sessions

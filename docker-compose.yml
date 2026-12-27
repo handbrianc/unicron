@@ -119,6 +119,12 @@ services:
       # default loopback names/IPs, comma-separated (needed when the browser
       # reaches the dashboard through a LAN hostname/IP).
       UNICRON_TERMINAL_ALLOWED_HOSTS: ${UNICRON_TERMINAL_ALLOWED_HOSTS:-}
+      # Host tool bridge socket inside this container. Agent shells use the
+      # image's host-command shims and `unicron host-exec`, which talk to the
+      # host-side `unicron host-bridge` process over this mounted socket.
+      # Host package installation happens there; sudo credentials are piped
+      # for a single approved install and never stored.
+      UNICRON_HOST_TOOLS_SOCKET: ${UNICRON_HOST_TOOLS_SOCKET:-/run/unicron-host-tools/bridge.sock}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -131,6 +137,11 @@ services:
       # Pre-create ~/project as the host user so Docker does not create it
       # root-owned; existing root-owned trees need a one-time host chown.
       - ${UNICRON_PROJECTS_HOST_PATH:-~/project}:${UNICRON_PROJECTS_ROOT:-/projects}
+      # Host tool bridge socket directory (host path mounted into the app):
+      # pre-create the host directory as the runtime user so the host bridge
+      # can bind its socket. Override the source with
+      # UNICRON_HOST_TOOLS_HOST_DIR when the bridge lives elsewhere.
+      - ${UNICRON_HOST_TOOLS_HOST_DIR:-~/.local/share/unicron-host-tools}:/run/unicron-host-tools
       - lean-verifier-socket:/run/lean-verifier
       # Durable OpenCode state: sessions, messages, and the OpenCode database
       # live in named volumes and survive app container recreation. The

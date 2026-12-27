@@ -19,7 +19,8 @@
 
 use unicron_core::{
     Actor, BestPracticesAudit, DEFAULT_FAILURE_THRESHOLD, DomainEvent, Escalation, EscalationCase,
-    Ticket, TransitionError, escalate, failing_tests, failure_loop, record_failure,
+    HostToolInstallRequest, Ticket, TransitionError, escalate, failing_tests, failure_loop,
+    record_failure,
 };
 
 /// What a role's step produced — the input to the escalation engine.
@@ -65,6 +66,15 @@ pub enum OutcomeKind {
         reason: String,
         evidence: Vec<String>,
     },
+    /// A required host tool is missing and its installation requires human
+    /// approval or sudo credentials.
+    HostToolMissing {
+        tool: String,
+        request: HostToolInstallRequest,
+    },
+    /// A previously missing host tool is now available; the role step can be
+    /// retried at the same status.
+    HostToolReady { tool: String },
 }
 
 impl RoleOutcome {
@@ -144,6 +154,30 @@ impl RoleOutcome {
                 reason: reason.into(),
                 evidence,
             },
+            change_id: None,
+            audit: None,
+        }
+    }
+
+    /// A missing host tool whose installation requires human approval.
+    pub fn host_tool_missing(
+        session_id: impl Into<String>,
+        tool: String,
+        request: HostToolInstallRequest,
+    ) -> Self {
+        Self {
+            session_id: Some(session_id.into()),
+            kind: OutcomeKind::HostToolMissing { tool, request },
+            change_id: None,
+            audit: None,
+        }
+    }
+
+    /// A previously missing host tool is now available on the host.
+    pub fn host_tool_ready(session_id: impl Into<String>, tool: String) -> Self {
+        Self {
+            session_id: Some(session_id.into()),
+            kind: OutcomeKind::HostToolReady { tool },
             change_id: None,
             audit: None,
         }
@@ -240,6 +274,24 @@ impl EscalationEngine {
                     .with_evidence(evidence);
                 escalate(ticket, escalation, actor)
             }
+            OutcomeKind::HostToolMissing { tool, request } => {
+                let mut evidence = vec![
+                    format!("host-tool:{tool}"),
+                    format!("install-command:{}", request.install_command),
+                ];
+                evidence.extend(outcome.session_evidence());
+                let escalation = Escalation::new(
+                    EscalationCase::HostToolInstallation,
+                    format!(
+                        "host tool `{tool}` requires installation approval: {}",
+                        request.install_command
+                    ),
+                )
+                .with_host_tool(request.clone())
+                .with_evidence(evidence);
+                escalate(ticket, escalation, actor)
+            }
+            OutcomeKind::HostToolReady { .. } => Ok(Vec::new()),
         }
     }
 }
@@ -316,6 +368,68 @@ mod tests {
                 impler(),
             )
             .expect("skipped is not a failure");
+        assert!(events.is_empty());
+        assert_eq!(ticket.status, Status::Verifying);
+        assert_eq!(ticket.consecutive_failures, 0);
+        assert!(ticket.failure_history.is_empty());
+        assert!(ticket.blocked.is_none());
+    }
+
+    #[test]
+    fn host_tool_missing_escalates_for_installation_approval() {
+        let mut ticket = verifying_ticket();
+        let request = HostToolInstallRequest {
+            tool: "zip".to_string(),
+            package_manager: "apt".to_string(),
+            packages: vec!["zip".to_string()],
+            install_command: "sudo apt-get install -y zip".to_string(),
+            requires_approval: true,
+            sudo_required: true,
+            reason: Some("implementer needs zip to package the release".to_string()),
+        };
+        let engine = EscalationEngine::default();
+        let events = engine
+            .apply(
+                &mut ticket,
+                &RoleOutcome::host_tool_missing("impl-1", "zip".to_string(), request.clone()),
+                impler(),
+            )
+            .expect("host tool installation escalation");
+        assert_eq!(ticket.status, Status::Blocked);
+        let blocked = ticket.blocked.as_ref().expect("blocked");
+        assert_eq!(blocked.case, EscalationCase::HostToolInstallation);
+        assert!(blocked.reason.contains("`zip`"));
+        assert!(blocked.reason.contains(&request.install_command));
+        assert_eq!(blocked.host_tool, Some(request.clone()));
+        assert_eq!(blocked.prior_status, Status::Verifying);
+        assert_eq!(
+            blocked.evidence,
+            vec![
+                "host-tool:zip".to_string(),
+                format!("install-command:{}", request.install_command),
+                "session:impl-1".to_string(),
+            ]
+        );
+        assert!(events.iter().any(|event| matches!(
+            event.kind,
+            unicron_core::EventKind::Escalated {
+                case: EscalationCase::HostToolInstallation,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn host_tool_ready_is_a_non_failure_with_no_status_change() {
+        let mut ticket = verifying_ticket();
+        let engine = EscalationEngine::new(1);
+        let events = engine
+            .apply(
+                &mut ticket,
+                &RoleOutcome::host_tool_ready("impl-1", "zip".to_string()),
+                impler(),
+            )
+            .expect("host tool ready is not a failure");
         assert!(events.is_empty());
         assert_eq!(ticket.status, Status::Verifying);
         assert_eq!(ticket.consecutive_failures, 0);

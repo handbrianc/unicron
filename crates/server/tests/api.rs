@@ -317,6 +317,20 @@ fn project_app(
     projects_root: Option<PathBuf>,
     base_url: &str,
 ) -> (TestApp, Arc<InMemoryFactoryStateStore>) {
+    project_app_with_host_tools(
+        binding,
+        projects_root,
+        base_url,
+        Arc::new(unicron_server::hosttools::DirectHostToolBackend::new()),
+    )
+}
+
+fn project_app_with_host_tools(
+    binding: Option<PathBuf>,
+    projects_root: Option<PathBuf>,
+    base_url: &str,
+    host_tools: Arc<dyn unicron_server::hosttools::HostToolBackend>,
+) -> (TestApp, Arc<InMemoryFactoryStateStore>) {
     let transcripts = Arc::new(InMemoryTranscriptStore::new());
     let factory_state = Arc::new(InMemoryFactoryStateStore::new());
     let bootstrap = Arc::new(TestBootstrap::default());
@@ -345,6 +359,7 @@ fn project_app(
         best_practices_library: None,
         terminal_enabled: false,
         terminal_allowed_hosts: Vec::new(),
+        host_tools,
     };
     let router = build_router(services.clone());
     (
@@ -948,6 +963,210 @@ async fn escalate_and_resume_move_the_ticket() {
 
     // Resuming a flowing ticket is refused.
     let (status, refusal) = post(&app, &format!("/api/tickets/{id}/resume"), json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["code"], "invalid_state");
+}
+
+/// Deterministic host-tool backend for approval endpoint tests: records
+/// install requests and accepts only the configured password.
+struct FakeHostTools {
+    installs: Mutex<Vec<(String, Option<String>)>>,
+    password: String,
+}
+
+impl FakeHostTools {
+    fn new(password: &str) -> Arc<Self> {
+        Arc::new(Self {
+            installs: Mutex::new(Vec::new()),
+            password: password.to_string(),
+        })
+    }
+
+    fn installs(&self) -> Vec<(String, Option<String>)> {
+        self.installs.lock().unwrap().clone()
+    }
+}
+
+impl unicron_server::hosttools::HostToolBackend for FakeHostTools {
+    fn probe<'a>(
+        &'a self,
+        tool: &'a str,
+    ) -> BoxFuture<'a, Result<unicron_server::hosttools::HostProbe, String>> {
+        Box::pin(async move {
+            Ok(unicron_server::hosttools::HostProbe {
+                tool: tool.to_string(),
+                available: false,
+                path: None,
+                plan: Some(unicron_core::HostToolInstallRequest {
+                    tool: tool.to_string(),
+                    package_manager: "apt-get".to_string(),
+                    packages: vec![tool.to_string()],
+                    install_command: format!(
+                        "sudo apt-get install -y --no-install-recommends {tool}"
+                    ),
+                    requires_approval: true,
+                    sudo_required: true,
+                    reason: None,
+                }),
+            })
+        })
+    }
+
+    fn run<'a>(
+        &'a self,
+        tool: &'a str,
+        _args: Vec<String>,
+        _cwd: PathBuf,
+    ) -> BoxFuture<'a, Result<unicron_server::hosttools::HostRunResult, String>> {
+        Box::pin(async move { Err(format!("unexpected run of {tool} in approval test")) })
+    }
+
+    fn install<'a>(
+        &'a self,
+        tool: &'a str,
+        password: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<unicron_server::hosttools::HostInstallResult, String>> {
+        Box::pin(async move {
+            self.installs
+                .lock()
+                .unwrap()
+                .push((tool.to_string(), password.map(str::to_string)));
+            let accepted = password == Some(self.password.as_str());
+            Ok(unicron_server::hosttools::HostInstallResult {
+                tool: tool.to_string(),
+                success: accepted,
+                output: if accepted {
+                    "Setting up zip ...".to_string()
+                } else {
+                    "Sorry, try again.".to_string()
+                },
+                message: if accepted {
+                    "installed host tool `zip`".to_string()
+                } else if password.is_none() {
+                    "sudo credentials are required".to_string()
+                } else {
+                    "sudo authentication failed".to_string()
+                },
+                available: accepted,
+                plan: None,
+                credentials_required: !accepted && password.is_none(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn host_tool_installation_approval_uses_password_once_and_resumes() {
+    let (_dir, project) = tmp_project();
+    let backend = FakeHostTools::new("s3cr3t-pass");
+    let (app, _) = project_app_with_host_tools(
+        Some(project.clone()),
+        None,
+        "http://127.0.0.1:1",
+        backend.clone(),
+    );
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "needs zip"})).await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let host_tool = json!({
+        "tool": "zip",
+        "package_manager": "apt-get",
+        "packages": ["zip"],
+        "install_command": "sudo apt-get install -y --no-install-recommends zip",
+        "requires_approval": true,
+        "sudo_required": true,
+    });
+    let (status, blocked) = post(
+        &app,
+        &format!("/api/tickets/{id}/escalate"),
+        json!({
+            "case": "host_tool_installation",
+            "reason": "host tool `zip` requires installation approval",
+            "evidence": ["host-tool:zip"],
+            "host_tool": host_tool,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+    assert_eq!(blocked["status"], "blocked");
+    assert_eq!(blocked["blocked"]["case"], "host_tool_installation");
+    assert_eq!(blocked["blocked"]["host_tool"]["tool"], "zip");
+    assert_eq!(
+        blocked["blocked"]["host_tool"]["install_command"],
+        "sudo apt-get install -y --no-install-recommends zip"
+    );
+
+    // A missing password fails (or asks for credentials) and leaves the
+    // ticket blocked; the response never contains a password.
+    let (status, refusal) = post(
+        &app,
+        &format!("/api/tickets/{id}/host-tool/approve"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+    assert_eq!(refusal["code"], "sudo_credentials_required");
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["status"], "blocked");
+    assert_eq!(detail["blocked"]["host_tool"]["tool"], "zip");
+
+    // A wrong password keeps the ticket blocked too.
+    let (status, refusal) = post(
+        &app,
+        &format!("/api/tickets/{id}/host-tool/approve"),
+        json!({"sudo_password": "wrong-pass"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["code"], "host_tool_install_failed");
+    assert!(!refusal.to_string().contains("wrong-pass"), "{refusal}");
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["status"], "blocked");
+
+    // The right password installs once and resumes the ticket to its prior
+    // status; no persisted state or event contains the credential.
+    let (status, resumed) = post(
+        &app,
+        &format!("/api/tickets/{id}/host-tool/approve"),
+        json!({"sudo_password": "s3cr3t-pass", "approved_by": "operator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["status"], "idea");
+    assert!(resumed["blocked"].is_null(), "{resumed}");
+    assert_eq!(
+        backend.installs(),
+        vec![
+            ("zip".to_string(), None),
+            ("zip".to_string(), Some("wrong-pass".to_string())),
+            ("zip".to_string(), Some("s3cr3t-pass".to_string())),
+        ]
+    );
+    let stored = app
+        .services
+        .tickets
+        .get(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let serialized = serde_json::to_string(&stored).unwrap();
+    assert!(!serialized.contains("s3cr3t-pass"), "{serialized}");
+    assert!(!serialized.contains("wrong-pass"), "{serialized}");
+    assert!(
+        stored
+            .events
+            .iter()
+            .any(|event| event.kind.name() == "escalation_resolved"),
+        "resume event missing"
+    );
+
+    // Approving a ticket that is not blocked on host tool installation is
+    // refused cleanly.
+    let (status, refusal) = post(
+        &app,
+        &format!("/api/tickets/{id}/host-tool/approve"),
+        json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
     assert_eq!(refusal["code"], "invalid_state");
 }
@@ -2155,6 +2374,7 @@ async fn a_storage_failure_between_read_and_publish_emits_no_trigger() {
         best_practices_library: None,
         terminal_enabled: false,
         terminal_allowed_hosts: Vec::new(),
+        host_tools: Arc::new(unicron_server::hosttools::DirectHostToolBackend::new()),
     };
     let app = TestApp {
         router: build_router(services.clone()),
@@ -3679,6 +3899,7 @@ async fn a_failed_persistence_can_be_retried_even_if_it_committed() {
             best_practices_library: None,
             terminal_enabled: false,
             terminal_allowed_hosts: Vec::new(),
+            host_tools: Arc::new(unicron_server::hosttools::DirectHostToolBackend::new()),
         };
         let app = TestApp {
             router: build_router(services.clone()),
@@ -3763,6 +3984,7 @@ async fn a_resumed_create_preserves_the_folder_when_bootstrap_fails() {
             best_practices_library: None,
             terminal_enabled: false,
             terminal_allowed_hosts: Vec::new(),
+            host_tools: Arc::new(unicron_server::hosttools::DirectHostToolBackend::new()),
         };
         let app = TestApp {
             router: build_router(services.clone()),
@@ -3840,6 +4062,7 @@ fn restarted_services(app: &TestApp) -> AppServices {
         best_practices_library: app.services.best_practices_library.clone(),
         terminal_enabled: app.services.terminal_enabled,
         terminal_allowed_hosts: app.services.terminal_allowed_hosts.clone(),
+        host_tools: app.services.host_tools.clone(),
     }
 }
 

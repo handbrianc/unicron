@@ -169,6 +169,10 @@ pub fn build_router(services: AppServices) -> Router {
         .route("/api/tickets/{id}", get(crate::api::ticket_detail))
         .route("/api/tickets/{id}/advance", post(crate::api::advance))
         .route("/api/tickets/{id}/approve", post(crate::api::approve))
+        .route(
+            "/api/tickets/{id}/host-tool/approve",
+            post(crate::api::approve_host_tool),
+        )
         .route("/api/tickets/{id}/escalate", post(crate::api::escalate))
         .route("/api/tickets/{id}/resume", post(crate::api::resume))
         .route("/api/tickets/{id}/stop", post(crate::api::stop_sessions))

@@ -2811,6 +2811,7 @@ fn detail_view(
     let resume_id = data.id.clone();
     let stop_id = data.id.clone();
     let approve_id = data.id.clone();
+    let host_tool_approve_id = data.id.clone();
     // The detail's id is the ticket's — the session-open action targets the
     // ticket (the server picks the role).
     let ticket_id = data.id.clone();
@@ -2821,8 +2822,8 @@ fn detail_view(
     let stop_detail_refresh = detail_refresh.clone();
     let approve_board_refresh = board_refresh.clone();
     let approve_detail_refresh = detail_refresh.clone();
-    let session_board_refresh = board_refresh;
-    let session_detail_refresh = detail_refresh;
+    let session_board_refresh = board_refresh.clone();
+    let session_detail_refresh = detail_refresh.clone();
     // Same-origin deep links: the OpenCode session page is reached through
     // this dashboard's own reverse proxy under `/opencode/?session={id}`, from
     // any browser that can reach the board, with no published OpenCode port
@@ -2861,6 +2862,9 @@ fn detail_view(
                 let resume_detail_refresh = resume_detail_refresh.clone();
                 let stop_board_refresh = stop_board_refresh.clone();
                 let stop_detail_refresh = stop_detail_refresh.clone();
+                let host_tool_id = host_tool_approve_id.clone();
+                let host_tool_board_refresh = board_refresh.clone();
+                let host_tool_detail_refresh = detail_refresh.clone();
                 view! {
                     <div class="escalation">
                         <p>
@@ -2874,6 +2878,74 @@ fn detail_view(
                                 .map(|item| view! { <li>{item.clone()}</li> })
                                 .collect::<Vec<_>>()}
                         </ul>
+                        {blocked.host_tool.clone().map(|request| {
+                            let sudo_password = RwSignal::new(String::new());
+                            let host_tool_id = host_tool_id.clone();
+                            let host_tool_board_refresh = host_tool_board_refresh.clone();
+                            let host_tool_detail_refresh = host_tool_detail_refresh.clone();
+                            view! {
+                                <div class="host-tool-install" data-testid="host-tool-install">
+                                    <p><strong>"Host tool installation required"</strong></p>
+                                    <dl class="host-tool-details">
+                                        <dt>"Tool"</dt>
+                                        <dd>{request.tool.clone()}</dd>
+                                        <dt>"Package manager"</dt>
+                                        <dd>{request.package_manager.clone()}</dd>
+                                        <dt>"Packages"</dt>
+                                        <dd>{request.packages.join(", ")}</dd>
+                                        <dt>"Install command"</dt>
+                                        <dd><code>{request.install_command.clone()}</code></dd>
+                                    </dl>
+                                    {request.reason.clone().map(|reason| {
+                                        view! { <p class="muted">{reason}</p> }
+                                    })}
+                                    {request.sudo_required.then(|| {
+                                        view! {
+                                            <div class="host-tool-sudo-fields">
+                                                <label
+                                                    class="intake-label"
+                                                    for="host-tool-sudo-password"
+                                                >
+                                                    "Sudo password (used only for this install; never stored)"
+                                                </label>
+                                                <input
+                                                    id="host-tool-sudo-password"
+                                                    class="input host-tool-sudo"
+                                                    type="password"
+                                                    autocomplete="off"
+                                                    data-testid="host-tool-sudo-password"
+                                                    bind:value=sudo_password
+                                                />
+                                            </div>
+                                        }
+                                    })}
+                                    <div class="card-actions">
+                                        <button
+                                            class="button primary"
+                                            data-testid="approve-host-tool"
+                                            on:click=move |_| {
+                                                let password = sudo_password.get_untracked();
+                                                let password = (!password.is_empty()).then_some(password);
+                                                sudo_password.set(String::new());
+                                                run_action(
+                                                    crate::app::fns::approve_host_tool_install(
+                                                        host_tool_id.clone(),
+                                                        password,
+                                                    ),
+                                                    board,
+                                                    host_tool_board_refresh.clone(),
+                                                    detail,
+                                                    host_tool_detail_refresh.clone(),
+                                                    message,
+                                                );
+                                            }
+                                        >
+                                            "Approve installation"
+                                        </button>
+                                    </div>
+                                </div>
+                            }
+                        })}
                         <div class="card-actions">
                             <button
                                 class="button"

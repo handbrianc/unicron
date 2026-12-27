@@ -208,6 +208,9 @@ pub enum Verdict {
     /// not needed for its role and skipped the role work without modifying
     /// files (design D3).
     NotNeeded { reason: String },
+    /// `unicron-verdict: host-tool-missing: <tool>`: a required host tool is
+    /// unavailable, so the runner asks the host bridge to provide it.
+    HostToolMissing { tool: String },
 }
 
 /// Parses the step's verdict out of a transcript: the run's terminal idle
@@ -296,8 +299,26 @@ fn parse_verdict_line(line: &str) -> Option<Verdict> {
         head if head.eq_ignore_ascii_case("not-needed") => Some(Verdict::NotNeeded {
             reason: detail.unwrap_or_else(|| "agent reported the ticket is not needed".into()),
         }),
+        head if head.eq_ignore_ascii_case("host-tool-missing") => {
+            let tool = detail.as_deref()?.split_whitespace().next()?;
+            valid_host_tool_name(tool).then(|| Verdict::HostToolMissing {
+                tool: tool.to_string(),
+            })
+        }
         _ => None,
     }
+}
+
+/// A host tool name is a single plain token: starts with an ASCII letter or
+/// digit and continues with ASCII letters, digits, `.`, `_`, `+`, or `-`. No
+/// path separators or whitespace.
+fn valid_host_tool_name(tool: &str) -> bool {
+    let mut chars = tool.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
 }
 
 /// Parses the bestpractices document selection out of the document-selection
@@ -1218,6 +1239,9 @@ fn audit_step_outcome(kind: &OutcomeKind) -> StepOutcome {
         OutcomeKind::Failed { .. } => StepOutcome::Failed,
         OutcomeKind::FailingTests { .. } => StepOutcome::FailingTests,
         OutcomeKind::ContradictoryRequirements { .. } => StepOutcome::ContradictoryRequirements,
+        OutcomeKind::HostToolMissing { .. } | OutcomeKind::HostToolReady { .. } => {
+            StepOutcome::HostTool
+        }
     }
 }
 
@@ -1269,7 +1293,8 @@ fn verdict_protocol_block() -> &'static str {
      End your final message with a machine-readable verdict line \
      (`unicron-verdict: ok`, `unicron-verdict: failed: <summary>`, \
      `unicron-verdict: failing-tests: <summary>`, \
-     `unicron-verdict: contradictory-requirements: <reason>`, or, only when \
+     `unicron-verdict: contradictory-requirements: <reason>`, \
+     `unicron-verdict: host-tool-missing: <tool>`, or, only when \
      the ticket is not needed for your role and you perform no work and make \
      no file changes, `unicron-verdict: not-needed: <reason>`). \
      Write the verdict on its own final plain line with no backticks, code \
@@ -1307,8 +1332,13 @@ fn operating_rules_block() -> &'static str {
      - When requirements already determine the choice, choose one sensible default rather \
      than enumerating alternatives.\n\
      - Do not re-derive facts already present in the ticket context.\n\
-     - Do not probe speculatively for environment tools; after a missing utility, fall \
-     back once to a simpler available approach.\n\
+     - Run host toolchain and Unix utilities on the host through the host bridge: common \
+     commands (`tar`, `zip`, `unzip`, `jar`, `java`, `javac`, `mvn`) are PATH shims \
+     executing on the host, and any other host tool can be run as \
+     `unicron host-exec <tool> [args...]`; do not install tools in the container. If a host \
+     command reports `UNICRON_HOST_TOOL_MISSING: <tool>` or a required host tool is \
+     unavailable, end with `unicron-verdict: host-tool-missing: <tool>` instead of falling \
+     back or reporting a generic failure, because Unicron requests the host install it.\n\
      - Avoid redundant reading: rely on the ticket context and change artifacts already in \
      this session; do not open OpenSpec workflow-guide skills or CLI help unless a required \
      step is otherwise unclear, prefer `openspec instructions` when CLI guidance is needed, \
@@ -1634,6 +1664,30 @@ pub trait ProjectLifecycle: Send + Sync {
     ) -> BoxFuture<'a, Result<LifecycleReport, String>>;
 }
 
+/// The result of asking the host to provide a tool a role step reported
+/// missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostToolInstallOutcome {
+    /// The tool is already present on the host.
+    AlreadyAvailable,
+    /// The host installed the tool without requiring approval.
+    Installed,
+    /// Installing the tool requires human approval or sudo credentials.
+    ApprovalRequired(unicron_core::HostToolInstallRequest),
+    /// Installing the tool failed.
+    Failed(String),
+}
+
+/// Host-side tool provisioning port: the runner asks the host bridge to make
+/// a missing tool available, receiving either readiness, an install request
+/// requiring approval, or a failure.
+pub trait HostToolProvisioner: Send + Sync {
+    fn request_tool_install<'a>(
+        &'a self,
+        tool: &'a str,
+    ) -> BoxFuture<'a, Result<HostToolInstallOutcome, String>>;
+}
+
 /// Tuning for a [`RoleRunner`].
 #[derive(Clone)]
 pub struct RunnerOptions {
@@ -1692,6 +1746,9 @@ pub struct RunnerOptions {
     /// `None` leaves the lifecycle input unset, so a Done advance is refused
     /// by the gate's lifecycle criterion.
     pub lifecycle: Option<Arc<dyn ProjectLifecycle>>,
+    /// Host-side tool provisioning port for `host-tool-missing` verdicts.
+    /// `None` turns the missing tool into a failed step.
+    pub host_tools: Option<Arc<dyn HostToolProvisioner>>,
 }
 
 impl std::fmt::Debug for RunnerOptions {
@@ -1715,6 +1772,10 @@ impl std::fmt::Debug for RunnerOptions {
                 "lifecycle",
                 &self.lifecycle.as_ref().map(|_| "ProjectLifecycle"),
             )
+            .field(
+                "host_tools",
+                &self.host_tools.as_ref().map(|_| "HostToolProvisioner"),
+            )
             .finish()
     }
 }
@@ -1734,6 +1795,7 @@ impl Default for RunnerOptions {
             proof_verifier_socket: None,
             finalizer: None,
             lifecycle: None,
+            host_tools: None,
         }
     }
 }
@@ -1919,6 +1981,7 @@ pub struct RoleRunner<Q, G, R, F> {
     proof_verifier_socket: Option<PathBuf>,
     finalizer: Option<Arc<dyn TranscriptFinalizer>>,
     lifecycle: Option<Arc<dyn ProjectLifecycle>>,
+    host_tools: Option<Arc<dyn HostToolProvisioner>>,
     selection_cache: Mutex<HashMap<SelectionCacheKey, CachedSelection>>,
 }
 
@@ -1956,6 +2019,7 @@ where
             proof_verifier_socket: options.proof_verifier_socket,
             finalizer: options.finalizer,
             lifecycle: options.lifecycle,
+            host_tools: options.host_tools,
             selection_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -2252,6 +2316,20 @@ where
                 if delegated && ticket.status.default_role().is_some() {
                     let trigger = WorkTrigger::for_status(ticket.id, ticket.status);
                     info!(ticket = %ticket.id, to = %ticket.status, "delegating to the next role");
+                    self.queue.publish(trigger).await?;
+                }
+                // A ready host tool retries the same role step at the same
+                // status (the persisted step did not advance).
+                if matches!(&outcome.kind, OutcomeKind::HostToolReady { .. })
+                    && ticket.status == step_start_status
+                    && ticket.status.default_role().is_some()
+                {
+                    let trigger = WorkTrigger::for_status(ticket.id, ticket.status);
+                    info!(
+                        ticket = %ticket.id,
+                        status = %ticket.status,
+                        "retrying role after host tool install"
+                    );
                     self.queue.publish(trigger).await?;
                 }
             }
@@ -2562,7 +2640,10 @@ where
             step_action(role),
             match outcome.kind {
                 OutcomeKind::Completed => ActionOutcome::Succeeded,
-                OutcomeKind::Skipped { .. } => ActionOutcome::Skipped,
+                OutcomeKind::Skipped { .. } | OutcomeKind::HostToolReady { .. } => {
+                    ActionOutcome::Skipped
+                }
+                OutcomeKind::HostToolMissing { .. } => ActionOutcome::Escalated,
                 _ => ActionOutcome::Failed,
             },
         );
@@ -3318,6 +3399,37 @@ where
                 audit.needed = Some(true);
                 RoleOutcome::contradictory_requirements(handle.session_id, reason, Vec::new())
             }
+            Verdict::HostToolMissing { tool } => {
+                audit.needed = Some(true);
+                match self.host_tools.as_ref() {
+                    None => RoleOutcome::failed(
+                        Some(handle.session_id),
+                        format!(
+                            "host tool `{tool}` is missing and no host tool provisioner is configured"
+                        ),
+                        vec![format!("host-tool:{tool}")],
+                    ),
+                    Some(provisioner) => match provisioner.request_tool_install(&tool).await {
+                        Ok(
+                            HostToolInstallOutcome::AlreadyAvailable
+                            | HostToolInstallOutcome::Installed,
+                        ) => RoleOutcome::host_tool_ready(handle.session_id, tool),
+                        Ok(HostToolInstallOutcome::ApprovalRequired(request)) => {
+                            RoleOutcome::host_tool_missing(handle.session_id, tool, request)
+                        }
+                        Ok(HostToolInstallOutcome::Failed(message)) => RoleOutcome::failed(
+                            Some(handle.session_id),
+                            format!("could not install host tool `{tool}`: {message}"),
+                            vec![format!("host-tool:{tool}")],
+                        ),
+                        Err(error) => RoleOutcome::failed(
+                            Some(handle.session_id),
+                            format!("host tool install request for `{tool}` failed: {error}"),
+                            vec![format!("host-tool:{tool}")],
+                        ),
+                    },
+                }
+            }
         };
         attach_step_audit(audit, role, ticket.status, outcome)
     }
@@ -3525,6 +3637,46 @@ mod tests {
 
     fn passing_lifecycle_option() -> Option<Arc<dyn ProjectLifecycle>> {
         Some(Arc::new(PassingLifecycle))
+    }
+
+    struct FakeHostToolProvisioner {
+        reply: Result<HostToolInstallOutcome, String>,
+        requested: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HostToolProvisioner for FakeHostToolProvisioner {
+        fn request_tool_install<'a>(
+            &'a self,
+            tool: &'a str,
+        ) -> BoxFuture<'a, Result<HostToolInstallOutcome, String>> {
+            Box::pin(async move {
+                self.requested.lock().unwrap().push(tool.to_string());
+                self.reply.clone()
+            })
+        }
+    }
+
+    fn host_tool_runner(
+        reply: Result<HostToolInstallOutcome, String>,
+    ) -> (TestRunner, Arc<Mutex<Vec<String>>>) {
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                proof_verifier: Some(fake_verified_proof),
+                lifecycle: passing_lifecycle_option(),
+                host_tools: Some(Arc::new(FakeHostToolProvisioner {
+                    reply,
+                    requested: requested.clone(),
+                })),
+                ..RunnerOptions::default()
+            },
+        );
+        (runner, requested)
     }
 
     enum LifecycleOutcome {
@@ -4785,6 +4937,130 @@ mod tests {
                 to: Status::FrontendEngineer,
             }
         )));
+    }
+
+    #[tokio::test]
+    async fn host_tool_missing_with_approval_required_blocks_with_the_request() {
+        let request = unicron_core::HostToolInstallRequest {
+            tool: "zip".to_string(),
+            package_manager: "apt".to_string(),
+            packages: vec!["zip".to_string()],
+            install_command: "sudo apt-get install -y zip".to_string(),
+            requires_approval: true,
+            sudo_required: true,
+            reason: Some("packaging needs zip".to_string()),
+        };
+        let (runner, requested) = host_tool_runner(Ok(HostToolInstallOutcome::ApprovalRequired(
+            request.clone(),
+        )));
+        let mut ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "packaging failed\nunicron-verdict: host-tool-missing: zip",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Blocked);
+        assert_eq!(saved.consecutive_failures, 0);
+        let blocked = saved.blocked.as_ref().expect("blocked");
+        assert_eq!(blocked.case, EscalationCase::HostToolInstallation);
+        assert_eq!(blocked.host_tool, Some(request));
+        assert_eq!(blocked.prior_status, Status::Implementing);
+        assert!(
+            blocked.reason.contains("`zip`")
+                && blocked.reason.contains("sudo apt-get install -y zip")
+        );
+        assert_eq!(*requested.lock().unwrap(), vec!["zip".to_string()]);
+        assert!(
+            runner.queue().receive().await.unwrap().is_none(),
+            "a blocked ticket delegates nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_tool_ready_keeps_status_and_republishes_the_same_status_trigger() {
+        for outcome in [
+            HostToolInstallOutcome::AlreadyAvailable,
+            HostToolInstallOutcome::Installed,
+        ] {
+            let (runner, requested) = host_tool_runner(Ok(outcome));
+            let mut ticket = ticket_in(Status::Implementing);
+            let ticket_id = ticket.id;
+            runner.repo().save(&mut ticket).await.unwrap();
+            runner.gateway().set_transcript(vec![assistant_entry(
+                "packaging failed\nunicron-verdict: host-tool-missing: zip",
+            )]);
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+                .await
+                .unwrap();
+
+            runner.run_once().await.unwrap();
+
+            let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+            assert_eq!(
+                saved.status,
+                Status::Implementing,
+                "the ready tool does not advance the status"
+            );
+            assert_eq!(saved.consecutive_failures, 0);
+            assert!(saved.failure_history.is_empty());
+            assert!(saved.blocked.is_none());
+            assert_eq!(*requested.lock().unwrap(), vec!["zip".to_string()]);
+            let retried = runner
+                .queue()
+                .receive()
+                .await
+                .unwrap()
+                .expect("same-status retry trigger");
+            assert_eq!(retried.ticket_id, ticket_id);
+            assert_eq!(retried.status, Status::Implementing);
+            assert_eq!(retried.role, Some(ActorRole::Implementer));
+            assert!(runner.queue().receive().await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn host_tool_missing_without_a_provisioner_records_a_failed_step() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "packaging failed\nunicron-verdict: host-tool-missing: zip",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Implementing);
+        assert_eq!(saved.consecutive_failures, 1);
+        assert_eq!(saved.failure_history.len(), 1);
+        assert!(
+            saved.failure_history[0]
+                .summary
+                .contains("host tool `zip` is missing and no host tool provisioner is configured")
+        );
+        assert!(
+            saved.failure_history[0]
+                .evidence
+                .contains(&"host-tool:zip".to_string())
+        );
+        assert!(runner.queue().receive().await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -6620,6 +6896,72 @@ mod tests {
     }
 
     #[test]
+    fn host_tool_missing_verdicts_parse_and_prompts_carry_host_bridge_guidance() {
+        assert_eq!(
+            parse_verdict(&[assistant_entry(
+                "zipping failed\nunicron-verdict: host-tool-missing: zip"
+            )]),
+            Verdict::HostToolMissing {
+                tool: "zip".to_string()
+            }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry(
+                "`unicron-verdict: host-tool-missing: java`"
+            )]),
+            Verdict::HostToolMissing {
+                tool: "java".to_string()
+            }
+        );
+        assert_eq!(
+            parse_verdict(&[assistant_entry(
+                "unicron-verdict: HOST-TOOL-MISSING: unzip extra detail"
+            )]),
+            Verdict::HostToolMissing {
+                tool: "unzip".to_string()
+            }
+        );
+        for bad in [
+            "unicron-verdict: host-tool-missing: ../zip",
+            "unicron-verdict: host-tool-missing: tools/zip",
+            "unicron-verdict: host-tool-missing: zip/tool",
+            "unicron-verdict: host-tool-missing",
+            "unicron-verdict: host-tool-missing:   ",
+        ] {
+            assert_eq!(
+                parse_verdict(&[assistant_entry(bad)]),
+                Verdict::Failed {
+                    summary: "the verdict line was not recognized".to_string()
+                },
+                "{bad}"
+            );
+        }
+
+        let ticket = ticket_in(Status::Verifying);
+        let prompt = build_task_prompt(&ticket, ActorRole::Verifier, &[], false);
+        assert!(
+            prompt.contains("`unicron-verdict: host-tool-missing: <tool>`"),
+            "verdict protocol names the host-tool-missing line: {prompt}"
+        );
+        assert!(
+            prompt.contains("`unicron host-exec <tool> [args...]`"),
+            "operating rules name the host-exec bridge: {prompt}"
+        );
+        assert!(
+            prompt.contains("`UNICRON_HOST_TOOL_MISSING: <tool>`"),
+            "operating rules name the host missing marker: {prompt}"
+        );
+        assert!(
+            !prompt.contains("after a missing utility, fall back once"),
+            "old fallback guidance is gone: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Do not probe speculatively for environment tools"),
+            "old speculative-probe rule is gone: {prompt}"
+        );
+    }
+
+    #[test]
     fn prompts_carry_ticket_context_and_the_protocol_without_a_fixed_baseline() {
         let mut ticket = ticket_in(Status::Verifying);
         ticket
@@ -7449,8 +7791,14 @@ mod tests {
                     "choose one sensible default",
                     "enumerating alternatives",
                     "Do not re-derive facts already present in the ticket context",
-                    "Do not probe speculatively for environment tools",
-                    "fall back once to a simpler available approach",
+                    "Run host toolchain and Unix utilities on the host through the host bridge",
+                    "PATH shims executing on the host",
+                    "`unicron host-exec <tool> [args...]`",
+                    "do not install tools in the container",
+                    "`UNICRON_HOST_TOOL_MISSING: <tool>`",
+                    "end with `unicron-verdict: host-tool-missing: <tool>`",
+                    "instead of falling back or reporting a generic failure",
+                    "because Unicron requests the host install it",
                     "Avoid redundant reading",
                     "rely on the ticket context and change artifacts already in this session",
                     "do not open OpenSpec workflow-guide skills or CLI help",

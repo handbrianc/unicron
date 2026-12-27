@@ -42,6 +42,26 @@ pub struct BlockedInfo {
     /// Status the ticket returns to when resumed.
     pub prior_status: String,
     pub blocked_at: String,
+    /// Pending host tool installation request for `host_tool_installation`
+    /// blocks; serde-defaulted for older payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_tool: Option<HostToolInstallInfo>,
+}
+
+/// A pending host tool installation shown in the blocked drill-down. Passwords
+/// are never part of this wire object or persisted state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HostToolInstallInfo {
+    pub tool: String,
+    pub package_manager: String,
+    pub packages: Vec<String>,
+    pub install_command: String,
+    #[serde(default)]
+    pub requires_approval: bool,
+    #[serde(default)]
+    pub sudo_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The latest refused gate evaluation shown in the ticket drill-down: the

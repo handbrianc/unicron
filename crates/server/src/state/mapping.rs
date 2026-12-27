@@ -22,10 +22,10 @@ use unicron_opencode_client::types::session::{ListOrder, MessageListQuery, Model
 use unicron_opencode_client::{ActiveSessions, OpenCodeClient};
 
 use crate::dto::{
-    BestPracticesAuditInfo, BlockedInfo, IntakeInfo, IntentClaimDto, IntentProofDto, KeptPieceInfo,
-    LifecycleDto, MutationError, OmittedPieceInfo, PlannedSuiteDto, PracticeAttestationInfo,
-    ProofArtifactDto, QaAdherenceInfo, SuiteResultDto, TranscriptMessage, TranscriptModel,
-    TranscriptPart, VerificationPlanDto, compare_transcript_timestamps,
+    BestPracticesAuditInfo, BlockedInfo, HostToolInstallInfo, IntakeInfo, IntentClaimDto,
+    IntentProofDto, KeptPieceInfo, LifecycleDto, MutationError, OmittedPieceInfo, PlannedSuiteDto,
+    PracticeAttestationInfo, ProofArtifactDto, QaAdherenceInfo, SuiteResultDto, TranscriptMessage,
+    TranscriptModel, TranscriptPart, VerificationPlanDto, compare_transcript_timestamps,
 };
 
 pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
@@ -36,6 +36,18 @@ pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
         evidence: blocked.evidence.clone(),
         prior_status: blocked.prior_status.to_string(),
         blocked_at: blocked.blocked_at.to_rfc3339(),
+        host_tool: blocked
+            .host_tool
+            .as_ref()
+            .map(|request| HostToolInstallInfo {
+                tool: request.tool.clone(),
+                package_manager: request.package_manager.clone(),
+                packages: request.packages.clone(),
+                install_command: request.install_command.clone(),
+                requires_approval: request.requires_approval,
+                sudo_required: request.sudo_required,
+                reason: request.reason.clone(),
+            }),
     }
 }
 
@@ -145,6 +157,7 @@ fn step_outcome_slug(outcome: StepOutcome) -> &'static str {
         StepOutcome::Failed => "failed",
         StepOutcome::FailingTests => "failing_tests",
         StepOutcome::ContradictoryRequirements => "contradictory_requirements",
+        StepOutcome::HostTool => "host_tool",
     }
 }
 
@@ -241,6 +254,7 @@ pub fn case_slug(case: EscalationCase) -> &'static str {
         EscalationCase::ContradictoryRequirements => "contradictory_requirements",
         EscalationCase::HighRiskPullRequest => "high_risk_pull_request",
         EscalationCase::HighRiskDeployment => "high_risk_deployment",
+        EscalationCase::HostToolInstallation => "host_tool_installation",
     }
 }
 

@@ -29,6 +29,7 @@ pub enum StepOutcome {
     Failed,
     FailingTests,
     ContradictoryRequirements,
+    HostTool,
 }
 
 /// Whether a kept piece was attested as applied, not applicable, or not
