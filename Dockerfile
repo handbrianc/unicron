@@ -151,6 +151,15 @@ RUN set -eux; \
     cp -a /usr/local/lib/node_modules "$root/usr/local/lib/"; \
     cp -a /usr/local/bin/openspec /usr/local/bin/codegraph /usr/local/bin/opencode \
         /usr/local/bin/node "$root/usr/local/bin/"; \
+    # Host-tool shims: these common packaging/toolchain commands execute on the
+    # host running Unicron through the host tool bridge instead of inside this
+    # stack-agnostic image. `unicron host-exec` exits clearly when no bridge is
+    # configured or the host tool is missing (with the install request marker).
+    for tool in tar zip unzip jar java javac mvn; do \
+        printf '#!/bin/sh\nexec /usr/local/bin/unicron host-exec %s "$@"\n' "$tool" \
+            > "$root/usr/local/bin/$tool"; \
+        chmod 0755 "$root/usr/local/bin/$tool"; \
+    done; \
     cp -a /usr/lib/git-core "$root/usr/lib/"; \
     cp -a /usr/share/git-core "$root/usr/share/"; \
     install -D -m 0755 /usr/bin/git "$root/usr/bin/git"; \

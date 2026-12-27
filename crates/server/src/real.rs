@@ -66,9 +66,10 @@ use unicron_core::{
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
-    DEFAULT_PIECE_BUDGET_CHARS, DEFAULT_RUNNER_POLL_MS, NatsEventFanout, NatsWorkQueue,
-    OpenCodeSessionGateway, RoleModels, RoleRunner, RunnerOptions, SessionObserver, SharedWorkGate,
-    TranscriptFinalizer, TranscriptMirror, trigger_subject,
+    DEFAULT_PIECE_BUDGET_CHARS, DEFAULT_RUNNER_POLL_MS, HostToolInstallOutcome,
+    HostToolProvisioner, NatsEventFanout, NatsWorkQueue, OpenCodeSessionGateway, RoleModels,
+    RoleRunner, RunnerOptions, SessionObserver, SharedWorkGate, TranscriptFinalizer,
+    TranscriptMirror, trigger_subject,
 };
 
 use crate::bootstrap::{SystemProjectBootstrapper, parse_model_ref};
@@ -102,6 +103,45 @@ impl SessionObserver for SessionRegistry {
 
     fn session_closed(&self, session_id: &str) {
         self.mark_closed(session_id);
+    }
+}
+
+/// Adapts the server's host-tool backend to the orchestrator's provisioning
+/// port: probe the host, return approval-required plans as escalations, and
+/// auto-install only when the host permits non-interactive installation.
+struct ServerHostToolProvisioner {
+    backend: Arc<dyn crate::hosttools::HostToolBackend>,
+}
+
+impl HostToolProvisioner for ServerHostToolProvisioner {
+    fn request_tool_install<'a>(
+        &'a self,
+        tool: &'a str,
+    ) -> BoxFuture<'a, Result<HostToolInstallOutcome, String>> {
+        Box::pin(async move {
+            let probe = self.backend.probe(tool).await?;
+            if probe.available {
+                return Ok(HostToolInstallOutcome::AlreadyAvailable);
+            }
+            let Some(plan) = probe.plan else {
+                return Ok(HostToolInstallOutcome::Failed(format!(
+                    "no supported host package manager can install `{tool}`"
+                )));
+            };
+            if plan.requires_approval {
+                return Ok(HostToolInstallOutcome::ApprovalRequired(plan));
+            }
+            let result = self.backend.install(tool, None).await?;
+            if result.success {
+                Ok(HostToolInstallOutcome::Installed)
+            } else if result.credentials_required {
+                Ok(HostToolInstallOutcome::ApprovalRequired(
+                    result.plan.unwrap_or(plan),
+                ))
+            } else {
+                Ok(HostToolInstallOutcome::Failed(result.message))
+            }
+        })
     }
 }
 
@@ -215,6 +255,13 @@ pub async fn start(
             .map_err(|error| anyhow::anyhow!("configuring project bootstrap: {error}"))?,
     );
     let verifier_socket = std::env::var_os(ENV_LEAN_VERIFIER_SOCKET).map(PathBuf::from);
+    let host_tools: Arc<dyn crate::hosttools::HostToolBackend> =
+        match std::env::var_os(crate::hosttools::ENV_HOST_TOOLS_SOCKET) {
+            Some(path) if !path.is_empty() => Arc::new(crate::hosttools::UnixHostToolBackend::new(
+                PathBuf::from(path),
+            )),
+            _ => Arc::new(crate::hosttools::DirectHostToolBackend::new()),
+        };
     let services = AppServices {
         tickets: Arc::new(PgTicketRepository::new(pool.clone())),
         sessions: Arc::new(OpenCodeSessionGateway::new(
@@ -247,6 +294,7 @@ pub async fn start(
         best_practices_library: Some(library.clone()),
         terminal_enabled,
         terminal_allowed_hosts,
+        host_tools: host_tools.clone(),
     };
 
     // The shutdown watch stays open for the process lifetime: the sender
@@ -358,6 +406,9 @@ pub async fn start(
         factory_root: binding.clone(),
         lean_bin: lean_bin(),
         proof_verifier_socket: verifier_socket,
+        host_tools: Some(Arc::new(ServerHostToolProvisioner {
+            backend: host_tools,
+        })),
         ..RunnerOptions::default()
     };
     let fanout = NatsEventFanout::connect(nats_url)

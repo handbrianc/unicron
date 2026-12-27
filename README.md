@@ -251,6 +251,47 @@ the project's stack belongs to that execution environment:
   project root at the same absolute path Unicron uses, and set
   `OPENCODE_BASE_URL` to that server.
 
+#### Host tool bridge and installation approval
+
+The runtime image installs `/usr/local/bin` shims for common host commands
+(`tar`, `zip`, `unzip`, `jar`, `java`, `javac`, `mvn`) that call
+`unicron host-exec <tool>`; any other host command can be run explicitly as
+`unicron host-exec <tool> [args...]`. Under Compose these execute on the Docker
+host through a host-side bridge process over a mounted Unix socket
+(`UNICRON_HOST_TOOLS_SOCKET`, default `/run/unicron-host-tools/bridge.sock`).
+Start the bridge on the host as the same user that owns the socket directory,
+mapping the container projects root to the host projects folder:
+
+```bash
+mkdir -p ~/.local/share/unicron-host-tools
+cargo run --release -- host-bridge \
+  --socket ~/.local/share/unicron-host-tools/bridge.sock \
+  --map /projects="$HOME/project"
+```
+
+`docker-compose.yml` mounts
+`${UNICRON_HOST_TOOLS_HOST_DIR:-~/.local/share/unicron-host-tools}` at
+`/run/unicron-host-tools`; pre-create that host directory as the runtime user
+(Docker creates a missing bind source root-owned). Set
+`UNICRON_HOST_TOOLS_HOST_DIR`/`UNICRON_HOST_TOOLS_SOCKET` together if the
+socket lives elsewhere. A local `unicron serve` process runs on the host
+already and uses its in-process host backend without a bridge.
+
+When a required host tool is missing, `unicron host-exec` exits 127 and prints
+`UNICRON_HOST_TOOL_MISSING: <tool>`; agents report
+`unicron-verdict: host-tool-missing: <tool>`. If the host allows root or
+passwordless-sudo installation, Unicron installs the mapped host package and
+retries the role step without blocking. Otherwise the ticket moves to
+`blocked` with case `host_tool_installation`; its drill-down shows the tool,
+packages, install command, an **Approve installation** button, and a sudo
+password field when credentials are needed. The password is piped to
+`sudo -S` for that one install and is never persisted, logged, or returned; on
+success the ticket resumes to its prior status, and failures keep it blocked
+with the error shown. The bridge detects the host package manager (`apt-get`,
+`dnf`, `yum`, `apk`, or `pacman`), maps known tools to packages, runs argv
+without a shell, and exposes only validated tool names — never arbitrary
+install commands.
+
 For either route, mount the same project root at the same absolute path in
 OpenCode, `app`, and `lean-verifier`: sessions and proof requests use absolute
 paths. The Compose stack takes both the host bind source and the container
@@ -371,8 +412,8 @@ The dashboard has no authentication in v0, so enable this only on a
 trusted/loopback deployment. The terminal panel
 uses locally vendored xterm.js assets served by the dashboard (no external
 network); closing the panel terminates its shell. This is not a shell on the
-Docker host outside the container — use the host toolchain/OpenCode route above
-for host commands.
+Docker host outside the container — use the host tool bridge, the host
+toolchain, or the host OpenCode route above for host commands.
 `UNICRON_LEAN_VERIFIER_SOCKET` points the app to the verifier's private Unix
 socket; it is required to accept intent proofs. The worker's
 `UNICRON_LEAN_BIN` selects the Lean binary (the Compose image pins Lean 4.37.0

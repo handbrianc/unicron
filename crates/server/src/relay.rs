@@ -239,6 +239,7 @@ mod tests {
             best_practices_library: None,
             terminal_enabled: false,
             terminal_allowed_hosts: Vec::new(),
+            host_tools: Arc::new(crate::hosttools::DirectHostToolBackend::new()),
         }
     }
 

@@ -36,12 +36,12 @@ use unicron_core::memory::{
 };
 use unicron_core::ports::StoredSession;
 use unicron_core::{
-    Actor, ActorRole, CreatedDiscoveryTicket, DocumentIntent, Escalation, GateKind, GatewayError,
-    Intake, PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile, RuleBasedGateDecider,
-    SessionHandle, SessionRequest, SourceDocument, Status, StorageError, Ticket, TicketId,
-    TranscriptEntry, WorkTrigger, advance, coverage_gaps, discovery_dir, escalate, load_manifest,
-    new_discovery_id, prepare_discovery, resolve_guideline_documents, resume, valid_discovery_id,
-    write_discovery_source, write_manifest,
+    Actor, ActorRole, CreatedDiscoveryTicket, DocumentIntent, Escalation, EscalationCase, GateKind,
+    GatewayError, Intake, PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile,
+    RuleBasedGateDecider, SessionHandle, SessionRequest, SourceDocument, Status, StorageError,
+    Ticket, TicketId, TranscriptEntry, WorkTrigger, advance, coverage_gaps, discovery_dir,
+    escalate, load_manifest, new_discovery_id, prepare_discovery, resolve_guideline_documents,
+    resume, valid_discovery_id, write_discovery_source, write_manifest,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
@@ -277,6 +277,10 @@ pub struct AppServices {
     /// allowlist (`UNICRON_TERMINAL_ALLOWED_HOSTS` plus the configured bind
     /// host). Loopback names/IPs are always trusted in addition to these.
     pub terminal_allowed_hosts: Vec<String>,
+    /// Host tool probe/run/install backend (the host tool bridge socket or
+    /// the in-process local host backend). Tests overwrite this with a
+    /// deterministic double.
+    pub host_tools: Arc<dyn crate::hosttools::HostToolBackend>,
 }
 
 /// Resolves the terminal Host/Origin allowlist from the environment plus the
@@ -339,6 +343,7 @@ impl AppServices {
             best_practices_library: None,
             terminal_enabled,
             terminal_allowed_hosts,
+            host_tools: Arc::new(crate::hosttools::DirectHostToolBackend::new()),
         })
     }
 
@@ -1312,6 +1317,85 @@ impl AppServices {
         let mut ticket = self.ticket(id).await?;
         self.ensure_ticket_in_active_project(&ticket)?;
         ticket.approve_proposal(approved_by);
+        self.save_and_publish(&mut ticket).await?;
+        Ok(self.summary(&ticket))
+    }
+
+    /// Approve a pending host tool installation for a ticket blocked on
+    /// `host_tool_installation`: run the host install for the recorded tool
+    /// (passing an optional sudo password only for this request), and on
+    /// success clear the block by resuming to the prior status (which
+    /// republishes that status's trigger). The password is never stored or
+    /// returned; failures leave the ticket blocked.
+    pub async fn approve_host_tool_install(
+        &self,
+        id: TicketId,
+        sudo_password: Option<&str>,
+        approved_by: &str,
+    ) -> Result<TicketSummary, MutationError> {
+        let mut ticket = self.ticket(id).await?;
+        self.ensure_ticket_in_active_project(&ticket)?;
+        let Some(blocked) = ticket.blocked.as_ref() else {
+            return Err(MutationError::new(
+                "invalid_state",
+                "ticket is not blocked; there is no host tool installation to approve",
+            ));
+        };
+        if blocked.case != EscalationCase::HostToolInstallation {
+            return Err(MutationError::new(
+                "invalid_state",
+                format!(
+                    "ticket is blocked on `{}`, not a host tool installation",
+                    blocked.case.label()
+                ),
+            ));
+        }
+        let Some(request) = blocked.host_tool.clone() else {
+            return Err(MutationError::new(
+                "invalid_state",
+                "blocked ticket carries no host tool installation request",
+            ));
+        };
+        let password = sudo_password.filter(|value| !value.is_empty());
+        let mut result = self
+            .host_tools
+            .install(&request.tool, password)
+            .await
+            .map_err(|error| {
+                MutationError::new(
+                    "host_tool_install_failed",
+                    format!(
+                        "host tool installation for `{}` failed: {error}",
+                        request.tool
+                    ),
+                )
+            })?;
+        // Defense in depth: never echo an attempted credential even if a
+        // misbehaving backend captured it in its output.
+        if let Some(secret) = password {
+            result.message = result.message.replace(secret, "[redacted]");
+            result.output = result.output.replace(secret, "[redacted]");
+        }
+        if !result.success {
+            let code = if result.credentials_required {
+                "sudo_credentials_required"
+            } else {
+                "host_tool_install_failed"
+            };
+            let mut message = result.message;
+            if !result.output.trim().is_empty() {
+                message.push_str(": ");
+                message.push_str(result.output.trim());
+            }
+            return Err(MutationError::new(code, message));
+        }
+        match resume(&mut ticket, Actor::human(approved_by)) {
+            Ok(_) => {}
+            Err(unicron_core::TransitionError::InvalidState(message)) => {
+                return Err(MutationError::new("invalid_state", message));
+            }
+            Err(other) => return Err(MutationError::new("invalid_state", other.to_string())),
+        }
         self.save_and_publish(&mut ticket).await?;
         Ok(self.summary(&ticket))
     }

@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
 use unicron_core::prd_discovery::{MAX_PRD_FILE_BYTES, MAX_PRD_FILES, MAX_PRD_TOTAL_BYTES};
-use unicron_core::{Escalation, PrdError, PrdFile, Status, TicketId};
+use unicron_core::{Escalation, HostToolInstallRequest, PrdError, PrdFile, Status, TicketId};
 
 use crate::dto::{
     BoardData, MutationError, PrdDiscoveryRecordDto, ProjectData, SessionInfo, TicketDetail,
@@ -37,11 +37,19 @@ impl ApiError {
             // move, an existing project folder, a pending project creation, a
             // ticket outside the active project, or no bound project to
             // create a ticket in (a retry after creating one can succeed).
-            "gate_refused" | "illegal_transition" | "invalid_state" | "project_exists"
-            | "project_pending" | "no_project" | "wrong_project" => StatusCode::CONFLICT,
-            "invalid_input" | "invalid_status" | "invalid_case" | "invalid_name" => {
-                StatusCode::BAD_REQUEST
-            }
+            "gate_refused"
+            | "illegal_transition"
+            | "invalid_state"
+            | "project_exists"
+            | "project_pending"
+            | "no_project"
+            | "wrong_project"
+            | "host_tool_install_failed" => StatusCode::CONFLICT,
+            "invalid_input"
+            | "invalid_status"
+            | "invalid_case"
+            | "invalid_name"
+            | "sudo_credentials_required" => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, error)
@@ -256,6 +264,10 @@ pub struct EscalateRequest {
     pub reason: String,
     #[serde(default)]
     pub evidence: Vec<String>,
+    /// Typed host tool installation request for the
+    /// `host_tool_installation` case (tests/machine callers).
+    #[serde(default)]
+    pub host_tool: Option<HostToolInstallRequest>,
 }
 
 pub async fn escalate(
@@ -280,10 +292,47 @@ pub async fn escalate(
         case,
         reason: request.reason,
         evidence: request.evidence,
+        host_tool: request.host_tool,
     };
     Ok(Json(
         services
             .escalate(id, escalation)
+            .await
+            .map_err(ApiError::from_action)?,
+    ))
+}
+
+/// Approval body for a blocked host tool installation. Derives no `Debug` so
+/// the optional sudo password can never leak through structured logging.
+#[derive(Default, Deserialize)]
+pub struct ApproveHostToolRequest {
+    /// Sudo password used only for this installation (piped to `sudo -S` by
+    /// the host bridge and never persisted); omitted/empty when no sudo or
+    /// passwordless sudo suffices.
+    #[serde(default)]
+    pub sudo_password: Option<String>,
+    /// Who approved the installation (audit trail); defaults to `dashboard`.
+    #[serde(default)]
+    pub approved_by: Option<String>,
+}
+
+/// Approve and perform a blocked ticket's host tool installation, resuming the
+/// ticket on success. Failures keep the ticket blocked and return the install
+/// error; the attempted sudo password is never stored or echoed.
+pub async fn approve_host_tool(
+    State(services): State<AppServices>,
+    Path(id): Path<String>,
+    body: Option<Json<ApproveHostToolRequest>>,
+) -> ApiResult<TicketSummary> {
+    let id = parse_ticket_id(&id)?;
+    let request = body.map(|Json(body)| body).unwrap_or_default();
+    let approved_by = request
+        .approved_by
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| DASHBOARD_ACTOR.to_string());
+    Ok(Json(
+        services
+            .approve_host_tool_install(id, request.sudo_password.as_deref(), &approved_by)
             .await
             .map_err(ApiError::from_action)?,
     ))

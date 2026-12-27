@@ -46,6 +46,9 @@ context: |
   6. Contradictory requirements between current and past changes.
   7. High-risk pull requests (human review).
   8. High-risk deployments (human review).
+  9. Host tool installations that require human approval or sudo credentials
+     (blocked as `host_tool_installation`; UI approves and may provide a
+     request-scoped sudo password).
 
   ## Integrations
   - OpenCode: sessions drive implementation; the board shows live inline transcripts
@@ -671,6 +674,34 @@ context: |
   - Dashboard Playwright live-update board tests wait for the hydrated island's
     initial `/fn/board` refetch before API-driven SSE assertions, reserving
     raw `page.goto` for no-JS, pre-paint, and theme-hydration tests.
+
+  ## Host tool bridge and installation approval (host-tools-on-host)
+  - Host tool bridge: `unicron host-bridge` (host process over a Unix socket,
+    default `~/.local/share/unicron-host-tools/bridge.sock` mounted at
+    `/run/unicron-host-tools/bridge.sock` in Compose; `--map
+    /projects=<host-projects>` maps container paths) probes and runs host
+    commands as argv without a shell and installs missing tools through the
+    host package manager (`apt-get`/`dnf`/`yum`/`apk`/`pacman`). A local
+    `unicron serve` process uses the same logic in-process. Image shims for
+    `tar`, `zip`, `unzip`, `jar`, `java`, `javac`, and `mvn` call `unicron
+    host-exec`; arbitrary host commands use `unicron host-exec <tool>
+    [args...]`. Missing tools print `UNICRON_HOST_TOOL_MISSING: <tool>` and
+    exit 127.
+  - Agents report `unicron-verdict: host-tool-missing: <tool>`; the runner
+    probes the host and auto-installs when root or passwordless sudo permits,
+    then retries the same role status without counting a failure. Otherwise it
+    escalates to `blocked` with case `host_tool_installation`, prior status
+    preserved, and a typed `HostToolInstallRequest` (tool, manager, packages,
+    install command, approval/sudo flags) on the block.
+  - Blocked drill-down UI shows the pending install request with an **Approve
+    installation** button and optional sudo password input;
+    `POST /api/tickets/{id}/host-tool/approve` (and Leptos server fn
+    `approve_host_tool_install`) pipes the request-scoped password to
+    `sudo -S` via the bridge, never persists/logs/returns it, resumes the
+    ticket on success, and keeps it blocked with the error on failure. Host
+    installs are additive to the human-in-the-loop escalation cases
+    (`host_tool_installation` is case 9) and migration 0010 widens the
+    blocked/escalation case CHECK constraints.
 
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.

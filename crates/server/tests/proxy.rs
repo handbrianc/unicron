@@ -275,6 +275,7 @@ fn app_with_client(base_url: &str, password: Option<&str>) -> axum::Router {
         best_practices_library: None,
         terminal_enabled: false,
         terminal_allowed_hosts: Vec::new(),
+        host_tools: Arc::new(unicron_server::hosttools::DirectHostToolBackend::new()),
     };
     build_router(services)
 }

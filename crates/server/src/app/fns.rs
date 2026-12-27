@@ -132,6 +132,19 @@ pub async fn approve_ticket(id: String) -> Result<TicketSummary, MutationError> 
     services()?.approve(id, DASHBOARD_ACTOR).await
 }
 
+/// Approve a blocked ticket's pending host tool installation. The optional
+/// sudo password is sent only for this request and is never stored or echoed.
+#[server(prefix = "/fn", endpoint = "approve_host_tool_install")]
+pub async fn approve_host_tool_install(
+    id: String,
+    sudo_password: Option<String>,
+) -> Result<TicketSummary, MutationError> {
+    let id = parse_ticket_id(&id)?;
+    services()?
+        .approve_host_tool_install(id, sudo_password.as_deref(), DASHBOARD_ACTOR)
+        .await
+}
+
 /// Stop every open agent session linked to a ticket.
 #[server(prefix = "/fn", endpoint = "stop_sessions")]
 pub async fn stop_sessions(id: String) -> Result<u32, MutationError> {

@@ -161,6 +161,7 @@ fn build_services(
         best_practices_library: None,
         terminal_enabled: false,
         terminal_allowed_hosts: Vec::new(),
+        host_tools: Arc::new(unicron_server::hosttools::DirectHostToolBackend::new()),
     }
 }
 

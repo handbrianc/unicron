@@ -128,6 +128,7 @@ pub(crate) fn case_name(case: EscalationCase) -> &'static str {
         EscalationCase::ContradictoryRequirements => "contradictory_requirements",
         EscalationCase::HighRiskPullRequest => "high_risk_pull_request",
         EscalationCase::HighRiskDeployment => "high_risk_deployment",
+        EscalationCase::HostToolInstallation => "host_tool_installation",
     }
 }
 
@@ -141,6 +142,7 @@ pub(crate) fn case_from_str(raw: &str) -> Result<EscalationCase, StorageError> {
         "contradictory_requirements" => Ok(EscalationCase::ContradictoryRequirements),
         "high_risk_pull_request" => Ok(EscalationCase::HighRiskPullRequest),
         "high_risk_deployment" => Ok(EscalationCase::HighRiskDeployment),
+        "host_tool_installation" => Ok(EscalationCase::HostToolInstallation),
         other => Err(StorageError::Serde(format!(
             "unknown escalation case: {other}"
         ))),
