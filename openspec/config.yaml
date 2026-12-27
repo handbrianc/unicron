@@ -646,13 +646,15 @@ context: |
 
   ## Lifecycle output hardening (harden-lifecycle-outputs)
   - Post-archive reconciliation in `SystemProjectLifecycle`: before proof
-    verification/guidance/commit, rewrite change-local active path references
-    in archived JSON/Markdown/YAML/text artifacts and repo docs to the resolved
-    archive path (evidence logs and binaries untouched), label archived
-    `verification-plan.json` as a planning snapshot (`planning_snapshot` plus
-    `final_results_ref` to archived `test-results.json`; malformed plan JSON
-    fails closed), replace `TBD`/pending `## Purpose` in synced main specs with
-    a deterministic capability purpose, and append a non-empty fallback
+    verification/guidance/commit, map every dated archive under
+    `openspec/changes/archive/` back to its active change id and rewrite
+    `openspec/changes/<id>/...` references in archived JSON/Markdown/YAML/text
+    artifacts and repo docs to the resolved archive path (evidence logs and
+    binaries untouched), label archived `verification-plan.json` as a planning
+    snapshot (`planning_snapshot` plus `final_results_ref` to archived
+    `test-results.json`; malformed plan JSON fails closed), replace
+    `TBD`/pending `## Purpose` across every `openspec/specs/**/spec.md` with a
+    deterministic capability purpose, and append a non-empty fallback
     `context:` block to `openspec/config.yaml` when no active context exists.
   - Guidance normalization: lifecycle `/init` guidance refresh rewrites
     generated `## Repo state`/`## Repository state` section bodies to a stable

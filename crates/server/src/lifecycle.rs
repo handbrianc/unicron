@@ -512,21 +512,16 @@ impl SystemProjectLifecycle {
 
 const REPO_STATE_NORMALIZED_SENTENCE: &str = "Git is authoritative for commit hashes, branch names, and working-tree status; do not duplicate volatile git state in this file.";
 
-async fn reconcile_archived_outputs(
-    project_root: &Path,
-    change_id: &str,
-    archive_path: &str,
-    specs_synced: &[String],
-) -> Result<(), String> {
-    rewrite_active_change_references(project_root, change_id, archive_path)
+async fn reconcile_archived_outputs(project_root: &Path, archive_path: &str) -> Result<(), String> {
+    rewrite_archived_change_references(project_root)
         .await
         .map_err(|error| format!("rebasing archived change references failed: {error}"))?;
     annotate_archived_verification_plan(project_root, archive_path)
         .await
         .map_err(|error| format!("labelling archived verification plan failed: {error}"))?;
-    repair_synced_spec_purposes(project_root, specs_synced)
+    repair_spec_purposes(project_root)
         .await
-        .map_err(|error| format!("repairing synced specification purposes failed: {error}"))?;
+        .map_err(|error| format!("repairing specification purposes failed: {error}"))?;
     ensure_project_config_context(project_root)
         .await
         .map_err(|error| format!("ensuring openspec project context failed: {error}"))?;
@@ -572,13 +567,78 @@ fn rewrite_change_path_text(
     (rendered, replacements)
 }
 
-async fn rewrite_active_change_references(
+fn dated_archive_change_id(name: &str) -> Option<&str> {
+    let bytes = name.as_bytes();
+    if bytes.len() <= 11
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'-'
+        || !bytes[..4].iter().all(|byte| byte.is_ascii_digit())
+        || !bytes[5..7].iter().all(|byte| byte.is_ascii_digit())
+        || !bytes[8..10].iter().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let change_id = &name[11..];
+    (!change_id.is_empty() && !change_id.contains(['/', '\\'])).then_some(change_id)
+}
+
+async fn archived_change_path_mappings(
     project_root: &Path,
-    change_id: &str,
-    archive_path: &str,
-) -> Result<usize, String> {
-    let active_base = format!("openspec/changes/{}", change_id.trim_end_matches('/'));
-    let archive_base = archive_path.trim_end_matches('/').to_string();
+) -> Result<Vec<(String, String)>, String> {
+    let archive_dir = project_root
+        .join("openspec")
+        .join("changes")
+        .join("archive");
+    let mut entries = match tokio::fs::read_dir(&archive_dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!("reading `{}`: {error}", archive_dir.display()));
+        }
+    };
+    let mut mappings = Vec::new();
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|error| format!("reading `{}`: {error}", archive_dir.display()))?
+    {
+        let file_type = entry
+            .file_type()
+            .await
+            .map_err(|error| format!("reading `{}`: {error}", entry.path().display()))?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(change_id) = dated_archive_change_id(&name) else {
+            continue;
+        };
+        mappings.push((
+            format!("openspec/changes/{change_id}"),
+            format!("openspec/changes/archive/{name}"),
+        ));
+    }
+    mappings.sort_by_key(|mapping| std::cmp::Reverse(mapping.0.len()));
+    Ok(mappings)
+}
+
+fn rewrite_all_change_paths(content: &str, mappings: &[(String, String)]) -> (String, usize) {
+    let mut rendered = content.to_string();
+    let mut replacements = 0usize;
+    for (active_base, archive_base) in mappings {
+        let (next, count) = rewrite_change_path_text(&rendered, active_base, archive_base);
+        rendered = next;
+        replacements += count;
+    }
+    (rendered, replacements)
+}
+
+async fn rewrite_archived_change_references(project_root: &Path) -> Result<usize, String> {
+    let mappings = archived_change_path_mappings(project_root).await?;
+    if mappings.is_empty() {
+        return Ok(0);
+    }
     let mut stack = vec![project_root.to_path_buf()];
     let mut changed_files = 0usize;
     while let Some(directory) = stack.pop() {
@@ -619,8 +679,7 @@ async fn rewrite_active_change_references(
                 let Ok(content) = tokio::fs::read_to_string(&path).await else {
                     continue;
                 };
-                let (updated, replacements) =
-                    rewrite_change_path_text(&content, &active_base, &archive_base);
+                let (updated, replacements) = rewrite_all_change_paths(&content, &mappings);
                 if replacements > 0 {
                     tokio::fs::write(&path, updated)
                         .await
@@ -727,28 +786,53 @@ fn replace_tbd_purpose(content: &str, capability: &str) -> Option<String> {
     None
 }
 
-async fn repair_synced_spec_purposes(
-    project_root: &Path,
-    specs_synced: &[String],
-) -> Result<(), String> {
-    for capability in specs_synced {
-        if !safe_capability_path(capability) {
-            return Err(format!("invalid synced capability path `{capability}`"));
-        }
-        let spec_path = project_root
-            .join("openspec")
-            .join("specs")
-            .join(capability)
-            .join("spec.md");
-        let raw = match tokio::fs::read_to_string(&spec_path).await {
-            Ok(raw) => raw,
+async fn repair_spec_purposes(project_root: &Path) -> Result<(), String> {
+    let specs_root = project_root.join("openspec").join("specs");
+    let mut stack = vec![specs_root.clone()];
+    while let Some(directory) = stack.pop() {
+        let mut entries = match tokio::fs::read_dir(&directory).await {
+            Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("reading `{}`: {error}", spec_path.display())),
+            Err(error) => return Err(format!("reading `{}`: {error}", directory.display())),
         };
-        if let Some(updated) = replace_tbd_purpose(&raw, capability) {
-            tokio::fs::write(&spec_path, updated)
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| format!("reading `{}`: {error}", directory.display()))?
+        {
+            let file_type = entry
+                .file_type()
                 .await
-                .map_err(|error| format!("writing `{}`: {error}", spec_path.display()))?;
+                .map_err(|error| format!("reading `{}`: {error}", entry.path().display()))?;
+            let path = entry.path();
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !file_type.is_file() || entry.file_name() != "spec.md" {
+                continue;
+            }
+            let Ok(relative_dir) = path
+                .parent()
+                .unwrap_or(&directory)
+                .strip_prefix(&specs_root)
+            else {
+                continue;
+            };
+            let capability = relative_dir.to_string_lossy().replace('\\', "/");
+            if !safe_capability_path(&capability) {
+                continue;
+            }
+            let raw = match tokio::fs::read_to_string(&path).await {
+                Ok(raw) => raw,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("reading `{}`: {error}", path.display())),
+            };
+            if let Some(updated) = replace_tbd_purpose(&raw, &capability) {
+                tokio::fs::write(&path, updated)
+                    .await
+                    .map_err(|error| format!("writing `{}`: {error}", path.display()))?;
+            }
         }
     }
     Ok(())
@@ -1002,14 +1086,7 @@ impl ProjectLifecycle for SystemProjectLifecycle {
             report.specs_synced = synced_specs;
 
             // Step 2b: reconcile archived references, labels, and project docs.
-            if let Err(error) = reconcile_archived_outputs(
-                project_root,
-                &change_id,
-                &archived_path,
-                &report.specs_synced,
-            )
-            .await
-            {
+            if let Err(error) = reconcile_archived_outputs(project_root, &archived_path).await {
                 return Ok(fail(report, error));
             }
 
@@ -1687,7 +1764,7 @@ printf '## ADDED Requirements\n\n### Requirement: Alpha capability\n\nAlpha SHAL
 mkdir -p openspec/specs/zeta openspec/specs/alpha openspec/specs/unrelated
 printf '## Purpose\nTBD - created by archiving change $2. Update Purpose after archive.\n\n## Requirements\n\n### Requirement: Zeta capability\n\nZeta SHALL remain synchronized.\n' > openspec/specs/zeta/spec.md
 printf '## Purpose\nTBD - created by archiving change $2. Update Purpose after archive.\n\n## Requirements\n\n### Requirement: Alpha capability\n\nAlpha SHALL remain synchronized.\n' > openspec/specs/alpha/spec.md
-touch openspec/specs/unrelated/spec.md
+printf '## Purpose\nTBD - created by archiving change old-change. Update Purpose after archive.\n' > openspec/specs/unrelated/spec.md
 "#,
             log = log.display()
         )
@@ -1863,7 +1940,7 @@ fi
         let change_dir = project.join("openspec").join("changes").join(CHANGE_ID);
         std::fs::write(
             project.join("README.md"),
-            "hello\n\nSee `openspec/changes/add-lifecycle/specs/alpha/spec.md`.\n",
+            "hello\n\nSee `openspec/changes/add-lifecycle/specs/alpha/spec.md`.\n\nOld: `openspec/changes/earlier-proof/proposal.md`.\n",
         )
         .unwrap();
         std::fs::write(
@@ -2075,7 +2152,15 @@ fi
             "{readme}"
         );
         assert!(
+            readme.contains("openspec/changes/archive/2026-12-20-earlier-proof/proposal.md"),
+            "older archived references must also be rebased: {readme}"
+        );
+        assert!(
             !readme.contains("openspec/changes/add-lifecycle/"),
+            "{readme}"
+        );
+        assert!(
+            !readme.contains("openspec/changes/earlier-proof/"),
             "{readme}"
         );
         let alpha_spec = std::fs::read_to_string(
@@ -2091,6 +2176,19 @@ fi
             "{alpha_spec}"
         );
         assert!(!alpha_spec.contains("TBD"), "{alpha_spec}");
+        let unrelated_spec = std::fs::read_to_string(
+            project
+                .join("openspec")
+                .join("specs")
+                .join("unrelated")
+                .join("spec.md"),
+        )
+        .unwrap();
+        assert!(
+            unrelated_spec.contains("Behavior contract for the `unrelated` capability."),
+            "{unrelated_spec}"
+        );
+        assert!(!unrelated_spec.contains("TBD"), "{unrelated_spec}");
         let config = std::fs::read_to_string(project.join("openspec").join("config.yaml")).unwrap();
         assert!(config.contains("context: |"), "{config}");
         assert!(config.contains("Project: project"), "{config}");
