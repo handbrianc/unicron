@@ -644,6 +644,32 @@ context: |
     Planner/gatekeeper prompts state optional browser E2E may be omitted or
     marked not applicable for non-dashboard tickets.
 
+  ## Lifecycle output hardening (harden-lifecycle-outputs)
+  - Post-archive reconciliation in `SystemProjectLifecycle`: before proof
+    verification/guidance/commit, rewrite change-local active path references
+    in archived JSON/Markdown/YAML/text artifacts and repo docs to the resolved
+    archive path (evidence logs and binaries untouched), label archived
+    `verification-plan.json` as a planning snapshot (`planning_snapshot` plus
+    `final_results_ref` to archived `test-results.json`; malformed plan JSON
+    fails closed), replace `TBD`/pending `## Purpose` in synced main specs with
+    a deterministic capability purpose, and append a non-empty fallback
+    `context:` block to `openspec/config.yaml` when no active context exists.
+  - Guidance normalization: lifecycle `/init` guidance refresh rewrites
+    generated `## Repo state`/`## Repository state` section bodies to a stable
+    statement that git is authoritative for commits, branches, and working-tree
+    status, preserving human guidance, CodeGraph comment markers, and the
+    managed lifecycle block; normalization is idempotent.
+  - Proportionate specialist records: specialist/post-verification asks scale
+    deliverables to actual risk/blast radius, avoid duplicating other change
+    artifacts, cite stable artifact references instead of paths that move on
+    archive, and use `unicron-verdict: not-needed: <reason>` without file
+    changes when no role-specific obligation applies; technical-writer asks
+    link stable `openspec/specs/` contracts, avoid TBD/volatile git metadata,
+    and maintain project config context.
+  - Dashboard Playwright live-update board tests wait for the hydrated island's
+    initial `/fn/board` refetch before API-driven SSE assertions, reserving
+    raw `page.goto` for no-JS, pre-paint, and theme-hydration tests.
+
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.
   - MANDATORY change lifecycle — every change MUST have: its own branch or worktree

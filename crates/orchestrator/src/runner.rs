@@ -829,6 +829,8 @@ const VERIFICATION_PLAN_SHAPE: &str = r#"Write verification-plan.json in exactly
 {"unit":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"integration":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"e2e":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"environment":"<plain-string execution environment summary>"}
 Include the e2e suite when the ticket is dashboard-facing; for a non-dashboard ticket omit e2e or record it with runnable:false and evidence explaining why it is not applicable, and keep any listed test_paths repository-relative. Use snake_case keys (test_paths, evidence, e2e, environment), never camelCase aliases such as testPaths/capabilityEvidence/browser_e2e, and never an object environment."#;
 
+const SPECIALIST_PROPORTIONALITY_GUIDANCE: &str = " Scale the deliverable to the ticket's actual risk and blast radius: keep it concise, avoid duplicating proposal, design, or evidence artifacts, cite existing artifacts instead of hardcoding paths that will move on archive, and when no role-specific obligation or surface applies, make no file changes and end with `unicron-verdict: not-needed: <reason>`.";
+
 /// Builds a specialist status ask whose deliverable artifacts belong in the
 /// linked OpenSpec change directory or repository docs/evidence (design D5);
 /// `/tmp` is never an acceptable evidence location.
@@ -846,6 +848,8 @@ fn specialist_ask(change_id: Option<&str>, deliverable: &str, artifact: &str) ->
              repository-relative and never use `/tmp`."
         ),
     }
+    .to_string()
+        + SPECIALIST_PROPORTIONALITY_GUIDANCE
 }
 
 /// Post-verification specialist ask: artifact/documentation/evidence
@@ -965,7 +969,10 @@ fn step_ask(status: Status, role: ActorRole, change_id: Option<&str>) -> String 
             change_id,
             "Write and update the technical documentation for this ticket — README, API \
              docs, and runbooks — in repository docs, recording documentation evidence \
-             with the change.",
+             with the change. Link capability contracts to stable \
+             `openspec/specs/<capability>/spec.md` paths instead of active change-delta \
+             paths, remove TBD placeholders and volatile git metadata from docs, and keep \
+             the project's `openspec/config.yaml` context current.",
             "docs.md",
         ),
         (Status::DevopsReleaseEngineer, ActorRole::DevopsReleaseEngineer) => post_verification_ask(
@@ -1277,7 +1284,10 @@ fn needfulness_block() -> &'static str {
      Before doing any work, evaluate whether this ticket is needed for your \
      role. Needed means valuable outcomes will occur if you work through to \
      conclusion of your role's goal before the ticket hands off to the next \
-     status on the board. If you judge the ticket not needed — there is no \
+     status on the board. Scale any work and records to the ticket's actual \
+     risk and blast radius; do not create ceremonial documents or duplicate \
+     artifacts when no role-specific obligation or surface applies. If you \
+     judge the ticket not needed — there is no \
      value for your role or it is not worth proceeding — do not modify files \
      and end your final message with `unicron-verdict: not-needed: <reason>` \
      on its own final plain line instead of the normal verdict lines. If the \
@@ -9874,6 +9884,40 @@ mod tests {
             assert!(unlinked.contains(artifact), "{status}: {unlinked}");
             assert!(unlinked.contains("never use `/tmp`"), "{unlinked}");
             assert!(!unlinked.contains("openspec/changes/"), "{unlinked}");
+            for ask in [&linked, &unlinked] {
+                assert!(
+                    ask.contains("actual risk and blast radius"),
+                    "{status}: proportionality guidance missing: {ask}"
+                );
+                assert!(
+                    ask.contains("avoid duplicating"),
+                    "{status}: non-duplication guidance missing: {ask}"
+                );
+                assert!(
+                    ask.contains("paths that will move on archive"),
+                    "{status}: stable-reference guidance missing: {ask}"
+                );
+                assert!(
+                    ask.contains("`unicron-verdict: not-needed: <reason>`"),
+                    "{status}: skip guidance missing: {ask}"
+                );
+            }
+            if status == Status::TechnicalWriter {
+                for ask in [&linked, &unlinked] {
+                    assert!(
+                        ask.contains("openspec/specs/<capability>/spec.md"),
+                        "technical writer must link stable main specs: {ask}"
+                    );
+                    assert!(
+                        ask.contains("remove TBD placeholders and volatile git metadata"),
+                        "technical writer must avoid TBD/volatile docs: {ask}"
+                    );
+                    assert!(
+                        ask.contains("`openspec/config.yaml` context current"),
+                        "technical writer must maintain project context: {ask}"
+                    );
+                }
+            }
             if is_post_verification_status(status) {
                 for ask in [&linked, &unlinked] {
                     assert!(
