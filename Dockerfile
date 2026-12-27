@@ -36,8 +36,9 @@ ENV SQLX_OFFLINE=true
 # (crates/core/.sqlx, inside the copied crates/ tree). Registry and target
 # directories are BuildKit cache mounts: source-only edits rebuild
 # incrementally, and cache-mounted content is copied out to /out within the
-# same RUN so later stages can COPY it.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+# same RUN so later stages can COPY it. Each builder stage has its own registry
+# cache id so parallel BuildKit stages never race on a shared cache mount.
+RUN --mount=type=cache,id=cargo-registry-musl,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
     cargo build --release --locked --target x86_64-unknown-linux-musl \
         -p unicron --bin unicron --bin intent-proof-verifier \
@@ -66,7 +67,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock Trunk.toml index.html ./
 COPY crates ./crates
 COPY src ./src
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,id=cargo-registry-wasm,target=/usr/local/cargo/registry \
     --mount=type=cache,id=target-wasm,target=/build/target \
     trunk build --release
 
@@ -329,6 +330,7 @@ COPY --from=lean-toolchain /out/lean /opt/lean
 COPY --from=nats-toolchain /out/rootfs/usr/local/bin/nats-server /usr/local/bin/nats-server
 COPY --chmod=0755 docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint
 COPY --chmod=0755 docker/postgres-entrypoint.sh /usr/local/bin/postgres-entrypoint
+COPY --chmod=0755 docker/nats-entrypoint.sh /usr/local/bin/nats-entrypoint
 COPY --from=cargo-builder --chmod=1777 /out/empty-tmp /tmp
 COPY --from=cargo-builder /out/bin/unicron /usr/local/bin/unicron
 COPY --from=cargo-builder /out/bin/intent-proof-verifier /usr/local/bin/intent-proof-verifier

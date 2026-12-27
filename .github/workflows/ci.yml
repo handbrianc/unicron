@@ -204,8 +204,15 @@ jobs:
           app_env = services["app"].get("environment") or {}
           assert "UNICRON_UID" in app_env and "UNICRON_GID" in app_env, app_env
           assert "UNICRON_PROJECTS_SOURCE" in app_env, app_env
+          for service_name in ("postgres", "nats"):
+              service_env = services[service_name].get("environment") or {}
+              assert "UNICRON_UID" in service_env and "UNICRON_GID" in service_env, (
+                  service_name,
+                  service_env,
+              )
           assert services["postgres"].get("entrypoint") == ["/usr/local/bin/postgres-entrypoint"]
-          assert services["nats"].get("entrypoint") == []
+          assert services["nats"].get("entrypoint") == ["/usr/local/bin/nats-entrypoint"]
+          assert services["nats"].get("user") == "0:0", services["nats"].get("user")
           assert services["lean-verifier"].get("entrypoint") == []
           extra_hosts = services["e2e-app"].get("extra_hosts", [])
           assert any(
@@ -291,7 +298,8 @@ jobs:
               /usr/local/bin/node /usr/local/bin/openspec \
               /usr/local/bin/codegraph /usr/local/bin/opencode \
               /usr/bin/setpriv /bin/busybox \
-              /usr/local/bin/runtime-entrypoint /usr/local/bin/postgres-entrypoint; do
+              /usr/local/bin/runtime-entrypoint /usr/local/bin/postgres-entrypoint \
+              /usr/local/bin/nats-entrypoint; do
               if [ ! -x "$path" ]; then echo "missing executable: $path" >&2; exit 1; fi
             done
             for path in /usr/local/share/postgresql/postgres.bki /usr/share/icu /usr/share/zoneinfo; do

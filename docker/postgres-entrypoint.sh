@@ -14,6 +14,11 @@ case "${requested_uid}:${requested_gid}" in
         ;;
 esac
 
+if [ "$requested_uid" = 0 ]; then
+    echo "UNICRON_UID=0 is not supported: postgres-entrypoint requires a non-root UID (set UNICRON_UID/UNICRON_GID to the host runtime user)" >&2
+    exit 1
+fi
+
 if [ "$(id -u)" = 0 ]; then
     mkdir -p "$pgdata"
     # The dedicated pgdata volume belongs only to PostgreSQL; older images

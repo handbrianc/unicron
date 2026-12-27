@@ -195,7 +195,14 @@ context: |
   - Lean proof verification runs in a dedicated container with no network,
     a read-only project mount and bounded resources; authored Lean runs under
     a separate unprivileged UID and cannot modify root-owned checker inputs.
-    The app communicates with the worker over a private Unix socket.
+    Authored proof modules are compiled in Lean module mode and imported
+    privately by the trusted checker; authored sources declaring macros,
+    syntax extensions, meta commands, or module/prelude headers are rejected
+    before compilation, and axiom reporting runs in a separate trusted module
+    whose search path excludes the authored proof module (wrapped axiom-list
+    reports are parsed across formatter continuation lines, and missing,
+    duplicate, malformed, or unrecognized reports fail closed). The app
+    communicates with the worker over a private Unix socket.
     Lean subprocesses share a 120-second total deadline and run off Tokio
     executor threads.
   - Project toolchains (externalize-project-toolchains): the single Compose

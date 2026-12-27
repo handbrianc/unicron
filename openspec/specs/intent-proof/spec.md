@@ -102,12 +102,25 @@ read-only project mount, and bounded resources. Authored Lean SHALL run as an
 unprivileged UID. Trusted checker inputs SHALL be root-owned and not writable
 by authored Lean code. The generated checker SHALL be compiled by Lean and
 SHALL report each checked theorem's axiom dependencies via `#print axioms`;
-the trusted verifier SHALL validate those reports, reject missing theorems or
-any axiom outside the Lean standard axioms (`propext`, `Quot.sound`,
-`Classical.choice`), and emit success only after the reports pass. A missing
-or unavailable verifier service or Lean toolchain SHALL fail closed with a
-named reason. The entire verification SHALL have a finite deadline; expiry
-SHALL terminate and reap the subprocess and fail verification.
+the trusted verifier SHALL validate those reports, reject missing, duplicate,
+malformed, or unrecognized reports, reject any axiom outside the Lean
+standard axioms (`propext`, `Quot.sound`, `Classical.choice`), parse reports
+whose axiom list wraps across formatter continuation lines, and emit success
+only after the reports pass. A missing or unavailable verifier service or
+Lean toolchain SHALL fail closed with a named reason. The entire verification
+SHALL have a finite deadline; expiry SHALL terminate and reap the subprocess
+and fail verification.
+
+Authored proof modules SHALL be compiled in Lean module mode and imported
+privately by the trusted checker module, and axiom reporting SHALL run in a
+separate trusted module whose import search path excludes the authored proof
+module so authored macros, syntax extensions, or notation cannot override or
+forge `#print axioms` output. Authored proof sources that declare macros,
+syntax extensions, meta commands, or module/prelude headers SHALL be rejected
+before Lean compilation.
+
+The verifier's PRD discovery checker SHALL use the same module-isolated axiom
+reporting boundary and report parsing.
 
 The verifier's Lean runtime SHALL be pruned to the minimal Init module closure
 required by the embedded Lean libraries and checker (full Lean/Std libraries
@@ -161,6 +174,19 @@ standard axioms (`propext`, `Quot.sound`, `Classical.choice`).
   evidence module
 - **THEN** the write is denied and authored output cannot cause verification
   to succeed
+
+#### Scenario: Authored macro override cannot forge axiom reports
+- **WHEN** an authored proof declares a `macro_rules` override for
+  `#print axioms` alongside an unproved (`sorry`) theorem
+- **THEN** verification fails closed before acceptance, the authored proof is
+  rejected by the source guard, and no forged axiom report or success marker
+  is accepted
+
+#### Scenario: Wrapped axiom report remains valid
+- **WHEN** Lean's formatter wraps a valid axiom list across continuation
+  lines
+- **THEN** the trusted validator parses the complete wrapped list and accepts
+  the proof only if every listed axiom is allowed
 
 #### Scenario: Lean exceeds verification deadline
 - **WHEN** a Lean subprocess does not complete within the verification

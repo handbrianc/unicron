@@ -687,12 +687,21 @@ drop privileges with `setpriv` before exec'ing the application. The `unicron`
 runtime image SHALL default to UID/GID `1000:1000` and SHALL provide a writable
 `/home/unicron` home (with `HOME` set to it) and runtime passwd/group entries
 matching the actual numeric UID/GID so OpenSSH, OpenCode, git, OpenSpec, and
-CodeGraph run without root. The e2e stub OpenCode server SHALL run as a host
-process under the test runner identity, not inside an e2e image. `README.md`
-SHALL document setting `UNICRON_UID`/`UNICRON_GID` from the host identity
-(including `.env`), creating the host projects directory with user ownership,
-and the one-time ownership migration for project trees and named volumes
-created by an older root-running container.
+CodeGraph run without root. The e2e Compose harness SHALL never pass a zero
+runtime UID or GID: when the runner identity or an override resolves to 0, the
+UID SHALL fall back to `1000` and the GID SHALL fall back to the resolved UID
+(or `1000` when that is 0), while non-zero overrides are preserved. When the
+e2e setup runs as root, it SHALL recursively chown the seeded shared factory
+fixture to the resolved non-root runtime identity before starting the stub and
+Compose services. The e2e stub OpenCode server SHALL run as a host process
+under the test runner identity (never UID/GID 0), not inside an e2e image, and
+SHALL bind only the Docker bridge gateway address (or a validated non-zero IPv4
+override from `E2E_STUB_HOST_IP`) so containers reach it through
+`host.docker.internal` while LAN hosts cannot reach the stub. `README.md` SHALL
+document setting `UNICRON_UID`/`UNICRON_GID` from the host identity (including
+`.env`), creating the host projects directory with user ownership, and the
+one-time ownership migration for project trees and named volumes created by an
+older root-running container.
 
 The OpenCode global provider config mount SHALL use the non-root home path
 `/home/unicron/.config/opencode/opencode.json` rather than
@@ -729,8 +738,23 @@ The OpenCode global provider config mount SHALL use the non-root home path
 
 - **WHEN** the Compose e2e harness starts its services
 - **THEN** it passes the test runner's UID/GID as `UNICRON_UID`/`UNICRON_GID`
-  when the corresponding override is unset or empty, and preserves non-empty
-  overrides
+  when the corresponding override is unset or empty, preserves non-zero
+  overrides, and never passes UID 0 or GID 0 (falling back to 1000, or to the
+  resolved UID for a zero GID)
+
+#### Scenario: Root-run e2e setup hands the fixture to the runtime identity
+
+- **WHEN** the Compose e2e setup runs as root
+- **THEN** it recursively chowns the seeded shared factory fixture to the
+  resolved non-root runtime UID/GID before starting the stub and Compose
+  services
+
+#### Scenario: Host stub is reachable from containers but not the LAN
+
+- **WHEN** the Compose e2e setup spawns the host stub OpenCode server
+- **THEN** the stub binds only the Docker bridge gateway address (or a
+  validated non-zero IPv4 override), reachable from containers through
+  `host.docker.internal` but not exposed on LAN interfaces
 
 ### Requirement: Compose persists OpenCode state in named volumes
 
@@ -793,10 +817,12 @@ or build toolchains (such as OpenJDK or Maven) are installed in the image, and
 SHALL document the single image target, the pinned bootstrap CLIs with the
 bundled Node runtime, the OpenCode CLI, the pruned Lean runtime, the folded
 PostgreSQL 17 and NATS server payloads, the non-root runtime user and
-entrypoint privilege drop, the persistent OpenCode/Postgres/NATS volumes, the
-absence of a separate init service/image, and how to pass build provenance
-arguments when building images. It SHALL describe the e2e Compose profile as
-using the same image with a host-run stub server, not a separate e2e image.
+entrypoint privilege drop (including the NATS entrypoint's ownership migration
+of the dedicated `natsdata` volume), the persistent OpenCode/Postgres/NATS
+volumes, the absence of a separate init service/image, and how to pass build
+provenance arguments when building images. It SHALL describe the e2e Compose
+profile as using the same image with a host-run stub server, not a separate e2e
+image.
 
 #### Scenario: README does not claim shipped application SDKs
 - **WHEN** a reader checks the README's description of the runtime image
@@ -804,7 +830,7 @@ using the same image with a host-run stub server, not a separate e2e image.
 
 #### Scenario: README documents volumes and build provenance
 - **WHEN** a reader seeks deployment guidance in the README
-- **THEN** it documents the OpenCode named volumes, the UID/GID runtime identity, the folded database/broker services, the single image target, and the build provenance build arguments
+- **THEN** it documents the OpenCode named volumes, the NATS `natsdata` ownership migration, the UID/GID runtime identity, the folded database/broker services, the single image target, and the build provenance build arguments
 
 #### Scenario: README matches the single-image layout
 - **WHEN** a reader checks the README's container image and e2e sections
@@ -874,7 +900,7 @@ board assets, the baked `unicron.toml`, git, CA certificates/SSH config,
 basic POSIX inspection utilities, the OpenCode v2 CLI, the pinned OpenSpec and
 CodeGraph CLIs with a single Node runtime, the pruned Lean 4.37.0 runtime, the
 minimal PostgreSQL 17 server/init/client payload, the NATS server binary, and
-the runtime entrypoints. It SHALL NOT contain e2e test fixtures, the stub
+the runtime, PostgreSQL, and NATS entrypoints. It SHALL NOT contain e2e test fixtures, the stub
 OpenCode binary, dependency test suites or test files, test-only libraries or
 source maps, debug build artifacts, the unpruned full Lean library, `.ilean`
 files, compiler `.ir`/`.ir.sig` files outside the minimal closure needed to
@@ -903,7 +929,9 @@ production services (`app`, `postgres`, `nats`, `lean-verifier`).
 #### Scenario: Folded infrastructure and verifier binaries are present
 
 - **WHEN** the `unicron` image is run
-- **THEN** PostgreSQL server/init/client binaries, the NATS server binary, and the pruned Lean runtime with `setpriv` are available from the same image
+- **THEN** PostgreSQL server/init/client binaries, the NATS server binary, the
+  runtime, PostgreSQL, and NATS entrypoints, and the pruned Lean runtime with
+  `setpriv` are available from the same image
 
 #### Scenario: Lean runtime is pruned for the checker
 
@@ -918,7 +946,16 @@ shared `unicron` runtime image and SHALL NOT pull external `postgres` or
 with a writable persistent data volume, initialize its data directory and
 configured database on first start, disable LLVM JIT, and expose a healthcheck.
 NATS SHALL run from the in-image `nats-server` binary with JetStream and a
-writable persistent data volume, and expose a healthcheck.
+writable persistent data volume, and expose a healthcheck. The Compose services
+SHALL start their infrastructure through `postgres-entrypoint` and
+`nats-entrypoint` as root only long enough to migrate ownership of the
+dedicated named volume (`pgdata` or `natsdata`) to the configured non-root
+`UNICRON_UID`/`UNICRON_GID` and then drop privileges with `setpriv`; host bind
+mounts SHALL never be chowned. The NATS entrypoint SHALL recursively migrate
+the dedicated `natsdata` volume ownership so volumes with root-owned JetStream
+files written by former root-running NATS containers reopen under the runtime
+user, and `postgres-entrypoint` and `nats-entrypoint` SHALL each reject
+`UNICRON_UID=0` with an actionable error before touching data.
 
 #### Scenario: Compose has no external database or broker images
 
@@ -934,3 +971,18 @@ writable persistent data volume, and expose a healthcheck.
 
 - **WHEN** the `nats` service starts
 - **THEN** the in-image `nats-server` runs with JetStream enabled and its health endpoint answers successfully
+
+#### Scenario: Existing NATS volume ownership is migrated
+
+- **WHEN** the `nats` service starts with its dedicated `natsdata` volume
+  containing files owned by root or another UID and a configured non-root
+  runtime identity
+- **THEN** `nats-entrypoint` changes the volume tree's ownership to
+  `UNICRON_UID`/`UNICRON_GID` before dropping privileges, and `nats-server`
+  runs as the non-root runtime user and becomes healthy
+
+#### Scenario: Zero runtime UID is refused
+
+- **WHEN** `UNICRON_UID=0` is configured for the `postgres` or `nats` service
+- **THEN** its entrypoint exits nonzero with an actionable non-root error
+  before creating or changing any data

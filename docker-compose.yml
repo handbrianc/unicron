@@ -38,8 +38,17 @@ services:
   nats:
     image: unicron:local
     build: *unicron-build
-    entrypoint: []
+    # Root only for the entrypoint to migrate the dedicated natsdata volume
+    # ownership (including root-owned JetStream files from former root-running
+    # NATS containers), then drop privileges to UNICRON_UID/UNICRON_GID before
+    # starting nats-server. The volume is dedicated; host bind mounts are never
+    # chowned.
+    user: "0:0"
+    entrypoint: ["/usr/local/bin/nats-entrypoint"]
     command: ["/usr/local/bin/nats-server", "-js", "-m", "8222", "-sd", "/data"]
+    environment:
+      UNICRON_UID: ${UNICRON_UID:-1000}
+      UNICRON_GID: ${UNICRON_GID:-1000}
     ports:
       - "4222:4222"
       - "8222:8222"

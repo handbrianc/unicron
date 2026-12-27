@@ -32,6 +32,73 @@ const STUB_PORT = Number(process.env.E2E_STUB_PORT ?? 4097);
 // DATABASE_URL keeps its own literal, with a comment pointing here.
 const e2eDatabase = "unicron_e2e";
 
+/** Validate a dotted-quad IPv4 address (each octet 0-255). */
+function isIPv4(value: string): boolean {
+  const octets = value.split(".");
+  return (
+    octets.length === 4 &&
+    octets.every((octet) => /^\d{1,3}$/.test(octet) && Number(octet) <= 255)
+  );
+}
+
+/**
+ * Resolve the Docker-facing host address for the stub server. Containers reach
+ * the stub through host.docker.internal, which maps to host-gateway (the same
+ * Docker bridge gateway address); binding only that address keeps the
+ * unauthenticated stub API off LAN interfaces. E2E_STUB_HOST_IP overrides the
+ * discovered bridge gateway address.
+ */
+function resolveStubHost(): string {
+  const override = process.env.E2E_STUB_HOST_IP?.trim();
+  let host = override ?? "";
+  if (!host) {
+    try {
+      host = execFileSync(
+        "docker",
+        [
+          "network",
+          "inspect",
+          "bridge",
+          "--format",
+          "{{(index .IPAM.Config 0).Gateway}}",
+        ],
+        { cwd: repoRoot, encoding: "utf8" },
+      ).trim();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `could not discover the Docker bridge gateway address for the host stub (set E2E_STUB_HOST_IP to a Docker-facing host IPv4 address): ${detail}`,
+      );
+    }
+  }
+  if (!host || !isIPv4(host)) {
+    throw new Error(
+      `invalid host stub bind address "${host}" (expected a non-zero IPv4 Docker-facing host address; set E2E_STUB_HOST_IP to override)`,
+    );
+  }
+  if (host === "0.0.0.0") {
+    throw new Error(
+      "refusing to bind the host stub to 0.0.0.0: set E2E_STUB_HOST_IP to a Docker-facing host IPv4 address",
+    );
+  }
+  return host;
+}
+
+/** Recursively chown a fixture tree without following symlinks. */
+function chownTree(target: string, uid: number, gid: number): void {
+  const stats = fs.lstatSync(target);
+  if (stats.isSymbolicLink()) {
+    fs.lchownSync(target, uid, gid);
+    return;
+  }
+  fs.chownSync(target, uid, gid);
+  if (stats.isDirectory()) {
+    for (const entry of fs.readdirSync(target)) {
+      chownTree(path.join(target, entry), uid, gid);
+    }
+  }
+}
+
 /**
  * Seed the bootstrap markers for the compose fixture project: the full-flow
  * e2e runs with the app image's toolchain, but the fixture starts pre-
@@ -121,12 +188,16 @@ function buildStub(): void {
  * detached with ignored stdio so it survives the setup process and stays
  * reachable from the e2e containers via host.docker.internal.
  */
-function spawnStub(): { pid: number; exited: () => string | null } {
+function spawnStub(stubHost: string): { pid: number; exited: () => string | null } {
   const identity = runtimeIdentity(process.env);
+  // Bind only the Docker bridge gateway address (the same address
+  // host.docker.internal maps to via host-gateway): containers reach the stub
+  // through host.docker.internal while LAN hosts cannot reach the bridge
+  // address. Never bind 0.0.0.0.
   const env = {
     ...process.env,
     ...identity,
-    STUB_BIND: `0.0.0.0:${STUB_PORT}`,
+    STUB_BIND: `${stubHost}:${STUB_PORT}`,
     // Pause before each successful verdict so transient pre-advance columns
     // stay visible long enough for the E2E assertions to observe them.
     // Failures stay fast.
@@ -159,8 +230,11 @@ function spawnStub(): { pid: number; exited: () => string | null } {
   return { pid: child.pid, exited: () => exit };
 }
 
-/** Wait until the host stub answers on its loopback port. */
-async function waitForStub(exited: () => string | null): Promise<void> {
+/** Wait until the host stub answers on its Docker-facing bind address. */
+async function waitForStub(
+  stubHost: string,
+  exited: () => string | null,
+): Promise<void> {
   const deadline = Date.now() + 60_000;
   let lastError: unknown = null;
   while (Date.now() < deadline) {
@@ -170,7 +244,7 @@ async function waitForStub(exited: () => string | null): Promise<void> {
     }
     try {
       const response = await fetch(
-        `http://127.0.0.1:${STUB_PORT}/api/session/active`,
+        `http://${stubHost}:${STUB_PORT}/api/session/active`,
       );
       if (response.ok) {
         return;
@@ -182,7 +256,7 @@ async function waitForStub(exited: () => string | null): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error(
-    `the stub OpenCode did not respond on 127.0.0.1:${STUB_PORT}: ${lastError}`,
+    `the stub OpenCode did not respond on ${stubHost}:${STUB_PORT}: ${lastError}`,
   );
 }
 
@@ -206,8 +280,9 @@ function killStub(pid: number): void {
 
 export async function globalSetup() {
   useVendoredBrowserLibs();
+  const stubHost = resolveStubHost();
   console.log(
-    `[compose-e2e] app port ${APP_PORT}, stub port ${STUB_PORT}, database ${e2eDatabase}`,
+    `[compose-e2e] app port ${APP_PORT}, stub ${stubHost}:${STUB_PORT}, database ${e2eDatabase}`,
   );
 
   // The factory both e2e services and the host stub share (mounted at the
@@ -231,6 +306,17 @@ export async function globalSetup() {
     );
   }
   seedBootstrapMarkers(factoryDir);
+  // When setup runs as root, the seeded fixture tree is root-owned while the
+  // stub and containers run as the resolved non-root identity, so hand the
+  // tree to that identity before any process writes into it.
+  if ((process.getuid?.() ?? -1) === 0) {
+    const identity = runtimeIdentity(process.env);
+    chownTree(
+      factoryDir,
+      Number(identity.UNICRON_UID),
+      Number(identity.UNICRON_GID),
+    );
+  }
 
   let healthy = false;
   let ready = false;
@@ -238,9 +324,9 @@ export async function globalSetup() {
   try {
     // 1. Build and start the stub OpenCode on the host as the test runner.
     buildStub();
-    const stub = spawnStub();
+    const stub = spawnStub(stubHost);
     stubPid = stub.pid;
-    await waitForStub(stub.exited);
+    await waitForStub(stubHost, stub.exited);
 
     // 2. Fresh e2e services (idempotent across runs). One shared image build
     // (`unicron:local`, target `unicron`) covers e2e-app and the lean

@@ -116,7 +116,7 @@ duplicate Node/CodeGraph payloads).
 
 #### Scenario: Compose uses one image target and no init/stub service
 - **WHEN** CI renders the default and e2e Compose configuration
-- **THEN** it fails unless the default configuration excludes the e2e services, every service builds or references the same `unicron` image, the e2e services are behind the `e2e` profile, no `projects-init` service exists, no external `postgres`/`nats` images are referenced, and the required OpenCode named volumes remain configured
+- **THEN** it fails unless the default configuration excludes the e2e services, every service builds or references the same `unicron` image, the e2e services are behind the `e2e` profile, no `projects-init` service exists, no external `postgres`/`nats` images are referenced, the `postgres` and `nats` services use the shared in-image entrypoints with `UNICRON_UID`/`UNICRON_GID` configured, and the required OpenCode named volumes remain configured
 
 #### Scenario: Runtime image contains no e2e or debug payload
 - **WHEN** CI builds the `unicron` image and inspects it
@@ -124,4 +124,4 @@ duplicate Node/CodeGraph payloads).
 
 #### Scenario: Runtime image contains folded services
 - **WHEN** CI builds the `unicron` image
-- **THEN** it verifies the PostgreSQL initdb/postgres/psql binaries, the NATS server binary, and the pruned Lean binary are present in the same image
+- **THEN** it verifies the PostgreSQL initdb/postgres/psql binaries, the NATS server binary, the pruned Lean binary, and the `runtime-entrypoint`, `postgres-entrypoint`, and `nats-entrypoint` entrypoints are present and executable in the same image

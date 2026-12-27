@@ -28,14 +28,16 @@ CLI), and reuses an already-running one otherwise.
    docker compose up -d
    ```
 
-   The app and e2e services start their entrypoint as root only long enough to
-   initialize the runtime identity/passwd entries (and, when the named
-   `projects` volume is selected, the volume root ownership), then drop
-   privileges to `UNICRON_UID` / `UNICRON_GID` before running `unicron` and
-   spawned OpenCode. The long-running processes and project files they create
-   under the projects mount are therefore owned by you on the host. If an
-   older root-running container already created root-owned files in
-   `~/project`, chown the tree once before starting
+   The app/e2e-app, postgres, and nats services start their entrypoint as root
+   only long enough to prepare runtime identity state and their dedicated named
+   volumes (`pgdata` and `natsdata` ownership is migrated; the `projects`
+   volume root is initialized when selected), then drop privileges to
+   `UNICRON_UID` / `UNICRON_GID` before running `unicron`, spawned OpenCode,
+   PostgreSQL, and NATS. Host bind mounts are never chowned.
+   The long-running processes and project files they create under the projects
+   mount are therefore owned by you on the host. If an older root-running
+   container already created root-owned files in `~/project`, chown the tree
+   once before starting
    (`sudo chown -R "$(id -u):$(id -g)" ~/project`).
 
    The app mounts a dedicated projects directory at `/projects`
@@ -109,8 +111,8 @@ The single image contains:
   extensions, share/ICU/timezone data) without LLVM JIT or bitcode, plus the
   NATS server binary, so PostgreSQL and NATS run as services from the same
   image;
-- `runtime-entrypoint` and `postgres-entrypoint` for runtime identity/volume
-  initialization and privilege drop.
+- `runtime-entrypoint`, `postgres-entrypoint`, and `nats-entrypoint` for
+  runtime identity/volume initialization and privilege drop.
 
 The image deliberately excludes e2e payload: there is no `stub_opencode`
 binary, no baked `/app/factory` demo fixture, no e2e or dependency test
@@ -125,13 +127,20 @@ compared with the previous multi-image stack of several gigabytes.
 
 The image defaults to non-root UID/GID `1000:1000`, with a writable
 `/home/unicron` home (`HOME=/home/unicron`) and matching runtime passwd/group
-entries. Compose runs the `app`/`e2e-app` and `postgres` entrypoints as root
-only to initialize the selected named volume root and runtime passwd/group
-entries, then drops privileges with `setpriv` to the configured
-`UNICRON_UID`/`UNICRON_GID`; host bind mounts are never chowned. The
-entrypoints generate entries for the actual numeric UID/GID before starting
-the command, including for arbitrary `docker run --user` identities, so
-OpenSSH also works with non-default identities. Overriding the image
+entries. Compose runs the `app`/`e2e-app`, `postgres`, and `nats` entrypoints
+as root only to prepare runtime identity state and their dedicated named
+volumes: the app and postgres entrypoints write runtime passwd/group entries,
+`postgres-entrypoint` and `nats-entrypoint` migrate `pgdata`/`natsdata`
+ownership (including root-owned files left by former root-running containers),
+and the `app` entrypoint initializes the `projects` named volume root only when
+selected. They then drop privileges with `setpriv` to the configured
+`UNICRON_UID`/`UNICRON_GID`; host bind mounts are never chowned, and
+`postgres-entrypoint` and `nats-entrypoint` refuse a zero runtime UID
+(`UNICRON_UID=0`) with an actionable error. The app and postgres entrypoints
+generate entries for the actual numeric UID/GID before starting the command,
+including for arbitrary
+`docker run --user` identities, so OpenSSH also works with non-default
+identities. Overriding the image
 entrypoint bypasses this setup; a read-only container root filesystem must
 provide a writable `/home/unicron` for it. `docker exec --user` does not rerun
 the entrypoint: use the container's configured user, and rebuild and recreate
@@ -189,7 +198,9 @@ volumes `pgdata`, `natsdata`, `projects`, and the verifier sockets); plain
 `docker compose down` preserves them. PostgreSQL persists its data in `pgdata`
 at `/var/lib/postgresql/data` (the postgres entrypoint fixes that dedicated
 volume's ownership before dropping privileges); NATS persists JetStream data
-in `natsdata` at `/data`.
+in `natsdata` at `/data` (the NATS entrypoint migrates the dedicated volume's
+ownership, including root-owned files left by former root-running NATS
+containers, before dropping privileges).
 
 The opt-in `e2e` Compose profile uses the same `unicron:local` image and
 separate named volumes `e2e-opencode-data` and `e2e-opencode-cache`, so e2e
@@ -201,7 +212,10 @@ directory is mounted at the same absolute path (`E2E_FACTORY_DIR`, defaulting
 to `${PWD}/e2e/.compose-factory`) on the host and in `e2e-app` /
 `e2e-lean-verifier`. The e2e app reaches the host stub through
 `host.docker.internal` (`OPENCODE_BASE_URL=http://host.docker.internal:4097`
-by default).
+by default). The host stub binds only the Docker bridge gateway address
+(override `E2E_STUB_HOST_IP` if needed), so containers reach it through
+`host.docker.internal` while LAN hosts cannot reach the stub; it never binds
+`0.0.0.0`.
 
 ### Project toolchains
 
@@ -249,14 +263,17 @@ UNICRON_PROJECTS_HOST_PATH=/home/user/projects
 UNICRON_PROJECTS_ROOT=/home/user/projects
 ```
 
-The Compose app and e2e app entrypoints drop to the host UID/GID from
-`UNICRON_UID` and `UNICRON_GID` (default `1000:1000`); set them in `.env` to
-`$(id -u)`/`$(id -g)` when your host user is not 1000 so the long-running
-processes can write the projects mount and created files stay host-owned. The
-host-run e2e stub runs directly under the test runner identity. Create the
-host projects directory yourself before the first start (Docker creates a
-missing bind source root-owned), and `chown` existing project trees created
-by an older root-running container.
+The Compose app, e2e app, PostgreSQL, and NATS entrypoints drop to the host
+UID/GID from `UNICRON_UID` and `UNICRON_GID` (default `1000:1000`); set them in
+`.env` to `$(id -u)`/`$(id -g)` when your host user is not 1000 so the
+long-running processes can write the projects mount and created files stay
+host-owned. `postgres-entrypoint` and `nats-entrypoint` refuse a zero UID
+(`UNICRON_UID=0` exits with an actionable error), and the e2e harness never
+passes a zero UID/GID. The host-run e2e stub
+runs directly under the test runner identity (falling back to `1000:1000` when
+the runner or override is root). Create the host projects directory yourself
+before the first start (Docker creates a missing bind source root-owned), and
+`chown` existing project trees created by an older root-running container.
 
 `UNICRON_PROJECTS_HOST_PATH` is the host-side bind source; unset or empty
 defaults to `~/project` on the host running Compose (Compose expands `~` to
@@ -363,7 +380,13 @@ under `/opt/lean`). Proofs run in the dedicated
 `lean-verifier` container, which has no network, a read-only project mount,
 and bounded CPU, memory, process, and scratch resources. Authored Lean runs
 as a separate unprivileged user and cannot modify the root-owned checker
-inputs. The verifier keeps its root start (needed to drop authored Lean
+inputs. Authored proof sources are wrapped in Lean module mode, imported
+privately by the checker, and rejected if they declare macros, syntax
+extensions, meta commands, or module/prelude headers; axiom reporting runs in
+a separate trusted module whose search path excludes the authored proof
+module, so proof macros cannot override `#print axioms` (wrapped axiom-list
+reports are reassembled and validated). The verifier keeps its root start
+(needed to drop authored Lean
 privileges) and read-only project mount, so it never writes into the project;
 its private Unix socket is owned by the app runtime UID/GID
 (`UNICRON_UID`/`UNICRON_GID`, default `1000:1000`) so the non-root app can
