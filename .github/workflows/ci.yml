@@ -125,17 +125,45 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check Compose volume and provenance configuration
+      - name: Check single-image Compose and Dockerfile configuration
         run: |
           set -euo pipefail
+          docker compose config --format json > /tmp/compose-default.json
           docker compose --profile e2e config --format json > /tmp/compose.json
           python3 - <<'PY'
           import json
+          import re
+
+          with open("/tmp/compose-default.json", encoding="utf-8") as f:
+              default_cfg = json.load(f)
+          default_services = default_cfg["services"]
+          expected_default_services = {
+              "app",
+              "postgres",
+              "nats",
+              "lean-verifier",
+          }
+          assert set(default_services) == expected_default_services, sorted(default_services)
+          assert "e2e-app" not in default_services
+          assert "e2e-lean-verifier" not in default_services
 
           with open("/tmp/compose.json", encoding="utf-8") as f:
               cfg = json.load(f)
 
           services = cfg["services"]
+          expected_services = {
+              "app",
+              "postgres",
+              "nats",
+              "lean-verifier",
+              "e2e-app",
+              "e2e-lean-verifier",
+          }
+          assert set(services) == expected_services, sorted(services)
+          assert "projects-init" not in services
+          assert "stub-opencode" not in services
+          for e2e_service in ("e2e-app", "e2e-lean-verifier"):
+              assert "e2e" in (services[e2e_service].get("profiles") or []), e2e_service
 
           def volume_targets(service):
               return {
@@ -164,34 +192,149 @@ jobs:
               "BUILD_VERSION": "0.1.0",
               "BUILD_CREATED": "unknown",
           }
-          for service in ("app", "lean-verifier", "stub-opencode", "e2e-app", "e2e-lean-verifier"):
-              args = services[service]["build"].get("args") or {}
+          for service in sorted(expected_services):
+              entry = services[service]
+              assert entry.get("image") == "unicron:local", (service, entry.get("image"))
+              assert not str(entry.get("image", "")).startswith(("postgres:", "nats:"))
+              build = entry.get("build") or {}
+              assert build.get("target") == "unicron", (service, build.get("target"))
+              args = build.get("args") or {}
               assert args == expected_args, (service, args)
 
-          print("Compose volume and provenance configuration checks passed")
+          app_env = services["app"].get("environment") or {}
+          assert "UNICRON_UID" in app_env and "UNICRON_GID" in app_env, app_env
+          assert "UNICRON_PROJECTS_SOURCE" in app_env, app_env
+          for service_name in ("postgres", "nats"):
+              service_env = services[service_name].get("environment") or {}
+              assert "UNICRON_UID" in service_env and "UNICRON_GID" in service_env, (
+                  service_name,
+                  service_env,
+              )
+          assert services["postgres"].get("entrypoint") == ["/usr/local/bin/postgres-entrypoint"]
+          assert services["nats"].get("entrypoint") == ["/usr/local/bin/nats-entrypoint"]
+          assert services["nats"].get("user") == "0:0", services["nats"].get("user")
+          assert services["lean-verifier"].get("entrypoint") == []
+          extra_hosts = services["e2e-app"].get("extra_hosts", [])
+          assert any(
+              str(entry).replace("=", ":").startswith("host.docker.internal:")
+              for entry in extra_hosts
+          ), extra_hosts
+
+          with open("Dockerfile", encoding="utf-8") as f:
+              dockerfile = f.read()
+          stages = {
+              name.lower(): image.lower()
+              for image, name in re.findall(
+                  r"(?im)^\s*FROM\s+(\S+)\s+AS\s+(\S+)", dockerfile
+              )
+          }
+          assert stages.get("unicron") == "scratch", stages
+          assert sum(1 for image in stages.values() if image == "scratch") == 1, stages
+          assert not ({"app", "verifier", "e2e", "stub"} & set(stages)), sorted(stages)
+
+          print("Single-image Compose and Dockerfile configuration checks passed")
           PY
 
       - name: Record build timestamp
         run: echo "BUILD_CREATED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_ENV}"
 
-      - name: Build app image with provenance args
+      - name: Build single runtime image with provenance args
         run: |
           set -euo pipefail
           docker build \
-            --target app \
+            --target unicron \
             --build-arg "BUILD_REVISION=${GITHUB_SHA}" \
             --build-arg "BUILD_SOURCE=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --build-arg "BUILD_VERSION=0.1.0" \
             --build-arg "BUILD_CREATED=${BUILD_CREATED}" \
-            -t unicron-app:ci \
+            -t unicron:ci \
             .
 
-      - name: Verify runtime OpenCode directories are writable by non-root
+      - name: Verify runtime OpenCode directories and tmp are writable by non-root
         run: |
           set -euo pipefail
-          docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron-app:ci -w /home/unicron/.local/share/opencode
-          docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron-app:ci -w /home/unicron/.cache/opencode
-          docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron-app:ci -w /home/unicron/.config/opencode
+          docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron:ci -w /home/unicron/.local/share/opencode
+          docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron:ci -w /home/unicron/.cache/opencode
+          docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron:ci -w /home/unicron/.config/opencode
+          docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron:ci -w /tmp
+
+      - name: Verify runtime image contents
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/sh unicron:ci -ec '
+            set -eu
+            for path in \
+              /usr/local/bin/stub_opencode /app/factory /usr/share/nodejs \
+              /usr/bin/nodejs /usr/bin/npm /usr/bin/node \
+              /usr/local/lib/postgresql/bitcode \
+              /usr/local/lib/postgresql/llvmjit.so \
+              /usr/local/lib/postgresql/llvmjit_types.bc \
+              /opt/lean/lib/lean/Lean /opt/lean/lib/lean/Std \
+              /usr/lib/libLLVM.so.22.1; do
+              if [ -e "$path" ]; then echo "forbidden runtime path: $path" >&2; exit 1; fi
+            done
+            if find /usr/local/lib/node_modules -path "*tree-sitter-wasms*" -print -quit | grep -q .; then
+              echo "forbidden CodeGraph duplicate tree-sitter-wasms tree" >&2; exit 1
+            fi
+            if find /usr/local/lib/node_modules \( -name "*.map" -o -name "*.d.ts" \) -print -quit | grep -q .; then
+              echo "forbidden source map or type declaration in node_modules" >&2; exit 1
+            fi
+            if find /usr/local/lib/node_modules \( -type d \( -name tests -o -name test \) -o -type f \( -name "test.js" -o -name "tests.js" \) \) -print -quit | grep -q .; then
+              echo "forbidden dependency test payload in node_modules" >&2; exit 1
+            fi
+            if find /opt/lean -name "*.ilean" -print -quit | grep -q .; then
+              echo "forbidden Lean .ilean payload" >&2; exit 1
+            fi
+            lean_modules=$(find /opt/lean/lib/lean -name "*.olean" | wc -l)
+            lean_ir=$(find /opt/lean -name "*.ir" | wc -l)
+            # Minimal Init.Data.List.Basic closure is 16 oleans and 15 ir files.
+            if [ "$lean_modules" -gt 32 ] || [ "$lean_ir" -gt 32 ]; then
+              echo "Lean runtime is not pruned ($lean_modules oleans, $lean_ir ir files)" >&2; exit 1
+            fi
+            for path in \
+              /usr/local/bin/unicron /usr/local/bin/intent-proof-verifier \
+              /usr/local/bin/postgres /usr/local/bin/initdb \
+              /usr/local/bin/psql /usr/local/bin/pg_isready \
+              /usr/local/bin/nats-server /opt/lean/bin/lean \
+              /usr/local/bin/node /usr/local/bin/openspec \
+              /usr/local/bin/codegraph /usr/local/bin/opencode \
+              /usr/bin/setpriv /bin/busybox \
+              /usr/local/bin/runtime-entrypoint /usr/local/bin/postgres-entrypoint \
+              /usr/local/bin/nats-entrypoint; do
+              if [ ! -x "$path" ]; then echo "missing executable: $path" >&2; exit 1; fi
+            done
+            for path in /usr/local/share/postgresql/postgres.bki /usr/share/icu /usr/share/zoneinfo; do
+              if [ ! -e "$path" ]; then echo "missing PostgreSQL payload: $path" >&2; exit 1; fi
+            done
+            node --version
+            openspec --version
+            codegraph --version
+            opencode --version | grep -q "^opencode v"
+            opencode serve --help >/dev/null
+          '
+
+      - name: Verify bundled runtime binaries are stripped
+        run: |
+          set -euo pipefail
+          cid=$(docker create unicron:ci)
+          inspect_dir=$(mktemp -d)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true; rm -rf "$inspect_dir"' EXIT
+          docker cp "$cid:/usr/local/bin/unicron" "$inspect_dir/unicron"
+          docker cp "$cid:/usr/local/bin/intent-proof-verifier" "$inspect_dir/intent-proof-verifier"
+          # OpenCode's upstream Bun standalone binary must stay unstripped
+          # (stripping breaks its embedded payload); it has no debug sections.
+          docker cp "$cid:/usr/local/lib/node_modules/@colbymchenry/codegraph/node_modules/@colbymchenry/codegraph-linux-x64/node" "$inspect_dir/node"
+          docker cp "$cid:/opt/lean/lib/lean/libleanshared.so" "$inspect_dir/libleanshared.so"
+          for binary in "$inspect_dir"/*; do
+            description=$(file "$binary")
+            case "$description" in
+              *"not stripped"*)
+                echo "::error::runtime binary is not stripped: $binary" >&2
+                echo "$description" >&2
+                exit 1
+                ;;
+            esac
+          done
 
       - name: Verify OCI provenance labels
         env:
@@ -200,7 +343,7 @@ jobs:
           EXPECTED_VERSION: "0.1.0"
         run: |
           set -euo pipefail
-          image="unicron-app:ci"
+          image="unicron:ci"
           check_label() {
             local key="$1" expected="$2" actual
             actual="$(docker image inspect --format '{{ index .Config.Labels "'"${key}"'" }}' "${image}")"

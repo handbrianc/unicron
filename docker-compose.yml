@@ -1,7 +1,27 @@
+x-unicron-build: &unicron-build
+  context: .
+  target: unicron
+  # OCI provenance labels: pass build args from optional UNICRON_BUILD_*
+  # env vars (.env or environment), defaulting to non-empty values.
+  args:
+    BUILD_REVISION: ${UNICRON_BUILD_REVISION:-unknown}
+    BUILD_SOURCE: ${UNICRON_BUILD_SOURCE:-unknown}
+    BUILD_VERSION: ${UNICRON_BUILD_VERSION:-0.1.0}
+    BUILD_CREATED: ${UNICRON_BUILD_CREATED:-unknown}
+
 services:
   postgres:
-    image: postgres:17-alpine
+    image: unicron:local
+    build: *unicron-build
+    # Root only for the entrypoint to fix the dedicated pgdata volume
+    # ownership and runtime passwd/group entries, then drop privileges.
+    user: "0:0"
+    entrypoint: ["/usr/local/bin/postgres-entrypoint"]
+    command: ["postgres"]
     environment:
+      UNICRON_UID: ${UNICRON_UID:-1000}
+      UNICRON_GID: ${UNICRON_GID:-1000}
+      PGDATA: /var/lib/postgresql/data
       POSTGRES_USER: unicron
       POSTGRES_PASSWORD: unicron
       POSTGRES_DB: unicron
@@ -10,73 +30,49 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U unicron -d unicron"]
+      test: ["CMD", "/usr/local/bin/pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "unicron", "-d", "unicron"]
       interval: 5s
       timeout: 3s
       retries: 10
 
   nats:
-    image: nats:2-alpine
-    command: ["-js", "-m", "8222", "-sd", "/data"]
+    image: unicron:local
+    build: *unicron-build
+    # Root only for the entrypoint to migrate the dedicated natsdata volume
+    # ownership (including root-owned JetStream files from former root-running
+    # NATS containers), then drop privileges to UNICRON_UID/UNICRON_GID before
+    # starting nats-server. The volume is dedicated; host bind mounts are never
+    # chowned.
+    user: "0:0"
+    entrypoint: ["/usr/local/bin/nats-entrypoint"]
+    command: ["/usr/local/bin/nats-server", "-js", "-m", "8222", "-sd", "/data"]
+    environment:
+      UNICRON_UID: ${UNICRON_UID:-1000}
+      UNICRON_GID: ${UNICRON_GID:-1000}
     ports:
       - "4222:4222"
       - "8222:8222"
     volumes:
       - natsdata:/data
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz"]
+      test: ["CMD", "/bin/busybox", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
       interval: 5s
       timeout: 3s
       retries: 10
 
-  # Initialize only the selected named volume's root; never chown bind mounts
-  # or recursively alter existing project files.
-  projects-init:
-    image: alpine:3.22
-    user: "0:0"
-    network_mode: none
-    read_only: true
-    cap_drop: [ALL]
-    cap_add: [CHOWN]
-    security_opt:
-      - no-new-privileges:true
-    environment:
-      PROJECTS_SOURCE: ${UNICRON_PROJECTS_HOST_PATH:-~/project}
-      PROJECTS_UID: ${UNICRON_UID:-1000}
-      PROJECTS_GID: ${UNICRON_GID:-1000}
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |
-        if [ "$$PROJECTS_SOURCE" = projects ]; then
-          case "$$PROJECTS_UID:$$PROJECTS_GID" in
-            *[!0-9:]*|:*|*:|*:*:*) echo "Invalid UID/GID" >&2; exit 1 ;;
-          esac
-          chown "$$PROJECTS_UID:$$PROJECTS_GID" /volume
-        fi
-    volumes:
-      - type: volume
-        source: projects
-        target: /volume
-        volume:
-          nocopy: true
-    restart: "no"
-
   app:
-    build:
-      context: .
-      target: app
-      # OCI provenance labels: pass build args from optional UNICRON_BUILD_*
-      # env vars (.env or environment), defaulting to non-empty values.
-      args:
-        BUILD_REVISION: ${UNICRON_BUILD_REVISION:-unknown}
-        BUILD_SOURCE: ${UNICRON_BUILD_SOURCE:-unknown}
-        BUILD_VERSION: ${UNICRON_BUILD_VERSION:-0.1.0}
-        BUILD_CREATED: ${UNICRON_BUILD_CREATED:-unknown}
-    # Run as the host user running Unicron (not root) so files written into
-    # the projects bind mount are owned by that user on the host. Set
-    # UNICRON_UID/UNICRON_GID in .env when the host user is not 1000:1000.
-    user: "${UNICRON_UID:-1000}:${UNICRON_GID:-1000}"
+    image: unicron:local
+    build: *unicron-build
+    # Root only for the entrypoint to initialize the selected named projects
+    # volume root (never bind mounts or existing contents) and write runtime
+    # passwd/group entries, then drop privileges to UNICRON_UID/UNICRON_GID.
+    user: "0:0"
     environment:
+      UNICRON_UID: ${UNICRON_UID:-1000}
+      UNICRON_GID: ${UNICRON_GID:-1000}
+      # `projects` selects the named volume whose root the entrypoint chowns;
+      # any host path is left untouched.
+      UNICRON_PROJECTS_SOURCE: ${UNICRON_PROJECTS_HOST_PATH:-~/project}
       UNICRON_BIND: 0.0.0.0:8080
       # Projects are created by unicron (from the dashboard, by name) under
       # this root, which the projects volume below mounts into the container.
@@ -149,8 +145,6 @@ services:
       # `127.0.0.1:4096:4096`.
       - "8080:8080"
     depends_on:
-      projects-init:
-        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       nats:
@@ -162,14 +156,9 @@ services:
   # Lean runs in a separate container with no network. The worker has
   # read-only access to project files and communicates only over this socket.
   lean-verifier:
-    build:
-      context: .
-      target: verifier
-      args:
-        BUILD_REVISION: ${UNICRON_BUILD_REVISION:-unknown}
-        BUILD_SOURCE: ${UNICRON_BUILD_SOURCE:-unknown}
-        BUILD_VERSION: ${UNICRON_BUILD_VERSION:-0.1.0}
-        BUILD_CREATED: ${UNICRON_BUILD_CREATED:-unknown}
+    image: unicron:local
+    build: *unicron-build
+    entrypoint: []
     command: ["intent-proof-verifier"]
     user: "0:0"
     environment:
@@ -207,57 +196,24 @@ services:
     restart: unless-stopped
 
   # --- e2e profile (task 8.1): the full factory flow on the real stack ----
-  # Both services share one image build. The e2e app runs against the scratch
-  # database `unicron_e2e` (never the `unicron` database) with the stub
-  # OpenCode.
-  stub-opencode:
-    build:
-      context: .
-      target: e2e
-      args:
-        BUILD_REVISION: ${UNICRON_BUILD_REVISION:-unknown}
-        BUILD_SOURCE: ${UNICRON_BUILD_SOURCE:-unknown}
-        BUILD_VERSION: ${UNICRON_BUILD_VERSION:-0.1.0}
-        BUILD_CREATED: ${UNICRON_BUILD_CREATED:-unknown}
-    image: unicron-e2e:local
-    command: ["stub_opencode"]
-    # Matches the e2e app user so the stub's test-results writes in the
-    # shared factory mount stay host-owned.
-    user: "${UNICRON_UID:-1000}:${UNICRON_GID:-1000}"
-    environment:
-      STUB_BIND: 0.0.0.0:4096
-      # Pause before each successful verdict: the transient pre-advance
-      # column (e.g. `ready` after a resume) stays visible long enough for
-      # the E2E assertions to observe it. Failures stay fast.
-      STUB_OK_DELAY_MS: "1500"
-    volumes:
-      # The factory both e2e services share (compose-global-setup.ts seeds
-      # it from the fixture): the stub's verifier records the suite results
-      # here and the app's runner reads them back (record-test-results D1).
-      - ./e2e/.compose-factory:/app/factory
-    ports:
-      # The e2e harness reads the stub's published port from E2E_STUB_PORT
-      # (e2e/compose-global-setup.ts, fallback 4097): change it here and set
-      # the env var to match.
-      - "127.0.0.1:4097:4096"
-    profiles: ["e2e"]
-
+  # Both services use the same shared `unicron:local` image. The stub OpenCode
+  # server runs as a host process under the test runner identity (built by
+  # `e2e/compose-global-setup.ts`), and the factory directory is mounted at the
+  # same absolute host path in the containers so the stub's session-location
+  # writes hit the shared fixture.
   e2e-app:
-    build:
-      context: .
-      target: e2e
-      args:
-        BUILD_REVISION: ${UNICRON_BUILD_REVISION:-unknown}
-        BUILD_SOURCE: ${UNICRON_BUILD_SOURCE:-unknown}
-        BUILD_VERSION: ${UNICRON_BUILD_VERSION:-0.1.0}
-        BUILD_CREATED: ${UNICRON_BUILD_CREATED:-unknown}
-    image: unicron-e2e:local
-    # Run as the host test-runner user so the shared fixture mount stays
-    # host-owned (compose-global-setup.ts passes the runner's UID/GID).
-    user: "${UNICRON_UID:-1000}:${UNICRON_GID:-1000}"
+    image: unicron:local
+    build: *unicron-build
+    # Root only for the entrypoint runtime passwd/group setup and privilege
+    # drop to the host test runner identity; the factory bind mount is not
+    # chowned.
+    user: "0:0"
     environment:
+      UNICRON_UID: ${UNICRON_UID:-1000}
+      UNICRON_GID: ${UNICRON_GID:-1000}
+      UNICRON_PROJECTS_SOURCE: ${E2E_FACTORY_DIR:-${PWD}/e2e/.compose-factory}
       UNICRON_BIND: 0.0.0.0:8080
-      UNICRON_PROJECT_PATH: /app/factory
+      UNICRON_PROJECT_PATH: ${E2E_FACTORY_DIR:-${PWD}/e2e/.compose-factory}
       UNICRON_LEAN_VERIFIER_SOCKET: /run/lean-verifier/verify.sock
       # One reconcile attempt per second: the stub's steps take milliseconds,
       # so failed implementer steps retry on this cadence (design D8).
@@ -267,15 +223,18 @@ services:
       # .compose-state.json); a rename updates both.
       DATABASE_URL: postgres://unicron:unicron@postgres:5432/unicron_e2e
       NATS_URL: nats://nats:4222
-      OPENCODE_BASE_URL: http://stub-opencode:4096
+      OPENCODE_BASE_URL: http://host.docker.internal:${E2E_STUB_PORT:-4097}
       RUST_LOG: info
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
-      # The same shared factory the stub writes into. The fixture is seeded
-      # already bootstrapped (global setup writes the git/OpenSpec/CodeGraph/
-      # AGENTS.md/plugin config markers), so the app's boot backfill sees a
-      # ready project;
-      # the mount stays writable so bootstrap could backfill a real fixture.
-      - ./e2e/.compose-factory:/app/factory
+      # The same shared factory the host stub writes into, at the same
+      # absolute path in every container and on the host. The fixture is
+      # seeded already bootstrapped (global setup writes the git/OpenSpec/
+      # CodeGraph/AGENTS.md/plugin config markers), so the app's boot backfill
+      # sees a ready project; the mount stays writable so bootstrap could
+      # backfill a real fixture.
+      - ${E2E_FACTORY_DIR:-${PWD}/e2e/.compose-factory}:${E2E_FACTORY_DIR:-${PWD}/e2e/.compose-factory}
       - e2e-lean-verifier-socket:/run/lean-verifier
       # Isolated OpenCode state for e2e: never share the production
       # opencode-data/opencode-cache volumes.
@@ -291,23 +250,13 @@ services:
         condition: service_healthy
       nats:
         condition: service_healthy
-      stub-opencode:
-        condition: service_started
       e2e-lean-verifier:
         condition: service_healthy
     profiles: ["e2e"]
 
   e2e-lean-verifier:
-    profiles: ["e2e"]
-    build:
-      context: .
-      target: e2e
-      args:
-        BUILD_REVISION: ${UNICRON_BUILD_REVISION:-unknown}
-        BUILD_SOURCE: ${UNICRON_BUILD_SOURCE:-unknown}
-        BUILD_VERSION: ${UNICRON_BUILD_VERSION:-0.1.0}
-        BUILD_CREATED: ${UNICRON_BUILD_CREATED:-unknown}
-    image: unicron-e2e:local
+    image: unicron:local
+    build: *unicron-build
     entrypoint: []
     command: ["intent-proof-verifier"]
     user: "0:0"
@@ -315,11 +264,11 @@ services:
       UNICRON_LEAN_VERIFIER_SOCKET: /run/lean-verifier/verify.sock
       UNICRON_LEAN_VERIFIER_SOCKET_UID: ${UNICRON_UID:-1000}
       UNICRON_LEAN_VERIFIER_SOCKET_GID: ${UNICRON_GID:-1000}
-      UNICRON_LEAN_VERIFIER_ROOTS: /app/factory
+      UNICRON_LEAN_VERIFIER_ROOTS: ${E2E_FACTORY_DIR:-${PWD}/e2e/.compose-factory}
       UNICRON_LEAN_VERIFIER_WORKER: "1"
       UNICRON_LEAN_BIN: /opt/lean/bin/lean
     volumes:
-      - ./e2e/.compose-factory:/app/factory:ro
+      - ${E2E_FACTORY_DIR:-${PWD}/e2e/.compose-factory}:${E2E_FACTORY_DIR:-${PWD}/e2e/.compose-factory}:ro
       - e2e-lean-verifier-socket:/run/lean-verifier
     network_mode: none
     read_only: true
@@ -338,6 +287,7 @@ services:
       timeout: 1s
       retries: 20
     restart: "no"
+    profiles: ["e2e"]
 
 volumes:
   pgdata:

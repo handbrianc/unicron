@@ -195,46 +195,66 @@ context: |
   - Lean proof verification runs in a dedicated container with no network,
     a read-only project mount and bounded resources; authored Lean runs under
     a separate unprivileged UID and cannot modify root-owned checker inputs.
-    The app communicates with the worker over a private Unix socket.
+    Authored proof modules are compiled in Lean module mode and imported
+    privately by the trusted checker; authored sources declaring macros,
+    syntax extensions, meta commands, or module/prelude headers are rejected
+    before compilation, and axiom reporting runs in a separate trusted module
+    whose search path excludes the authored proof module (wrapped axiom-list
+    reports are parsed across formatter continuation lines, and missing,
+    duplicate, malformed, or unrecognized reports fail closed). The app
+    communicates with the worker over a private Unix socket.
     Lean subprocesses share a 120-second total deadline and run off Tokio
     executor threads.
-  - Project toolchains (externalize-project-toolchains): the Compose app
-    image stays stack-agnostic — it carries Unicron, OpenCode, Unicron's
-    bootstrap/verifier tooling, and basic POSIX inspection utilities (`uname`,
-    `cmp`, `od`, `base64`), never application-project SDKs such as
-    JDK/Maven. Project build/test commands execute in the OpenCode server's
-    environment, so the project stack lives on the host running OpenCode or
-    in the project's own Docker image (or both). `docker-compose.yml`
-    interpolates `OPENCODE_BASE_URL` from the environment and maps
-    `host.docker.internal` to the host so the app can target a host or
-    project-image OpenCode server; project paths must match the app's
-    absolute project root because sessions address projects by path.
+  - Project toolchains (externalize-project-toolchains): the single Compose
+    runtime image `unicron` stays stack-agnostic — it carries Unicron, OpenCode,
+    Unicron's bootstrap/verifier tooling (pinned OpenSpec and CodeGraph CLIs
+    using CodeGraph's bundled Node runtime; no Debian Node/npm payload),
+    pruned Lean, folded PostgreSQL 17 and NATS server payloads, and basic POSIX
+    inspection utilities (`uname`, `cmp`, `od`, `base64`), never
+    application-project SDKs such as JDK/Maven. Project build/test commands
+    execute in the OpenCode server's environment, so the project stack lives
+    on the host running OpenCode or in the project's own Docker image (or
+    both). `docker-compose.yml` interpolates `OPENCODE_BASE_URL` from the
+    environment and maps `host.docker.internal` to the host so the app can
+    target a host or project-image OpenCode server; project paths must match
+    the app's absolute project root because sessions address projects by path.
     `UNICRON_PROJECTS_HOST_PATH` selects the projects mount host bind source
     (default `~/project`, the host home directory's `project` folder; setting
     it to `projects` selects the named volume `projects`) and
     `UNICRON_PROJECTS_ROOT` sets the container root (default `/projects`),
     shared by the app and the read-only Lean verifier mount and allowlist, so
     host and containers can use one absolute project path.
-    `Dockerfile` is a multi-stage build with `FROM scratch` runtime targets:
-    static musl Rust binaries and trunk-built WASM assets copied into minimal
-    per-target rootfs stages. The default `unicron` target is minimal; Compose
-    selects `app` (OpenCode + bootstrap tooling), `verifier` (pruned Lean +
-    setpriv), `stub`, or `e2e` as needed.
-  - Compose: `app` serves the real stack on :8080; the `e2e` profile adds
-    `stub-opencode` (STUB_OK_DELAY_MS widens transient board columns) and
-    `e2e-app` on :8081 against database `unicron_e2e`.
+    `Dockerfile` is a multi-stage build whose single runtime target is
+    `FROM scratch AS unicron`: static musl Rust binaries and trunk-built WASM
+    assets are assembled with the pruned tooling/Lean/PostgreSQL/NATS payloads
+    into one minimal rootfs. Every Compose service (`app`, `postgres`, `nats`,
+    `lean-verifier`, `e2e-app`, `e2e-lean-verifier`) runs that same
+    `unicron:local` image and selects its role by entrypoint/command; there
+    are no separate `app`, `verifier`, `stub`, `e2e`, or init runtime targets
+    and no external `postgres`/`nats` images.
+  - Compose: `app` serves the real stack on :8080 against the folded
+    `postgres` and `nats` services (healthchecked, persistent `pgdata` and
+    `natsdata` volumes) and the shared-image `lean-verifier`. The `e2e`
+    profile adds `e2e-app` on :8081 and `e2e-lean-verifier` from the same
+    `unicron:local` image against database `unicron_e2e`; the stub OpenCode
+    server runs as a detached host process built by
+    `e2e/compose-global-setup.ts` (not a Compose service/image), reached via
+    `host.docker.internal`, and the factory directory is mounted at the same
+    absolute host path in the host stub and both containers.
   - Compose project mounts run as the host user (non-root-project-mounts):
-    `app`, `stub-opencode`, and `e2e-app` use
-    `user: ${UNICRON_UID:-1000}:${UNICRON_GID:-1000}` (default `1000:1000`)
-    so files created in the projects mount are host-owned, never root-owned;
-    `README.md` documents setting `UNICRON_UID`/`UNICRON_GID` from
-    `id -u`/`id -g`, creating `~/project` user-owned, and chowning legacy
-    root-owned project trees. Non-verifier runtime stages default to UID/GID
-    1000 with a writable `/home/unicron` home (`HOME=/home/unicron`); the
-    app, e2e, and slim entrypoints generate passwd/group entries for the
-    actual runtime identity. A one-shot `projects-init` service changes only
-    the named volume root ownership, never bind mounts or existing contents;
-    README documents the separate recursive migration for legacy volumes.
+    `app` and `e2e-app` start their entrypoint as root only to write runtime
+    passwd/group entries (and, for `app` with the named `projects` volume, fix
+    only that volume root's ownership), then drop to `UNICRON_UID`/
+    `UNICRON_GID` (default `1000:1000`) with `setpriv` so files created in the
+    projects mount are host-owned, never root-owned; host bind mounts are
+    never chowned. `README.md` documents setting `UNICRON_UID`/`UNICRON_GID`
+    from `id -u`/`id -g`, creating `~/project` user-owned, and chowning legacy
+    root-owned project trees and named volumes. The single runtime image
+    defaults to UID/GID 1000 with a writable `/home/unicron` home
+    (`HOME=/home/unicron`); its entrypoints generate passwd/group entries for
+    the actual runtime identity. There is no separate `projects-init` service
+    or alpine init image; the app entrypoint performs the named-volume root
+    ownership setup for normal starts and `docker compose run --no-deps app`.
     OpenCode provider config mounts at
     `/home/unicron/.config/opencode/opencode.json`. The Lean verifier keeps
     its root start (`setpriv` isolation) and read-only project mount, but
@@ -440,8 +460,9 @@ context: |
     ticket creation, session opening, status-transition triggers, reconcile
     retries, and role steps; a failed bootstrap rolls back a new project and
     refuses work on an existing one. `unicron init` bootstraps too. The image
-    ships Node/npm + pinned `@fission-ai/openspec` and
-    `@colbymchenry/codegraph`.
+    ships pinned `@fission-ai/openspec@1.13.2` and
+    `@colbymchenry/codegraph@1.6.0` using CodeGraph's bundled Node runtime (no
+    Debian Node/npm payload).
   - Board themes (add-kanban-board-dark-mode): the dashboard renders the full
     board — shell, toolbar, project and creation-progress panels, columns,
     cards, blocked/escalation states, drill-down, docs, transcript, and parts —
@@ -517,9 +538,14 @@ context: |
     `docker compose down` preserves volumes, `down -v` resets them. Dockerfile
     global build args `BUILD_REVISION`/`BUILD_SOURCE`/`BUILD_VERSION`/
     `BUILD_CREATED` (defaults unknown/unknown/0.1.0/unknown) emit OCI labels
-    `org.opencontainers.image.{revision,source,version,created}` on runtime
-    targets `stub`, `verifier`, `app`, `e2e`, and `unicron`; Compose passes
-    them from optional `UNICRON_BUILD_*` env vars. The trunk v0.22.2 download
+    `org.opencontainers.image.{revision,source,version,created}` on the single
+    runtime target `unicron`; Compose passes them from optional
+    `UNICRON_BUILD_*` env vars. The runtime image also carries the pruned Lean
+    4.37.0 runtime (minimal Init closure plus closure `.ir`/`.ir.sig`, no
+    `.ilean` or full Lean/Std libraries), folded PostgreSQL 17/NATS binaries,
+    and no e2e stub/demo fixture. `pgdata` at
+    `/var/lib/postgresql/data` and `natsdata` at `/data` persist the folded
+    services. The trunk v0.22.2 download
     is pinned and SHA-256 verified in Dockerfile and CI. The app image ships no
     application SDKs/toolchains (no JDK/Maven); `README.md` documents runtime
     contents, non-root identity, volumes, and provenance args.
@@ -529,8 +555,10 @@ context: |
     clippy for wasm32-unknown-unknown, `cargo test --workspace`), OpenSpec
     (pinned `@fission-ai/openspec@1.13.2`, strict specs/changes validation),
     Playwright dashboard dev suite (Rust/Trunk/Node, Chromium with deps,
-    `npm test`), and image provenance (build `app` with explicit args and
-    assert OCI labels via `docker image inspect`).
+    `npm test`), and image provenance (build the single `unicron` target with
+    explicit args, assert Compose shared-image/no-init/no-external-image
+    configuration, verify forbidden e2e/debug payload absence and pruned Lean
+    module/IR bounds, and assert OCI labels via `docker image inspect`).
 
   ## Factory run quality hardening (harden-factory-run-quality)
   - Verification plan at Definition of Ready: `openspec/changes/<id>/verification-plan.json`

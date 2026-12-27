@@ -553,25 +553,27 @@ unbootstrapped project. `unicron init` SHALL bootstrap its project too.
 
 ### Requirement: Application project toolchains stay outside the Unicron image
 
-The Unicron Compose runtime image SHALL remain stack-agnostic: it SHALL NOT
-install language-specific SDKs or build toolchains for factory application
-projects (for example JDK, Maven, Python, or Go). It SHALL carry Unicron's own
-runtime, the OpenCode CLI, Unicron's own bootstrap and verification tooling,
-and general-purpose non-SDK shell utilities needed by agents to inspect and
-verify files (`uname`, `cmp`, `od`, `base64`), so application build and test
-commands execute in whichever OpenCode server runs the session while basic
-POSIX verification tooling is always available. A project's language toolchain
-SHALL be provided by either the host running OpenCode or the project's own
-Docker image (or both).
+The Unicron runtime image SHALL remain stack-agnostic: it SHALL NOT install
+language-specific SDKs or build toolchains for factory application projects
+(for example JDK, Maven, Python, or Go). It SHALL carry Unicron's own runtime,
+the OpenCode CLI, Unicron's own bootstrap and verification tooling (git, the
+pinned OpenSpec and CodeGraph CLIs with the bundled Node runtime, and the
+pruned Lean runtime), the folded PostgreSQL and NATS services, and
+general-purpose non-SDK shell utilities needed by agents to inspect and verify
+files (`uname`, `cmp`, `od`, `base64`), so application build and test commands
+execute in whichever OpenCode server runs the session while basic POSIX
+verification tooling is always available. A project's language toolchain SHALL
+be provided by either the host running OpenCode or the project's own Docker
+image (or both).
 
 #### Scenario: App image omits application stacks
 
-- **WHEN** the Compose app image is built
-- **THEN** it contains Unicron's runtime and bootstrap/verifier tooling but does not install application-project SDKs such as JDK or Maven
+- **WHEN** the Unicron runtime image is built
+- **THEN** it contains Unicron's runtime and bootstrap/verifier tooling but does not install application-project SDKs such as JDK or Maven, and does not include e2e test fixtures or the stub server
 
 #### Scenario: App image carries basic verification utilities
 
-- **WHEN** the Compose app image is built
+- **WHEN** the Unicron runtime image is built
 - **THEN** `uname`, `cmp`, `od`, and `base64` are available on `PATH` without
   installing any application SDK
 
@@ -599,19 +601,21 @@ non-empty, and SHALL default to `~/project` (the `project` directory under the
 home directory of the host running Compose) when the variable is unset or
 empty, bind-mounting that host directory into both services. The
 Docker-managed named volume `projects` SHALL remain available when
-`UNICRON_PROJECTS_HOST_PATH` names it. Before the app starts, Compose SHALL
-set the selected named volume root's ownership to the configured runtime
-UID/GID, without recursively changing existing contents or changing bind
-mounts. The app mount SHALL be writable and the
-Lean verifier mount SHALL be read-only. `UNICRON_PROJECTS_ROOT` SHALL set the
-in-container projects root for the app and the mount target and allowlisted
-root (`UNICRON_LEAN_VERIFIER_ROOTS`) for the Lean verifier, both defaulting to
+`UNICRON_PROJECTS_HOST_PATH` names it. When the projects source is that named
+volume, the app container entrypoint SHALL set the volume root's ownership to
+the configured runtime UID/GID before dropping to the runtime user and
+starting the app, without recursively changing existing contents or changing
+bind mounts. There SHALL NOT be a separate `projects-init` Compose service or
+alpine init image. The app mount SHALL be writable and the Lean verifier mount
+SHALL be read-only. `UNICRON_PROJECTS_ROOT` SHALL set the in-container projects
+root for the app and the mount target and allowlisted root
+(`UNICRON_LEAN_VERIFIER_ROOTS`) for the Lean verifier, both defaulting to
 `/projects`.
 
 #### Scenario: Host host-path is configured
 
 - **WHEN** `UNICRON_PROJECTS_HOST_PATH` names a host directory
-- **THEN** Compose bind-mounts that directory into the app (writable) and the Lean verifier (read-only)
+- **THEN** Compose bind-mounts that directory into the app (writable) and the Lean verifier (read-only), and the app entrypoint does not chown it
 
 #### Scenario: Host path is unset or empty
 
@@ -621,7 +625,7 @@ root (`UNICRON_LEAN_VERIFIER_ROOTS`) for the Lean verifier, both defaulting to
 #### Scenario: Named volume is selected explicitly
 
 - **WHEN** `UNICRON_PROJECTS_HOST_PATH` is set to `projects`
-- **THEN** the app and Lean verifier use the Docker-managed named volume `projects`, and before the app starts its root directory is owned by the configured UID/GID
+- **THEN** the app and Lean verifier use the Docker-managed named volume `projects`, and the app entrypoint sets only its root directory ownership to the configured runtime UID/GID before dropping privileges
 
 #### Scenario: Existing named volume data
 
@@ -631,7 +635,7 @@ root (`UNICRON_LEAN_VERIFIER_ROOTS`) for the Lean verifier, both defaulting to
 #### Scenario: Host bind mounts are not initialized
 
 - **WHEN** the projects source is a host path
-- **THEN** volume initialization does not change ownership of the host path
+- **THEN** entrypoint initialization does not change ownership of the host path
 
 #### Scenario: Container root path is configured
 
@@ -672,19 +676,33 @@ variable.
 
 ### Requirement: Compose project mounts run as the host runtime user
 
-The Compose services that write to project mounts (`app`, `stub-opencode`, and
-`e2e-app`) SHALL run as the host UID/GID configured by `UNICRON_UID` and
-`UNICRON_GID`, defaulting to `1000:1000` when unset or empty, so files and
-directories created in the projects mount are owned by the host user running
-Unicron instead of root. The `unicron`, `app`, and `e2e` runtime images SHALL
-default to UID/GID `1000:1000` and SHALL provide a writable `/home/unicron`
-home (with `HOME` set to it) and runtime passwd/group entries matching the
-actual numeric UID/GID so OpenSSH, OpenCode, git, OpenSpec, and CodeGraph run
-without root. `README.md` SHALL document setting
-`UNICRON_UID`/`UNICRON_GID` from the host identity (including `.env`), creating
-the host projects directory with user ownership, and the one-time ownership
-migration for project trees and named volumes created by an older root-running
-container.
+The Compose services that write to project mounts (`app` and `e2e-app`) SHALL
+run their long-running application and spawned OpenCode processes as the host
+UID/GID configured by `UNICRON_UID` and `UNICRON_GID`, defaulting to
+`1000:1000` when unset or empty, so files and directories created in the
+projects mount are owned by the host user running Unicron instead of root. The
+`app` and `e2e-app` container entrypoint MAY start as root only to initialize
+the selected named volume root and runtime passwd/group entries, then SHALL
+drop privileges with `setpriv` before exec'ing the application. The `unicron`
+runtime image SHALL default to UID/GID `1000:1000` and SHALL provide a writable
+`/home/unicron` home (with `HOME` set to it), a writable sticky `/tmp`, and
+runtime passwd/group entries
+matching the actual numeric UID/GID so OpenSSH, OpenCode, git, OpenSpec, and
+CodeGraph run without root. The e2e Compose harness SHALL never pass a zero
+runtime UID or GID: when the runner identity or an override resolves to 0, the
+UID SHALL fall back to `1000` and the GID SHALL fall back to the resolved UID
+(or `1000` when that is 0), while non-zero overrides are preserved. When the
+e2e setup runs as root, it SHALL recursively chown the seeded shared factory
+fixture to the resolved non-root runtime identity before starting the stub and
+Compose services. The e2e stub OpenCode server SHALL run as a host process
+under the test runner identity (never UID/GID 0), not inside an e2e image, and
+SHALL bind only the Docker bridge gateway address (or a validated non-zero IPv4
+override from `E2E_STUB_HOST_IP`) so containers reach it through
+`host.docker.internal` while LAN hosts cannot reach the stub. `README.md` SHALL
+document setting `UNICRON_UID`/`UNICRON_GID` from the host identity (including
+`.env`), creating the host projects directory with user ownership, and the
+one-time ownership migration for project trees and named volumes created by an
+older root-running container.
 
 The OpenCode global provider config mount SHALL use the non-root home path
 `/home/unicron/.config/opencode/opencode.json` rather than
@@ -714,15 +732,30 @@ The OpenCode global provider config mount SHALL use the non-root home path
 
 #### Scenario: Arbitrary numeric runtime identity
 
-- **WHEN** the app, e2e, or slim image starts as a configured UID/GID
+- **WHEN** the app or e2e service starts as a configured UID/GID
 - **THEN** passwd and group lookup resolve that identity with home `/home/unicron`, including for IDs absent from the baked account files, and OpenSSH can determine its local username without root privileges
 
 #### Scenario: e2e Compose harness uses the runner identity
 
 - **WHEN** the Compose e2e harness starts its services
 - **THEN** it passes the test runner's UID/GID as `UNICRON_UID`/`UNICRON_GID`
-  when the corresponding override is unset or empty, and preserves non-empty
-  overrides
+  when the corresponding override is unset or empty, preserves non-zero
+  overrides, and never passes UID 0 or GID 0 (falling back to 1000, or to the
+  resolved UID for a zero GID)
+
+#### Scenario: Root-run e2e setup hands the fixture to the runtime identity
+
+- **WHEN** the Compose e2e setup runs as root
+- **THEN** it recursively chowns the seeded shared factory fixture to the
+  resolved non-root runtime UID/GID before starting the stub and Compose
+  services
+
+#### Scenario: Host stub is reachable from containers but not the LAN
+
+- **WHEN** the Compose e2e setup spawns the host stub OpenCode server
+- **THEN** the stub binds only the Docker bridge gateway address (or a
+  validated non-zero IPv4 override), reachable from containers through
+  `host.docker.internal` but not exposed on LAN interfaces
 
 ### Requirement: Compose persists OpenCode state in named volumes
 
@@ -758,15 +791,15 @@ the durable volumes and how to preserve or reset them.
 The Dockerfile SHALL accept build arguments for source revision, source
 location, version, and creation timestamp and SHALL emit standard OCI image
 labels (`org.opencontainers.image.revision`, `org.opencontainers.image.source`,
-`org.opencontainers.image.version`, `org.opencontainers.image.created`) on
-the runtime targets (including `app`, `e2e`, and `unicron`). When an argument
-is unset the image SHALL carry a deterministic non-empty default (`unknown`
-or the crate version) rather than omitting the label. The image labels SHALL
-be observable with `docker image inspect` and SHALL identify the built
-revision and source when provided.
+`org.opencontainers.image.version`, `org.opencontainers.image.created`) on the
+single runtime target `unicron`. When an argument is unset the image SHALL
+carry a deterministic non-empty default (`unknown` or the crate version)
+rather than omitting the label. The image labels SHALL be observable with
+`docker image inspect` and SHALL identify the built revision and source when
+provided.
 
 #### Scenario: Provenance args become image labels
-- **WHEN** the image is built with explicit revision, source, version, and created build arguments
+- **WHEN** the `unicron` image is built with explicit revision, source, version, and created build arguments
 - **THEN** `docker image inspect` shows those values in the corresponding `org.opencontainers.image.*` labels
 
 #### Scenario: Unset provenance args yield non-empty defaults
@@ -774,25 +807,35 @@ revision and source when provided.
 - **THEN** the OCI labels are still present with non-empty default values
 
 #### Scenario: Runtime targets carry labels
-- **WHEN** the `app`, `e2e`, and `unicron` targets are built
-- **THEN** each carries the OCI provenance labels
+- **WHEN** the `unicron` target is built
+- **THEN** it carries the OCI provenance labels
 
 ### Requirement: Deployment documentation matches image contents
 
-`README.md` SHALL accurately describe what the Compose app image contains and
-does not contain: it SHALL NOT claim that application-project SDKs or build
-toolchains (such as OpenJDK or Maven) are installed in the image, and SHALL
-document the pinned bootstrap CLIs, the OpenCode CLI, the non-root runtime
-user, the persistent OpenCode volumes, and how to pass build provenance
-arguments when building images.
+`README.md` SHALL accurately describe what the single `unicron` runtime image
+contains and does not contain: it SHALL NOT claim that application-project SDKs
+or build toolchains (such as OpenJDK or Maven) are installed in the image, and
+SHALL document the single image target, the pinned bootstrap CLIs with the
+bundled Node runtime, the OpenCode CLI, the pruned Lean runtime, the folded
+PostgreSQL 17 and NATS server payloads, the non-root runtime user and
+entrypoint privilege drop (including the NATS entrypoint's ownership migration
+of the dedicated `natsdata` volume), the persistent OpenCode/Postgres/NATS
+volumes, the absence of a separate init service/image, and how to pass build
+provenance arguments when building images. It SHALL describe the e2e Compose
+profile as using the same image with a host-run stub server, not a separate e2e
+image.
 
 #### Scenario: README does not claim shipped application SDKs
-- **WHEN** a reader checks the README's description of the Compose image
+- **WHEN** a reader checks the README's description of the runtime image
 - **THEN** it states that application-project SDKs and build toolchains are not baked into the image and does not claim OpenJDK or Maven are installed
 
 #### Scenario: README documents volumes and build provenance
 - **WHEN** a reader seeks deployment guidance in the README
-- **THEN** it documents the OpenCode named volumes, the UID/GID runtime identity, and the build provenance build arguments
+- **THEN** it documents the OpenCode named volumes, the NATS `natsdata` ownership migration, the UID/GID runtime identity, the folded database/broker services, the single image target, and the build provenance build arguments
+
+#### Scenario: README matches the single-image layout
+- **WHEN** a reader checks the README's container image and e2e sections
+- **THEN** it describes one `unicron` runtime image used by every Compose service, no separate `projects-init`/`e2e`/`stub` image, and the host-run e2e stub
 
 ### Requirement: Existing projects can be listed and activated
 
@@ -842,3 +885,105 @@ Every role-lane status that lacks an existing agent SHALL have an installed Open
 
 - **WHEN** specialist role agent definitions are installed into a new project
 - **THEN** each denies image generation, video generation, browser, question, and subagent capabilities while retaining the working tools
+
+### Requirement: Single lean distroless runtime image
+
+The Dockerfile SHALL produce exactly one runtime image target, `unicron`, built
+`FROM scratch` with only the runtime payload needed to run Unicron, its
+bootstrap/verification tooling, and the folded infrastructure services. The
+Compose `app`, `postgres`, `nats`, `lean-verifier`, `e2e-app`, and
+`e2e-lean-verifier` services SHALL all run from that same single image tag;
+there SHALL NOT be separate `app`, `verifier`, `e2e`, `stub`, or init runtime
+image targets.
+
+The runtime image SHALL contain the Unicron and verifier binaries, the
+board assets, the baked `unicron.toml`, git, CA certificates/SSH config,
+basic POSIX inspection utilities, the OpenCode v2 CLI, the pinned OpenSpec and
+CodeGraph CLIs with a single Node runtime, the pruned Lean 4.37.0 runtime, the
+minimal PostgreSQL 17 server/init/client payload, the NATS server binary, and
+the runtime, PostgreSQL, and NATS entrypoints. It SHALL NOT contain e2e test fixtures, the stub
+OpenCode binary, dependency test suites or test files, test-only libraries or
+source maps, debug build artifacts, the unpruned full Lean library, `.ilean`
+files, compiler `.ir`/`.ir.sig` files outside the minimal closure needed to
+compile the embedded libraries, LLVM JIT, or duplicate Node/npm and CodeGraph
+WASM trees. The repository e2e directory SHALL be excluded from the Docker
+build context so no e2e harness or fixture enters any build stage. The
+`e2e-app` and `e2e-lean-verifier` Compose services SHALL be gated behind the
+opt-in `e2e` profile so the default Compose configuration contains only the
+production services (`app`, `postgres`, `nats`, `lean-verifier`).
+
+#### Scenario: One runtime target serves every Compose service
+
+- **WHEN** the Dockerfile is built and `docker compose --profile e2e config` is read
+- **THEN** there is a single runtime target `unicron`, and every Compose service uses the same `unicron` image without per-service app/verifier/e2e/stub targets
+
+#### Scenario: Runtime image omits e2e and debug payload
+
+- **WHEN** the built `unicron` image is inspected
+- **THEN** it contains no `stub_opencode` binary, no baked `/app/factory` demo fixture, no e2e test source or result files, no dependency test directories or test files, no source maps or type-declaration files, and no debug symbols in bundled ELF binaries
+
+#### Scenario: Compose e2e services are opt-in
+
+- **WHEN** `docker compose config` is rendered without enabling any profile
+- **THEN** it contains only `app`, `postgres`, `nats`, and `lean-verifier`; `e2e-app` and `e2e-lean-verifier` appear only under the `e2e` profile
+
+#### Scenario: Folded infrastructure and verifier binaries are present
+
+- **WHEN** the `unicron` image is run
+- **THEN** PostgreSQL server/init/client binaries, the NATS server binary, the
+  runtime, PostgreSQL, and NATS entrypoints, and the pruned Lean runtime with
+  `setpriv` are available from the same image
+
+#### Scenario: Lean runtime is pruned for the checker
+
+- **WHEN** the runtime image's Lean directory is inspected
+- **THEN** it contains the minimal Init module closure required by the embedded Lean libraries and the `#print axioms` checker, with unstripped debug sections, `.ilean` files, full Lean/Std libraries, and compiler `.ir` files outside that closure absent
+
+### Requirement: PostgreSQL and NATS services use the shared image
+
+The Compose deployment SHALL run PostgreSQL and NATS as services from the
+shared `unicron` runtime image and SHALL NOT pull external `postgres` or
+`nats` images. PostgreSQL SHALL run from the in-image PostgreSQL 17 payload
+with a writable persistent data volume, initialize its data directory and
+configured database on first start, disable LLVM JIT, and expose a healthcheck.
+NATS SHALL run from the in-image `nats-server` binary with JetStream and a
+writable persistent data volume, and expose a healthcheck. The Compose services
+SHALL start their infrastructure through `postgres-entrypoint` and
+`nats-entrypoint` as root only long enough to migrate ownership of the
+dedicated named volume (`pgdata` or `natsdata`) to the configured non-root
+`UNICRON_UID`/`UNICRON_GID` and then drop privileges with `setpriv`; host bind
+mounts SHALL never be chowned. The NATS entrypoint SHALL recursively migrate
+the dedicated `natsdata` volume ownership so volumes with root-owned JetStream
+files written by former root-running NATS containers reopen under the runtime
+user, and `postgres-entrypoint` and `nats-entrypoint` SHALL each reject
+`UNICRON_UID=0` with an actionable error before touching data.
+
+#### Scenario: Compose has no external database or broker images
+
+- **WHEN** `docker-compose.yml` is rendered for the default and e2e profiles
+- **THEN** the `postgres` and `nats` services reference the shared Unicron image, not `postgres:*` or `nats:*` images
+
+#### Scenario: Fresh PostgreSQL volume initializes
+
+- **WHEN** the `postgres` service starts against an empty `pgdata` volume
+- **THEN** it initializes the database for the configured `unicron` user and database and becomes healthy
+
+#### Scenario: NATS JetStream starts from the same image
+
+- **WHEN** the `nats` service starts
+- **THEN** the in-image `nats-server` runs with JetStream enabled and its health endpoint answers successfully
+
+#### Scenario: Existing NATS volume ownership is migrated
+
+- **WHEN** the `nats` service starts with its dedicated `natsdata` volume
+  containing files owned by root or another UID and a configured non-root
+  runtime identity
+- **THEN** `nats-entrypoint` changes the volume tree's ownership to
+  `UNICRON_UID`/`UNICRON_GID` before dropping privileges, and `nats-server`
+  runs as the non-root runtime user and becomes healthy
+
+#### Scenario: Zero runtime UID is refused
+
+- **WHEN** `UNICRON_UID=0` is configured for the `postgres` or `nats` service
+- **THEN** its entrypoint exits nonzero with an actionable non-root error
+  before creating or changing any data

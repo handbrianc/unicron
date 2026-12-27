@@ -9,21 +9,21 @@ inductive SourceFormat where
   | drawio
   | web
   | xml
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 structure SourceDoc where
   id : String
   filename : String
   format : SourceFormat
   sha256 : String
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 structure DocumentIntent where
   id : String
   sourceId : String
   locator : String
   statement : String
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 structure IdeaIntent where
   id : String
@@ -31,14 +31,14 @@ structure IdeaIntent where
   intent : String
   covers : List String
   acceptance : List String
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 structure Evidence where
   discoveryId : String
   sources : List SourceDoc
   documentIntents : List DocumentIntent
   ideas : List IdeaIntent
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 def countOccurrences (ids : List String) (target : String) : Nat :=
   ids.foldl (fun count id => if id == target then count + 1 else count) 0
@@ -49,9 +49,13 @@ def Evidence.ideaCovers (e : Evidence) (target : String) : Bool :=
 def Evidence.allDocumentIntentsCovered (e : Evidence) : Bool :=
   e.documentIntents.all (fun intent => e.ideaCovers intent.id)
 
+-- Count with `foldl` rather than `flatMap` so the embedded library stays within
+-- the minimal `Init.Data.List.Basic` closure (no `Init.Data.List.Impl` needed).
+def countIdeaCovers (ideas : List IdeaIntent) (target : String) : Nat :=
+  ideas.foldl (fun count idea => count + countOccurrences idea.covers target) 0
+
 def Evidence.allDocumentIntentsCoveredExactlyOnce (e : Evidence) : Bool :=
-  let covered := e.ideas.flatMap (fun idea => idea.covers)
-  e.documentIntents.all (fun intent => countOccurrences covered intent.id == 1)
+  e.documentIntents.all (fun intent => countIdeaCovers e.ideas intent.id == 1)
 
 def Evidence.allCoversKnown (e : Evidence) : Bool :=
   e.ideas.all (fun idea =>

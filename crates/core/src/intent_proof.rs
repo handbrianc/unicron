@@ -455,7 +455,10 @@ fn generate_evidence_module(
     top_level_residual_risk: Option<&str>,
 ) -> String {
     let mut module = String::new();
-    module.push_str("import Unicron.Intent\n\nnamespace UnicronGenerated\nopen Unicron.Intent\n\n");
+    module.push_str(
+        "module\nprelude\npublic import Init.Data.List.Basic\npublic import Unicron.Intent\n\
+         @[expose] public section\n\nnamespace UnicronGenerated\nopen Unicron.Intent\n\n",
+    );
     module.push_str("def evidence : Evidence := {\n");
     let _ = writeln!(module, "  changeId := {},", lean_string(change_id));
     let _ = writeln!(
@@ -534,16 +537,30 @@ fn generate_evidence_module(
         }
         module.push_str("}\n\n");
     }
-    module.push_str("end UnicronGenerated\n");
+    module.push_str("end UnicronGenerated\n\nend\n");
     module
 }
 
-fn generate_check_module(change_id: &str, claims: &[IntentClaim]) -> String {
+/// Deterministic checker theorem names for each manifest claim, in
+/// declaration order: `(id, outcome_id, statement, holds)` per claim.
+fn intent_check_theorem_names(claims: &[IntentClaim]) -> Vec<String> {
+    let mut names = Vec::new();
+    for claim in claims {
+        let safe = safe_claim_id(&claim.id);
+        for suffix in ["id", "outcome_id", "statement", "holds"] {
+            names.push(format!("UnicronCheck.claim_{safe}_{suffix}"));
+        }
+    }
+    names
+}
+
+fn generate_check_module(_change_id: &str, claims: &[IntentClaim]) -> String {
     let mut module = String::new();
     module.push_str(
-        "import Unicron.Intent\nimport UnicronGenerated\nimport IntentProofs\nimport Lean\nimport Lean.Elab.Command\n\nnamespace UnicronCheck\n\n",
+        "module\nprelude\npublic import Init.Data.List.Basic\npublic import Unicron.Intent\n\
+         public import UnicronGenerated\nimport IntentProofs\npublic section\n\n\
+         namespace UnicronCheck\n\n",
     );
-    let mut theorem_names = Vec::new();
     for claim in claims {
         let safe = safe_claim_id(&claim.id);
         let _ = writeln!(
@@ -569,32 +586,348 @@ fn generate_check_module(change_id: &str, claims: &[IntentClaim]) -> String {
             lean_string(&claim.statement),
             claim.theorem
         );
-        theorem_names.push(format!("`UnicronCheck.claim_{safe}_id"));
-        theorem_names.push(format!("`UnicronCheck.claim_{safe}_outcome_id"));
-        theorem_names.push(format!("`UnicronCheck.claim_{safe}_statement"));
-        theorem_names.push(format!("`UnicronCheck.claim_{safe}_holds"));
     }
-    module.push_str("\nend UnicronCheck\n\nopen Lean Elab Command\n\nrun_cmd do\n");
-    module.push_str("  let allowed : List Name := [");
-    for (index, axiom) in ALLOWED_LEAN_AXIOMS.iter().enumerate() {
-        if index > 0 {
-            module.push_str(", ");
-        }
-        let _ = write!(module, "`{axiom}");
-    }
-    module.push_str("]\n  let names : List Name := [\n");
-    for name in &theorem_names {
-        let _ = writeln!(module, "    {name},");
-    }
-    module.push_str("  ]\n");
-    module.push_str("  for n in names do\n");
-    module.push_str("    let axioms ← collectAxioms n\n");
-    module.push_str("    for ax in axioms do\n");
-    module.push_str("      if !allowed.contains ax then\n");
-    module.push_str("        throwError \"proof {n} depends on forbidden axiom {ax}\"\n");
-    let marker = format!("UNICRON_PROOF_VERIFIED {change_id}");
-    let _ = writeln!(module, "  logInfo {}", lean_string(&marker));
+    module.push_str("\nend UnicronCheck\n\nend\n");
     module
+}
+
+/// Generates the trusted, separate axiom-reporting module. It imports only
+/// the checker module through the public module interface; the authored
+/// proof module is a private dependency of the checker and is intentionally
+/// absent from this module's search path, so authored parser/macro
+/// extensions cannot override `#print axioms` here.
+pub(crate) fn generate_axiom_report_module(
+    checker_module: &str,
+    expected_names: &[String],
+) -> String {
+    let mut module = String::new();
+    module.push_str("module\nprelude\npublic import Init.Data.List.Basic\n");
+    let _ = writeln!(module, "public import {checker_module}");
+    module.push_str("public section\n\n");
+    for name in expected_names {
+        let _ = writeln!(module, "#print axioms {name}");
+    }
+    module.push_str("\nend\n");
+    module
+}
+
+/// Wraps a trusted Lean library (with no import lines of its own) into a
+/// module-mode source file whose public definitions expose their bodies so
+/// downstream proof/checker modules can reduce them under `decide`.
+pub(crate) fn wrap_trusted_library_module(source: &str) -> String {
+    format!(
+        "module\nprelude\npublic import Init.Data.List.Basic\n\
+         @[expose] public section\n{source}\nend\n"
+    )
+}
+
+/// The trusted lean library wrapped as a module-mode source file.
+fn intent_library_module_source() -> String {
+    wrap_trusted_library_module(LEAN_LIBRARY_SOURCE)
+}
+
+/// Lean commands/tokens that are disallowed in authored proof sources. The
+/// trusted proof loader wraps authored proofs in a module and compiles them
+/// through a private-import boundary, but the checker module must still
+/// elaborate trusted theorem declarations while importing the proof module;
+/// rejecting syntax-extension and meta commands prevents authored macros,
+/// notation, or meta code from affecting that elaboration at all.
+const FORBIDDEN_PROOF_TOKENS: &[&str] = &[
+    "macro",
+    "macro_rules",
+    "syntax",
+    "elab",
+    "elab_rules",
+    "declare_syntax_cat",
+    "notation",
+    "infix",
+    "infixl",
+    "infixr",
+    "prefix",
+    "postfix",
+    "initialize",
+    "builtin_initialize",
+    "run_cmd",
+    "run_tac",
+    "eval",
+    "attribute",
+    "module",
+    "prelude",
+    "parser",
+    "command_elab",
+    "term_elab",
+    "tactic_elab",
+    "delaborator",
+    "app_unexpander",
+    "skipKernelTC",
+    "proofAsSorry",
+    "byAsSorry",
+];
+
+fn reject_forbidden_proof_syntax(source: &str) -> Result<(), String> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '-' {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if ch == '"' {
+            i += 1;
+            while i < chars.len() {
+                match chars[i] {
+                    '\\' => i = (i + 2).min(chars.len()),
+                    '"' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+        if ch == '«' {
+            i += 1;
+            while i < chars.len() && chars[i] != '»' {
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if ch.is_alphanumeric() || ch == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '\'')
+            {
+                i += 1;
+            }
+            let token: String = chars[start..i].iter().collect();
+            if FORBIDDEN_PROOF_TOKENS.contains(&token.as_str()) {
+                return Err(format!(
+                    "authored proof uses forbidden Lean command or meta/syntax token `{token}`"
+                ));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Removes comments from one Lean source line for header inspection, tracking
+/// nested block comments across lines.
+fn clean_lean_line(line: &str, in_block_comment: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut cleaned = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if *in_block_comment {
+            if chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                *in_block_comment = false;
+                i += 2;
+            } else if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '-' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            break;
+        }
+        if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        cleaned.push(chars[i]);
+        i += 1;
+    }
+    cleaned
+}
+
+/// Splits leading Lean `import` lines from an authored (non-module) proof
+/// source, allowing blank lines and comments before/between imports. Returns
+/// the imported module names and the remaining body source.
+fn split_lean_imports(source: &str) -> (Vec<String>, String) {
+    let mut imports = Vec::new();
+    let mut body = String::new();
+    let mut seen_command = false;
+    let mut in_block_comment = false;
+
+    for line in source.lines() {
+        let cleaned = clean_lean_line(line, &mut in_block_comment);
+        let trimmed = cleaned.trim();
+        if !seen_command && let Some(after_import) = trimmed.strip_prefix("import") {
+            let mut parts = after_import.split_whitespace();
+            let module = parts.next().unwrap_or("");
+            if after_import
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace())
+                && parts.next().is_none()
+                && !module.is_empty()
+                && module
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            {
+                if !imports.iter().any(|existing: &String| existing == module) {
+                    imports.push(module.to_string());
+                }
+                continue;
+            }
+        }
+        if !trimmed.is_empty() {
+            seen_command = true;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    (imports, body)
+}
+
+/// Validates authored proof syntax and wraps the proof in module form with
+/// the trusted imports declared publicly. The proof module is imported
+/// privately by the checker module so authored parser/macro extensions do not
+/// escape its module boundary.
+fn prepare_authored_proof_module(proof_source: &str) -> Result<String, String> {
+    reject_forbidden_proof_syntax(proof_source)?;
+    let (parsed_imports, body) = split_lean_imports(proof_source);
+    let mut imports: Vec<String> = ["Init.Data.List.Basic", "Unicron.Intent", "UnicronGenerated"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for module in parsed_imports {
+        let module = if module == "Init" {
+            "Init.Data.List.Basic".to_string()
+        } else {
+            module
+        };
+        if !imports.iter().any(|existing| existing == &module) {
+            imports.push(module);
+        }
+    }
+    let mut module = String::new();
+    module.push_str("module\nprelude\n");
+    for import in imports {
+        let _ = writeln!(module, "public import {import}");
+    }
+    module.push_str("public section\n");
+    module.push_str(&body);
+    if !module.ends_with('\n') {
+        module.push('\n');
+    }
+    module.push_str("end\n");
+    Ok(module)
+}
+
+/// Validates Lean's `#print axioms` output for every expected checker
+/// theorem. Missing, duplicate, malformed, or unrecognized reports and any
+/// axiom outside [`ALLOWED_LEAN_AXIOMS`] fail closed. Wrapped reports (the
+/// formatter may break the axiom list across indented continuation lines) are
+/// reassembled before parsing so valid long reports are not rejected.
+pub(crate) fn validate_axiom_reports(
+    output: &str,
+    expected_names: &[String],
+) -> Result<(), String> {
+    let lines: Vec<&str> = output.lines().collect();
+    for name in expected_names {
+        let quoted = format!("'{name}'");
+        let mut reports = 0usize;
+        let mut index = 0usize;
+        while index < lines.len() {
+            let trimmed = lines[index].trim();
+            let Some(after_quote) = trimmed.strip_prefix(&quoted) else {
+                index += 1;
+                continue;
+            };
+            if !after_quote
+                .chars()
+                .next()
+                .is_some_and(|c| c == ':' || c.is_whitespace())
+            {
+                index += 1;
+                continue;
+            }
+            reports += 1;
+            if reports > 1 {
+                return Err(format!(
+                    "Lean checker reported axioms for `{name}` more than once"
+                ));
+            }
+            let rest = after_quote
+                .trim_start_matches(|c: char| c == ':' || c.is_whitespace())
+                .trim();
+            if rest == "does not depend on any axioms" {
+                index += 1;
+                continue;
+            }
+            let Some(list_tail) = rest.strip_prefix("depends on axioms:") else {
+                return Err(format!(
+                    "unrecognized Lean axiom report for `{name}`: {trimmed}"
+                ));
+            };
+            let mut list = list_tail.trim().to_string();
+            if !list.starts_with('[') {
+                return Err(format!("malformed Lean axiom list for `{name}`: {trimmed}"));
+            }
+            let mut consumed_end = index + 1;
+            while !list.contains(']') {
+                if consumed_end >= lines.len() {
+                    return Err(format!("malformed Lean axiom list for `{name}`: {trimmed}"));
+                }
+                list.push(' ');
+                list.push_str(lines[consumed_end].trim());
+                consumed_end += 1;
+            }
+            let Some(close) = list.find(']') else {
+                return Err(format!("malformed Lean axiom list for `{name}`: {trimmed}"));
+            };
+            if !list[close + 1..].trim().is_empty() {
+                return Err(format!("malformed Lean axiom list for `{name}`: {trimmed}"));
+            }
+            let inner = &list[1..close];
+            if inner.trim().is_empty() {
+                return Err(format!("malformed Lean axiom list for `{name}`: {trimmed}"));
+            }
+            for axiom in inner.split(',').map(str::trim) {
+                if axiom.is_empty() {
+                    return Err(format!("malformed Lean axiom list for `{name}`: {trimmed}"));
+                }
+                if !ALLOWED_LEAN_AXIOMS.contains(&axiom) {
+                    return Err(format!("proof `{name}` depends on forbidden axiom {axiom}"));
+                }
+            }
+            index = consumed_end;
+        }
+        if reports == 0 {
+            return Err(format!("Lean checker did not report axioms for `{name}`"));
+        }
+    }
+    Ok(())
 }
 
 fn suites_from_results(results: &TestResults) -> Vec<(String, crate::ticket::SuiteResult)> {
@@ -807,10 +1140,41 @@ pub(crate) fn run_child(
     Ok(output)
 }
 
+#[cfg(unix)]
+pub(crate) fn make_world_readable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    let mode = if metadata.is_dir() { 0o755 } else { 0o644 };
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    if metadata.is_dir()
+        && let Ok(entries) = std::fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            make_world_readable(&entry.path());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn make_world_readable(_path: &Path) {}
+
+#[cfg(unix)]
+pub(crate) fn set_directory_mode(path: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|error| format!("could not set permissions on `{}`: {error}", path.display()))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_directory_mode(_path: &Path, _mode: u32) -> Result<(), String> {
+    Err("isolated intent proof verification requires a Unix runtime".to_string())
+}
+
 pub(crate) fn run_lean_command(
     lean_bin: &Path,
-    trusted_dir: &Path,
-    proof_dir: &Path,
+    lean_path_dirs: &[&Path],
     untrusted: bool,
     working_dir: &Path,
     args: &[&str],
@@ -836,6 +1200,11 @@ pub(crate) fn run_lean_command(
         path.push(":");
     }
     path.push("/usr/local/bin:/usr/bin:/bin");
+    let lean_path = lean_path_dirs
+        .iter()
+        .map(|dir| dir.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":");
     command
         .args(args)
         .current_dir(working_dir)
@@ -843,10 +1212,7 @@ pub(crate) fn run_lean_command(
         .env("HOME", "/tmp")
         .env("TMPDIR", "/tmp")
         .env("PATH", path)
-        .env(
-            "LEAN_PATH",
-            format!("{}:{}", trusted_dir.display(), proof_dir.display()),
-        );
+        .env("LEAN_PATH", lean_path);
     if let Some(elan_home) = elan_home {
         command.env("ELAN_HOME", elan_home);
     }
@@ -859,42 +1225,58 @@ pub(crate) fn run_lean_command(
 }
 
 /// Compiles the embedded library, generated evidence/claims, authored proof,
-/// and generated checker in a temporary work directory, returning the Lean
-/// version and checker output on success.
+/// checker wrapper, and separate trusted axiom-report module in a temporary
+/// work directory, returning the Lean version and report output on success.
 fn execute_lean_check(
     lean_bin: &Path,
     change_id: &str,
     proof_source: &str,
     evidence_source: &str,
     check_source: &str,
+    expected_check_theorems: &[String],
 ) -> Result<(String, String), String> {
     let _verification_guard = LEAN_VERIFICATION_LOCK
         .lock()
         .map_err(|_| "Lean verification lock was poisoned".to_string())?;
     isolated_runtime_available()?;
+    let proof_module_source = prepare_authored_proof_module(proof_source)?;
+    let report_source = generate_axiom_report_module("UnicronCheck", expected_check_theorems);
     let deadline = Instant::now() + LEAN_CHECK_TIMEOUT;
     let work_dir: PathBuf =
         std::env::temp_dir().join(format!("unicron-intent-proof-{}", Uuid::new_v4()));
     let trusted_dir = work_dir.join("trusted");
     let proof_dir = work_dir.join("proof");
+    let check_dir = work_dir.join("check");
+    let report_dir = work_dir.join("report");
     std::fs::create_dir_all(trusted_dir.join("Unicron"))
         .map_err(|error| format!("could not create proof work directory: {error}"))?;
     std::fs::create_dir_all(&proof_dir)
         .map_err(|error| format!("could not create proof work directory: {error}"))?;
+    std::fs::create_dir_all(&report_dir)
+        .map_err(|error| format!("could not create proof work directory: {error}"))?;
+    set_directory_mode(&work_dir, 0o755)?;
+    set_directory_mode(&trusted_dir, 0o755)?;
+    set_directory_mode(&report_dir, 0o755)?;
     let result = (|| -> Result<(String, String), String> {
-        std::fs::write(trusted_dir.join("Unicron/Intent.lean"), LEAN_LIBRARY_SOURCE)
-            .map_err(|error| format!("could not write Lean library: {error}"))?;
+        std::fs::write(
+            trusted_dir.join("Unicron/Intent.lean"),
+            intent_library_module_source(),
+        )
+        .map_err(|error| format!("could not write Lean library: {error}"))?;
         std::fs::write(trusted_dir.join("UnicronGenerated.lean"), evidence_source)
             .map_err(|error| format!("could not write generated evidence: {error}"))?;
         std::fs::write(trusted_dir.join("UnicronCheck.lean"), check_source)
             .map_err(|error| format!("could not write checker module: {error}"))?;
-        std::fs::write(proof_dir.join("IntentProofs.lean"), proof_source)
+        std::fs::write(report_dir.join("AxiomCheck.lean"), report_source)
+            .map_err(|error| format!("could not write axiom report module: {error}"))?;
+        std::fs::write(proof_dir.join("IntentProofs.lean"), proof_module_source)
             .map_err(|error| format!("could not write proof module: {error}"))?;
+        make_world_readable(&trusted_dir);
+        make_world_readable(&report_dir);
 
         let version_output = run_lean_command(
             lean_bin,
-            &trusted_dir,
-            &proof_dir,
+            &[&trusted_dir],
             false,
             &trusted_dir,
             &["--version"],
@@ -910,8 +1292,7 @@ fn execute_lean_check(
         let mut transcript = String::new();
         transcript.push_str(&run_lean_command(
             lean_bin,
-            &trusted_dir,
-            &proof_dir,
+            &[&trusted_dir],
             false,
             &trusted_dir,
             &["-o", "Unicron/Intent.olean", "Unicron/Intent.lean"],
@@ -920,41 +1301,60 @@ fn execute_lean_check(
         transcript.push('\n');
         transcript.push_str(&run_lean_command(
             lean_bin,
-            &trusted_dir,
-            &proof_dir,
+            &[&trusted_dir],
             false,
             &trusted_dir,
             &["-o", "UnicronGenerated.olean", "UnicronGenerated.lean"],
             deadline,
         )?);
         transcript.push('\n');
+        make_world_readable(&trusted_dir);
         prepare_untrusted_proof_directory(&proof_dir)?;
         transcript.push_str(&run_lean_command(
             lean_bin,
-            &trusted_dir,
-            &proof_dir,
+            &[&trusted_dir, &proof_dir],
             true,
             &work_dir,
             &["-o", "proof/IntentProofs.olean", "proof/IntentProofs.lean"],
             deadline,
         )?);
         transcript.push('\n');
+        std::fs::create_dir_all(&check_dir)
+            .map_err(|error| format!("could not create checker directory: {error}"))?;
+        prepare_untrusted_proof_directory(&check_dir)?;
+        transcript.push_str(&run_lean_command(
+            lean_bin,
+            &[&trusted_dir, &proof_dir],
+            true,
+            &work_dir,
+            &[
+                "-o",
+                "check/UnicronCheck.olean",
+                "trusted/UnicronCheck.lean",
+            ],
+            deadline,
+        )?);
+        transcript.push('\n');
+        // The report module deliberately omits the proof directory from
+        // LEAN_PATH: the checker imports the authored proof only through its
+        // private module boundary, so authored macros/extensions are not
+        // loaded here and cannot override `#print axioms`.
         let check_output = run_lean_command(
             lean_bin,
-            &trusted_dir,
-            &proof_dir,
+            &[&trusted_dir, &check_dir],
             true,
-            &trusted_dir,
-            &["UnicronCheck.lean"],
+            &work_dir,
+            &["report/AxiomCheck.lean"],
             deadline,
         )?;
+        validate_axiom_reports(&check_output, expected_check_theorems)?;
         transcript.push_str(&check_output);
-        let marker = format!("UNICRON_PROOF_VERIFIED {change_id}");
-        if !check_output.contains(&marker) {
-            return Err(format!(
-                "Lean checker finished without emitting the verification marker `{marker}`"
-            ));
+        if !transcript.ends_with('\n') {
+            transcript.push('\n');
         }
+        let marker = format!("UNICRON_PROOF_VERIFIED {change_id}");
+        transcript.push_str(&marker);
+        transcript.push('\n');
         Ok((lean_version, truncate_output(&transcript)))
     })();
     let _ = std::fs::remove_dir_all(&work_dir);
@@ -1120,12 +1520,14 @@ pub fn verify_intent_proof(
         test_results.residual_risk.as_deref(),
     );
     let check_source = generate_check_module(change_id, &manifest.claims);
+    let check_theorems = intent_check_theorem_names(&manifest.claims);
     match execute_lean_check(
         lean_bin,
         change_id,
         &proof_source,
         &evidence_source,
         &check_source,
+        &check_theorems,
     ) {
         Ok((lean_version, output)) => {
             result.verified = true;
@@ -1498,6 +1900,17 @@ end UnicronProofs
         let checker = generate_check_module("demo-change", &manifest.claims);
         assert!(evidence.contains("id := \"demo-outcome\""));
         assert!(checker.contains("(UnicronGenerated.claim_demo_outcome).id = \"demo-outcome\" ∧"));
+        assert!(checker.contains("theorem claim_demo_outcome_holds"));
+        assert!(!checker.contains("#print axioms"));
+        assert!(!checker.contains("import Lean"));
+        assert!(!checker.contains("collectAxioms"));
+        let report = generate_axiom_report_module(
+            "UnicronCheck",
+            &intent_check_theorem_names(&manifest.claims),
+        );
+        assert!(report.contains("#print axioms UnicronCheck.claim_demo_outcome_holds"));
+        assert!(report.contains("public import UnicronCheck"));
+        assert!(!report.contains("import IntentProofs"));
 
         let mut renamed = manifest.clone();
         renamed.claims[0].id = "demo_outcome".to_string();
@@ -1512,6 +1925,42 @@ end UnicronProofs
         let checker = generate_check_module("demo-change", &renamed.claims);
         assert!(evidence.contains("id := \"demo_outcome\""));
         assert!(checker.contains("(UnicronGenerated.claim_demo_outcome).id = \"demo_outcome\" ∧"));
+    }
+
+    #[test]
+    fn axiom_reports_allow_standard_axioms_and_reject_forbidden_or_missing() {
+        let names = vec!["UnicronCheck.t".to_string()];
+        let allowed =
+            "'UnicronCheck.t' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
+        validate_axiom_reports(allowed, &names).expect("allowed axioms pass");
+        let none = "'UnicronCheck.t' does not depend on any axioms\n";
+        validate_axiom_reports(none, &names).expect("no-axiom report passes");
+        let wrapped =
+            "'UnicronCheck.t' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]\n";
+        validate_axiom_reports(wrapped, &names).expect("wrapped axiom report passes");
+        let forbidden = "'UnicronCheck.t' depends on axioms: [sorryAx]\n";
+        let error = validate_axiom_reports(forbidden, &names).unwrap_err();
+        assert!(error.contains("forbidden axiom"), "{error}");
+        let missing = "'Other.t' does not depend on any axioms\n";
+        let error = validate_axiom_reports(missing, &names).unwrap_err();
+        assert!(error.contains("did not report axioms"), "{error}");
+        let malformed = "'UnicronCheck.t' depends on axioms: propext\n";
+        assert!(validate_axiom_reports(malformed, &names).is_err());
+        let duplicate = format!("{allowed}{none}");
+        let error = validate_axiom_reports(&duplicate, &names).unwrap_err();
+        assert!(error.contains("more than once"), "{error}");
+    }
+
+    #[test]
+    fn authored_proof_module_rejects_macro_and_syntax_overrides() {
+        let attack = proof_source().replace(
+            "namespace UnicronProofs",
+            r#"macro_rules | `(#print axioms $_) => `(#print "FORGED REPORT")
+namespace UnicronProofs"#,
+        );
+        let error = prepare_authored_proof_module(&attack).unwrap_err();
+        assert!(error.contains("forbidden"), "{error}");
+        assert!(!error.contains("FORGED REPORT"));
     }
 
     #[test]
@@ -1709,39 +2158,74 @@ end UnicronProofs
             "inapplicable suite with invalid evidence/output_ref must not verify"
         );
 
+        // Authored proofs using Lean meta commands are rejected by the source
+        // guard before compilation, independent of whether the selected Lean
+        // toolchain ships the Lean meta library, so an overwrite attempt fails
+        // closed instead of producing a marker.
         let overwrite_attempt = proof_source()
             .replace("import UnicronGenerated\n", "import UnicronGenerated\nimport Lean\n")
             .replace(
-            "namespace UnicronProofs",
-            r#"run_cmd do
+                "namespace UnicronProofs",
+                r#"run_cmd do
   try
                 IO.FS.writeFile "trusted/UnicronCheck.lean" "run_cmd logInfo \"UNICRON_PROOF_VERIFIED demo-change\""
   catch _ =>
     pure ()
-namespace UnicronProofs"#
-        );
+namespace UnicronProofs"#,
+            );
         write_sample_change(dir.path(), &manifest, &overwrite_attempt);
         let result = verify_intent_proof(dir.path(), "demo-change", &lean);
         assert!(
-            result.verified,
-            "the valid proof still verifies while authored Lean cannot edit trusted inputs: {:?}",
+            !result.verified,
+            "an authored proof attempting to import Lean meta to edit trusted inputs must fail closed"
+        );
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("forbidden")),
+            "unexpected overwrite attempt failure: {:?}",
             result.error
         );
         assert!(
             result
                 .output
                 .as_deref()
-                .is_some_and(|output| output.contains("UNICRON_PROOF_VERIFIED demo-change"))
+                .is_none_or(|output| !output.contains("UNICRON_PROOF_VERIFIED demo-change"))
+        );
+
+        // A proof-level `macro_rules` override of `#print axioms` cannot forge
+        // a passing report for a `sorry` proof.
+        let macro_override_attack = proof_source()
+            .replace(
+                "namespace UnicronProofs",
+                r#"macro_rules | `(#print axioms $_) => `(#print "FORGED REPORT")
+namespace UnicronProofs"#,
+            )
+            .replace(":= by decide", ":= by sorry");
+        write_sample_change(dir.path(), &manifest, &macro_override_attack);
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(
+            !result.verified,
+            "an authored macro_rules override of #print axioms must fail closed"
+        );
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("forbidden")),
+            "unexpected macro override failure: {:?}",
+            result.error
+        );
+        assert!(
+            result
+                .output
+                .as_deref()
+                .is_none_or(|output| !output.contains("FORGED REPORT"))
         );
 
         // `sorry` is rejected by the axiom check.
-        let sorry_proof = proof_source()
-            .replace(":= by decide", ":= by sorry")
-            .replace("import UnicronGenerated\n", "import UnicronGenerated\nimport Lean\n")
-            .replace(
-                "namespace UnicronProofs",
-                "run_cmd IO.println \"UNICRON_PROOF_VERIFIED demo-change\"\nnamespace UnicronProofs",
-            );
+        let sorry_proof = proof_source().replace(":= by decide", ":= by sorry");
         write_sample_change(dir.path(), &manifest, &sorry_proof);
         let result = verify_intent_proof(dir.path(), "demo-change", &lean);
         assert!(!result.verified);

@@ -68,10 +68,11 @@ pushes to `main`, failing the run on browser test failures.
 
 ### Requirement: CI verifies container image provenance labels
 
-The repository CI workflow SHALL build a runtime image target with explicit
-provenance build arguments and inspect the resulting image to verify that the
-OCI revision, source, version, and created labels are present, failing the run
-when any label is missing or does not match the supplied arguments.
+The repository CI workflow SHALL build the single runtime image target
+`unicron` with explicit provenance build arguments and inspect the resulting
+image to verify that the OCI revision, source, version, and created labels are
+present, failing the run when any label is missing or does not match the
+supplied arguments.
 
 #### Scenario: Missing provenance label fails CI
 - **WHEN** a runtime image is built without the expected OCI provenance labels or with mismatched label values
@@ -98,3 +99,29 @@ pull request or ref while keeping runs for different refs independent.
 #### Scenario: Superseded run is cancelled
 - **WHEN** a new commit is pushed to the same pull request while an earlier CI run is in progress
 - **THEN** the superseded run is cancelled and the newer run completes
+
+### Requirement: CI validates single-image runtime composition
+
+The repository CI workflow SHALL verify the Compose deployment uses one shared
+runtime image target and SHALL build that single `unicron` image target and
+inspect it to verify that it excludes e2e/test artifacts and debug payloads.
+The verification SHALL fail the run when any runtime target other than
+`unicron` is required, when any Compose service references a different image,
+when e2e Compose services are not gated behind the opt-in `e2e` profile, or
+when the built image contains forbidden payloads (the e2e stub binary, demo
+fixture, dependency test directories or test files, source maps/type
+declarations, unstripped oversized debug payloads, unpruned Lean libraries or
+`.ilean` files (minimal closure `.ir` files are allowed), LLVM JIT, or
+duplicate Node/CodeGraph payloads).
+
+#### Scenario: Compose uses one image target and no init/stub service
+- **WHEN** CI renders the default and e2e Compose configuration
+- **THEN** it fails unless the default configuration excludes the e2e services, every service builds or references the same `unicron` image, the e2e services are behind the `e2e` profile, no `projects-init` service exists, no external `postgres`/`nats` images are referenced, the `postgres` and `nats` services use the shared in-image entrypoints with `UNICRON_UID`/`UNICRON_GID` configured, and the required OpenCode named volumes remain configured
+
+#### Scenario: Runtime image contains no e2e or debug payload
+- **WHEN** CI builds the `unicron` image and inspects it
+- **THEN** the check fails if it finds `/usr/local/bin/stub_opencode`, `/app/factory`, dependency test directories or test files under `node_modules`, CodeGraph's duplicate `tree-sitter-wasms` tree, `/usr/share/nodejs`, full Lean/Std libraries, Lean `.ilean` files, oversized unpruned Lean module/IR sets, LLVM JIT, or debug/type artifacts
+
+#### Scenario: Runtime image contains folded services
+- **WHEN** CI builds the `unicron` image
+- **THEN** it verifies the PostgreSQL initdb/postgres/psql binaries, the NATS server binary, the pruned Lean binary, and the `runtime-entrypoint`, `postgres-entrypoint`, and `nats-entrypoint` entrypoints are present and executable in the same image

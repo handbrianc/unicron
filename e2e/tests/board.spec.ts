@@ -1140,7 +1140,7 @@ test.describe("audit-factory-runs — bestpractices audit", () => {
   test("audit renders models, pieces, attestation flags, omissions, and QA", async ({
     page,
   }) => {
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
     const created = await api("POST", "/api/tickets", { title: "audit render work" });
     const { id } = (await created.json()) as { id: string };
     const audits = [
@@ -1210,7 +1210,7 @@ test.describe("audit-factory-runs — bestpractices audit", () => {
   });
 
   test("empty audit state refreshes live when records arrive", async ({ page }) => {
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
     const created = await api("POST", "/api/tickets", { title: "live audit work" });
     const { id } = (await created.json()) as { id: string };
     let audits: unknown[] = [];

@@ -25,8 +25,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::intent_proof::{
-    ALLOWED_LEAN_AXIOMS, LEAN_CHECK_TIMEOUT, isolated_runtime_available, lean_string,
-    prepare_untrusted_proof_directory, truncate_output,
+    LEAN_CHECK_TIMEOUT, generate_axiom_report_module, isolated_runtime_available, lean_string,
+    make_world_readable, prepare_untrusted_proof_directory, run_lean_command, set_directory_mode,
+    truncate_output, validate_axiom_reports, wrap_trusted_library_module,
 };
 
 /// Project-relative root holding discovery directories.
@@ -2481,7 +2482,8 @@ fn generate_prd_evidence_module(
 ) -> String {
     let mut module = String::new();
     module.push_str(
-        "import Unicron.PrdDiscovery\n\nnamespace UnicronPrdGenerated\nopen Unicron.PrdDiscovery\n\n",
+        "module\nprelude\npublic import Init.Data.List.Basic\npublic import Unicron.PrdDiscovery\n\
+         @[expose] public section\n\nnamespace UnicronPrdGenerated\nopen Unicron.PrdDiscovery\n\n",
     );
     module.push_str("def evidence : Evidence := {\n");
     let _ = writeln!(module, "  discoveryId := {},", lean_string(discovery_id));
@@ -2539,7 +2541,7 @@ fn generate_prd_evidence_module(
             acceptance
         );
     }
-    module.push_str("  ]\n}\n\nend UnicronPrdGenerated\n");
+    module.push_str("  ]\n}\n\nend UnicronPrdGenerated\n\nend\n");
     module
 }
 
@@ -2560,7 +2562,10 @@ pub fn proof_theorem_names() -> Vec<String> {
 
 fn generate_prd_proof_module() -> String {
     let mut module = String::new();
-    module.push_str("import Unicron.PrdDiscovery\nimport UnicronPrdGenerated\n");
+    module.push_str(
+        "module\nprelude\npublic import Init.Data.List.Basic\npublic import Unicron.PrdDiscovery\n\
+         public import UnicronPrdGenerated\npublic section\n\n",
+    );
     module.push_str("set_option maxRecDepth 100000\n");
     module.push_str("namespace UnicronPrdProofs\nopen Unicron.PrdDiscovery\n");
     for (name, predicate) in [
@@ -2585,14 +2590,32 @@ fn generate_prd_proof_module() -> String {
         module,
         "theorem coverage_complete : UnicronPrdGenerated.evidence.proofHolds = true := by decide"
     );
-    module.push_str("end UnicronPrdProofs\n");
+    module.push_str("end UnicronPrdProofs\n\nend\n");
     module
+}
+
+fn prd_check_theorem_names() -> Vec<String> {
+    [
+        "check_discovery_id",
+        "check_sources_present",
+        "check_all_document_intents_covered",
+        "check_all_document_intents_covered_exactly_once",
+        "check_all_covers_known",
+        "check_all_ideas_atomic_nonempty",
+        "check_all_idea_intents_match_documents",
+        "check_coverage_complete",
+    ]
+    .into_iter()
+    .map(|name| format!("UnicronPrdCheck.{name}"))
+    .collect()
 }
 
 fn generate_prd_check_module(discovery_id: &str) -> String {
     let mut module = String::new();
     module.push_str(
-        "import Unicron.PrdDiscovery\nimport UnicronPrdGenerated\nimport PrdDiscoveryProofs\nimport Lean\nimport Lean.Elab.Command\n\nnamespace UnicronPrdCheck\n\n",
+        "module\nprelude\npublic import Init.Data.List.Basic\npublic import Unicron.PrdDiscovery\n\
+         public import UnicronPrdGenerated\nimport PrdDiscoveryProofs\npublic section\n\n\
+         namespace UnicronPrdCheck\n\n",
     );
     let _ = writeln!(
         module,
@@ -2637,35 +2660,7 @@ fn generate_prd_check_module(discovery_id: &str) -> String {
     module.push_str(
         "theorem check_coverage_complete : UnicronPrdGenerated.evidence.proofHolds = true := UnicronPrdProofs.coverage_complete\n",
     );
-    module.push_str("\nend UnicronPrdCheck\n\nopen Lean Elab Command\n\nrun_cmd do\n");
-    module.push_str("  let allowed : List Name := [");
-    for (index, axiom) in ALLOWED_LEAN_AXIOMS.iter().enumerate() {
-        if index > 0 {
-            module.push_str(", ");
-        }
-        let _ = write!(module, "`{axiom}");
-    }
-    module.push_str("]\n  let names : List Name := [\n");
-    for name in [
-        "`UnicronPrdCheck.check_discovery_id",
-        "`UnicronPrdCheck.check_sources_present",
-        "`UnicronPrdCheck.check_all_document_intents_covered",
-        "`UnicronPrdCheck.check_all_document_intents_covered_exactly_once",
-        "`UnicronPrdCheck.check_all_covers_known",
-        "`UnicronPrdCheck.check_all_ideas_atomic_nonempty",
-        "`UnicronPrdCheck.check_all_idea_intents_match_documents",
-        "`UnicronPrdCheck.check_coverage_complete",
-    ] {
-        let _ = writeln!(module, "    {name},");
-    }
-    module.push_str("  ]\n");
-    module.push_str("  for n in names do\n");
-    module.push_str("    let axioms ← collectAxioms n\n");
-    module.push_str("    for ax in axioms do\n");
-    module.push_str("      if !allowed.contains ax then\n");
-    module.push_str("        throwError \"proof {n} depends on forbidden axiom {ax}\"\n");
-    let marker = format!("UNICRON_PRD_DISCOVERY_VERIFIED {discovery_id}");
-    let _ = writeln!(module, "  logInfo {}", lean_string(&marker));
+    module.push_str("\nend UnicronPrdCheck\n\nend\n");
     module
 }
 
@@ -2680,19 +2675,28 @@ fn execute_prd_lean_check(
         .lock()
         .map_err(|_| "PRD discovery verification lock was poisoned".to_string())?;
     isolated_runtime_available()?;
+    let report_source =
+        generate_axiom_report_module("PrdDiscoveryCheck", &prd_check_theorem_names());
     let deadline = Instant::now() + LEAN_CHECK_TIMEOUT;
     let work_dir: PathBuf =
         std::env::temp_dir().join(format!("unicron-prd-proof-{}", Uuid::new_v4()));
     let trusted_dir = work_dir.join("trusted");
     let proof_dir = work_dir.join("proof");
+    let check_dir = work_dir.join("check");
+    let report_dir = work_dir.join("report");
     std::fs::create_dir_all(trusted_dir.join("Unicron"))
         .map_err(|error| format!("could not create PRD proof work directory: {error}"))?;
     std::fs::create_dir_all(&proof_dir)
         .map_err(|error| format!("could not create PRD proof work directory: {error}"))?;
+    std::fs::create_dir_all(&report_dir)
+        .map_err(|error| format!("could not create PRD proof work directory: {error}"))?;
+    set_directory_mode(&work_dir, 0o755)?;
+    set_directory_mode(&trusted_dir, 0o755)?;
+    set_directory_mode(&report_dir, 0o755)?;
     let result = (|| -> Result<(String, String), String> {
         std::fs::write(
             trusted_dir.join("Unicron/PrdDiscovery.lean"),
-            PRD_LEAN_LIBRARY_SOURCE,
+            wrap_trusted_library_module(PRD_LEAN_LIBRARY_SOURCE),
         )
         .map_err(|error| format!("could not write PRD Lean library: {error}"))?;
         std::fs::write(
@@ -2702,13 +2706,16 @@ fn execute_prd_lean_check(
         .map_err(|error| format!("could not write PRD generated evidence: {error}"))?;
         std::fs::write(trusted_dir.join("PrdDiscoveryCheck.lean"), check_source)
             .map_err(|error| format!("could not write PRD checker module: {error}"))?;
+        std::fs::write(report_dir.join("PrdAxiomCheck.lean"), report_source)
+            .map_err(|error| format!("could not write PRD axiom report module: {error}"))?;
         std::fs::write(proof_dir.join("PrdDiscoveryProofs.lean"), proof_source)
             .map_err(|error| format!("could not write PRD proof module: {error}"))?;
+        make_world_readable(&trusted_dir);
+        make_world_readable(&report_dir);
 
-        let version_output = crate::intent_proof::run_lean_command(
+        let version_output = run_lean_command(
             lean_bin,
-            &trusted_dir,
-            &proof_dir,
+            &[&trusted_dir],
             false,
             &trusted_dir,
             &["--version"],
@@ -2723,10 +2730,9 @@ fn execute_prd_lean_check(
             .to_string();
 
         let mut transcript = String::new();
-        transcript.push_str(&crate::intent_proof::run_lean_command(
+        transcript.push_str(&run_lean_command(
             lean_bin,
-            &trusted_dir,
-            &proof_dir,
+            &[&trusted_dir],
             false,
             &trusted_dir,
             &[
@@ -2737,10 +2743,9 @@ fn execute_prd_lean_check(
             deadline,
         )?);
         transcript.push('\n');
-        transcript.push_str(&crate::intent_proof::run_lean_command(
+        transcript.push_str(&run_lean_command(
             lean_bin,
-            &trusted_dir,
-            &proof_dir,
+            &[&trusted_dir],
             false,
             &trusted_dir,
             &[
@@ -2751,11 +2756,11 @@ fn execute_prd_lean_check(
             deadline,
         )?);
         transcript.push('\n');
+        make_world_readable(&trusted_dir);
         prepare_untrusted_proof_directory(&proof_dir)?;
-        transcript.push_str(&crate::intent_proof::run_lean_command(
+        transcript.push_str(&run_lean_command(
             lean_bin,
-            &trusted_dir,
-            &proof_dir,
+            &[&trusted_dir, &proof_dir],
             true,
             &work_dir,
             &[
@@ -2766,22 +2771,38 @@ fn execute_prd_lean_check(
             deadline,
         )?);
         transcript.push('\n');
-        let check_output = crate::intent_proof::run_lean_command(
+        std::fs::create_dir_all(&check_dir)
+            .map_err(|error| format!("could not create PRD checker directory: {error}"))?;
+        prepare_untrusted_proof_directory(&check_dir)?;
+        transcript.push_str(&run_lean_command(
             lean_bin,
-            &trusted_dir,
-            &proof_dir,
+            &[&trusted_dir, &proof_dir],
             true,
-            &trusted_dir,
-            &["PrdDiscoveryCheck.lean"],
+            &work_dir,
+            &[
+                "-o",
+                "check/PrdDiscoveryCheck.olean",
+                "trusted/PrdDiscoveryCheck.lean",
+            ],
+            deadline,
+        )?);
+        transcript.push('\n');
+        let check_output = run_lean_command(
+            lean_bin,
+            &[&trusted_dir, &check_dir],
+            true,
+            &work_dir,
+            &["report/PrdAxiomCheck.lean"],
             deadline,
         )?;
+        validate_axiom_reports(&check_output, &prd_check_theorem_names())?;
         transcript.push_str(&check_output);
-        let marker = format!("UNICRON_PRD_DISCOVERY_VERIFIED {discovery_id}");
-        if !check_output.contains(&marker) {
-            return Err(format!(
-                "Lean checker finished without emitting the PRD discovery marker `{marker}`"
-            ));
+        if !transcript.ends_with('\n') {
+            transcript.push('\n');
         }
+        let marker = format!("UNICRON_PRD_DISCOVERY_VERIFIED {discovery_id}");
+        transcript.push_str(&marker);
+        transcript.push('\n');
         Ok((lean_version, truncate_output(&transcript)))
     })();
     let _ = std::fs::remove_dir_all(&work_dir);
@@ -3294,8 +3315,14 @@ mod tests {
         let digest = sha256_bytes(b"The system SHALL accept Markdown.");
         assert!(evidence.contains(&digest), "{evidence}");
         assert!(evidence.contains("The system SHALL accept Markdown."));
-        assert!(check.contains("UNICRON_PRD_DISCOVERY_VERIFIED prd-1"));
-        assert!(check.contains("collectAxioms"));
+        assert!(check.contains("theorem check_coverage_complete"));
+        assert!(!check.contains("#print axioms"));
+        assert!(!check.contains("import Lean"));
+        assert!(!check.contains("collectAxioms"));
+        let report = generate_axiom_report_module("PrdDiscoveryCheck", &prd_check_theorem_names());
+        assert!(report.contains("#print axioms UnicronPrdCheck.check_coverage_complete"));
+        assert!(report.contains("public import PrdDiscoveryCheck"));
+        assert!(!report.contains("import PrdDiscoveryProofs"));
     }
 
     #[test]
@@ -3316,6 +3343,63 @@ mod tests {
         let result = verify_prd_discovery(root.path(), "prd-1", Path::new("lean"));
         assert!(!result.verified);
         assert!(result.error.is_some());
+    }
+
+    fn prd_lean_bin() -> Option<PathBuf> {
+        if isolated_runtime_available().is_err() {
+            return None;
+        }
+        if let Some(explicit) = std::env::var_os("UNICRON_LEAN_BIN") {
+            let path = PathBuf::from(explicit);
+            if path.is_file()
+                || std::process::Command::new(&path)
+                    .arg("--version")
+                    .output()
+                    .is_ok()
+            {
+                return Some(path);
+            }
+        }
+        let output = std::process::Command::new("lean")
+            .arg("--version")
+            .output()
+            .ok()?;
+        output.status.success().then(|| PathBuf::from("lean"))
+    }
+
+    #[test]
+    fn real_lean_verifies_valid_discovery_through_module_checker() {
+        let Some(lean) = prd_lean_bin() else {
+            eprintln!("skipping real-Lean PRD discovery test: no Lean binary available");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let files = vec![PrdFile {
+            filename: "prd.md".to_string(),
+            bytes: b"The system SHALL accept Markdown.".to_vec(),
+        }];
+        let prepared = prepare_discovery("prd-1", files, Vec::new()).unwrap();
+        let dir = root.path().join(PRD_DISCOVERY_ROOT).join("prd-1");
+        for stored in &prepared.source_files {
+            let path = dir.join(&stored.stored_path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, &stored.bytes).unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let result = verify_prd_discovery(root.path(), "prd-1", &lean);
+        assert!(
+            result.verified,
+            "error: {:?}, output: {:?}",
+            result.error, result.output
+        );
+        assert_eq!(result.theorems, proof_theorem_names());
+        assert!(
+            result
+                .lean_version
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Lean")
+        );
     }
 
     #[test]
