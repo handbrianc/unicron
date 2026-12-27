@@ -42,11 +42,10 @@ RUN --mount=type=cache,id=cargo-registry-musl,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
     cargo build --release --locked --target x86_64-unknown-linux-musl \
         -p unicron --bin unicron --bin intent-proof-verifier \
-    && mkdir -p /out/bin /out/empty-tmp \
+    && mkdir -p /out/bin \
     && install -m 0755 target/x86_64-unknown-linux-musl/release/unicron /out/bin/ \
     && install -m 0755 target/x86_64-unknown-linux-musl/release/intent-proof-verifier /out/bin/ \
     && strip /out/bin/unicron /out/bin/intent-proof-verifier \
-    && chmod 1777 /out/empty-tmp \
     && printf '[defaults]\nmodel = "opencode/deepseek-v4.1-flash-free"\n\n[sidecar]\nsource = "https://github.com/handbrianc/bestpractices"\n\n[orchestration]\nfailure_threshold = 2\n' > /out/unicron.toml
 
 # ---------------------------------------------------------------------------
@@ -131,6 +130,7 @@ RUN set -eux; \
         "$root/var" "$root/var/lib" "$root/var/lib/postgresql" "$root/var/run"; \
     install -d -m 0700 "$root/root" "$root/var/lib/postgresql/data"; \
     install -d -m 0755 "$root/projects"; \
+    install -d -m 1777 "$root/tmp"; \
     install -d -m 0777 "$root/var/run/postgresql" "$root/data" "$root/home/unicron" "$root/home/unicron/.config" \
         "$root/home/unicron/.config/opencode" \
         "$root/home/unicron/.local" "$root/home/unicron/.local/share" \
@@ -331,7 +331,6 @@ COPY --from=nats-toolchain /out/rootfs/usr/local/bin/nats-server /usr/local/bin/
 COPY --chmod=0755 docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint
 COPY --chmod=0755 docker/postgres-entrypoint.sh /usr/local/bin/postgres-entrypoint
 COPY --chmod=0755 docker/nats-entrypoint.sh /usr/local/bin/nats-entrypoint
-COPY --from=cargo-builder --chmod=1777 /out/empty-tmp /tmp
 COPY --from=cargo-builder /out/bin/unicron /usr/local/bin/unicron
 COPY --from=cargo-builder /out/bin/intent-proof-verifier /usr/local/bin/intent-proof-verifier
 COPY --from=cargo-builder /out/unicron.toml /app/unicron.toml

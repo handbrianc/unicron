@@ -250,12 +250,13 @@ jobs:
             -t unicron:ci \
             .
 
-      - name: Verify runtime OpenCode directories are writable by non-root
+      - name: Verify runtime OpenCode directories and tmp are writable by non-root
         run: |
           set -euo pipefail
           docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron:ci -w /home/unicron/.local/share/opencode
           docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron:ci -w /home/unicron/.cache/opencode
           docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron:ci -w /home/unicron/.config/opencode
+          docker run --rm --user 12345:12345 --entrypoint /usr/bin/test unicron:ci -w /tmp
 
       - name: Verify runtime image contents
         run: |

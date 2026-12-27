@@ -685,7 +685,8 @@ projects mount are owned by the host user running Unicron instead of root. The
 the selected named volume root and runtime passwd/group entries, then SHALL
 drop privileges with `setpriv` before exec'ing the application. The `unicron`
 runtime image SHALL default to UID/GID `1000:1000` and SHALL provide a writable
-`/home/unicron` home (with `HOME` set to it) and runtime passwd/group entries
+`/home/unicron` home (with `HOME` set to it), a writable sticky `/tmp`, and
+runtime passwd/group entries
 matching the actual numeric UID/GID so OpenSSH, OpenCode, git, OpenSpec, and
 CodeGraph run without root. The e2e Compose harness SHALL never pass a zero
 runtime UID or GID: when the runner identity or an override resolves to 0, the
