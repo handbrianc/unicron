@@ -1594,7 +1594,7 @@ test.describe("board theme", () => {
 
   test("blocked cards and active work remain distinct in dark appearance", async ({ page }) => {
     await page.emulateMedia({ colorScheme: "dark" });
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
 
     const activeResponse = await api("POST", "/api/tickets", { title: "dark active work" });
     const { id: activeId } = (await activeResponse.json()) as { id: string };
@@ -1656,7 +1656,7 @@ test.describe("board theme", () => {
 
   test("drill-down and transcript panes use dark surfaces", async ({ page }) => {
     await page.emulateMedia({ colorScheme: "dark" });
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
 
     const created = await api("POST", "/api/tickets", {
       title: "dark panes",

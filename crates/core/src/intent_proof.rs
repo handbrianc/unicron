@@ -565,17 +565,17 @@ fn generate_check_module(_change_id: &str, claims: &[IntentClaim]) -> String {
         let safe = safe_claim_id(&claim.id);
         let _ = writeln!(
             module,
-            "theorem claim_{safe}_id : (UnicronGenerated.claim_{safe}).id = {} := by decide",
+            "theorem claim_{safe}_id : (UnicronGenerated.claim_{safe}).id = {} := rfl",
             lean_string(&claim.id)
         );
         let _ = writeln!(
             module,
-            "theorem claim_{safe}_outcome_id : (UnicronGenerated.claim_{safe}).outcomeId = {} := by decide",
+            "theorem claim_{safe}_outcome_id : (UnicronGenerated.claim_{safe}).outcomeId = {} := rfl",
             lean_string(&claim.outcome_id)
         );
         let _ = writeln!(
             module,
-            "theorem claim_{safe}_statement : (UnicronGenerated.claim_{safe}).statement = {} := by decide",
+            "theorem claim_{safe}_statement : (UnicronGenerated.claim_{safe}).statement = {} := rfl",
             lean_string(&claim.statement)
         );
         let _ = writeln!(
@@ -1901,6 +1901,15 @@ end UnicronProofs
         assert!(evidence.contains("id := \"demo-outcome\""));
         assert!(checker.contains("(UnicronGenerated.claim_demo_outcome).id = \"demo-outcome\" ∧"));
         assert!(checker.contains("theorem claim_demo_outcome_holds"));
+        assert!(
+            checker.contains(
+                "theorem claim_demo_outcome_statement : (UnicronGenerated.claim_demo_outcome).statement = \"The built code and test code realize outcome 1.\" := rfl"
+            )
+        );
+        assert!(
+            !checker.contains(":= by decide"),
+            "generated metadata checks must use definitional equality instead of recursive decide"
+        );
         assert!(!checker.contains("#print axioms"));
         assert!(!checker.contains("import Lean"));
         assert!(!checker.contains("collectAxioms"));
@@ -2290,6 +2299,49 @@ end UnicronProofs
         write_sample_change(dir.path(), &manifest, &axiom_proof);
         let result = verify_intent_proof(dir.path(), "demo-change", &lean);
         assert!(!result.verified);
+    }
+
+    #[test]
+    fn real_lean_verifies_long_claim_statement_without_recursion_failure() {
+        let Some(lean) = lean_bin() else {
+            eprintln!("skipping real-Lean long-statement test: no Lean binary available");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = sample_manifest();
+        manifest.claims[0].statement = format!(
+            "This regression claim verifies long metadata without the default recursion limit: {}",
+            "long statement detail ".repeat(40)
+        );
+        assert!(manifest.claims[0].statement.len() > 512);
+        let claim = &manifest.claims[0];
+        let proof = format!(
+            r#"import Unicron.Intent
+import UnicronGenerated
+set_option maxRecDepth 100000
+namespace UnicronProofs
+open Unicron.Intent
+theorem demo_outcome :
+  (UnicronGenerated.claim_demo_outcome).id = {} ∧
+  (UnicronGenerated.claim_demo_outcome).outcomeId = {} ∧
+  (UnicronGenerated.claim_demo_outcome).statement = {} ∧
+  (UnicronGenerated.claim_demo_outcome).holds UnicronGenerated.evidence := by
+  decide
+end UnicronProofs
+"#,
+            lean_string(&claim.id),
+            lean_string(&claim.outcome_id),
+            lean_string(&claim.statement)
+        );
+        write_sample_change(dir.path(), &manifest, &proof);
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(
+            result.verified,
+            "long claim metadata should verify without recursion failure: error: {:?}, output: {:?}",
+            result.error, result.output
+        );
+        assert_eq!(result.claims.len(), 1);
+        assert_eq!(result.claims[0].statement, manifest.claims[0].statement);
     }
 
     #[test]
