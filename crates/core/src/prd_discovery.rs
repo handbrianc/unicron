@@ -25,8 +25,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::intent_proof::{
-    ALLOWED_LEAN_AXIOMS, LEAN_CHECK_TIMEOUT, isolated_runtime_available, lean_string,
-    prepare_untrusted_proof_directory, truncate_output,
+    LEAN_CHECK_TIMEOUT, isolated_runtime_available, lean_string, prepare_untrusted_proof_directory,
+    truncate_output, validate_axiom_reports,
 };
 
 /// Project-relative root holding discovery directories.
@@ -2589,10 +2589,26 @@ fn generate_prd_proof_module() -> String {
     module
 }
 
+fn prd_check_theorem_names() -> Vec<String> {
+    [
+        "check_discovery_id",
+        "check_sources_present",
+        "check_all_document_intents_covered",
+        "check_all_document_intents_covered_exactly_once",
+        "check_all_covers_known",
+        "check_all_ideas_atomic_nonempty",
+        "check_all_idea_intents_match_documents",
+        "check_coverage_complete",
+    ]
+    .into_iter()
+    .map(|name| format!("UnicronPrdCheck.{name}"))
+    .collect()
+}
+
 fn generate_prd_check_module(discovery_id: &str) -> String {
     let mut module = String::new();
     module.push_str(
-        "import Unicron.PrdDiscovery\nimport UnicronPrdGenerated\nimport PrdDiscoveryProofs\nimport Lean\nimport Lean.Elab.Command\n\nnamespace UnicronPrdCheck\n\n",
+        "import Unicron.PrdDiscovery\nimport UnicronPrdGenerated\nimport PrdDiscoveryProofs\n\nnamespace UnicronPrdCheck\n\n",
     );
     let _ = writeln!(
         module,
@@ -2637,35 +2653,10 @@ fn generate_prd_check_module(discovery_id: &str) -> String {
     module.push_str(
         "theorem check_coverage_complete : UnicronPrdGenerated.evidence.proofHolds = true := UnicronPrdProofs.coverage_complete\n",
     );
-    module.push_str("\nend UnicronPrdCheck\n\nopen Lean Elab Command\n\nrun_cmd do\n");
-    module.push_str("  let allowed : List Name := [");
-    for (index, axiom) in ALLOWED_LEAN_AXIOMS.iter().enumerate() {
-        if index > 0 {
-            module.push_str(", ");
-        }
-        let _ = write!(module, "`{axiom}");
+    module.push_str("\nend UnicronPrdCheck\n\n");
+    for name in prd_check_theorem_names() {
+        let _ = writeln!(module, "#print axioms {name}");
     }
-    module.push_str("]\n  let names : List Name := [\n");
-    for name in [
-        "`UnicronPrdCheck.check_discovery_id",
-        "`UnicronPrdCheck.check_sources_present",
-        "`UnicronPrdCheck.check_all_document_intents_covered",
-        "`UnicronPrdCheck.check_all_document_intents_covered_exactly_once",
-        "`UnicronPrdCheck.check_all_covers_known",
-        "`UnicronPrdCheck.check_all_ideas_atomic_nonempty",
-        "`UnicronPrdCheck.check_all_idea_intents_match_documents",
-        "`UnicronPrdCheck.check_coverage_complete",
-    ] {
-        let _ = writeln!(module, "    {name},");
-    }
-    module.push_str("  ]\n");
-    module.push_str("  for n in names do\n");
-    module.push_str("    let axioms ← collectAxioms n\n");
-    module.push_str("    for ax in axioms do\n");
-    module.push_str("      if !allowed.contains ax then\n");
-    module.push_str("        throwError \"proof {n} depends on forbidden axiom {ax}\"\n");
-    let marker = format!("UNICRON_PRD_DISCOVERY_VERIFIED {discovery_id}");
-    let _ = writeln!(module, "  logInfo {}", lean_string(&marker));
     module
 }
 
@@ -2775,13 +2766,14 @@ fn execute_prd_lean_check(
             &["PrdDiscoveryCheck.lean"],
             deadline,
         )?;
+        validate_axiom_reports(&check_output, &prd_check_theorem_names())?;
         transcript.push_str(&check_output);
-        let marker = format!("UNICRON_PRD_DISCOVERY_VERIFIED {discovery_id}");
-        if !check_output.contains(&marker) {
-            return Err(format!(
-                "Lean checker finished without emitting the PRD discovery marker `{marker}`"
-            ));
+        if !transcript.ends_with('\n') {
+            transcript.push('\n');
         }
+        let marker = format!("UNICRON_PRD_DISCOVERY_VERIFIED {discovery_id}");
+        transcript.push_str(&marker);
+        transcript.push('\n');
         Ok((lean_version, truncate_output(&transcript)))
     })();
     let _ = std::fs::remove_dir_all(&work_dir);
@@ -3294,8 +3286,9 @@ mod tests {
         let digest = sha256_bytes(b"The system SHALL accept Markdown.");
         assert!(evidence.contains(&digest), "{evidence}");
         assert!(evidence.contains("The system SHALL accept Markdown."));
-        assert!(check.contains("UNICRON_PRD_DISCOVERY_VERIFIED prd-1"));
-        assert!(check.contains("collectAxioms"));
+        assert!(check.contains("#print axioms UnicronPrdCheck.check_coverage_complete"));
+        assert!(!check.contains("import Lean"));
+        assert!(!check.contains("collectAxioms"));
     }
 
     #[test]

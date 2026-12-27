@@ -1,4 +1,8 @@
-import { execFileSync } from "node:child_process";
+import {
+  execFileSync,
+  spawn,
+  type SpawnOptions,
+} from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +13,15 @@ import { runtimeIdentity } from "./runtime-identity";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
 const stateFile = path.join(here, ".compose-state.json");
+// The shared factory the e2e services and the host stub all use. It is
+// passed to Compose as E2E_FACTORY_DIR and mounted at this same absolute
+// path in both containers, so the host stub's session-location writes land
+// in the same directory the app and lean verifier read (record-test-results
+// D1). The factory is seeded from the fixture by this setup; the runtime
+// image ships no baked factory fixture. Its demo-change lives at
+// `openspec/changes/demo-change`.
+const factoryDir = path.join(here, ".compose-factory");
+const stubBin = path.join(repoRoot, "target", "debug", "examples", "stub_opencode");
 
 // Compose is the single source of truth for the e2e endpoints: these
 // fallbacks mirror docker-compose.yml's published ports (its comments point
@@ -78,8 +91,117 @@ function compose(args: string[]): void {
   execFileSync("docker", ["compose", ...args], {
     cwd: repoRoot,
     stdio: "inherit",
-    env: { ...process.env, ...runtimeIdentity(process.env) },
+    env: {
+      ...process.env,
+      ...runtimeIdentity(process.env),
+      // Compose interpolates these into the e2e services: the shared
+      // factory mount and the host stub's OPENCODE_BASE_URL port. Passing
+      // them explicitly keeps the compose stack aligned with the stub this
+      // setup builds and spawns.
+      E2E_FACTORY_DIR: factoryDir,
+      E2E_STUB_PORT: String(STUB_PORT),
+    },
   });
+}
+
+/** Build the stub OpenCode example binary on the host. */
+function buildStub(): void {
+  execFileSync(
+    "cargo",
+    ["build", "-p", "unicron-server", "--example", "stub_opencode"],
+    { cwd: repoRoot, stdio: "inherit" },
+  );
+  if (!fs.existsSync(stubBin)) {
+    throw new Error(`stub OpenCode binary was not built at ${stubBin}`);
+  }
+}
+
+/**
+ * Spawn the stub OpenCode on the host as the test-runner identity. It is
+ * detached with ignored stdio so it survives the setup process and stays
+ * reachable from the e2e containers via host.docker.internal.
+ */
+function spawnStub(): { pid: number; exited: () => string | null } {
+  const identity = runtimeIdentity(process.env);
+  const env = {
+    ...process.env,
+    ...identity,
+    STUB_BIND: `0.0.0.0:${STUB_PORT}`,
+    // Pause before each successful verdict so transient pre-advance columns
+    // stay visible long enough for the E2E assertions to observe them.
+    // Failures stay fast.
+    STUB_OK_DELAY_MS: "1500",
+  };
+  const options: SpawnOptions = {
+    cwd: repoRoot,
+    env,
+    detached: true,
+    stdio: "ignore",
+  };
+  // Drop privileges only when this setup runs as root; otherwise the spawn
+  // already runs as the test runner.
+  if ((process.getuid?.() ?? -1) === 0) {
+    options.uid = Number(identity.UNICRON_UID);
+    options.gid = Number(identity.UNICRON_GID);
+  }
+  const child = spawn(stubBin, [], options);
+  let exit: string | null = null;
+  child.once("error", (error) => {
+    exit = `spawn error: ${error.message}`;
+  });
+  child.once("exit", (code, signal) => {
+    exit = signal ? `signal ${signal}` : `exit code ${code}`;
+  });
+  child.unref();
+  if (child.pid === undefined) {
+    throw new Error("failed to spawn the stub OpenCode process");
+  }
+  return { pid: child.pid, exited: () => exit };
+}
+
+/** Wait until the host stub answers on its loopback port. */
+async function waitForStub(exited: () => string | null): Promise<void> {
+  const deadline = Date.now() + 60_000;
+  let lastError: unknown = null;
+  while (Date.now() < deadline) {
+    const exit = exited();
+    if (exit) {
+      throw new Error(`the stub OpenCode exited before becoming ready (${exit})`);
+    }
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:${STUB_PORT}/api/session/active`,
+      );
+      if (response.ok) {
+        return;
+      }
+      lastError = new Error(`stub returned ${response.status}`);
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(
+    `the stub OpenCode did not respond on 127.0.0.1:${STUB_PORT}: ${lastError}`,
+  );
+}
+
+/** Best-effort stop of a detached stub process. */
+function killStub(pid: number): void {
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ESRCH") {
+      try {
+        // Detached children lead their own process group; signal the group
+        // if the PID itself cannot be signalled.
+        process.kill(-pid, "SIGTERM");
+      } catch {
+        // best effort
+      }
+    }
+  }
 }
 
 export async function globalSetup() {
@@ -88,14 +210,12 @@ export async function globalSetup() {
     `[compose-e2e] app port ${APP_PORT}, stub port ${STUB_PORT}, database ${e2eDatabase}`,
   );
 
-  // The factory both e2e services share (bind-mounted at /app/factory):
-  // the stub's verifier records the suite results into the linked change
-  // directory and the app's runner reads them back (record-test-results
-  // D1) — one host directory, reset and seeded from the fixture every run
-  // so no previous run's results leak into this one. The layout mirrors the
-  // image's baked factory (Dockerfile): the fixture's demo-change at
-  // `openspec/changes/demo-change`.
-  const factoryDir = path.join(here, ".compose-factory");
+  // The factory both e2e services and the host stub share (mounted at the
+  // same absolute E2E_FACTORY_DIR in the containers): the stub's verifier
+  // records the suite results into the linked change directory and the
+  // app's runner reads them back (record-test-results D1) — one host
+  // directory, reset and seeded from the fixture every run so no previous
+  // run's results leak into this one.
   fs.rmSync(factoryDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(factoryDir, "openspec", "changes"), { recursive: true });
   // Two change directories: the happy-path flow records its results into
@@ -114,17 +234,28 @@ export async function globalSetup() {
 
   let healthy = false;
   let ready = false;
+  let stubPid: number | null = null;
   try {
-    // 1. Fresh e2e services (idempotent across runs). One image build covers
-    // all three services (they share the `unicron-e2e:local` tag).
+    // 1. Build and start the stub OpenCode on the host as the test runner.
+    buildStub();
+    const stub = spawnStub();
+    stubPid = stub.pid;
+    await waitForStub(stub.exited);
+
+    // 2. Fresh e2e services (idempotent across runs). One shared image build
+    // (`unicron:local`, target `unicron`) covers e2e-app and the lean
+    // verifier; there is no separate stub compose service or image.
     compose([
       "--profile", "e2e", "rm", "-sf",
-      "e2e-app", "stub-opencode", "e2e-lean-verifier",
+      "e2e-app", "e2e-lean-verifier",
     ]);
-    compose(["--profile", "e2e", "build", "e2e-app", "stub-opencode"]);
-    compose(["--profile", "e2e", "up", "-d", "stub-opencode"]);
+    compose(["--profile", "e2e", "build", "e2e-app"]);
 
-    // 2. A scratch database — never the `unicron` database. Dropped before the
+    // 3. Ensure the shared infrastructure (postgres + nats from the same
+    // image) is up and healthy before the scratch database step below.
+    compose(["--profile", "e2e", "up", "-d", "--wait", "postgres", "nats"]);
+
+    // 4. A scratch database — never the `unicron` database. Dropped before the
     // app starts, so the migrations run against a fresh schema every time.
     compose([
       "exec", "-T", "postgres", "psql", "-U", "unicron", "-d", "postgres",
@@ -135,10 +266,11 @@ export async function globalSetup() {
       "-c", `CREATE DATABASE ${e2eDatabase};`,
     ]);
 
-    // 3. The app on the real stack (Postgres + NATS + the stub OpenCode).
+    // 5. The app on the real stack (Postgres + NATS + the lean verifier; the
+    // host stub answers through host.docker.internal).
     compose(["--profile", "e2e", "up", "-d", "e2e-app"]);
 
-    // 4. Wait for the dashboard (migrations run on boot).
+    // 6. Wait for the dashboard (migrations run on boot).
     const deadline = Date.now() + 240_000;
     let lastError: unknown = null;
     while (Date.now() < deadline) {
@@ -160,17 +292,22 @@ export async function globalSetup() {
 
     fs.writeFileSync(
       stateFile,
-      JSON.stringify({ serverPort: APP_PORT, e2eDatabase }, null, 2),
+      JSON.stringify({ serverPort: APP_PORT, stubPid, e2eDatabase }, null, 2),
     );
     ready = true;
   } finally {
     if (!ready) {
-      // A failed step must not leave the e2e services behind: the teardown
-      // does not run when the setup fails.
+      // A failed step must not leave the e2e services or the host stub
+      // behind: the teardown does not run when the setup fails. The pid is
+      // only killed when a stub was actually spawned, and the state file is
+      // written only after success, so no pid file leaks on spawn failure.
+      if (stubPid !== null) {
+        killStub(stubPid);
+      }
       try {
         compose([
           "--profile", "e2e", "rm", "-sf",
-          "e2e-app", "stub-opencode", "e2e-lean-verifier",
+          "e2e-app", "e2e-lean-verifier",
         ]);
       } catch (error) {
         console.error(error);

@@ -9,21 +9,21 @@ inductive SourceFormat where
   | drawio
   | web
   | xml
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 structure SourceDoc where
   id : String
   filename : String
   format : SourceFormat
   sha256 : String
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 structure DocumentIntent where
   id : String
   sourceId : String
   locator : String
   statement : String
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 structure IdeaIntent where
   id : String
@@ -31,14 +31,14 @@ structure IdeaIntent where
   intent : String
   covers : List String
   acceptance : List String
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 structure Evidence where
   discoveryId : String
   sources : List SourceDoc
   documentIntents : List DocumentIntent
   ideas : List IdeaIntent
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 def countOccurrences (ids : List String) (target : String) : Nat :=
   ids.foldl (fun count id => if id == target then count + 1 else count) 0

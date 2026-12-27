@@ -4,26 +4,26 @@ inductive ArtifactKind where
   | proposal
   | builtCode
   | testCode
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 structure Binding where
   path : String
   kind : ArtifactKind
   sha256 : String
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 structure SuiteResult where
   name : String
   passed : Bool
   summary : String
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 structure Evidence where
   changeId : String
   proposalSha256 : String
   bindings : List Binding
   suites : List SuiteResult
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 def Evidence.hasBinding (e : Evidence) (path : String) (kind : ArtifactKind) (sha256 : String) : Bool :=
   e.bindings.any (fun b => b.path == path && b.kind == kind && b.sha256 == sha256)
