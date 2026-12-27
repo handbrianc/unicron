@@ -1423,7 +1423,7 @@ test.describe("board theme", () => {
     page,
   }) => {
     await page.emulateMedia({ colorScheme: "light" });
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
     await waitForThemeHydration(page);
     const toggle = page.getByTestId("theme-toggle");
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
@@ -1456,7 +1456,7 @@ test.describe("board theme", () => {
   }) => {
     const context = await browser.newContext({ colorScheme: "dark" });
     const page = await context.newPage();
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
     await waitForThemeHydration(page);
     const toggle = page.getByTestId("theme-toggle");
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
@@ -1485,7 +1485,7 @@ test.describe("board theme", () => {
     page,
   }) => {
     await page.emulateMedia({ colorScheme: "light" });
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
     await waitForThemeHydration(page);
     const toggle = page.getByTestId("theme-toggle");
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
@@ -1577,7 +1577,7 @@ test.describe("board theme", () => {
       Storage.prototype.getItem = reject;
       Storage.prototype.setItem = reject;
     });
-    await page.goto(boardUrl());
+    await gotoHydratedBoard(page);
     await waitForThemeHydration(page);
     await expect
       .poll(() => page.evaluate(() => document.documentElement.getAttribute("data-theme")))
