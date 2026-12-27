@@ -49,9 +49,13 @@ def Evidence.ideaCovers (e : Evidence) (target : String) : Bool :=
 def Evidence.allDocumentIntentsCovered (e : Evidence) : Bool :=
   e.documentIntents.all (fun intent => e.ideaCovers intent.id)
 
+-- Count with `foldl` rather than `flatMap` so the embedded library stays within
+-- the minimal `Init.Data.List.Basic` closure (no `Init.Data.List.Impl` needed).
+def countIdeaCovers (ideas : List IdeaIntent) (target : String) : Nat :=
+  ideas.foldl (fun count idea => count + countOccurrences idea.covers target) 0
+
 def Evidence.allDocumentIntentsCoveredExactlyOnce (e : Evidence) : Bool :=
-  let covered := e.ideas.flatMap (fun idea => idea.covers)
-  e.documentIntents.all (fun intent => countOccurrences covered intent.id == 1)
+  e.documentIntents.all (fun intent => countIdeaCovers e.ideas intent.id == 1)
 
 def Evidence.allCoversKnown (e : Evidence) : Bool :=
   e.ideas.all (fun idea =>

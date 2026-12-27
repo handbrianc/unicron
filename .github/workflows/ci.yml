@@ -279,7 +279,8 @@ jobs:
             fi
             lean_modules=$(find /opt/lean/lib/lean -name "*.olean" | wc -l)
             lean_ir=$(find /opt/lean -name "*.ir" | wc -l)
-            if [ "$lean_modules" -gt 250 ] || [ "$lean_ir" -gt 250 ]; then
+            # Minimal Init.Data.List.Basic closure is 16 oleans and 15 ir files.
+            if [ "$lean_modules" -gt 32 ] || [ "$lean_ir" -gt 32 ]; then
               echo "Lean runtime is not pruned ($lean_modules oleans, $lean_ir ir files)" >&2; exit 1
             fi
             for path in \

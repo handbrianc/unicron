@@ -120,7 +120,7 @@ unpruned Lean library, and no application-project SDKs such as OpenJDK or
 Maven. The `e2e/` directory is excluded from the Docker build context, and the
 e2e Compose services live behind the opt-in `e2e` profile so a plain
 `docker compose up` never starts them. The built single image is
-about 1.0 GiB of rootfs content (~1.44 GB reported by Docker's image store),
+about 0.84 GiB of rootfs content (~1.23 GB reported by Docker's image store),
 compared with the previous multi-image stack of several gigabytes.
 
 The image defaults to non-root UID/GID `1000:1000`, with a writable
