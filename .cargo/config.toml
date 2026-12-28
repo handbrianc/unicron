@@ -1,0 +1,3 @@
+[build]
+# Keep target/ from accumulating incremental compilation state.
+incremental = false
