@@ -33,8 +33,8 @@ pub use library::{SidecarDocument, SidecarLibrary, SidecarPiece, SidecarSection}
 pub use memory::{
     BestPracticesProvider, MemoryPiece, PROJECT_MEMORY_DIR, PROJECT_MEMORY_EXCLUDE_ENTRY,
     PROJECT_MEMORY_SCHEMA, ProjectMemory, ProjectMemoryMetadata, SidecarSourceProvider,
-    ensure_project_memory_git_exclude, memory_path, read_project_memory, render_memory_body,
-    write_project_memory,
+    body_sha256, ensure_project_memory_git_exclude, memory_path, read_project_memory,
+    render_memory_body, write_project_memory,
 };
 pub use opencode::{
     DEFAULT_OPENCODE_BIN, DEFAULT_OPENCODE_USERNAME, DEFAULT_OPENCODE_WAIT, ENV_OPENCODE_AUTOSTART,

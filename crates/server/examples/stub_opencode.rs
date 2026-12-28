@@ -27,11 +27,15 @@
 //! succeeds; every other role always succeeds. A session's ticket and role
 //! come from the gateway's title convention (`unicron <role> for ticket <id>`).
 //! The tool-free prompts that precede the task prompt answer without counting
-//! as an attempt or running side effects: a needfulness prompt (carrying
-//! `unicron-needfulness:`) answers `unicron-needfulness: needed`; document
-//! and piece selection prompts (carrying `unicron-documents:` /
-//! `unicron-pieces:`, or the retained selection prompt openings) answer
-//! `unicron-documents: none` and `unicron-pieces: none`.
+//! as an attempt or running side effects. They are classified strictly by
+//! fixed prompt openings, never by marker strings anywhere in the prompt
+//! (which ticket artifacts or project context could contain): a needfulness
+//! prompt (`You are acting as the `) answers `unicron-needfulness: needed`;
+//! document and piece selection prompts (`You are selecting best practices
+//! documents for the durable project memory of the ` / `You are selecting best
+//! practices pieces for the durable project memory of the `, or the retained
+//! selection prompt openings) answer `unicron-documents: none` and
+//! `unicron-pieces: none`.
 //!
 //! The verifier records what it ran (record-test-results D1): it writes
 //! `test-results.json` into the linked change directory of its session's
@@ -394,16 +398,21 @@ async fn prompt(
     let text = body.text.unwrap_or_default();
     // The role step's tool-free needfulness and selection turns arrive before
     // the task prompt: answer them without consuming implementer attempts or
-    // running verifier side effects. Markers take precedence so a task prompt
-    // (which carries the verdict protocol only) is never misclassified.
-    let tool_free_reply = if text.contains("unicron-needfulness:") {
+    // running verifier side effects. Classify strictly by fixed prompt
+    // openings, never by marker strings anywhere in the prompt: ticket
+    // artifacts and project context can contain markers, and a task prompt
+    // (which starts with `## Verdict protocol`) must never be misclassified.
+    let tool_free_reply = if text.starts_with("You are acting as the ") {
         Some("unicron-needfulness: needed".to_string())
-    } else if text.contains("unicron-documents:")
-        || text.starts_with("You are selecting best practices documents before acting as the ")
+    } else if text.starts_with(
+        "You are selecting best practices documents for the durable project memory of the ",
+    ) || text
+        .starts_with("You are selecting best practices documents before acting as the ")
     {
         Some("unicron-documents: none".to_string())
-    } else if text.contains("unicron-pieces:")
-        || text.starts_with("You are pruning selected best practices documents for the ")
+    } else if text.starts_with(
+        "You are selecting best practices pieces for the durable project memory of the ",
+    ) || text.starts_with("You are pruning selected best practices documents for the ")
     {
         Some("unicron-pieces: none".to_string())
     } else {
@@ -816,7 +825,8 @@ mod tests {
             std::time::Duration::from_secs(5),
             gateway.send_prompt_without_tools(
                 &handle.session_id,
-                "Decide whether this ticket is needed for the implementer role.\n\
+                "You are acting as the implementer for ticket stub needfulness.\n\
+                 ## Needfulness determination\n\
                  Answer only unicron-needfulness: needed or \
                  unicron-needfulness: not-needed: <reason>."
                     .into(),
@@ -854,6 +864,110 @@ mod tests {
             transcript
                 .iter()
                 .any(|entry| entry.content.contains("unicron-verdict:"))
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn task_prompt_with_markers_is_not_a_tool_free_turn() {
+        let state = stub_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = app(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = OpenCodeClient::new(&format!("http://{address}")).unwrap();
+        let gateway = OpenCodeSessionGateway::new(client, "/stub");
+        let handle = gateway
+            .open(SessionRequest {
+                ticket_id: Ticket::new("stub markers").id,
+                role: ActorRole::Implementer,
+                model: None,
+                directory: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            gateway.send_prompt(
+                &handle.session_id,
+                "## Verdict protocol\n\
+                 Ticket artifacts mention unicron-needfulness:, unicron-documents: and \
+                 unicron-pieces: in passing."
+                    .into(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(lock(&state.attempts).values().copied().sum::<u32>(), 1);
+        let transcript = gateway.transcript(&handle.session_id).await.unwrap();
+        let assistant: Vec<_> = transcript
+            .iter()
+            .filter(|entry| entry.speaker == "assistant")
+            .collect();
+        assert!(
+            assistant
+                .iter()
+                .any(|entry| entry.content.contains("unicron-verdict:")),
+            "{transcript:?}"
+        );
+        assert!(
+            !assistant.iter().any(|entry| {
+                entry.content == "unicron-needfulness: needed"
+                    || entry.content == "unicron-documents: none"
+                    || entry.content == "unicron-pieces: none"
+            }),
+            "a task prompt carrying markers must not get a tool-free reply: {transcript:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn selection_opening_with_needfulness_marker_in_project_context_stays_selection() {
+        let state = stub_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = app(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = OpenCodeClient::new(&format!("http://{address}")).unwrap();
+        let gateway = OpenCodeSessionGateway::new(client, "/stub");
+        let handle = gateway
+            .open(SessionRequest {
+                ticket_id: Ticket::new("stub selection context").id,
+                role: ActorRole::Implementer,
+                model: None,
+                directory: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            gateway.send_prompt_without_tools(
+                &handle.session_id,
+                "You are selecting best practices documents for the durable project memory of the \
+                 implementer.\n\n## Project context\n### AGENTS.md\n\
+                 Never write unicron-needfulness: in project context.\n\n\
+                 ## Best practices document selection\n\
+                 Reply unicron-documents: <ids> or unicron-documents: none."
+                    .into(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(lock(&state.attempts).is_empty());
+        let transcript = gateway.transcript(&handle.session_id).await.unwrap();
+        assert!(
+            transcript
+                .iter()
+                .any(|entry| entry.content == "unicron-documents: none"),
+            "{transcript:?}"
+        );
+        assert!(
+            !transcript.iter().any(|entry| {
+                entry.speaker == "assistant" && entry.content == "unicron-needfulness: needed"
+            }),
+            "{transcript:?}"
         );
         server.abort();
     }

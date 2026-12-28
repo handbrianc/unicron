@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::library::SidecarLibrary;
 use crate::reachability::{ChildWait, SidecarRef, classify_sidecar, wait_with_deadline};
@@ -48,6 +49,8 @@ pub struct ProjectMemoryMetadata {
     pub bestpractices_version: String,
     pub documents: Vec<String>,
     pub pieces: Vec<MemoryPiece>,
+    /// SHA-256 hex digest of the Markdown body stored after the header.
+    pub body_sha256: String,
 }
 
 /// A parsed project memory file: its metadata header and Markdown body.
@@ -60,6 +63,143 @@ pub struct ProjectMemory {
 /// The memory file path for `role` inside `project`.
 pub fn memory_path(project: &Path, role: &str) -> PathBuf {
     project.join(PROJECT_MEMORY_DIR).join(format!("{role}.md"))
+}
+
+/// Deterministic SHA-256 hex digest of a memory body.
+pub fn body_sha256(body: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(body.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn validate_role_component(role: &str) -> Result<(), String> {
+    if role.trim().is_empty() {
+        return Err("project memory role must not be empty".to_string());
+    }
+    if role != role.trim() {
+        return Err("project memory role must not have surrounding whitespace".to_string());
+    }
+    if role == "." || role == ".." || role.contains(['/', '\\', '\0']) {
+        return Err("project memory role must be a single safe file-name component".to_string());
+    }
+    Ok(())
+}
+
+fn check_memory_component(path: &Path, label: &str) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "{label} `{}` must not be a symlink",
+                    path.display()
+                ));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("inspecting {label} `{}`: {error}", path.display())),
+    }
+}
+
+/// Ensures `<project>/.unicron/memory` stays inside the active project: its
+/// path components must not be symlinks, must be directories when present,
+/// and their canonical location must remain under the project root. Creates
+/// the directory only when `create` is true.
+fn confine_memory_directory(project: &Path, create: bool) -> Result<PathBuf, String> {
+    let parent = project.join(".unicron");
+    if check_memory_component(&parent, "project memory parent")? {
+        let metadata = std::fs::symlink_metadata(&parent).map_err(|error| {
+            format!(
+                "inspecting project memory parent `{}`: {error}",
+                parent.display()
+            )
+        })?;
+        if !metadata.is_dir() {
+            return Err(format!(
+                "project memory parent `{}` is not a directory",
+                parent.display()
+            ));
+        }
+    }
+    let directory = project.join(PROJECT_MEMORY_DIR);
+    if check_memory_component(&directory, "project memory directory")? {
+        let metadata = std::fs::symlink_metadata(&directory).map_err(|error| {
+            format!(
+                "inspecting project memory directory `{}`: {error}",
+                directory.display()
+            )
+        })?;
+        if !metadata.is_dir() {
+            return Err(format!(
+                "project memory directory `{}` is not a directory",
+                directory.display()
+            ));
+        }
+    }
+    if create {
+        std::fs::create_dir_all(&directory).map_err(|error| {
+            format!(
+                "creating project memory directory `{}`: {error}",
+                directory.display()
+            )
+        })?;
+        // Re-inspect after creation so a newly appeared symlink or escaped
+        // path is caught before any file is created or replaced.
+        if !check_memory_component(&parent, "project memory parent")?
+            || !check_memory_component(&directory, "project memory directory")?
+        {
+            return Err(format!(
+                "project memory directory `{}` could not be verified inside the project",
+                directory.display()
+            ));
+        }
+        let metadata = std::fs::symlink_metadata(&directory).map_err(|error| {
+            format!(
+                "inspecting project memory directory `{}`: {error}",
+                directory.display()
+            )
+        })?;
+        if !metadata.is_dir() {
+            return Err(format!(
+                "project memory directory `{}` is not a directory",
+                directory.display()
+            ));
+        }
+    }
+    if check_memory_component(&directory, "project memory directory")? {
+        let canonical_project = std::fs::canonicalize(project)
+            .map_err(|error| format!("resolving project root `{}`: {error}", project.display()))?;
+        let canonical_directory = std::fs::canonicalize(&directory).map_err(|error| {
+            format!(
+                "resolving project memory directory `{}`: {error}",
+                directory.display()
+            )
+        })?;
+        if !canonical_directory.starts_with(&canonical_project) {
+            return Err(format!(
+                "project memory directory `{}` escapes project root `{}`",
+                directory.display(),
+                project.display()
+            ));
+        }
+    }
+    Ok(directory)
+}
+
+fn check_regular_memory_file(path: &Path, label: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
+            "{label} `{}` must not be a symlink",
+            path.display()
+        )),
+        Ok(metadata) if !metadata.is_file() => Err(format!(
+            "{label} `{}` is not a regular file",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("inspecting {label} `{}`: {error}", path.display())),
+    }
 }
 
 fn piece_marker(piece_id: &str, document_id: &str) -> String {
@@ -116,9 +256,7 @@ fn validate_metadata(metadata: &ProjectMemoryMetadata) -> Result<(), String> {
             metadata.schema, PROJECT_MEMORY_SCHEMA
         ));
     }
-    if metadata.role.trim().is_empty() {
-        return Err("project memory role must not be empty".to_string());
-    }
+    validate_role_component(&metadata.role)?;
     if metadata.bestpractices_version.trim().is_empty() {
         return Err("project memory bestpractices_version must not be empty".to_string());
     }
@@ -126,11 +264,20 @@ fn validate_metadata(metadata: &ProjectMemoryMetadata) -> Result<(), String> {
 }
 
 /// Reads and validates `<project>/.unicron/memory/<role>.md`. Returns
-/// `Ok(None)` when the file does not exist; malformed headers/metadata,
-/// schema or role mismatches, empty/duplicate ids, or listed piece markers
-/// missing from the body are errors.
+/// `Ok(None)` when the file does not exist; symlinked or escaped memory
+/// paths, malformed headers/metadata, schema or role mismatches,
+/// empty/duplicate ids, listed piece markers missing from the body, or a body
+/// whose digest does not match the stored content digest are errors.
 pub fn read_project_memory(project: &Path, role: &str) -> Result<Option<ProjectMemory>, String> {
-    let path = memory_path(project, role);
+    validate_role_component(role).map_err(|reason| {
+        format!(
+            "project memory `{}` is invalid: {reason}",
+            memory_path(project, role).display()
+        )
+    })?;
+    let directory = confine_memory_directory(project, false)?;
+    let path = directory.join(format!("{role}.md"));
+    check_regular_memory_file(&path, "project memory file")?;
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -172,6 +319,15 @@ pub fn read_project_memory(project: &Path, role: &str) -> Result<Option<ProjectM
             ));
         }
     }
+    let actual_digest = body_sha256(body);
+    if metadata.body_sha256 != actual_digest {
+        return Err(format!(
+            "project memory `{}` content digest mismatch: header digest `{}` does not match \
+             body digest `{actual_digest}`",
+            path.display(),
+            metadata.body_sha256
+        ));
+    }
     Ok(Some(ProjectMemory {
         metadata,
         body: body.to_string(),
@@ -179,7 +335,8 @@ pub fn read_project_memory(project: &Path, role: &str) -> Result<Option<ProjectM
 }
 
 /// Atomically writes `<project>/.unicron/memory/<role>.md`: validates the
-/// metadata, ensures the git exclusion, refuses tracked memory paths, then
+/// metadata, confines the memory directory inside the project, records the
+/// body digest, ensures the git exclusion, refuses tracked memory paths, then
 /// writes a same-directory temporary file and renames it into place.
 pub fn write_project_memory(
     project: &Path,
@@ -187,22 +344,31 @@ pub fn write_project_memory(
     body: &str,
 ) -> Result<PathBuf, String> {
     validate_metadata(metadata)?;
+    confine_memory_directory(project, false)?;
+
+    let digest = body_sha256(body);
+    let mut stored = metadata.clone();
+    if stored.body_sha256.is_empty() {
+        stored.body_sha256 = digest;
+    } else if stored.body_sha256 != digest {
+        return Err(format!(
+            "project memory content digest mismatch: metadata digest `{}` does not match body \
+             digest `{digest}`",
+            stored.body_sha256
+        ));
+    }
+
     ensure_project_memory_git_exclude(project)?;
     ensure_no_tracked_project_memory(project)?;
 
-    let path = memory_path(project, &metadata.role);
-    let directory = project.join(PROJECT_MEMORY_DIR);
-    std::fs::create_dir_all(&directory).map_err(|error| {
-        format!(
-            "creating project memory directory `{}`: {error}",
-            directory.display()
-        )
-    })?;
-    let json = serde_json::to_string(metadata)
+    let directory = confine_memory_directory(project, true)?;
+    let path = directory.join(format!("{}.md", stored.role));
+    check_regular_memory_file(&path, "project memory file")?;
+    let json = serde_json::to_string(&stored)
         .map_err(|error| format!("serializing project memory metadata: {error}"))?;
     let contents =
         format!("{PROJECT_MEMORY_METADATA_PREFIX}{json}{PROJECT_MEMORY_METADATA_SUFFIX}\n{body}");
-    write_atomic(&directory, &path, &metadata.role, &contents)?;
+    write_atomic(&directory, &path, &stored.role, &contents)?;
     Ok(path)
 }
 
@@ -416,19 +582,21 @@ struct RemoteState {
 /// Production provider over the configured bestpractices sidecar source:
 /// local sources reload Markdown each call; remote sources check the HEAD
 /// revision with a bounded `git ls-remote` and cache the loaded library until
-/// the revision changes.
+/// the revision changes. The first remote probe always loads the library at
+/// the revision it observed, since a startup library carries no checkout
+/// revision to associate with a remote HEAD.
 pub struct SidecarSourceProvider {
     source: String,
     state: Mutex<RemoteState>,
 }
 
 impl SidecarSourceProvider {
-    pub fn new(source: impl Into<String>, initial_library: Option<SidecarLibrary>) -> Self {
+    pub fn new(source: impl Into<String>) -> Self {
         Self {
             source: source.into(),
             state: Mutex::new(RemoteState {
                 head: None,
-                library: initial_library,
+                library: None,
             }),
         }
     }
@@ -451,12 +619,6 @@ impl BestPracticesProvider for SidecarSourceProvider {
                     && let Some(library) = state.library.as_ref()
                 {
                     return Ok(Some(library.clone()));
-                }
-                if state.head.is_none()
-                    && let Some(library) = state.library.clone()
-                {
-                    state.head = Some(head.clone());
-                    return Ok(Some(library));
                 }
                 let context = load_sidecar(&self.source)?;
                 let library = context.library;
@@ -556,6 +718,7 @@ mod tests {
             bestpractices_version: version.to_string(),
             documents: vec!["vol-01-code".to_string()],
             pieces,
+            body_sha256: String::new(),
         }
     }
 
@@ -603,11 +766,12 @@ mod tests {
                 chars: 12,
             },
         ];
-        let metadata = metadata("implementer", "fingerprint-1", pieces);
+        let mut metadata = metadata("implementer", "fingerprint-1", pieces);
         let body = render_memory_body([
             ("vol-01#clarity", "src/vol-01.md", "Be clear."),
             ("vol-01#tests", "src/vol-01.md", "Test things."),
         ]);
+        metadata.body_sha256 = body_sha256(&body);
         assert_eq!(
             body,
             "---\n<!-- piece vol-01#clarity | src/vol-01.md -->\nBe clear.\n\n\
@@ -648,7 +812,8 @@ mod tests {
             None
         );
 
-        let metadata = metadata("planner", "fingerprint-empty", Vec::new());
+        let mut metadata = metadata("planner", "fingerprint-empty", Vec::new());
+        metadata.body_sha256 = body_sha256("");
         let path = write_project_memory(project.path(), &metadata, "").expect("write empty memory");
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.ends_with(" -->\n"), "{contents}");
@@ -730,7 +895,7 @@ mod tests {
             document_id: "doc".to_string(),
             chars: 3,
         }];
-        let missing_marker = metadata("implementer", "v1", pieces);
+        let missing_marker = metadata("implementer", "v1", pieces.clone());
         let path = write_raw_memory(
             project.path(),
             "implementer",
@@ -783,6 +948,99 @@ mod tests {
         let error = read_project_memory(project.path(), "implementer").expect_err("empty id");
         assert!(error.contains("empty piece id"), "{error}");
         std::fs::remove_file(path).unwrap();
+
+        let truncated = metadata("implementer", "v1", pieces);
+        let truncated_body = "---\n<!-- piece doc#piece | doc -->\n";
+        let mut truncated_header = truncated;
+        truncated_header.body_sha256 =
+            body_sha256("---\n<!-- piece doc#piece | doc -->\nfull guardrail text.\n");
+        let path = write_raw_memory(
+            project.path(),
+            "implementer",
+            &encoded_header(&truncated_header, truncated_body),
+        );
+        let error = read_project_memory(project.path(), "implementer").expect_err("digest");
+        assert!(error.contains("digest"), "{error}");
+        std::fs::remove_file(path).unwrap();
+
+        let mut escaping_role = metadata("implementer", "v1", Vec::new());
+        escaping_role.role = "../outside".to_string();
+        let error =
+            write_project_memory(project.path(), &escaping_role, "").expect_err("escaping role");
+        assert!(error.contains("role"), "{error}");
+        assert!(error.contains("safe file-name component"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_or_escaped_memory_paths_are_rejected_for_read_and_write() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new("outside");
+        let project = TempDir::new("symlink-project");
+
+        // `.unicron` symlink: both read and write must refuse without touching
+        // the outside directory.
+        symlink(outside.path(), project.path().join(".unicron")).unwrap();
+        let mut write_metadata = metadata("implementer", "v1", Vec::new());
+        write_metadata.body_sha256 = body_sha256("");
+        let error = write_project_memory(project.path(), &write_metadata, "")
+            .expect_err("symlinked .unicron must be refused");
+        assert!(error.contains("symlink"), "{error}");
+        let error = read_project_memory(project.path(), "implementer")
+            .expect_err("symlinked .unicron must be refused on read");
+        assert!(error.contains("symlink"), "{error}");
+        assert!(!outside.path().join("memory/implementer.md").exists());
+        std::fs::remove_file(project.path().join(".unicron")).unwrap();
+
+        // `.unicron/memory` symlink subsystem.
+        let outside_project = TempDir::new("symlink-memory");
+        std::fs::create_dir_all(outside_project.path().join("memory")).unwrap();
+        std::fs::create_dir_all(outside_project.path().join(".unicron")).unwrap();
+        symlink(
+            outside_project.path().join("memory"),
+            outside_project.path().join(PROJECT_MEMORY_DIR),
+        )
+        .unwrap();
+        let error = write_project_memory(outside_project.path(), &write_metadata, "")
+            .expect_err("symlinked memory directory must be refused");
+        assert!(error.contains("symlink"), "{error}");
+        let error = read_project_memory(outside_project.path(), "implementer")
+            .expect_err("symlinked memory directory must be refused on read");
+        assert!(error.contains("symlink"), "{error}");
+        assert!(
+            !outside_project
+                .path()
+                .join("memory/implementer.md")
+                .exists()
+        );
+
+        // Symlinked memory file must not be read or replaced through the link.
+        let file_project = TempDir::new("symlink-file");
+        let outside_file_dir = TempDir::new("outside-file");
+        std::fs::create_dir_all(file_project.path().join(PROJECT_MEMORY_DIR)).unwrap();
+        let outside_file = outside_file_dir.path().join("implementer.md");
+        std::fs::write(&outside_file, "outside content\n").unwrap();
+        symlink(
+            &outside_file,
+            file_project
+                .path()
+                .join(PROJECT_MEMORY_DIR)
+                .join("implementer.md"),
+        )
+        .unwrap();
+        let error = read_project_memory(file_project.path(), "implementer")
+            .expect_err("symlinked memory file must be refused on read");
+        assert!(error.contains("symlink"), "{error}");
+        let mut file_metadata = metadata("implementer", "v1", Vec::new());
+        file_metadata.body_sha256 = body_sha256("");
+        let error = write_project_memory(file_project.path(), &file_metadata, "")
+            .expect_err("symlinked memory file must be refused on write");
+        assert!(error.contains("symlink"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).unwrap(),
+            "outside content\n"
+        );
     }
 
     #[test]
@@ -959,7 +1217,7 @@ mod tests {
         let document = src.join("vol-01-code.md");
         std::fs::write(&document, "# 1. Scope\n\nFirst guidance.\n").unwrap();
         let source = root.path().to_str().unwrap().to_string();
-        let provider = SidecarSourceProvider::new(source, None);
+        let provider = SidecarSourceProvider::new(source);
 
         let first = provider.current().expect("first").expect("library");
         assert!(first.sections()[0].text.contains("First guidance."));
@@ -974,13 +1232,12 @@ mod tests {
         assert_ne!(second.fingerprint(), first_fingerprint);
 
         let missing = root.path().join("does-not-exist");
-        let missing_provider =
-            SidecarSourceProvider::new(missing.to_str().unwrap().to_string(), None);
+        let missing_provider = SidecarSourceProvider::new(missing.to_str().unwrap().to_string());
         assert!(missing_provider.current().is_err());
     }
 
     #[test]
-    fn remote_sidecar_provider_reuses_cached_head_and_reloads_on_change() {
+    fn remote_sidecar_provider_loads_on_first_probe_and_reuses_cached_head() {
         let root = TempDir::new("remote-provider");
         let repo = root.path().join("sidecar");
         std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -1000,13 +1257,19 @@ mod tests {
             "# Startup\n\nCached startup guidance.\n".to_string(),
         )]);
         let source = format!("file://{}", repo.display());
-        let provider = SidecarSourceProvider::new(source, Some(startup.clone()));
+        let provider = SidecarSourceProvider::new(source);
 
         let first = provider.current().expect("first").expect("library");
-        assert_eq!(
+        assert_ne!(
             first.fingerprint(),
             startup.fingerprint(),
-            "unchanged HEAD reuses the cached startup library"
+            "unknown-revision first probe reloads the repository at observed HEAD"
+        );
+        assert!(
+            first
+                .sections()
+                .iter()
+                .any(|piece| piece.text.contains("Startup guidance."))
         );
 
         std::fs::write(
@@ -1018,7 +1281,7 @@ mod tests {
         git(&repo, &["commit", "--quiet", "-m", "update"]);
 
         let second = provider.current().expect("second").expect("library");
-        assert_ne!(second.fingerprint(), startup.fingerprint());
+        assert_ne!(second.fingerprint(), first.fingerprint());
         assert!(
             second
                 .sections()

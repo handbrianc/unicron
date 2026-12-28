@@ -200,10 +200,8 @@ pub async fn start(
     let sidecar = load_sidecar(config.sidecar_source())
         .map_err(|error| anyhow::anyhow!("loading configured bestpractices sidecar: {error}"))?;
     let library = Arc::new(sidecar.library);
-    let provider: Arc<dyn BestPracticesProvider> = Arc::new(SidecarSourceProvider::new(
-        config.sidecar_source(),
-        Some((*library).clone()),
-    ));
+    let provider: Arc<dyn BestPracticesProvider> =
+        Arc::new(SidecarSourceProvider::new(config.sidecar_source()));
     let database_url = config
         .postgres_url()
         .expect("require_endpoints validated the endpoints");

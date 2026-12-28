@@ -9,10 +9,13 @@
 //!
 //! `transcript()` synthesizes entries from the prompts recorded for the
 //! session so slice-after-prompt parsing works: every recorded prompt becomes
-//! a user entry, tool-free needfulness/document/piece prompts get a
-//! synthesized marker-line assistant reply (configurable via the setters) plus
-//! an idle `run succeeded` marker, and the task prompt's user entry is followed
-//! by the scripted `set_transcript(...)` entries.
+//! a user entry. Tool-free prompts are classified strictly by fixed prompt
+//! openings (needfulness: `You are acting as the `; document/piece selection:
+//! their fixed selection openings, including the retained old openings), never
+//! by marker strings appearing anywhere in the prompt; they get a synthesized
+//! marker-line assistant reply (configurable via the setters) plus an idle
+//! `run succeeded` marker. A task prompt's user entry is followed by the
+//! scripted `set_transcript(...)` entries.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -255,21 +258,32 @@ impl SessionGateway for StubSessionGateway {
                 tools: Vec::new(),
             });
             if tool_free {
-                let reply = if prompt.contains(NEEDFULNESS_PREFIX) {
+                // Classify tool-free turns strictly by fixed prompt openings,
+                // never by marker strings anywhere in the prompt: ticket
+                // artifacts and project context can contain markers.
+                let reply = if prompt.starts_with("You are acting as the ") {
                     Some(
                         inner
                             .needfulness_reply
                             .clone()
                             .unwrap_or_else(|| format!("{NEEDFULNESS_PREFIX} needed")),
                     )
-                } else if prompt.contains(DOCUMENTS_PREFIX) {
+                } else if prompt.starts_with(
+                    "You are selecting best practices documents for the durable project memory of the ",
+                ) || prompt
+                    .starts_with("You are selecting best practices documents before acting as the ")
+                {
                     Some(
                         inner
                             .documents_reply
                             .clone()
                             .unwrap_or_else(|| format!("{DOCUMENTS_PREFIX} none")),
                     )
-                } else if prompt.contains(PIECES_PREFIX) {
+                } else if prompt
+                    .starts_with("You are selecting best practices pieces for the durable project memory of the ")
+                    || prompt
+                        .starts_with("You are pruning selected best practices documents for the ")
+                {
                     Some(
                         inner
                             .pieces_reply
@@ -366,6 +380,99 @@ mod tests {
             gateway.switch_model("missing", "p/m").await,
             Err(GatewayError::SessionNotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn transcript_classifies_turns_by_fixed_openings_not_markers() {
+        let gateway = StubSessionGateway::new();
+        let handle = gateway.open(request(None)).await.unwrap();
+
+        // A task prompt whose ticket content mentions every marker gets the
+        // scripted task transcript, not a synthesized tool-free reply.
+        gateway.set_transcript(vec![TranscriptEntry {
+            speaker: "assistant".to_string(),
+            content: "unicron-verdict: ok scripted task".to_string(),
+            at: unicron_core::time::now(),
+            model: None,
+            previous_model: None,
+            tools: Vec::new(),
+        }]);
+        gateway
+            .send_prompt(
+                &handle.session_id,
+                "## Verdict protocol\n\
+                 Ticket content mentions unicron-needfulness:, unicron-documents: and \
+                 unicron-pieces:."
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+        let transcript = gateway.transcript(&handle.session_id).await.unwrap();
+        assert!(
+            transcript
+                .iter()
+                .any(|entry| entry.content == "unicron-verdict: ok scripted task"),
+            "{transcript:?}"
+        );
+        assert!(
+            !transcript.iter().any(|entry| {
+                entry.speaker == "assistant" && entry.content == "unicron-needfulness: needed"
+            }),
+            "{transcript:?}"
+        );
+
+        // A document-selection opening whose project context carries the
+        // needfulness marker is still classified as document selection.
+        let docs = gateway.open(request(None)).await.unwrap();
+        gateway
+            .send_prompt_without_tools(
+                &docs.session_id,
+                "You are selecting best practices documents for the durable project memory of the \
+                 implementer.\n\n## Project context\nAGENTS.md mentions unicron-needfulness: \
+                 here.\n\nReply unicron-documents: none."
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+        let transcript = gateway.transcript(&docs.session_id).await.unwrap();
+        assert!(
+            transcript.iter().any(|entry| {
+                entry.speaker == "assistant" && entry.content == "unicron-documents: none"
+            }),
+            "{transcript:?}"
+        );
+        assert!(
+            !transcript.iter().any(|entry| {
+                entry.speaker == "assistant" && entry.content == "unicron-needfulness: needed"
+            }),
+            "{transcript:?}"
+        );
+
+        // A needfulness opening carrying another prefix's marker is classified
+        // as needfulness by its opening.
+        let needfulness = gateway.open(request(None)).await.unwrap();
+        gateway
+            .send_prompt_without_tools(
+                &needfulness.session_id,
+                "You are acting as the implementer for ticket stub markers.\n\
+                 Ticket content mentions unicron-documents: and unicron-pieces:."
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+        let transcript = gateway.transcript(&needfulness.session_id).await.unwrap();
+        assert!(
+            transcript.iter().any(|entry| {
+                entry.speaker == "assistant" && entry.content == "unicron-needfulness: needed"
+            }),
+            "{transcript:?}"
+        );
+        assert!(
+            !transcript.iter().any(|entry| {
+                entry.speaker == "assistant" && entry.content == "unicron-documents: none"
+            }),
+            "{transcript:?}"
+        );
     }
 
     #[tokio::test]

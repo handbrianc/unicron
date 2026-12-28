@@ -73,8 +73,8 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use unicron_config::{
     BestPracticesProvider, MemoryPiece, PROJECT_MEMORY_SCHEMA, ProjectMemoryMetadata, Role,
-    SidecarLibrary, SidecarSection, memory_path, read_project_memory, render_memory_body,
-    write_project_memory,
+    SidecarLibrary, SidecarSection, body_sha256, memory_path, read_project_memory,
+    render_memory_body, write_project_memory,
 };
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, BestPracticesAudit, DEFAULT_FAILURE_THRESHOLD, DomainEvent,
@@ -3377,14 +3377,16 @@ where
                     .is_empty()
                 {
                     audit.selection_skipped_reason = Some("no documents selected".to_string());
+                    let body = String::new();
                     let metadata = ProjectMemoryMetadata {
                         schema: PROJECT_MEMORY_SCHEMA,
                         role: role.as_str().to_string(),
                         bestpractices_version: fingerprint.clone(),
                         documents: Vec::new(),
                         pieces: Vec::new(),
+                        body_sha256: body_sha256(&body),
                     };
-                    (metadata, String::new())
+                    (metadata, body)
                 } else {
                     let piece_catalog = library.catalog_for_documents(&selected_document_ids);
                     let piece_prompt = build_piece_selection_prompt(role, root, &piece_catalog);
@@ -3501,6 +3503,7 @@ where
                         bestpractices_version: fingerprint.clone(),
                         documents: selected_document_ids.clone(),
                         pieces,
+                        body_sha256: body_sha256(&body),
                     };
                     (metadata, body)
                 };
@@ -9372,6 +9375,7 @@ mod tests {
                 document_id: "vol-01-code".to_string(),
                 chars: 10,
             }],
+            body_sha256: String::new(),
         }
     }
 
@@ -9386,6 +9390,7 @@ mod tests {
                 document_id: "old".to_string(),
                 chars: 17,
             }],
+            body_sha256: String::new(),
         }
     }
 
@@ -9446,6 +9451,24 @@ mod tests {
                     move |root| {
                         let metadata = basic_memory_metadata("verifier", &fingerprint);
                         seed_memory_for_role(root, "verifier", &metadata, "---\nno marker\n");
+                    }
+                }),
+            ),
+            (
+                "truncated body digest mismatch",
+                Box::new({
+                    let fingerprint = fingerprint.clone();
+                    move |root| {
+                        let metadata = basic_memory_metadata("verifier", &fingerprint);
+                        let dir = root.join(".unicron/memory");
+                        std::fs::create_dir_all(&dir).unwrap();
+                        let truncated =
+                            "---\n<!-- piece vol-01-code#1-1-clarity | vol-01-code -->\n";
+                        let contents = format!(
+                            "<!-- unicron:project-memory {} -->\n{truncated}",
+                            serde_json::to_string(&metadata).unwrap()
+                        );
+                        std::fs::write(dir.join("verifier.md"), contents).unwrap();
                     }
                 }),
             ),

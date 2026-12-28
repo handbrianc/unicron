@@ -17,10 +17,14 @@ Each role's project memory SHALL be a Markdown file at
 Unicron checkout or process working directory. The file SHALL carry a
 first-line HTML-comment JSON metadata header with a schema version, the role
 slug, the bestpractices library fingerprint used to build it, the selected
-document ids, and the kept pieces with id, document id, and character length,
-followed by a Markdown body rendering each kept piece verbatim with a
-stable piece marker. A ticket with no resolvable project root and a loaded
-bestpractices library SHALL fail its step with a `project_memory_root`
+document ids, the kept pieces with id, document id, and character length, and
+the SHA-256 content digest of the rendered Markdown body, followed by a
+Markdown body rendering each kept piece verbatim with a stable piece marker.
+Memory reads and writes SHALL keep access confined to the active project:
+they SHALL reject symlinked or escaped `.unicron` or `.unicron/memory`
+directories, symlinked memory files, and role names that are not a single
+safe file-name component. A ticket with no resolvable project root and a
+loaded bestpractices library SHALL fail its step with a `project_memory_root`
 failure stage instead of writing memory elsewhere.
 
 #### Scenario: Memory file is written into the ticket project
@@ -43,6 +47,13 @@ failure stage instead of writing memory elsewhere.
 - **WHEN** different role agents run against the same project
 - **THEN** each role reads and writes only its own
   `.unicron/memory/<role>.md` file
+
+#### Scenario: Symlinked or escaped memory paths are rejected
+
+- **WHEN** `.unicron` or `.unicron/memory` is a symlink, a memory file is a
+  symlink, or a role name is not a single safe file-name component
+- **THEN** memory reads and writes fail instead of following or writing
+  outside the active project
 
 ### Requirement: Project memory is never included in version control
 
@@ -102,8 +113,11 @@ runs SHALL resolve the current bestpractices library through a provider
 before evaluating memory: the production provider SHALL reload/parse local
 sidecar Markdown on each run and, for remote sources, check the remote HEAD
 revision with a bounded `git ls-remote` while reusing the cached library
-until the revision changes and reloading only on change. Stored memory
-metadata SHALL record the fingerprint used to build it. Memory SHALL be
+until the revision changes and reloading only on change. A startup-loaded
+library carried without an associated checkout revision SHALL NOT be assumed
+to match a remote HEAD: the provider SHALL reload on the first remote probe
+when its revision is unknown. Stored memory metadata SHALL record the
+fingerprint used to build it. Memory SHALL be
 reused only when the stored fingerprint equals the current library
 fingerprint and the file is otherwise valid; any bestpractices change SHALL
 force a rebuild for that agent. Equal libraries SHALL produce equal
@@ -144,10 +158,11 @@ After an agent determines its ticket is needed and a non-empty bestpractices
 library is loaded, the runner SHALL read the agent's project memory file:
 
 - If the file is valid (schema, matching role, matching bestpractices
-  fingerprint, parseable metadata, and every listed piece marker present in
-  the body), the runner SHALL reuse its Markdown body as the agent's guardrails
-  and fill audit metadata from the header without running document or piece
-  selection turns or selection model switches.
+  fingerprint, parseable metadata, every listed piece marker present in the
+  body, and the body matching the metadata's SHA-256 content digest), the
+  runner SHALL reuse its Markdown body as the agent's guardrails and fill
+  audit metadata from the header without running document or piece selection
+  turns or selection model switches.
 - If the file is missing, stale, mismatched, or corrupt, the runner SHALL
   rebuild it for this agent by running tool-free document-selection and
   piece-selection turns. The document-selection prompt SHALL use the active
@@ -188,8 +203,9 @@ library is loaded, the runner SHALL read the agent's project memory file:
 #### Scenario: Stale or corrupt memory is rebuilt
 
 - **WHEN** the memory file is missing, its schema/role differs, its
-  bestpractices fingerprint is stale, its metadata is malformed, or a listed
-  piece marker is missing from its body
+  bestpractices fingerprint is stale, its metadata is malformed, a listed
+  piece marker is missing from its body, or the body's content digest does not
+  match the stored digest (including a body truncated after a piece marker)
 - **THEN** the runner rebuilds the memory with document and piece selection
   and atomically replaces the file on success
 
