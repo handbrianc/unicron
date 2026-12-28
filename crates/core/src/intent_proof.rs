@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::openspec_fs::{
-    read_test_results, rebase_change_path, resolve_change_dir, valid_change_id,
+    read_test_results, rebase_change_path, resolve_intent_proof_dir, valid_change_id,
 };
 use crate::ticket::TestResults;
 
@@ -1376,7 +1376,7 @@ pub fn verify_intent_proof(
             format!("invalid OpenSpec change id `{change_id}`"),
         );
     }
-    let change_dir = match resolve_change_dir(project_root, change_id) {
+    let change_dir = match resolve_intent_proof_dir(project_root, change_id) {
         Ok(Some(relative)) => relative,
         Ok(None) => {
             return IntentProofResult::failed(
@@ -1545,6 +1545,7 @@ pub fn verify_intent_proof(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openspec_fs::resolve_change_dir_for_artifact;
     use crate::ticket::{SuiteResult, TestResults};
     use std::fs;
 
@@ -1833,6 +1834,74 @@ end UnicronProofs
                 .as_deref()
                 .unwrap()
                 .contains("escapes the project")
+        );
+    }
+
+    #[test]
+    fn verification_resolves_archived_manifest_past_residual_active_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_sample_change(root, &sample_manifest(), &proof_source());
+        let active = root.join("openspec/changes/demo-change");
+        let archive_parent = root.join("openspec/changes/archive");
+        fs::create_dir_all(&archive_parent).unwrap();
+        let archived = archive_parent.join("2026-12-28-demo-change");
+        fs::rename(&active, &archived).unwrap();
+        // Residual active shell created after archive carries no proof artifact.
+        fs::create_dir_all(&active).unwrap();
+        fs::write(active.join("release.md"), "release record").unwrap();
+
+        assert_eq!(
+            resolve_change_dir_for_artifact(root, "demo-change", INTENT_PROOF_MANIFEST).unwrap(),
+            Some(PathBuf::from(
+                "openspec/changes/archive/2026-12-28-demo-change"
+            ))
+        );
+        assert_eq!(
+            resolve_intent_proof_dir(root, "demo-change").unwrap(),
+            Some(PathBuf::from(
+                "openspec/changes/archive/2026-12-28-demo-change"
+            ))
+        );
+        let result = verify_intent_proof(root, "demo-change", Path::new("definitely-not-lean"));
+        assert!(!result.verified);
+        let error = result.error.unwrap_or_default();
+        assert!(
+            !error.contains("intent-proof manifest"),
+            "archived manifest must be found, got: {error}"
+        );
+    }
+
+    #[test]
+    fn verification_rejects_split_active_and_archived_proof_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_sample_change(root, &sample_manifest(), &proof_source());
+        let active = root.join("openspec/changes/demo-change");
+        let archive_parent = root.join("openspec/changes/archive");
+        fs::create_dir_all(&archive_parent).unwrap();
+        let archived = archive_parent.join("2026-12-28-demo-change");
+        fs::rename(&active, &archived).unwrap();
+        // Partial active shell carries only the proof module, no manifest.
+        fs::create_dir_all(active.join("proofs")).unwrap();
+        fs::copy(
+            archived.join("proofs/IntentProofs.lean"),
+            active.join("proofs/IntentProofs.lean"),
+        )
+        .unwrap();
+
+        let error = resolve_intent_proof_dir(root, "demo-change")
+            .expect_err("split proof artifacts must fail closed");
+        assert!(
+            error.contains("both the active changes directory and an archive"),
+            "{error}"
+        );
+        let result = verify_intent_proof(root, "demo-change", Path::new("definitely-not-lean"));
+        assert!(!result.verified);
+        let error = result.error.unwrap_or_default();
+        assert!(
+            error.contains("both the active changes directory and an archive"),
+            "{error}"
         );
     }
 

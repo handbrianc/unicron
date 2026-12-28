@@ -67,31 +67,23 @@ fn archive_name_matches(name: &str, change_id: &str) -> bool {
         && name.get(11..) == Some(change_id)
 }
 
-/// Locate an active change or its uniquely matching dated archive, returning
-/// a repository-relative path. Ambiguous archives and filesystem errors must
-/// not silently select potentially unrelated evidence.
-pub fn resolve_change_dir(project_root: &Path, change_id: &str) -> Result<Option<PathBuf>, String> {
-    if !valid_change_id(change_id) {
-        return Err(format!("invalid change id `{change_id}`"));
-    }
+fn active_change_dir(project_root: &Path, change_id: &str) -> Result<Option<PathBuf>, String> {
     let active = PathBuf::from("openspec").join("changes").join(change_id);
     match std::fs::metadata(project_root.join(&active)) {
-        Ok(metadata) if metadata.is_dir() => return Ok(Some(active)),
-        Ok(_) => {
-            return Err(format!(
-                "change path `{}` is not a directory",
-                active.display()
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "reading change path `{}`: {error}",
-                active.display()
-            ));
-        }
+        Ok(metadata) if metadata.is_dir() => Ok(Some(active)),
+        Ok(_) => Err(format!(
+            "change path `{}` is not a directory",
+            active.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "reading change path `{}`: {error}",
+            active.display()
+        )),
     }
+}
 
+fn unique_archive_dir(project_root: &Path, change_id: &str) -> Result<Option<PathBuf>, String> {
     let archive = PathBuf::from("openspec").join("changes").join("archive");
     let entries = match std::fs::read_dir(project_root.join(&archive)) {
         Ok(entries) => entries,
@@ -118,6 +110,87 @@ pub fn resolve_change_dir(project_root: &Path, change_id: &str) -> Result<Option
         matched = Some(archive.join(name));
     }
     Ok(matched)
+}
+
+/// Locate an active change or its uniquely matching dated archive, returning
+/// a repository-relative path. Ambiguous archives and filesystem errors must
+/// not silently select potentially unrelated evidence.
+pub fn resolve_change_dir(project_root: &Path, change_id: &str) -> Result<Option<PathBuf>, String> {
+    if !valid_change_id(change_id) {
+        return Err(format!("invalid change id `{change_id}`"));
+    }
+    if let Some(active) = active_change_dir(project_root, change_id)? {
+        return Ok(Some(active));
+    }
+    unique_archive_dir(project_root, change_id)
+}
+
+/// Resolve the directory that carries `artifact`: prefer the active directory
+/// when it contains the artifact, otherwise fall back to the unique dated
+/// archive. A residual active directory left behind after archive (for example
+/// containing only post-archive markdown) must not hide archived proof or
+/// verification artifacts. When neither directory carries the artifact, keep
+/// the active-preferred result so callers still report a missing artifact in
+/// the expected location.
+pub fn resolve_change_dir_for_artifact(
+    project_root: &Path,
+    change_id: &str,
+    artifact: &str,
+) -> Result<Option<PathBuf>, String> {
+    if !valid_change_id(change_id) {
+        return Err(format!("invalid change id `{change_id}`"));
+    }
+    let active = active_change_dir(project_root, change_id)?;
+    let archive = unique_archive_dir(project_root, change_id)?;
+    let active_has = active
+        .as_ref()
+        .is_some_and(|dir| project_root.join(dir).join(artifact).is_file());
+    if active_has {
+        return Ok(active);
+    }
+    let archive_has = archive
+        .as_ref()
+        .is_some_and(|dir| project_root.join(dir).join(artifact).is_file());
+    if archive_has {
+        return Ok(archive);
+    }
+    Ok(active.or(archive))
+}
+
+/// Resolve the directory carrying a change's Lean intent-proof artifacts.
+/// Reject a change whose active directory and dated archive both carry proof
+/// artifacts (either `intent-proof.json` or `proofs/IntentProofs.lean`) so a
+/// split active proof module cannot silently fall back to an archived proof.
+/// A proof-free residual active shell still resolves to the archive.
+pub fn resolve_intent_proof_dir(
+    project_root: &Path,
+    change_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    if !valid_change_id(change_id) {
+        return Err(format!("invalid change id `{change_id}`"));
+    }
+    let active = active_change_dir(project_root, change_id)?;
+    let archive = unique_archive_dir(project_root, change_id)?;
+    let active_has = match active.as_deref() {
+        Some(dir) => has_proof_artifacts(&project_root.join(dir))?,
+        None => false,
+    };
+    let archive_has = match archive.as_deref() {
+        Some(dir) => has_proof_artifacts(&project_root.join(dir))?,
+        None => false,
+    };
+    if active_has && archive_has {
+        return Err(format!(
+            "change `{change_id}` carries intent-proof artifacts in both the active changes directory and an archive"
+        ));
+    }
+    if active_has {
+        return Ok(active);
+    }
+    if archive_has {
+        return Ok(archive);
+    }
+    Ok(active.or(archive))
 }
 
 /// Rebase a change-local repository path onto a resolved archive directory.
@@ -172,7 +245,8 @@ pub fn read_test_results(project_root: &Path, change_id: &str) -> Option<TestRes
     if !valid_change_id(change_id) {
         return None;
     }
-    let dir = resolve_change_dir(project_root, change_id).ok()??;
+    let dir =
+        resolve_change_dir_for_artifact(project_root, change_id, "test-results.json").ok()??;
     let path = project_root.join(&dir).join("test-results.json");
     let raw = std::fs::read_to_string(path).ok()?;
     let mut results = serde_json::from_str(&raw).ok()?;
@@ -188,7 +262,8 @@ pub fn read_verification_plan(project_root: &Path, change_id: &str) -> Option<Ve
     if !valid_change_id(change_id) {
         return None;
     }
-    let dir = resolve_change_dir(project_root, change_id).ok()??;
+    let dir = resolve_change_dir_for_artifact(project_root, change_id, "verification-plan.json")
+        .ok()??;
     let path = project_root.join(dir).join("verification-plan.json");
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
@@ -339,7 +414,10 @@ pub fn read_change_artifacts(project_root: &Path, change_id: &str) -> ChangeArti
     if !valid_change_id(change_id) {
         return ChangeArtifacts::default();
     }
-    let Some(dir) = resolve_change_dir(project_root, change_id).ok().flatten() else {
+    let Some(dir) = resolve_change_dir_for_artifact(project_root, change_id, "proposal.md")
+        .ok()
+        .flatten()
+    else {
         return ChangeArtifacts::default();
     };
     let dir = project_root.join(dir);
@@ -499,11 +577,92 @@ mod tests {
             resolve_change_dir(dir.path(), "draft").unwrap(),
             Some(PathBuf::from("openspec/changes/draft"))
         );
+        assert!(
+            resolve_change_dir_for_artifact(dir.path(), "draft", "proposal.md").is_err(),
+            "an active artifact must not bypass ambiguous archive validation"
+        );
+        assert!(
+            !read_change_artifacts(dir.path(), "draft").has_proposal(),
+            "readers must fail closed on ambiguous archives even when active has the proposal"
+        );
+    }
+
+    #[test]
+    fn active_artifact_does_not_bypass_ambiguous_archives() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("openspec/changes/archive");
+        for name in ["2026-12-22-draft", "2026-12-23-draft"] {
+            fs::create_dir_all(archive.join(name)).unwrap();
+        }
+        temp_change(
+            dir.path(),
+            "draft",
+            &[(
+                "test-results.json",
+                r#"{"unit":{"passed":true,"summary":"pass","evidence":["tests/unit.rs"]}}"#,
+            )],
+        );
+
+        let error = resolve_change_dir_for_artifact(dir.path(), "draft", "test-results.json")
+            .expect_err("multiple archives must fail closed even when active has the artifact");
+        assert!(error.contains("multiple archives"), "{error}");
+        assert!(read_test_results(dir.path(), "draft").is_none());
+    }
+
+    #[test]
+    fn artifact_resolution_prefers_active_artifact_else_unique_archive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("openspec/changes/archive/2026-12-23-draft");
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(archive.join("proposal.md"), "archived proposal").unwrap();
+        fs::write(archive.join("verification-plan.json"), r#"{"unit": {}}"#).unwrap();
+        fs::write(
+            archive.join("test-results.json"),
+            serde_json::to_vec(&crate::test_support::passing_results(false)).unwrap(),
+        )
+        .unwrap();
+        // A residual active directory left after archive: only post-archive
+        // markdown, no proof/verification artifact.
+        temp_change(dir.path(), "draft", &[("release.md", "release record")]);
+
+        let expected_archive = PathBuf::from("openspec/changes/archive/2026-12-23-draft");
+        assert_eq!(
+            resolve_change_dir(dir.path(), "draft").unwrap(),
+            Some(PathBuf::from("openspec/changes/draft"))
+        );
+        assert_eq!(
+            resolve_change_dir_for_artifact(dir.path(), "draft", "test-results.json").unwrap(),
+            Some(expected_archive.clone())
+        );
+        let results = read_test_results(dir.path(), "draft").expect("archived results");
+        assert!(results.unit.expect("unit suite").passed);
+        assert!(read_verification_plan(dir.path(), "draft").is_some());
         assert_eq!(
             read_change_artifacts(dir.path(), "draft")
                 .proposal
                 .as_deref(),
-            Some("active")
+            Some("archived proposal")
+        );
+
+        // An actual active artifact still wins over the archive.
+        temp_change(
+            dir.path(),
+            "draft",
+            &[(
+                "test-results.json",
+                r#"{"unit":{"passed":false,"summary":"failed","evidence":["tests/unit.rs"]}}"#,
+            )],
+        );
+        assert_eq!(
+            resolve_change_dir_for_artifact(dir.path(), "draft", "test-results.json").unwrap(),
+            Some(PathBuf::from("openspec/changes/draft"))
+        );
+        assert!(
+            !read_test_results(dir.path(), "draft")
+                .unwrap()
+                .unit
+                .unwrap()
+                .passed
         );
     }
 

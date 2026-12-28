@@ -732,7 +732,7 @@ decode as before.
 
 ### Requirement: Post-verification status roles preserve verified behavior
 
-After `verifying`, the statuses `devops_release_engineer`, `site_reliability_engineer`, `support_engineer`, and `privacy_compliance_engineer` SHALL produce records, specifications, plans, documentation, and evidence artifacts only. Their step asks and installed agent definitions SHALL forbid modifying application implementation, tests, runtime configuration, or verification artifacts after verification. Before applying a completed or skipped outcome for a post-verification status, the runner SHALL compare the ticket project's protected repository files with a pre-step snapshot and SHALL fail the step when protected implementation, test, runtime, configuration, or verification files were added, modified, or deleted, so the step does not advance and the failure counts toward escalation. Changes limited to markdown documentation and the ticket's linked change artifacts — excluding `test-results.json`, `intent-proof.json`, `verification-plan.json`, `proofs/`, `evidence/built_code.rs`, and `evidence/test_code.rs` — SHALL be allowed.
+After `verifying`, the statuses `devops_release_engineer`, `site_reliability_engineer`, `support_engineer`, and `privacy_compliance_engineer` SHALL produce records, specifications, plans, documentation, and evidence artifacts only. Their step asks and installed agent definitions SHALL forbid modifying application implementation, tests, runtime configuration, or verification artifacts after verification. Before applying a completed or skipped outcome for a post-verification status, the runner SHALL compare the ticket project's protected repository files with a pre-step snapshot and SHALL fail the step when protected implementation, test, runtime, configuration, or verification files were added, modified, or deleted, so the step does not advance and the failure counts toward escalation. Changes limited to markdown documentation and the ticket's linked change artifacts under either `openspec/changes/<change-id>/` or its dated archive directory `openspec/changes/archive/YYYY-MM-DD-<change-id>/` — excluding `test-results.json`, `intent-proof.json`, `verification-plan.json`, `proofs/`, `evidence/built_code.rs`, and `evidence/test_code.rs` — SHALL be allowed.
 
 #### Scenario: Post-verification asks restrict deliverables to artifacts
 
@@ -746,12 +746,12 @@ After `verifying`, the statuses `devops_release_engineer`, `site_reliability_eng
 
 #### Scenario: Protected verification artifact change fails the step
 
-- **WHEN** a post-verification step modifies `test-results.json`, `intent-proof.json`, `verification-plan.json`, `proofs/`, `evidence/built_code.rs`, or `evidence/test_code.rs`
+- **WHEN** a post-verification step modifies `test-results.json`, `intent-proof.json`, `verification-plan.json`, `proofs/`, `evidence/built_code.rs`, or `evidence/test_code.rs` in the active or archived linked change directory
 - **THEN** the runner fails the step without handoff and records the changed artifact paths as failure evidence
 
 #### Scenario: Allowed artifact or documentation change advances
 
-- **WHEN** a post-verification step writes or updates markdown documentation or its linked-change artifact/evidence files other than the protected verification artifacts
+- **WHEN** a post-verification step writes or updates markdown documentation or its linked-change artifact/evidence files, active or archived, other than the protected verification artifacts
 - **THEN** the step outcome applies normally and the ticket advances to the next board status
 
 #### Scenario: Pre-verification roles are unaffected by the post-verification guard
@@ -1130,3 +1130,80 @@ context and before the step ask as before.
   the ticket's supplemental documentation
 - **THEN** the rendered ticket context includes that documentation content
   only once
+
+### Requirement: Project role steps serialize per project
+
+Role runners SHALL serialize mutating step execution and its post-step apply, lifecycle, and commit work per project across all tickets and roles. When a project's step lock is already held, a trigger for that project SHALL NOT open a session or mutate project files; the trigger is consumed and the reconcile loop re-derives it after the active step finishes.
+
+#### Scenario: Concurrent ticket waits instead of mutating a project mid-step
+
+- **WHEN** one ticket's role step or lifecycle is executing for a project and another role runner receives a trigger for a ticket in that same project
+- **THEN** the second trigger opens no session, mutates no project files, and does not fail the in-flight step
+
+#### Scenario: Waiting trigger is re-derived after the project is free
+
+- **WHEN** the in-flight project step finishes and releases the project lock
+- **THEN** the reconcile loop re-publishes the waiting ticket's trigger and its step proceeds normally
+
+### Requirement: Archived change inputs resolve past residual active directories
+
+When a change has a unique dated archive and an active directory that lacks the
+requested artifact, readers SHALL resolve the archive directory for that
+artifact instead of treating the active directory as authoritative. This
+applies to test results, verification plans, change artifacts, and Lean intent
+proof verification. Resolution SHALL validate that at most one dated archive
+matches the change id before returning any active directory result, so an active
+artifact cannot bypass archive ambiguity checks; multiple matching archives
+still fail closed.
+
+#### Scenario: Residual active release record does not hide archived test results
+
+- **WHEN** an archived change contains `test-results.json` and `verification-plan.json` while `openspec/changes/<change-id>/` exists with only post-archive markdown/evidence files
+- **THEN** Definition of Done refresh reads the archived test results and verification plan
+
+#### Scenario: Active artifact does not bypass archive ambiguity
+
+- **WHEN** an active directory carries `test-results.json` or `proposal.md` while more than one dated archive matches the change id
+- **THEN** artifact resolution fails closed for the ambiguous archive instead of returning the active artifact
+
+#### Scenario: Multiple dated archives remain ambiguous
+
+- **WHEN** more than one dated archive matches the change id
+- **THEN** resolution fails closed as before
+
+### Requirement: Lifecycle synced-spec validation accepts canonical evolution across archived changes
+
+When lifecycle verification of an archived change finds that a canonical
+`openspec/specs/<capability>/spec.md` requirement differs from that archived
+change's delta, it SHALL accept the requirement when another dated archived
+change's delta for the same capability defines that requirement with the current
+canonical content. Supersession evidence SHALL include only archived deltas
+whose dated directory date is on or after the validated archive's date; a
+strictly older archive SHALL NOT explain a mismatch, while same-day ordering
+remains uncertain and same-day archives remain eligible evidence. It SHALL
+likewise accept a missing requirement when another eligible dated archived delta
+explicitly removes or renames it, and a still-present removed or renamed
+requirement when another eligible archived delta's definition matches the
+canonical content or removes/renames the replacement. A mismatch that no
+eligible dated archived delta explains SHALL continue to fail closed as stale,
+missing, removed, or renamed, and the ticket SHALL NOT advance to done.
+
+#### Scenario: Later archived change supersedes an earlier archived delta
+
+- **WHEN** an older archived change's delta declares a requirement while a later archived change's delta modifies that same requirement to the current canonical text
+- **THEN** lifecycle synced-spec verification for the older archived change passes using the archived delta whose requirement matches canonical
+
+#### Scenario: Strictly older archive cannot mask stale canonical requirement
+
+- **WHEN** the validated archived change modifies a requirement to newer canonical text while a strictly older archived delta defines the old text and the canonical spec still contains that old text
+- **THEN** lifecycle synced-spec verification fails as stale canonical requirement because strictly older archives are excluded from supersession evidence
+
+#### Scenario: Unexplained canonical mismatch fails closed
+
+- **WHEN** a canonical requirement differs from the archived delta and no dated archived delta for that capability matches the canonical text
+- **THEN** lifecycle synced-spec verification fails as stale canonical requirement and the ticket does not advance to done
+
+#### Scenario: Superseded requirement removal is accepted
+
+- **WHEN** an archived delta requires a requirement that another dated archived delta explicitly removes or renames
+- **THEN** lifecycle synced-spec verification accepts the requirement's absence from the canonical spec
