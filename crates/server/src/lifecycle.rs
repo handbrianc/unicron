@@ -1371,22 +1371,7 @@ async fn find_archived_change(
 }
 
 fn archive_name_matches_change_id(name: &str, change_id: &str) -> bool {
-    if change_id.is_empty() || name.len() < 12 {
-        return false;
-    }
-
-    let bytes = name.as_bytes();
-    if bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'-'
-        || !bytes[..4].iter().all(u8::is_ascii_digit)
-        || !bytes[5..7].iter().all(u8::is_ascii_digit)
-        || !bytes[8..10].iter().all(u8::is_ascii_digit)
-    {
-        return false;
-    }
-
-    name.get(11..) == Some(change_id)
+    !change_id.is_empty() && has_dated_archive_prefix(name) && name.get(11..) == Some(change_id)
 }
 
 /// Collect capabilities affected by an archived change and verify each has a
@@ -1470,34 +1455,115 @@ async fn collect_synced_specs(
             ));
         }
         let delta_spec = delta_specs_dir.join(capability).join("spec.md");
-        validate_synced_delta(
+        let delta_text = tokio::fs::read_to_string(&delta_spec)
+            .await
+            .map_err(|error| {
+                format!(
+                    "reading archived delta spec `{}`: {error}",
+                    delta_spec.display()
+                )
+            })?;
+        let canonical_text = tokio::fs::read_to_string(&canonical_spec)
+            .await
+            .map_err(|error| {
+                format!(
+                    "reading canonical spec `{}`: {error}",
+                    canonical_spec.display()
+                )
+            })?;
+        let supporting_deltas =
+            archived_delta_specs_for_capability(project_root, capability).await?;
+        validate_synced_delta_with_archives(
             capability,
-            &tokio::fs::read_to_string(&delta_spec)
-                .await
-                .map_err(|error| {
-                    format!(
-                        "reading archived delta spec `{}`: {error}",
-                        delta_spec.display()
-                    )
-                })?,
-            &tokio::fs::read_to_string(&canonical_spec)
-                .await
-                .map_err(|error| {
-                    format!(
-                        "reading canonical spec `{}`: {error}",
-                        canonical_spec.display()
-                    )
-                })?,
+            &delta_text,
+            &canonical_text,
+            &supporting_deltas,
         )?;
     }
 
     Ok(affected)
 }
 
+async fn archived_delta_specs_for_capability(
+    project_root: &Path,
+    capability: &str,
+) -> Result<Vec<String>, String> {
+    let archive_dir = project_root
+        .join("openspec")
+        .join("changes")
+        .join("archive");
+    let mut entries = match tokio::fs::read_dir(&archive_dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "reading archived changes directory `{}`: {error}",
+                archive_dir.display()
+            ));
+        }
+    };
+    let mut deltas = Vec::new();
+    while let Some(entry) = entries.next_entry().await.map_err(|error| {
+        format!(
+            "reading archived changes directory `{}`: {error}",
+            archive_dir.display()
+        )
+    })? {
+        let file_type = entry.file_type().await.map_err(|error| {
+            format!(
+                "reading file type under archived changes directory `{}`: {error}",
+                archive_dir.display()
+            )
+        })?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !has_dated_archive_prefix(&name) {
+            continue;
+        }
+        let delta_spec = entry.path().join("specs").join(capability).join("spec.md");
+        match tokio::fs::read_to_string(&delta_spec).await {
+            Ok(text) => deltas.push(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "reading supporting archived delta spec `{}`: {error}",
+                    delta_spec.display()
+                ));
+            }
+        }
+    }
+    Ok(deltas)
+}
+
+fn has_dated_archive_prefix(name: &str) -> bool {
+    if name.len() < 12 {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+}
+
+#[cfg(test)]
 fn validate_synced_delta(
     capability: &str,
     delta_spec: &str,
     canonical_spec: &str,
+) -> Result<(), String> {
+    validate_synced_delta_with_archives(capability, delta_spec, canonical_spec, &[])
+}
+
+fn validate_synced_delta_with_archives(
+    capability: &str,
+    delta_spec: &str,
+    canonical_spec: &str,
+    supporting_deltas: &[String],
 ) -> Result<(), String> {
     if delta_spec.trim().is_empty() {
         return Err(format!(
@@ -1523,11 +1589,16 @@ fn validate_synced_delta(
             continue;
         };
         let Some(canonical_block) = requirement_block(canonical_spec, &name) else {
+            if archived_delta_removes_or_renames(supporting_deltas, &name) {
+                continue;
+            }
             return Err(format!(
                 "affected capability `{capability}` is missing synchronized requirement `{name}`"
             ));
         };
-        if normalize_markdown(&delta_block) != normalize_markdown(&canonical_block) {
+        if normalize_markdown(&delta_block) != normalize_markdown(&canonical_block)
+            && !archived_delta_matches_canonical(supporting_deltas, &name, &canonical_block)
+        {
             return Err(format!(
                 "affected capability `{capability}` has stale canonical requirement `{name}`"
             ));
@@ -1535,7 +1606,9 @@ fn validate_synced_delta(
     }
 
     for name in requirement_names(delta_spec, "REMOVED") {
-        if requirement_block(canonical_spec, &name).is_some() {
+        if let Some(canonical_block) = requirement_block(canonical_spec, &name)
+            && !archived_delta_matches_canonical(supporting_deltas, &name, &canonical_block)
+        {
             return Err(format!(
                 "affected capability `{capability}` still contains removed requirement `{name}`"
             ));
@@ -1543,12 +1616,16 @@ fn validate_synced_delta(
     }
 
     for (old_name, new_name) in renamed_requirements(delta_spec) {
-        if requirement_block(canonical_spec, &old_name).is_some() {
+        if let Some(canonical_block) = requirement_block(canonical_spec, &old_name)
+            && !archived_delta_matches_canonical(supporting_deltas, &old_name, &canonical_block)
+        {
             return Err(format!(
                 "affected capability `{capability}` still contains renamed requirement `{old_name}`"
             ));
         }
-        if requirement_block(canonical_spec, &new_name).is_none() {
+        if requirement_block(canonical_spec, &new_name).is_none()
+            && !archived_delta_removes_or_renames(supporting_deltas, &new_name)
+        {
             return Err(format!(
                 "affected capability `{capability}` is missing renamed requirement `{new_name}`"
             ));
@@ -1556,6 +1633,34 @@ fn validate_synced_delta(
     }
 
     Ok(())
+}
+
+fn archived_delta_matches_canonical(
+    supporting_deltas: &[String],
+    name: &str,
+    canonical_block: &str,
+) -> bool {
+    let canonical_normalized = normalize_markdown(canonical_block);
+    supporting_deltas.iter().any(|delta| {
+        let declares = requirement_names(delta, "ADDED")
+            .iter()
+            .chain(requirement_names(delta, "MODIFIED").iter())
+            .any(|declared| declared == name);
+        declares
+            && requirement_block(delta, name)
+                .is_some_and(|block| normalize_markdown(&block) == canonical_normalized)
+    })
+}
+
+fn archived_delta_removes_or_renames(supporting_deltas: &[String], name: &str) -> bool {
+    supporting_deltas.iter().any(|delta| {
+        requirement_names(delta, "REMOVED")
+            .iter()
+            .any(|removed| removed == name)
+            || renamed_requirements(delta)
+                .iter()
+                .any(|(old_name, _)| old_name == name)
+    })
 }
 
 fn section_text<'a>(spec: &'a str, section: &str) -> &'a str {
@@ -2453,6 +2558,135 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
         .expect_err("stale canonical spec must fail");
 
         assert!(report.contains("stale canonical requirement"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn later_archived_change_superseding_canonical_passes_for_older_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let archive_root = project.join("openspec").join("changes").join("archive");
+        let old_delta = archive_root
+            .join("2026-12-23-add-lifecycle")
+            .join("specs")
+            .join("lifecycle");
+        std::fs::create_dir_all(&old_delta).unwrap();
+        std::fs::write(
+            old_delta.join("spec.md"),
+            "## ADDED Requirements\n\n### Requirement: Lifecycle is exact\n\nThe lifecycle SHALL use first generation behavior.\n",
+        )
+        .unwrap();
+        let new_delta = archive_root
+            .join("2026-12-24-update-lifecycle")
+            .join("specs")
+            .join("lifecycle");
+        std::fs::create_dir_all(&new_delta).unwrap();
+        std::fs::write(
+            new_delta.join("spec.md"),
+            "## MODIFIED Requirements\n\n### Requirement: Lifecycle is exact\n\nThe lifecycle SHALL use second generation behavior.\n",
+        )
+        .unwrap();
+        let canonical = project.join("openspec").join("specs").join("lifecycle");
+        std::fs::create_dir_all(&canonical).unwrap();
+        std::fs::write(
+            canonical.join("spec.md"),
+            "## Requirements\n\n### Requirement: Lifecycle is exact\n\nThe lifecycle SHALL use second generation behavior.\n",
+        )
+        .unwrap();
+
+        let affected = collect_synced_specs(
+            &project,
+            "openspec/changes/archive/2026-12-23-add-lifecycle",
+        )
+        .await
+        .expect("canonical superseded by a later archive must pass");
+
+        assert_eq!(affected, vec!["lifecycle".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn canonical_matching_no_archived_delta_still_fails_with_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let archive_root = project.join("openspec").join("changes").join("archive");
+        let old_delta = archive_root
+            .join("2026-12-23-add-lifecycle")
+            .join("specs")
+            .join("lifecycle");
+        std::fs::create_dir_all(&old_delta).unwrap();
+        std::fs::write(
+            old_delta.join("spec.md"),
+            "## ADDED Requirements\n\n### Requirement: Lifecycle is exact\n\nThe lifecycle SHALL use first generation behavior.\n",
+        )
+        .unwrap();
+        let new_delta = archive_root
+            .join("2026-12-24-update-lifecycle")
+            .join("specs")
+            .join("lifecycle");
+        std::fs::create_dir_all(&new_delta).unwrap();
+        std::fs::write(
+            new_delta.join("spec.md"),
+            "## MODIFIED Requirements\n\n### Requirement: Lifecycle is exact\n\nThe lifecycle SHALL use second generation behavior.\n",
+        )
+        .unwrap();
+        let canonical = project.join("openspec").join("specs").join("lifecycle");
+        std::fs::create_dir_all(&canonical).unwrap();
+        std::fs::write(
+            canonical.join("spec.md"),
+            "## Requirements\n\n### Requirement: Lifecycle is exact\n\nThe lifecycle SHALL use hand-edited behavior.\n",
+        )
+        .unwrap();
+
+        let error = collect_synced_specs(
+            &project,
+            "openspec/changes/archive/2026-12-23-add-lifecycle",
+        )
+        .await
+        .expect_err("canonical matching no archived delta must fail");
+
+        assert!(error.contains("stale canonical requirement"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn later_archived_removal_supersedes_older_requirement() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let archive_root = project.join("openspec").join("changes").join("archive");
+        let old_delta = archive_root
+            .join("2026-12-23-add-lifecycle")
+            .join("specs")
+            .join("lifecycle");
+        std::fs::create_dir_all(&old_delta).unwrap();
+        std::fs::write(
+            old_delta.join("spec.md"),
+            "## ADDED Requirements\n\n### Requirement: Lifecycle is exact\n\nThe lifecycle SHALL use first generation behavior.\n",
+        )
+        .unwrap();
+        let new_delta = archive_root
+            .join("2026-12-24-remove-lifecycle")
+            .join("specs")
+            .join("lifecycle");
+        std::fs::create_dir_all(&new_delta).unwrap();
+        std::fs::write(
+            new_delta.join("spec.md"),
+            "## REMOVED Requirements\n\n### Requirement: Lifecycle is exact\n",
+        )
+        .unwrap();
+        let canonical = project.join("openspec").join("specs").join("lifecycle");
+        std::fs::create_dir_all(&canonical).unwrap();
+        std::fs::write(
+            canonical.join("spec.md"),
+            "## Requirements\n\n### Requirement: Other requirement\n\nAnother requirement remains.\n",
+        )
+        .unwrap();
+
+        let affected = collect_synced_specs(
+            &project,
+            "openspec/changes/archive/2026-12-23-add-lifecycle",
+        )
+        .await
+        .expect("later archived removal must supersede the older requirement");
+
+        assert_eq!(affected, vec!["lifecycle".to_string()]);
     }
 
     #[test]
