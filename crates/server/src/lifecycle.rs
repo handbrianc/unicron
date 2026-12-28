@@ -1381,6 +1381,10 @@ async fn collect_synced_specs(
     project_root: &Path,
     archive_path: &str,
 ) -> Result<Vec<String>, String> {
+    let archive_name = Path::new(archive_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("archived change path `{archive_path}` has no directory name"))?;
     let delta_specs_dir = project_root.join(archive_path).join("specs");
     let mut affected = Vec::new();
     match tokio::fs::metadata(&delta_specs_dir).await {
@@ -1472,7 +1476,7 @@ async fn collect_synced_specs(
                 )
             })?;
         let supporting_deltas =
-            archived_delta_specs_for_capability(project_root, capability).await?;
+            archived_delta_specs_for_capability(project_root, capability, archive_name).await?;
         validate_synced_delta_with_archives(
             capability,
             &delta_text,
@@ -1487,7 +1491,13 @@ async fn collect_synced_specs(
 async fn archived_delta_specs_for_capability(
     project_root: &Path,
     capability: &str,
+    current_archive_name: &str,
 ) -> Result<Vec<String>, String> {
+    let Some(current_archive_date) = dated_archive_date(current_archive_name) else {
+        return Err(format!(
+            "archived change `{current_archive_name}` is not a dated archive directory"
+        ));
+    };
     let archive_dir = project_root
         .join("openspec")
         .join("changes")
@@ -1519,7 +1529,13 @@ async fn archived_delta_specs_for_capability(
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !has_dated_archive_prefix(&name) {
+        if name == current_archive_name {
+            continue;
+        }
+        let Some(archive_date) = dated_archive_date(&name) else {
+            continue;
+        };
+        if archive_date < current_archive_date {
             continue;
         }
         let delta_spec = entry.path().join("specs").join(capability).join("spec.md");
@@ -1535,6 +1551,10 @@ async fn archived_delta_specs_for_capability(
         }
     }
     Ok(deltas)
+}
+
+fn dated_archive_date(name: &str) -> Option<&str> {
+    has_dated_archive_prefix(name).then_some(&name[..10])
 }
 
 fn has_dated_archive_prefix(name: &str) -> bool {
@@ -2642,6 +2662,49 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
         )
         .await
         .expect_err("canonical matching no archived delta must fail");
+
+        assert!(error.contains("stale canonical requirement"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn strictly_older_archive_cannot_mask_stale_canonical_requirement() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let archive_root = project.join("openspec").join("changes").join("archive");
+        let old_delta = archive_root
+            .join("2026-12-23-add-lifecycle")
+            .join("specs")
+            .join("lifecycle");
+        std::fs::create_dir_all(&old_delta).unwrap();
+        std::fs::write(
+            old_delta.join("spec.md"),
+            "## ADDED Requirements\n\n### Requirement: Lifecycle is exact\n\nThe lifecycle SHALL use old behavior.\n",
+        )
+        .unwrap();
+        let current_delta = archive_root
+            .join("2026-12-24-update-lifecycle")
+            .join("specs")
+            .join("lifecycle");
+        std::fs::create_dir_all(&current_delta).unwrap();
+        std::fs::write(
+            current_delta.join("spec.md"),
+            "## MODIFIED Requirements\n\n### Requirement: Lifecycle is exact\n\nThe lifecycle SHALL use new behavior.\n",
+        )
+        .unwrap();
+        let canonical = project.join("openspec").join("specs").join("lifecycle");
+        std::fs::create_dir_all(&canonical).unwrap();
+        std::fs::write(
+            canonical.join("spec.md"),
+            "## Requirements\n\n### Requirement: Lifecycle is exact\n\nThe lifecycle SHALL use old behavior.\n",
+        )
+        .unwrap();
+
+        let error = collect_synced_specs(
+            &project,
+            "openspec/changes/archive/2026-12-24-update-lifecycle",
+        )
+        .await
+        .expect_err("strictly older archive must not count as supersession evidence");
 
         assert!(error.contains("stale canonical requirement"), "{error}");
     }

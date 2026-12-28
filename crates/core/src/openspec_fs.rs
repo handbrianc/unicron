@@ -141,16 +141,52 @@ pub fn resolve_change_dir_for_artifact(
         return Err(format!("invalid change id `{change_id}`"));
     }
     let active = active_change_dir(project_root, change_id)?;
+    let archive = unique_archive_dir(project_root, change_id)?;
     let active_has = active
         .as_ref()
         .is_some_and(|dir| project_root.join(dir).join(artifact).is_file());
     if active_has {
         return Ok(active);
     }
-    let archive = unique_archive_dir(project_root, change_id)?;
     let archive_has = archive
         .as_ref()
         .is_some_and(|dir| project_root.join(dir).join(artifact).is_file());
+    if archive_has {
+        return Ok(archive);
+    }
+    Ok(active.or(archive))
+}
+
+/// Resolve the directory carrying a change's Lean intent-proof artifacts.
+/// Reject a change whose active directory and dated archive both carry proof
+/// artifacts (either `intent-proof.json` or `proofs/IntentProofs.lean`) so a
+/// split active proof module cannot silently fall back to an archived proof.
+/// A proof-free residual active shell still resolves to the archive.
+pub fn resolve_intent_proof_dir(
+    project_root: &Path,
+    change_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    if !valid_change_id(change_id) {
+        return Err(format!("invalid change id `{change_id}`"));
+    }
+    let active = active_change_dir(project_root, change_id)?;
+    let archive = unique_archive_dir(project_root, change_id)?;
+    let active_has = match active.as_deref() {
+        Some(dir) => has_proof_artifacts(&project_root.join(dir))?,
+        None => false,
+    };
+    let archive_has = match archive.as_deref() {
+        Some(dir) => has_proof_artifacts(&project_root.join(dir))?,
+        None => false,
+    };
+    if active_has && archive_has {
+        return Err(format!(
+            "change `{change_id}` carries intent-proof artifacts in both the active changes directory and an archive"
+        ));
+    }
+    if active_has {
+        return Ok(active);
+    }
     if archive_has {
         return Ok(archive);
     }
@@ -541,12 +577,36 @@ mod tests {
             resolve_change_dir(dir.path(), "draft").unwrap(),
             Some(PathBuf::from("openspec/changes/draft"))
         );
-        assert_eq!(
-            read_change_artifacts(dir.path(), "draft")
-                .proposal
-                .as_deref(),
-            Some("active")
+        assert!(
+            resolve_change_dir_for_artifact(dir.path(), "draft", "proposal.md").is_err(),
+            "an active artifact must not bypass ambiguous archive validation"
         );
+        assert!(
+            !read_change_artifacts(dir.path(), "draft").has_proposal(),
+            "readers must fail closed on ambiguous archives even when active has the proposal"
+        );
+    }
+
+    #[test]
+    fn active_artifact_does_not_bypass_ambiguous_archives() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("openspec/changes/archive");
+        for name in ["2026-12-22-draft", "2026-12-23-draft"] {
+            fs::create_dir_all(archive.join(name)).unwrap();
+        }
+        temp_change(
+            dir.path(),
+            "draft",
+            &[(
+                "test-results.json",
+                r#"{"unit":{"passed":true,"summary":"pass","evidence":["tests/unit.rs"]}}"#,
+            )],
+        );
+
+        let error = resolve_change_dir_for_artifact(dir.path(), "draft", "test-results.json")
+            .expect_err("multiple archives must fail closed even when active has the artifact");
+        assert!(error.contains("multiple archives"), "{error}");
+        assert!(read_test_results(dir.path(), "draft").is_none());
     }
 
     #[test]
