@@ -4557,36 +4557,38 @@ async fn ticket_detail_exposes_best_practices_audit_records() {
 
     let mut stored = app.services.tickets.get(id).await.unwrap().unwrap();
 
-    let mut implementer = BestPracticesAudit::new(ActorRole::Implementer, 100);
+    let mut implementer = BestPracticesAudit::new(ActorRole::Implementer);
     implementer.outcome = StepOutcome::Completed;
     implementer.task_model = Some("litellm/deepseek-ai/DeepSeek-V4-Flash#high".to_string());
     implementer.task_effort = Some("high".to_string());
     implementer.selection_model = Some("provider/selector".to_string());
     implementer.selection_effort = Some("default".to_string());
+    implementer.memory_version = Some("sha256:abc".to_string());
+    implementer.memory_path = Some(".unicron/memory/implementer.md".to_string());
+    implementer.memory_rebuilt = true;
     implementer.selected_documents = vec!["vol-01-code".to_string()];
     implementer.requested_pieces = vec![
         "vol-01-code#1-1-clarity".to_string(),
         "vol-01-code#2-3-tests".to_string(),
-        "vol-01-code#9-big".to_string(),
+        "vol-01-code#10-dup".to_string(),
+        "vol-01-code#11-unknown".to_string(),
     ];
     let mut applied = KeptPieceAudit::new("vol-01-code#1-1-clarity", "vol-01-code", 42);
     applied.attestation = PracticeAttestation::applied("added focused tests");
     let missing = KeptPieceAudit::new("vol-01-code#2-3-tests", "vol-01-code", 11);
     implementer.kept_pieces = vec![applied, missing];
     implementer.omitted_pieces = vec![
-        OmittedPieceAudit::over_budget("vol-01-code#9-big", "vol-01-code", 500),
         OmittedPieceAudit::duplicate_or_subsumed("vol-01-code#10-dup", "vol-01-code", 80),
         OmittedPieceAudit::unknown("vol-01-code#11-unknown"),
     ];
     implementer.total_chars = 53;
     implementer.selection_ran = true;
-    implementer.selection_reused = true;
     stored.record_best_practices_audit(
         Actor::agent(ActorRole::Implementer, "impl-session"),
         implementer,
     );
 
-    let mut verifier_pass = BestPracticesAudit::new(ActorRole::Verifier, 200);
+    let mut verifier_pass = BestPracticesAudit::new(ActorRole::Verifier);
     verifier_pass.outcome = StepOutcome::Failed;
     verifier_pass.failure_stage = Some("transcript_fetch".to_string());
     verifier_pass.qa_adherence = Some(QaAdherence::passed(Some(
@@ -4597,14 +4599,14 @@ async fn ticket_detail_exposes_best_practices_audit_records() {
         verifier_pass,
     );
 
-    let mut verifier_fail = BestPracticesAudit::new(ActorRole::Verifier, 200);
+    let mut verifier_fail = BestPracticesAudit::new(ActorRole::Verifier);
     verifier_fail.qa_adherence = Some(QaAdherence::failed("missing integration tests"));
     stored.record_best_practices_audit(
         Actor::agent(ActorRole::Verifier, "verifier-fail"),
         verifier_fail,
     );
 
-    let mut verifier_missing = BestPracticesAudit::new(ActorRole::Verifier, 200);
+    let mut verifier_missing = BestPracticesAudit::new(ActorRole::Verifier);
     verifier_missing.selection_skipped_reason = Some("no library configured".to_string());
     verifier_missing.qa_adherence = Some(QaAdherence::Missing);
     stored.record_best_practices_audit(
@@ -4635,9 +4637,16 @@ async fn ticket_detail_exposes_best_practices_audit_records() {
         json!([
             "vol-01-code#1-1-clarity",
             "vol-01-code#2-3-tests",
-            "vol-01-code#9-big"
+            "vol-01-code#10-dup",
+            "vol-01-code#11-unknown"
         ])
     );
+    assert_eq!(first["memory_version"], "sha256:abc");
+    assert_eq!(first["memory_path"], ".unicron/memory/implementer.md");
+    assert_eq!(first["memory_reused"], false);
+    assert_eq!(first["memory_rebuilt"], true);
+    assert!(first.get("budget_chars").is_none(), "{detail}");
+    assert!(first.get("selection_reused").is_none(), "{detail}");
     assert_eq!(first["kept_pieces"][0]["id"], "vol-01-code#1-1-clarity");
     assert_eq!(first["kept_pieces"][0]["document_id"], "vol-01-code");
     assert_eq!(first["kept_pieces"][0]["chars"], 42);
@@ -4648,13 +4657,10 @@ async fn ticket_detail_exposes_best_practices_audit_records() {
     );
     assert_eq!(first["kept_pieces"][1]["attestation"]["status"], "missing");
     assert!(first["kept_pieces"][1]["attestation"]["evidence"].is_null());
-    assert_eq!(first["omitted_pieces"][0]["reason"], "over_budget");
-    assert_eq!(first["omitted_pieces"][1]["reason"], "duplicate_subsumed");
-    assert_eq!(first["omitted_pieces"][2]["reason"], "unknown");
+    assert_eq!(first["omitted_pieces"][0]["reason"], "duplicate_subsumed");
+    assert_eq!(first["omitted_pieces"][1]["reason"], "unknown");
     assert_eq!(first["total_chars"], 53);
-    assert_eq!(first["budget_chars"], 100);
     assert_eq!(first["selection_ran"], true);
-    assert_eq!(first["selection_reused"], true);
     assert!(first["selection_skipped_reason"].is_null());
     assert!(first["qa_adherence"].is_null());
     assert!(first["timestamp"].as_str().is_some_and(|t| !t.is_empty()));
@@ -4672,10 +4678,69 @@ async fn ticket_detail_exposes_best_practices_audit_records() {
 
     let missing = &audits[3];
     assert_eq!(missing["selection_ran"], false);
-    assert_eq!(missing["selection_reused"], false);
+    assert_eq!(missing["memory_reused"], false);
+    assert_eq!(missing["memory_rebuilt"], false);
+    assert!(missing["memory_version"].is_null());
+    assert!(missing["memory_path"].is_null());
     assert_eq!(missing["selection_skipped_reason"], "no library configured");
     assert_eq!(missing["qa_adherence"]["status"], "missing");
     assert!(missing["qa_adherence"]["detail"].is_null());
+}
+
+#[tokio::test]
+async fn legacy_audit_json_decodes_safely_through_ticket_detail() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (status, created) = post(&app, "/api/tickets", json!({"title": "legacy audit"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id: unicron_core::TicketId = created["id"].as_str().unwrap().parse().unwrap();
+    let stored = app.services.tickets.get(id).await.unwrap().unwrap();
+
+    // Simulate a legacy persisted ticket JSON carrying pre-project-memory
+    // audit fields and an `over_budget` omission reason.
+    let mut ticket_json = serde_json::to_value(&stored).unwrap();
+    ticket_json["events"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "sequence": stored.events.len() as u64 + 1,
+            "ticket_id": id.to_string(),
+            "at": "2026-01-01T00:00:00Z",
+            "actor": {"role": "implementer", "name": "legacy-session"},
+            "kind": {
+                "event": "best_practices_audit",
+                "audit": {
+                    "role": "implementer",
+                    "outcome": "completed",
+                    "budget_chars": 100,
+                    "selection_reused": true,
+                    "total_chars": 7,
+                    "omitted_pieces": [
+                        {"id": "legacy#big", "document_id": "legacy", "chars": 500, "reason": "over_budget"}
+                    ],
+                    "timestamp": "2026-01-01T00:00:00Z"
+                }
+            }
+        }));
+    ticket_json["next_sequence"] = json!(stored.events.len() as u64 + 1);
+    let mut legacy_ticket: unicron_core::Ticket = serde_json::from_value(ticket_json).unwrap();
+    app.services.tickets.save(&mut legacy_ticket).await.unwrap();
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let audits = detail["best_practices_audit"].as_array().unwrap();
+    assert_eq!(audits.len(), 1, "{detail}");
+    let audit = &audits[0];
+    assert_eq!(audit["role"], "implementer");
+    assert_eq!(audit["omitted_pieces"][0]["id"], "legacy#big");
+    assert_eq!(audit["omitted_pieces"][0]["reason"], "unknown");
+    assert_eq!(audit["total_chars"], 7);
+    assert_eq!(audit["memory_reused"], false);
+    assert_eq!(audit["memory_rebuilt"], false);
+    assert!(audit["memory_version"].is_null());
+    assert!(audit["memory_path"].is_null());
+    assert!(audit.get("budget_chars").is_none(), "{detail}");
+    assert!(audit.get("selection_reused").is_none(), "{detail}");
 }
 
 #[tokio::test]

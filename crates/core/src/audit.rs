@@ -2,11 +2,12 @@
 //!
 //! Every role step records what bestpractices guidance it actually received:
 //! the selected documents, requested pieces, kept pieces with their character
-//! lengths, omitted pieces with omission reasons, budget usage, models and
-//! effort levels, selection skip/failure metadata, the agent's per-piece
-//! attestations, and (for verifier steps) QA adherence. The record rides the
-//! ticket's existing audit trail as [`crate::event::EventKind::BestPracticesAudit`],
-//! so no SQL schema migration is required.
+//! lengths, omitted pieces with omission reasons, project memory metadata
+//! (version, path, and reuse/rebuild flags), models and effort levels,
+//! selection skip/failure metadata, the agent's per-piece attestations, and
+//! (for verifier steps) QA adherence. The record rides the ticket's existing
+//! audit trail as [`crate::event::EventKind::BestPracticesAudit`], so no SQL
+//! schema migration is required.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -118,16 +119,15 @@ impl KeptPieceAudit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OmissionReason {
-    OverBudget,
     DuplicateSubsumed,
     #[default]
+    #[serde(other)]
     Unknown,
 }
 
 impl OmissionReason {
     pub fn as_str(&self) -> &'static str {
         match self {
-            OmissionReason::OverBudget => "over_budget",
             OmissionReason::DuplicateSubsumed => "duplicate_subsumed",
             OmissionReason::Unknown => "unknown",
         }
@@ -148,19 +148,6 @@ pub struct OmittedPieceAudit {
 }
 
 impl OmittedPieceAudit {
-    pub fn over_budget(
-        id: impl Into<String>,
-        document_id: impl Into<String>,
-        chars: usize,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            document_id: Some(document_id.into()),
-            chars: Some(chars),
-            reason: OmissionReason::OverBudget,
-        }
-    }
-
     pub fn duplicate_or_subsumed(
         id: impl Into<String>,
         document_id: impl Into<String>,
@@ -248,6 +235,19 @@ pub struct BestPracticesAudit {
     pub selection_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_effort: Option<String>,
+    /// Bestpractices library fingerprint recorded in the reused/rewritten
+    /// project memory file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_version: Option<String>,
+    /// Path of the project memory file used for the step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_path: Option<String>,
+    /// True when the step reused an existing valid project memory file.
+    #[serde(default)]
+    pub memory_reused: bool,
+    /// True when the step rebuilt the project memory file.
+    #[serde(default)]
+    pub memory_rebuilt: bool,
     #[serde(default)]
     pub selected_documents: Vec<String>,
     #[serde(default)]
@@ -259,14 +259,7 @@ pub struct BestPracticesAudit {
     #[serde(default)]
     pub total_chars: usize,
     #[serde(default)]
-    pub budget_chars: usize,
-    #[serde(default)]
     pub selection_ran: bool,
-    /// True when this step reused a previous step's cached selection instead
-    /// of running the tool-free selection turns again (harden-factory-run-
-    /// quality D5).
-    #[serde(default)]
-    pub selection_reused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_skipped_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,14 +281,16 @@ impl Default for BestPracticesAudit {
             task_effort: None,
             selection_model: None,
             selection_effort: None,
+            memory_version: None,
+            memory_path: None,
+            memory_reused: false,
+            memory_rebuilt: false,
             selected_documents: Vec::new(),
             requested_pieces: Vec::new(),
             kept_pieces: Vec::new(),
             omitted_pieces: Vec::new(),
             total_chars: 0,
-            budget_chars: 0,
             selection_ran: false,
-            selection_reused: false,
             selection_skipped_reason: None,
             failure_stage: None,
             qa_adherence: None,
@@ -305,11 +300,10 @@ impl Default for BestPracticesAudit {
 }
 
 impl BestPracticesAudit {
-    /// Start a fresh audit record for a role step with the configured budget.
-    pub fn new(role: ActorRole, budget_chars: usize) -> Self {
+    /// Start a fresh audit record for a role step.
+    pub fn new(role: ActorRole) -> Self {
         Self {
             role,
-            budget_chars,
             ..Self::default()
         }
     }
@@ -336,13 +330,17 @@ mod tests {
 
     #[test]
     fn audit_records_round_trip_and_legacy_payloads_default() {
-        let mut audit = BestPracticesAudit::new(ActorRole::Verifier, 6);
+        let mut audit = BestPracticesAudit::new(ActorRole::Verifier);
         audit.outcome = StepOutcome::Completed;
         audit.needed = Some(true);
         audit.task_model = Some("provider/task-model#high".to_string());
         audit.task_effort = Some("high".to_string());
         audit.selection_model = Some("provider/selection-model".to_string());
         audit.selection_effort = Some("default".to_string());
+        audit.memory_version = Some("0123456789abcdef".to_string());
+        audit.memory_path = Some("/projects/demo/.unicron/memory/verifier.md".to_string());
+        audit.memory_reused = true;
+        audit.memory_rebuilt = false;
         audit.selected_documents = vec!["vol-01-code".to_string()];
         audit.requested_pieces = vec!["vol-01-code#1-1-clarity".to_string()];
         audit.kept_pieces = vec![{
@@ -351,19 +349,27 @@ mod tests {
             piece
         }];
         audit.omitted_pieces = vec![
-            OmittedPieceAudit::over_budget("a#document", "a", 10),
+            OmittedPieceAudit::duplicate_or_subsumed("a#document", "a", 10),
             OmittedPieceAudit::unknown("bogus#id"),
         ];
         audit.total_chars = 42;
         audit.qa_adherence = Some(QaAdherence::passed(Some("guardrails satisfied".into())));
         audit.failure_stage = None;
         audit.selection_ran = true;
-        audit.selection_reused = true;
 
         let json = serde_json::to_string(&audit).unwrap();
+        assert!(!json.contains("budget_chars"), "{json}");
+        assert!(!json.contains("selection_reused"), "{json}");
         let back: BestPracticesAudit = serde_json::from_str(&json).unwrap();
         assert_eq!(back, audit);
         assert_eq!(back.kept_piece_ids(), vec!["vol-01-code#1-1-clarity"]);
+        assert_eq!(back.memory_version.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(
+            back.memory_path.as_deref(),
+            Some("/projects/demo/.unicron/memory/verifier.md")
+        );
+        assert!(back.memory_reused);
+        assert!(!back.memory_rebuilt);
 
         // Payloads written before newer audit fields default cleanly.
         let legacy: BestPracticesAudit = serde_json::from_str("{}").unwrap();
@@ -373,8 +379,21 @@ mod tests {
         assert!(legacy.needfulness_reason.is_none());
         assert!(legacy.kept_pieces.is_empty());
         assert!(legacy.selection_skipped_reason.is_none());
-        assert!(!legacy.selection_reused);
+        assert!(legacy.memory_version.is_none());
+        assert!(legacy.memory_path.is_none());
+        assert!(!legacy.memory_reused);
+        assert!(!legacy.memory_rebuilt);
         assert!(legacy.qa_adherence.is_none());
+
+        // Legacy budget and selection-reuse fields are ignored rather than
+        // refusing to decode.
+        let legacy: BestPracticesAudit =
+            serde_json::from_str(r#"{"budget_chars":100,"selection_reused":true}"#).unwrap();
+        assert_eq!(legacy.role, ActorRole::System);
+        assert!(legacy.memory_version.is_none());
+        assert!(legacy.memory_path.is_none());
+        assert!(!legacy.memory_reused);
+        assert!(!legacy.memory_rebuilt);
 
         // The skipped outcome and needfulness decision serialize in snake_case
         // and round-trip.
@@ -399,6 +418,21 @@ mod tests {
 
         let omitted: OmittedPieceAudit = serde_json::from_str(r#"{"id":"doc#piece"}"#).unwrap();
         assert_eq!(omitted.reason, OmissionReason::Unknown);
+        assert_eq!(omitted.reason.as_str(), "unknown");
+
+        // Legacy `over_budget` omissions decode as Unknown via serde(other).
+        let legacy_omitted: OmittedPieceAudit =
+            serde_json::from_str(r#"{"reason":"over_budget","id":"x"}"#).unwrap();
+        assert_eq!(legacy_omitted.id, "x");
+        assert_eq!(legacy_omitted.reason, OmissionReason::Unknown);
+        assert_eq!(
+            serde_json::to_string(&OmissionReason::DuplicateSubsumed).unwrap(),
+            r#""duplicate_subsumed""#
+        );
+        assert_eq!(
+            serde_json::to_string(&OmissionReason::Unknown).unwrap(),
+            r#""unknown""#
+        );
 
         let qa: QaAdherence = serde_json::from_str(r#""missing""#).unwrap();
         assert!(qa.is_missing());

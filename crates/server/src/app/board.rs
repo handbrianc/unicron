@@ -2477,12 +2477,12 @@ fn attestation_status_label(status: &str) -> &str {
     }
 }
 
-/// User-facing label for an omission reason slug.
+/// User-facing label for an omission reason slug. Legacy `over_budget`
+/// records render safely as an unknown omission.
 fn omission_reason_label(reason: &str) -> &str {
     match reason {
-        "over_budget" => "over budget",
         "duplicate_subsumed" => "duplicate/subsumed",
-        "unknown" => "unknown",
+        "over_budget" | "unknown" => "unknown",
         other => other,
     }
 }
@@ -2578,9 +2578,12 @@ fn omitted_piece_row(piece: OmittedPieceInfo) -> impl IntoView {
         reason,
     } = piece;
     let reason_label = omission_reason_label(&reason).to_string();
-    let raw_reason = reason;
-    let data_reason = raw_reason.clone();
-    let title = raw_reason;
+    let data_reason = if reason == "over_budget" {
+        "unknown".to_string()
+    } else {
+        reason
+    };
+    let title = data_reason.clone();
     view! {
         <li class="audit-piece audit-omitted-piece" data-reason=data_reason>
             <code class="audit-piece-id">{id}</code>
@@ -2617,8 +2620,9 @@ fn qa_adherence_view(qa: QaAdherenceInfo) -> impl IntoView {
 }
 
 /// One recorded role step's bestpractices audit card: role/outcome, models
-/// and effort, selected documents, kept pieces with attestations (and missing
-/// flags), omitted pieces with reasons, budget usage, and verifier QA.
+/// and effort, project memory state/version/path, selected documents, kept
+/// pieces with attestations (and missing flags), omitted pieces with reasons,
+/// kept characters, and verifier QA.
 fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
     let BestPracticesAuditInfo {
         role,
@@ -2629,14 +2633,16 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
         task_effort,
         selection_model,
         selection_effort,
+        memory_version,
+        memory_path,
+        memory_reused,
+        memory_rebuilt,
         selected_documents,
         requested_pieces,
         kept_pieces,
         omitted_pieces,
         total_chars,
-        budget_chars,
         selection_ran,
-        selection_reused,
         selection_skipped_reason,
         failure_stage,
         qa_adherence,
@@ -2668,11 +2674,33 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
     let omitted_rows: Vec<_> = omitted_pieces.into_iter().map(omitted_piece_row).collect();
     let selection_missing = if selection_ran {
         "Selection model not recorded"
-    } else if selection_reused {
-        "Selection reused from a previous step"
+    } else if memory_reused {
+        "Selection reused from project memory"
     } else {
         "Selection not run"
     };
+    let memory_state = if memory_reused {
+        Some("reused")
+    } else if memory_rebuilt {
+        Some("rebuilt")
+    } else {
+        None
+    };
+    let memory_line = (memory_state.is_some() || memory_version.is_some() || memory_path.is_some())
+        .then(|| {
+            let state = memory_state.unwrap_or("not recorded");
+            let version = memory_version
+                .clone()
+                .unwrap_or_else(|| "not recorded".to_string());
+            let path = memory_path
+                .clone()
+                .unwrap_or_else(|| "not recorded".to_string());
+            view! {
+                <div class="audit-meta audit-memory">
+                    {format!("Project memory: {state} (version {version}, {path})")}
+                </div>
+            }
+        });
     let selection_skipped = selection_skipped_reason
         .map(|reason| view! { <div class="audit-meta">"Selection skipped: "{reason}</div> });
     let failure = failure_stage.map(|stage| {
@@ -2706,8 +2734,10 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
             <div class="audit-record-head">
                 <span class="chip audit-role">{role}</span>
                 <span class=outcome_class>{outcome}</span>
-                {selection_reused
-                    .then(|| view! { <span class="chip audit-selection-reused">"selection reused"</span> })}
+                {memory_reused
+                    .then(|| view! { <span class="chip audit-memory-reused">"memory reused"</span> })}
+                {memory_rebuilt
+                    .then(|| view! { <span class="chip audit-memory-rebuilt">"memory rebuilt"</span> })}
                 {has_missing
                     .then(|| {
                         view! {
@@ -2759,9 +2789,10 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
                 {no_omitted
                     .then(|| view! { <span class="muted audit-omitted-empty">"none"</span> })}
             </div>
-            <div class="audit-budget">
-                {format!("Budget: {total_chars} / {budget_chars} chars")}
+            <div class="audit-meta audit-chars-total">
+                {format!("Kept characters: {total_chars}")}
             </div>
+            {memory_line}
             {selection_skipped}
             {failure}
             {needfulness}
@@ -3895,6 +3926,10 @@ mod tests {
                 task_effort: Some("high".to_string()),
                 selection_model: Some("provider/selector".to_string()),
                 selection_effort: Some("default".to_string()),
+                memory_version: Some("sha256:abc".to_string()),
+                memory_path: Some(".unicron/memory/implementer.md".to_string()),
+                memory_reused: false,
+                memory_rebuilt: true,
                 selected_documents: vec!["vol-01-code".to_string()],
                 requested_pieces: vec!["vol-01-code#1-1-clarity".to_string()],
                 kept_pieces: vec![
@@ -3919,10 +3954,10 @@ mod tests {
                 ],
                 omitted_pieces: vec![
                     OmittedPieceInfo {
-                        id: "vol-01-code#9-big".to_string(),
+                        id: "vol-01-code#10-dup".to_string(),
                         document_id: Some("vol-01-code".to_string()),
-                        chars: Some(500),
-                        reason: "over_budget".to_string(),
+                        chars: Some(80),
+                        reason: "duplicate_subsumed".to_string(),
                     },
                     OmittedPieceInfo {
                         id: "vol-01-code#11-unknown".to_string(),
@@ -3932,9 +3967,7 @@ mod tests {
                     },
                 ],
                 total_chars: 53,
-                budget_chars: 100,
                 selection_ran: true,
-                selection_reused: true,
                 selection_skipped_reason: None,
                 failure_stage: None,
                 qa_adherence: None,
@@ -3945,6 +3978,9 @@ mod tests {
                 outcome: "skipped".to_string(),
                 needed: Some(false),
                 needfulness_reason: Some("no privacy surface changed".to_string()),
+                memory_version: Some("sha256:abc".to_string()),
+                memory_path: Some(".unicron/memory/verifier.md".to_string()),
+                memory_reused: true,
                 qa_adherence: Some(QaAdherenceInfo {
                     status: "fail".to_string(),
                     detail: Some("missing integration tests".to_string()),
@@ -3958,7 +3994,12 @@ mod tests {
             "Best practices audit",
             "implementer",
             "completed",
-            "selection reused",
+            "memory reused",
+            "memory rebuilt",
+            "Project memory: rebuilt (version sha256:abc, .unicron/memory/implementer.md)",
+            "Project memory: reused (version sha256:abc, .unicron/memory/verifier.md)",
+            "Selection reused from project memory",
+            "Kept characters: 53",
             "litellm/deepseek-ai/DeepSeek-V4-Flash",
             "effort: high",
             "provider/selector",
@@ -3968,9 +4009,8 @@ mod tests {
             "added focused tests",
             "missing attestation",
             "missing attestations",
-            "over budget",
+            "duplicate/subsumed",
             "unknown",
-            "Budget: 53 / 100 chars",
             "Needed for this role",
             "verifier",
             "skipped",
@@ -3982,6 +4022,33 @@ mod tests {
             assert!(html.contains(expected), "missing {expected:?} in {html}");
         }
         assert!(html.contains("audit-attestation-missing"), "{html}");
+        assert!(html.contains("audit-memory-reused"), "{html}");
+        assert!(html.contains("audit-memory-rebuilt"), "{html}");
+        assert!(!html.contains("Budget:"), "{html}");
+        assert!(!html.contains("over budget"), "{html}");
+        assert!(!html.contains("over_budget"), "{html}");
+    }
+
+    #[test]
+    fn legacy_over_budget_omission_renders_as_unknown() {
+        let audit = BestPracticesAuditInfo {
+            role: "implementer".to_string(),
+            outcome: "completed".to_string(),
+            omitted_pieces: vec![OmittedPieceInfo {
+                id: "vol-01-code#9-big".to_string(),
+                document_id: Some("vol-01-code".to_string()),
+                chars: Some(500),
+                reason: "over_budget".to_string(),
+            }],
+            timestamp: "2026-12-22T00:00:00+00:00".to_string(),
+            ..Default::default()
+        };
+        let html =
+            Owner::new().with(|| best_practices_audit_view(vec![audit]).into_any().to_html());
+        assert!(html.contains("unknown"), "{html}");
+        assert!(!html.contains("over budget"), "{html}");
+        assert!(!html.contains("over_budget"), "{html}");
+        assert!(!html.contains("Budget:"), "{html}");
     }
 
     #[test]

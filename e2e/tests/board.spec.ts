@@ -1113,12 +1113,15 @@ function auditRecord(fields: Record<string, unknown>): Record<string, unknown> {
     task_effort: null,
     selection_model: null,
     selection_effort: null,
+    memory_version: null,
+    memory_path: null,
+    memory_reused: false,
+    memory_rebuilt: false,
     selected_documents: [],
     requested_pieces: [],
     kept_pieces: [],
     omitted_pieces: [],
     total_chars: 0,
-    budget_chars: 100,
     selection_ran: false,
     selection_skipped_reason: "no library configured",
     failure_stage: null,
@@ -1135,11 +1138,15 @@ const implementerAudit = auditRecord({
   task_effort: "high",
   selection_model: "provider/selector",
   selection_effort: "default",
+  memory_version: "sha256:abc",
+  memory_path: ".unicron/memory/implementer.md",
+  memory_rebuilt: true,
   selected_documents: ["vol-01-code"],
   requested_pieces: [
     "vol-01-code#1-1-clarity",
     "vol-01-code#2-3-tests",
-    "vol-01-code#9-big",
+    "vol-01-code#10-dup",
+    "vol-01-code#11-unknown",
   ],
   kept_pieces: [
     {
@@ -1163,12 +1170,6 @@ const implementerAudit = auditRecord({
   ],
   omitted_pieces: [
     {
-      id: "vol-01-code#9-big",
-      document_id: "vol-01-code",
-      chars: 500,
-      reason: "over_budget",
-    },
-    {
       id: "vol-01-code#10-dup",
       document_id: "vol-01-code",
       chars: 80,
@@ -1177,7 +1178,6 @@ const implementerAudit = auditRecord({
     { id: "vol-01-code#11-unknown", document_id: null, chars: null, reason: "unknown" },
   ],
   total_chars: 83,
-  budget_chars: 12000,
   selection_ran: true,
   selection_skipped_reason: null,
 });
@@ -1261,7 +1261,17 @@ test.describe("audit-factory-runs — bestpractices audit", () => {
     await expect(implementer.locator(".audit-selected-documents")).toContainText(
       "vol-01-code",
     );
-    await expect(implementer).toContainText("Budget: 83 / 12000 chars");
+    await expect(implementer.locator(".audit-memory-rebuilt")).toHaveText(
+      "memory rebuilt",
+    );
+    await expect(implementer.locator(".audit-memory")).toContainText("sha256:abc");
+    await expect(implementer.locator(".audit-memory")).toContainText(
+      ".unicron/memory/implementer.md",
+    );
+    await expect(implementer.locator(".audit-chars-total")).toHaveText(
+      "Kept characters: 83",
+    );
+    await expect(implementer).not.toContainText("Budget:");
 
     const kept = implementer.locator(".audit-kept-piece");
     await expect(kept).toHaveCount(3);
@@ -1281,10 +1291,10 @@ test.describe("audit-factory-runs — bestpractices audit", () => {
     );
 
     const omitted = implementer.locator(".audit-omitted-piece");
-    await expect(omitted).toHaveCount(3);
-    await expect(omitted.nth(0)).toContainText("over budget");
-    await expect(omitted.nth(1)).toContainText("duplicate/subsumed");
-    await expect(omitted.nth(2)).toContainText("unknown");
+    await expect(omitted).toHaveCount(2);
+    await expect(omitted.nth(0)).toContainText("duplicate/subsumed");
+    await expect(omitted.nth(1)).toContainText("unknown");
+    await expect(implementer).not.toContainText("over budget");
 
     const pass = section.locator(".audit-record").nth(1);
     await expect(pass.locator(".audit-qa")).toContainText("QA adherence:");

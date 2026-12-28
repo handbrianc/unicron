@@ -9,8 +9,7 @@
 //! Deployment knobs that are environment-only (there is no file section for
 //! them, like `UNICRON_RECONCILE_MS`): `UNICRON_PG_MAX_CONNECTIONS` (Postgres
 //! pool size), `UNICRON_RUNNER_POLL_MS` (role-runner poll interval),
-//! `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` (per-step bestpractices piece
-//! character budget), `UNICRON_TERMINAL` (opt-in host terminal, disabled
+//! `UNICRON_TERMINAL` (opt-in host terminal, disabled
 //! by default), and `UNICRON_TERMINAL_ALLOWED_HOSTS` (extra trusted Host/Origin
 //! hosts beyond loopback defaults); an unparsable value for any is a startup
 //! error naming the variable.
@@ -74,14 +73,6 @@ pub const DEFAULT_PG_MAX_CONNECTIONS: u32 = 5;
 /// (`unicron_orchestrator::DEFAULT_RUNNER_POLL_MS`), which the wiring passes
 /// in as the fallback — one owner for the number.
 pub const ENV_RUNNER_POLL_MS: &str = "UNICRON_RUNNER_POLL_MS";
-
-/// Environment knob for the maximum bestpractices piece text per role step,
-/// as a positive integer character count. Environment-only; the built-in
-/// default lives with the runner
-/// (`unicron_orchestrator::DEFAULT_PIECE_BUDGET_CHARS`), which the wiring
-/// passes in as the fallback — one owner for the number. An unparsable or
-/// zero value is a startup error naming the variable.
-pub const ENV_BESTPRACTICES_PIECE_BUDGET_CHARS: &str = "UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS";
 
 /// Environment knob for the opt-in host terminal. Environment-only and
 /// fail-closed: unset/empty means disabled; case-insensitive trimmed `1`,
@@ -926,33 +917,6 @@ fn invalid_env_value(name: &str, raw: &str, expected: &str) -> ConfigError {
     ConfigError::Invalid(format!(
         "`{name}` value `{raw}` is not a usable value: expected {expected}"
     ))
-}
-
-/// The bestpractices piece-budget character limit:
-/// `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` when set (and non-empty), else
-/// `default` — the runner's own `DEFAULT_PIECE_BUDGET_CHARS`, passed in by
-/// the wiring so the default has one owner. An unparsable or zero value is a
-/// startup error naming the variable: a zero-character budget would omit
-/// every selected piece.
-pub fn piece_budget_chars(env: &dyn EnvSource, default: usize) -> Result<usize, ConfigError> {
-    let Some(raw) = env.get(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS) else {
-        return Ok(default);
-    };
-    let parsed = raw.parse::<usize>().map_err(|_| {
-        invalid_env_value(
-            ENV_BESTPRACTICES_PIECE_BUDGET_CHARS,
-            &raw,
-            "a positive integer character count",
-        )
-    })?;
-    if parsed == 0 {
-        return Err(ConfigError::Invalid(format!(
-            "`{ENV_BESTPRACTICES_PIECE_BUDGET_CHARS}` must be at least 1: {expected} \
-             (a 0-character budget would omit every selected piece)",
-            expected = "expected a positive integer character count",
-        )));
-    }
-    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -1930,61 +1894,6 @@ source = \"/tmp/bestpractices\"
                 (None, SelectionModelSource::RoleModelFallback)
             );
         }
-    }
-
-    #[test]
-    fn piece_budget_chars_knob_parses_or_refuses() {
-        let default = 12_000usize;
-        // Absent — and empty — resolves to the passed-in default.
-        assert_eq!(
-            piece_budget_chars(&StaticEnv(&[]), default).expect("absent"),
-            default
-        );
-        assert_eq!(
-            piece_budget_chars(
-                &StaticEnv(&[(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS, "")]),
-                default,
-            )
-            .expect("empty"),
-            default
-        );
-        // A valid positive override wins.
-        assert_eq!(
-            piece_budget_chars(
-                &StaticEnv(&[(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS, "5000")]),
-                default,
-            )
-            .expect("override"),
-            5000
-        );
-        // Unparsable: refused, naming the variable and expected format.
-        let error = piece_budget_chars(
-            &StaticEnv(&[(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS, "abc")]),
-            default,
-        )
-        .expect_err("unparsable");
-        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
-        let message = error.to_string();
-        assert!(
-            message.contains(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS),
-            "{message}"
-        );
-        assert!(message.contains("abc"), "{message}");
-        assert!(message.contains("positive integer"), "{message}");
-        assert!(message.contains("character"), "{message}");
-        // Zero is refused the same way.
-        let error = piece_budget_chars(
-            &StaticEnv(&[(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS, "0")]),
-            default,
-        )
-        .expect_err("zero budget");
-        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
-        let message = error.to_string();
-        assert!(
-            message.contains(ENV_BESTPRACTICES_PIECE_BUDGET_CHARS),
-            "{message}"
-        );
-        assert!(message.contains("positive integer"), "{message}");
     }
 
     #[test]
