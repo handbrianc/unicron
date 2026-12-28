@@ -750,29 +750,53 @@ fn snapshot_project_files(root: &Path) -> Option<BTreeMap<String, String>> {
     Some(files)
 }
 
+fn is_dated_archive_prefix(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+}
+
+/// Return the change-local path inside the ticket's active or dated archived
+/// change directory, or `None` when the path belongs to something else.
+fn linked_change_inner<'a>(relative_path: &'a str, change_id: &str) -> Option<&'a str> {
+    let active_prefix = format!("openspec/changes/{change_id}/");
+    if let Some(inner) = relative_path.strip_prefix(&active_prefix) {
+        return Some(inner);
+    }
+    let rest = relative_path.strip_prefix("openspec/changes/archive/")?;
+    let (directory, inner) = rest.split_once('/')?;
+    let suffix = format!("-{change_id}");
+    let date_prefix = directory.strip_suffix(&suffix)?;
+    is_dated_archive_prefix(date_prefix).then_some(inner)
+}
+
 /// Whether a post-verification change to `relative_path` is allowed:
 /// markdown documentation anywhere, plus non-protected artifacts under the
-/// ticket's linked change directory (or markdown only when unlinked).
+/// ticket's linked change directory — active or dated archived — (or markdown
+/// only when unlinked).
 fn post_verification_change_allowed(relative_path: &str, change_id: Option<&str>) -> bool {
     let is_markdown = Path::new(relative_path)
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
-    if let Some(change_id) = change_id {
-        let prefix = format!("openspec/changes/{change_id}/");
-        if let Some(inner) = relative_path.strip_prefix(&prefix) {
-            let protected = matches!(
-                inner,
-                "test-results.json"
-                    | "intent-proof.json"
-                    | "verification-plan.json"
-                    | "evidence/built_code.rs"
-                    | "evidence/test_code.rs"
-            ) || inner.starts_with("proofs/");
-            if protected {
-                return false;
-            }
-            return true;
+    if let Some(change_id) = change_id
+        && let Some(inner) = linked_change_inner(relative_path, change_id)
+    {
+        let protected = matches!(
+            inner,
+            "test-results.json"
+                | "intent-proof.json"
+                | "verification-plan.json"
+                | "evidence/built_code.rs"
+                | "evidence/test_code.rs"
+        ) || inner.starts_with("proofs/");
+        if protected {
+            return false;
         }
+        return true;
     }
     is_markdown
 }
@@ -1691,6 +1715,48 @@ impl std::fmt::Debug for dyn WorkAdmission {
 #[derive(Clone)]
 pub struct SharedWorkGate(Arc<dyn WorkGate>);
 
+/// Per-project step locks shared by every role runner in one process so only
+/// one mutating role step (and its post-step apply/lifecycle/commit work) can
+/// touch a project at a time. Concurrent tickets in the same project therefore
+/// never invalidate another ticket's pre-step snapshot or lifecycle state.
+#[derive(Default)]
+pub struct ProjectStepLocks {
+    locks: std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl std::fmt::Debug for ProjectStepLocks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProjectStepLocks(..)")
+    }
+}
+
+impl ProjectStepLocks {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Try to take the lock for `project_root` without waiting. Returns
+    /// `None` when another step already holds the project.
+    pub fn try_lock_project(
+        &self,
+        project_root: &Path,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let key =
+            std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let lock = {
+            let mut locks = self
+                .locks
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            locks
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        lock.try_lock_owned().ok()
+    }
+}
+
 impl SharedWorkGate {
     pub fn new(gate: Arc<dyn WorkGate>) -> Self {
         Self(gate)
@@ -1812,6 +1878,9 @@ pub struct RunnerOptions {
     /// Host-side tool provisioning port for `host-tool-missing` verdicts.
     /// `None` turns the missing tool into a failed step.
     pub host_tools: Option<Arc<dyn HostToolProvisioner>>,
+    /// Shared per-project step locks: every role runner cloned from the same
+    /// options serializes mutating work per project.
+    pub step_locks: Arc<ProjectStepLocks>,
 }
 
 impl std::fmt::Debug for RunnerOptions {
@@ -1845,6 +1914,7 @@ impl std::fmt::Debug for RunnerOptions {
                 "host_tools",
                 &self.host_tools.as_ref().map(|_| "HostToolProvisioner"),
             )
+            .field("step_locks", &self.step_locks)
             .finish()
     }
 }
@@ -1865,6 +1935,7 @@ impl Default for RunnerOptions {
             finalizer: None,
             lifecycle: None,
             host_tools: None,
+            step_locks: Arc::new(ProjectStepLocks::new()),
         }
     }
 }
@@ -1972,6 +2043,7 @@ pub struct RoleRunner<Q, G, R, F> {
     finalizer: Option<Arc<dyn TranscriptFinalizer>>,
     lifecycle: Option<Arc<dyn ProjectLifecycle>>,
     host_tools: Option<Arc<dyn HostToolProvisioner>>,
+    step_locks: Arc<ProjectStepLocks>,
 }
 
 impl<Q, G, R, F> RoleRunner<Q, G, R, F>
@@ -2009,6 +2081,7 @@ where
             finalizer: options.finalizer,
             lifecycle: options.lifecycle,
             host_tools: options.host_tools,
+            step_locks: options.step_locks,
         }
     }
 
@@ -2113,6 +2186,26 @@ where
             );
             return Ok(());
         }
+        // Serialize mutating project work across roles and tickets: the lock
+        // is held through the step, its apply/lifecycle/commit work, and any
+        // bootstrap admission. A busy project defers this trigger to the
+        // reconcile loop rather than opening a session or piling onto the
+        // project mid-step.
+        let _step_lock = match self.root_for(&ticket) {
+            Some(root) => match self.step_locks.try_lock_project(&root) {
+                Some(guard) => Some(guard),
+                None => {
+                    debug!(
+                        ticket = %ticket.id,
+                        project = %root.display(),
+                        %role,
+                        "project step lock busy; deferring trigger to reconcile"
+                    );
+                    return Ok(());
+                }
+            },
+            None => None,
+        };
         // The gate's admission token stays alive through the pre-dispatch
         // rechecks and the session open below; it drops only once the session
         // has started (or the trigger aborts before dispatch).
@@ -2794,8 +2887,11 @@ where
             // Keep the ticket's suite references in sync with the move before
             // either the successful or failed report is persisted.
             if let Some(root) = self.root_for(ticket)
-                && let Ok(Some(dir)) =
-                    unicron_core::openspec_fs::resolve_change_dir(&root, &change_id)
+                && let Ok(Some(dir)) = unicron_core::openspec_fs::resolve_change_dir_for_artifact(
+                    &root,
+                    &change_id,
+                    "test-results.json",
+                )
                 && let Some(results) = &mut ticket.test_results
             {
                 unicron_core::openspec_fs::rebase_test_results(results, &change_id, &dir);
@@ -11326,6 +11422,14 @@ mod tests {
             "openspec/changes/add-login/evidence/unit.log",
             Some("add-login")
         ));
+        assert!(post_verification_change_allowed(
+            "openspec/changes/archive/2026-12-27-add-login/release.md",
+            Some("add-login")
+        ));
+        assert!(post_verification_change_allowed(
+            "openspec/changes/archive/2026-12-27-add-login/evidence/unit.log",
+            Some("add-login")
+        ));
         for protected in [
             "openspec/changes/add-login/test-results.json",
             "openspec/changes/add-login/intent-proof.json",
@@ -11334,12 +11438,24 @@ mod tests {
             "openspec/changes/add-login/proofs/README.md",
             "openspec/changes/add-login/evidence/built_code.rs",
             "openspec/changes/add-login/evidence/test_code.rs",
+            "openspec/changes/archive/2026-12-27-add-login/test-results.json",
+            "openspec/changes/archive/2026-12-27-add-login/intent-proof.json",
+            "openspec/changes/archive/2026-12-27-add-login/verification-plan.json",
+            "openspec/changes/archive/2026-12-27-add-login/proofs/IntentProofs.lean",
+            "openspec/changes/archive/2026-12-27-add-login/evidence/built_code.rs",
+            "openspec/changes/archive/2026-12-27-add-login/evidence/test_code.rs",
         ] {
             assert!(
                 !post_verification_change_allowed(protected, Some("add-login")),
                 "{protected}"
             );
         }
+        // A dated archive of another change is still outside the linked
+        // change's allowance for non-markdown artifacts.
+        assert!(!post_verification_change_allowed(
+            "openspec/changes/archive/2026-12-27-other-change/evidence/unit.log",
+            Some("add-login")
+        ));
         // Other changes' non-markdown artifacts are outside the linked change
         // allowance.
         assert!(!post_verification_change_allowed(
@@ -11622,6 +11738,80 @@ mod tests {
             .expect("audit recorded");
         assert_eq!(audit.outcome, StepOutcome::Completed);
         assert_eq!(audit.failure_stage, None);
+    }
+
+    #[test]
+    fn project_step_locks_are_exclusive_and_reusable_after_release() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let locks = ProjectStepLocks::new();
+        let first = locks
+            .try_lock_project(dir.path())
+            .expect("fresh project lock is free");
+        assert!(
+            locks.try_lock_project(dir.path()).is_none(),
+            "second acquisition must be refused while held"
+        );
+        drop(first);
+        assert!(
+            locks.try_lock_project(dir.path()).is_some(),
+            "lock becomes available after the in-flight step finishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_project_step_lock_defers_trigger_without_opening_a_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = test_runner_with_factory_root(Some(dir.path().to_path_buf()));
+        let held = runner
+            .step_locks
+            .try_lock_project(dir.path())
+            .expect("test acquires project lock");
+        let mut ticket = ticket_in(Status::DevopsReleaseEngineer);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::DevopsReleaseEngineer,
+            ))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        assert!(
+            runner.gateway().requests().is_empty(),
+            "busy project lock must not open a session"
+        );
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::DevopsReleaseEngineer);
+        assert_eq!(saved.consecutive_failures, 0);
+        assert!(
+            !saved
+                .events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::AgentAction { .. })),
+            "deferred trigger leaves the ticket untouched"
+        );
+
+        drop(held);
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "release prepared\nunicron-verdict: ok",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::DevopsReleaseEngineer,
+            ))
+            .await
+            .unwrap();
+        assert!(runner.run_once().await.unwrap());
+        assert_eq!(
+            runner.gateway().requests().len(),
+            1,
+            "re-derived trigger runs once the project is free"
+        );
     }
 
     #[test]
