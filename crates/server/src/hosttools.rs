@@ -1,25 +1,32 @@
-//! Host tool bridge: probe, run, and approval-gated installation of Unix
-//! tools on the machine hosting Unicron.
+//! Host tool bridge: probe, run, and approval-gated installation of host tools
+//! on Linux, macOS, and Windows machines hosting Unicron.
 //!
-//! The bridge speaks newline-delimited JSON over a private Unix socket
-//! (one request per connection): [`run_host_bridge`] serves the protocol,
-//! [`UnixHostToolBackend`] is the client over that socket, and
-//! [`DirectHostToolBackend`] runs the same operator logic in-process for
-//! deployments where the server already runs on the host. [`run_host_exec`]
-//! is the agent-facing CLI used by the PATH shims.
+//! The bridge speaks newline-delimited JSON wrapped in an authenticated
+//! envelope (one request per connection) over an authenticated TCP listener on
+//! all platforms, or over a private Unix socket on Unix hosts:
+//! [`run_host_bridge_tcp`] serves TCP, [`run_host_bridge`] serves the Unix
+//! socket, [`TcpHostToolBackend`] and [`UnixHostToolBackend`] are their
+//! clients, and [`DirectHostToolBackend`] runs the same operator logic
+//! in-process for deployments where the server already runs on the host.
+//! [`run_host_exec`] is the agent-facing CLI used by the PATH shims.
 //!
-//! Request payloads may carry a sudo password for an installation. Passwords
-//! are never logged, stored, or echoed: [`HostRequest`]'s manual `Debug`
-//! redacts them, the bridge only passes them to `sudo -S` over stdin, and
-//! captured install output is defensively scrubbed of the secret.
+//! Request payloads may carry a sudo password for an installation and the
+//! bridge envelope carries the shared token. Passwords and tokens are never
+//! logged, stored, or echoed: [`HostRequest`]'s manual `Debug` redacts
+//! passwords, the envelope's `Debug` redacts the token, the bridge only passes
+//! sudo passwords to `sudo -S` over stdin, and captured install output is
+//! defensively scrubbed of the secret.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 
@@ -28,14 +35,33 @@ use unicron_core::HostToolInstallRequest;
 /// Environment variable naming the host tool bridge socket.
 pub const ENV_HOST_TOOLS_SOCKET: &str = "UNICRON_HOST_TOOLS_SOCKET";
 
+/// Environment variable naming the host tool bridge TCP address.
+pub const ENV_HOST_TOOLS_TCP: &str = "UNICRON_HOST_TOOLS_TCP";
+
+/// Environment variable carrying the shared host tool bridge token.
+pub const ENV_HOST_TOOLS_TOKEN: &str = "UNICRON_HOST_TOOLS_TOKEN";
+
 /// Maximum characters retained from captured installation output.
 const OUTPUT_LIMIT_CHARS: usize = 8000;
 
+/// Timeout for TCP connections to the host tool bridge.
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Timeout for the non-interactive `sudo -n true` passwordless probe.
+#[cfg(unix)]
 const SUDO_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Package managers checked, in preference order, on the host PATH.
+#[cfg(target_os = "macos")]
+const PACKAGE_MANAGERS: [&str; 2] = ["brew", "port"];
+#[cfg(windows)]
+const PACKAGE_MANAGERS: [&str; 3] = ["scoop", "winget", "choco"];
+#[cfg(all(unix, not(target_os = "macos")))]
 const PACKAGE_MANAGERS: [&str; 5] = ["apt-get", "dnf", "yum", "apk", "pacman"];
+#[cfg(all(not(unix), not(windows)))]
+const PACKAGE_MANAGERS: [&str; 10] = [
+    "brew", "port", "apt-get", "dnf", "yum", "apk", "pacman", "winget", "choco", "scoop",
+];
 
 /// One request sent to the host bridge.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +99,24 @@ impl std::fmt::Debug for HostRequest {
                     .finish()
             }
         }
+    }
+}
+
+/// Wire envelope wrapping an optional shared token around one request.
+#[derive(Clone, Serialize, Deserialize)]
+struct HostEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    request: HostRequest,
+}
+
+impl std::fmt::Debug for HostEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = self.token.as_ref().map(|_| "[redacted]");
+        f.debug_struct("HostEnvelope")
+            .field("token", &redacted)
+            .field("request", &self.request)
+            .finish()
     }
 }
 
@@ -136,71 +180,46 @@ pub trait HostToolBackend: Send + Sync {
 }
 
 /// Host tool backend that talks to [`run_host_bridge`] over a Unix socket.
+#[cfg(unix)]
 pub struct UnixHostToolBackend {
     socket: PathBuf,
+    token: Option<String>,
 }
 
+#[cfg(unix)]
 impl UnixHostToolBackend {
     pub fn new(socket: PathBuf) -> Self {
-        Self { socket }
+        Self {
+            socket,
+            token: None,
+        }
+    }
+
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
     }
 
     async fn request(&self, request: &HostRequest) -> Result<HostResponse, String> {
         let socket_display = self.socket.display();
-        let mut stream = UnixStream::connect(&self.socket).await.map_err(|error| {
+        let stream = UnixStream::connect(&self.socket).await.map_err(|error| {
             format!("failed to connect to host tool bridge socket `{socket_display}`: {error}")
         })?;
-        let mut payload = serde_json::to_string(request).map_err(|error| {
-            format!(
-                "failed to encode host tool request for bridge socket `{socket_display}`: {error}"
-            )
-        })?;
-        payload.push('\n');
-        stream
-            .write_all(payload.as_bytes())
+        exchange_with_bridge(stream, self.token.clone(), request)
             .await
-            .map_err(|error| {
-                format!(
-                    "failed to write host tool request to bridge socket `{socket_display}`: {error}"
-                )
-            })?;
-        stream.shutdown().await.map_err(|error| {
-            format!(
-                "failed to finish host tool request on bridge socket `{socket_display}`: {error}"
-            )
-        })?;
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        let bytes = reader.read_line(&mut line).await.map_err(|error| {
-            format!(
-                "failed to read host tool response from bridge socket `{socket_display}`: {error}"
-            )
-        })?;
-        if bytes == 0 || line.trim().is_empty() {
-            return Err(format!(
-                "host tool bridge socket `{socket_display}` closed without a response"
-            ));
-        }
-        let response: HostResponse = serde_json::from_str(line.trim()).map_err(|error| {
-            format!("invalid host tool response from bridge socket `{socket_display}`: {error}")
-        })?;
-        Ok(response)
+            .map_err(|error| format!("host tool bridge socket `{socket_display}` failed: {error}"))
     }
 }
 
+#[cfg(unix)]
 impl HostToolBackend for UnixHostToolBackend {
     fn probe<'a>(&'a self, tool: &'a str) -> BoxFuture<'a, Result<HostProbe, String>> {
         Box::pin(async move {
             let request = HostRequest::Probe {
                 tool: tool.to_string(),
             };
-            match self.request(&request).await? {
-                HostResponse::Probe(probe) => Ok(probe),
-                HostResponse::Error { message } => Err(message),
-                other => Err(format!(
-                    "unexpected host tool bridge response to probe: {other:?}"
-                )),
-            }
+            let response = self.request(&request).await;
+            expect_probe_response(response)
         })
     }
 
@@ -216,13 +235,8 @@ impl HostToolBackend for UnixHostToolBackend {
                 args,
                 cwd: cwd.to_string_lossy().into_owned(),
             };
-            match self.request(&request).await? {
-                HostResponse::Run(result) => Ok(result),
-                HostResponse::Error { message } => Err(message),
-                other => Err(format!(
-                    "unexpected host tool bridge response to run: {other:?}"
-                )),
-            }
+            let response = self.request(&request).await;
+            expect_run_response(response)
         })
     }
 
@@ -236,14 +250,222 @@ impl HostToolBackend for UnixHostToolBackend {
                 tool: tool.to_string(),
                 password: password.map(str::to_string),
             };
-            match self.request(&request).await? {
-                HostResponse::Install(result) => Ok(result),
-                HostResponse::Error { message } => Err(message),
-                other => Err(format!(
-                    "unexpected host tool bridge response to install: {other:?}"
-                )),
-            }
+            let response = self.request(&request).await;
+            expect_install_response(response)
         })
+    }
+}
+
+/// Host tool backend that talks to [`run_host_bridge_tcp`] over TCP.
+pub struct TcpHostToolBackend {
+    address: String,
+    token: Option<String>,
+}
+
+impl TcpHostToolBackend {
+    pub fn new(address: String, token: Option<String>) -> Self {
+        Self { address, token }
+    }
+
+    async fn request(&self, request: &HostRequest) -> Result<HostResponse, String> {
+        let address = &self.address;
+        let stream =
+            match tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(address)).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => {
+                    return Err(format!(
+                        "failed to connect to host tool TCP bridge at `{address}`: {error}"
+                    ));
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "timed out after {}s connecting to host tool TCP bridge at `{address}`",
+                        TCP_CONNECT_TIMEOUT.as_secs()
+                    ));
+                }
+            };
+        exchange_with_bridge(stream, self.token.clone(), request)
+            .await
+            .map_err(|error| format!("host tool TCP bridge at `{address}` failed: {error}"))
+    }
+}
+
+impl HostToolBackend for TcpHostToolBackend {
+    fn probe<'a>(&'a self, tool: &'a str) -> BoxFuture<'a, Result<HostProbe, String>> {
+        Box::pin(async move {
+            let request = HostRequest::Probe {
+                tool: tool.to_string(),
+            };
+            let response = self.request(&request).await;
+            expect_probe_response(response)
+        })
+    }
+
+    fn run<'a>(
+        &'a self,
+        tool: &'a str,
+        args: Vec<String>,
+        cwd: PathBuf,
+    ) -> BoxFuture<'a, Result<HostRunResult, String>> {
+        Box::pin(async move {
+            let request = HostRequest::Run {
+                tool: tool.to_string(),
+                args,
+                cwd: cwd.to_string_lossy().into_owned(),
+            };
+            let response = self.request(&request).await;
+            expect_run_response(response)
+        })
+    }
+
+    fn install<'a>(
+        &'a self,
+        tool: &'a str,
+        password: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<HostInstallResult, String>> {
+        Box::pin(async move {
+            let request = HostRequest::Install {
+                tool: tool.to_string(),
+                password: password.map(str::to_string),
+            };
+            let response = self.request(&request).await;
+            expect_install_response(response)
+        })
+    }
+}
+
+async fn exchange_with_bridge<S>(
+    mut stream: S,
+    token: Option<String>,
+    request: &HostRequest,
+) -> Result<HostResponse, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let envelope = HostEnvelope {
+        token,
+        request: request.clone(),
+    };
+    let mut payload = serde_json::to_string(&envelope)
+        .map_err(|error| format!("failed to encode host tool request: {error}"))?;
+    payload.push('\n');
+    stream
+        .write_all(payload.as_bytes())
+        .await
+        .map_err(|error| format!("failed to write host tool request: {error}"))?;
+    stream
+        .shutdown()
+        .await
+        .map_err(|error| format!("failed to finish host tool request: {error}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let bytes = reader
+        .read_line(&mut line)
+        .await
+        .map_err(|error| format!("failed to read host tool response: {error}"))?;
+    if bytes == 0 || line.trim().is_empty() {
+        return Err("host tool bridge closed without a response".to_string());
+    }
+    serde_json::from_str(line.trim())
+        .map_err(|error| format!("invalid host tool response: {error}"))
+}
+
+fn expect_probe_response(response: Result<HostResponse, String>) -> Result<HostProbe, String> {
+    match response? {
+        HostResponse::Probe(probe) => Ok(probe),
+        HostResponse::Error { message } => Err(message),
+        other => Err(format!(
+            "unexpected host tool bridge response to probe: {other:?}"
+        )),
+    }
+}
+
+fn expect_run_response(response: Result<HostResponse, String>) -> Result<HostRunResult, String> {
+    match response? {
+        HostResponse::Run(result) => Ok(result),
+        HostResponse::Error { message } => Err(message),
+        other => Err(format!(
+            "unexpected host tool bridge response to run: {other:?}"
+        )),
+    }
+}
+
+fn expect_install_response(
+    response: Result<HostResponse, String>,
+) -> Result<HostInstallResult, String> {
+    match response? {
+        HostResponse::Install(result) => Ok(result),
+        HostResponse::Error { message } => Err(message),
+        other => Err(format!(
+            "unexpected host tool bridge response to install: {other:?}"
+        )),
+    }
+}
+
+/// Select the host tool backend configured through the process environment.
+///
+/// TCP (`UNICRON_HOST_TOOLS_TCP`) takes priority over the Unix socket
+/// (`UNICRON_HOST_TOOLS_SOCKET` on Unix builds). `UNICRON_HOST_TOOLS_TOKEN`,
+/// when non-empty, authenticates the selected backend.
+pub fn backend_from_env() -> Option<Arc<dyn HostToolBackend>> {
+    let tcp = std::env::var(ENV_HOST_TOOLS_TCP).ok();
+    let socket = std::env::var(ENV_HOST_TOOLS_SOCKET).ok();
+    let token = std::env::var(ENV_HOST_TOOLS_TOKEN).ok();
+    backend_from_values(tcp.as_deref(), socket.as_deref(), token.as_deref())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BackendConfig {
+    Tcp {
+        address: String,
+        token: Option<String>,
+    },
+    #[cfg(unix)]
+    Unix {
+        socket: PathBuf,
+        token: Option<String>,
+    },
+    None,
+}
+
+fn backend_config_from_values(
+    tcp: Option<&str>,
+    socket: Option<&str>,
+    token: Option<&str>,
+) -> BackendConfig {
+    let token = token.filter(|value| !value.is_empty()).map(str::to_string);
+    if let Some(address) = tcp.map(str::trim).filter(|value| !value.is_empty()) {
+        return BackendConfig::Tcp {
+            address: address.to_string(),
+            token: token.clone(),
+        };
+    }
+    #[cfg(unix)]
+    if let Some(socket_path) = socket.map(str::trim).filter(|value| !value.is_empty()) {
+        return BackendConfig::Unix {
+            socket: PathBuf::from(socket_path),
+            token,
+        };
+    }
+    #[cfg(not(unix))]
+    let _ = (socket, token);
+    BackendConfig::None
+}
+
+fn backend_from_values(
+    tcp: Option<&str>,
+    socket: Option<&str>,
+    token: Option<&str>,
+) -> Option<Arc<dyn HostToolBackend>> {
+    match backend_config_from_values(tcp, socket, token) {
+        BackendConfig::Tcp { address, token } => {
+            Some(Arc::new(TcpHostToolBackend::new(address, token)))
+        }
+        #[cfg(unix)]
+        BackendConfig::Unix { socket, token } => {
+            Some(Arc::new(UnixHostToolBackend::new(socket).with_token(token)))
+        }
+        BackendConfig::None => None,
     }
 }
 
@@ -316,7 +538,7 @@ impl LocalHostOperator {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_path_override(mut self, entries: Vec<String>) -> Self {
         self.path_override = Some(entries);
         self
@@ -339,18 +561,75 @@ impl LocalHostOperator {
                     .collect()
             })
             .unwrap_or_default();
-        if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-            let local_bin = PathBuf::from(home).join(".local/bin");
-            if !env_entries.iter().any(|entry| entry == &local_bin)
-                && !entries.iter().any(|entry| entry == &local_bin)
+
+        let mut defaults: Vec<PathBuf> = Vec::new();
+
+        #[cfg(target_os = "macos")]
+        {
+            for directory in [
+                "/opt/homebrew/bin",
+                "/opt/homebrew/sbin",
+                "/usr/local/bin",
+                "/opt/local/bin",
+                "/opt/local/sbin",
+            ] {
+                defaults.push(PathBuf::from(directory));
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            if let Some(home) = home_dir() {
+                defaults.push(home.join("scoop").join("shims"));
+            }
+            if let Some(local_app_data) =
+                std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty())
             {
-                entries.push(local_bin);
+                defaults.push(
+                    PathBuf::from(local_app_data)
+                        .join("Microsoft")
+                        .join("WindowsApps"),
+                );
+            }
+            if let Some(program_data) =
+                std::env::var_os("ProgramData").filter(|value| !value.is_empty())
+            {
+                defaults.push(PathBuf::from(program_data).join("chocolatey").join("bin"));
+            }
+        }
+
+        #[cfg(not(windows))]
+        if let Some(home) = home_dir() {
+            defaults.push(home.join(".local/bin"));
+        }
+
+        for directory in defaults {
+            if !env_entries.iter().any(|entry| entry == &directory)
+                && !entries.iter().any(|entry| entry == &directory)
+            {
+                entries.push(directory);
             }
         }
         entries.extend(env_entries);
         entries
     }
 
+    #[cfg(windows)]
+    fn resolve_executable(&self, name: &str) -> Option<PathBuf> {
+        let pathext = std::env::var("PATHEXT").ok();
+        let candidates = executable_candidate_names(name, pathext.as_deref());
+        for directory in self.host_path_entries() {
+            for candidate in &candidates {
+                let path = directory.join(candidate);
+                if is_executable_file(&path) {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(windows))]
     fn resolve_executable(&self, name: &str) -> Option<PathBuf> {
         for directory in self.host_path_entries() {
             let candidate = directory.join(name);
@@ -371,7 +650,9 @@ impl LocalHostOperator {
     }
 
     fn translate_cwd(&self, cwd: &Path) -> Result<PathBuf, String> {
-        if !cwd.is_absolute() {
+        let cwd_text = cwd.to_string_lossy();
+        let posix_absolute = cfg!(windows) && cwd_text.starts_with('/');
+        if !cwd.is_absolute() && !posix_absolute {
             return Err(format!(
                 "working directory `{}` must be an absolute path",
                 cwd.display()
@@ -380,7 +661,6 @@ impl LocalHostOperator {
         if self.maps.is_empty() {
             return Ok(cwd.to_path_buf());
         }
-        let cwd_text = cwd.to_string_lossy();
         let mut best: Option<(usize, &str, &str)> = None;
         for (container, host) in &self.maps {
             if let Some(rest) = match_mapped_prefix(&cwd_text, container) {
@@ -399,7 +679,7 @@ impl LocalHostOperator {
         if rest.is_empty() {
             Ok(PathBuf::from(host_prefix))
         } else {
-            Ok(PathBuf::from(host_prefix).join(rest))
+            Ok(PathBuf::from(host_prefix).join(host_rest_path(rest)))
         }
     }
 
@@ -441,12 +721,9 @@ impl LocalHostOperator {
             });
         };
         let path_entries = self.host_path_entries();
-        let path_value = path_entries
-            .iter()
-            .map(|entry| entry.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(":");
-        let mut command = Command::new(&executable);
+        let path_value = std::env::join_paths(path_entries.iter())
+            .map_err(|error| format!("failed to build host PATH for `{tool}`: {error}"))?;
+        let mut command = host_command(&executable);
         command
             .args(&args)
             .current_dir(&host_cwd)
@@ -468,38 +745,24 @@ impl LocalHostOperator {
     }
 
     async fn compute_plan(&self, tool: &str) -> Result<HostToolInstallRequest, String> {
-        let uid = host_uid();
-        let sudo_required = uid != 0;
-        let sudo_path = if sudo_required {
-            self.resolve_executable("sudo")
-        } else {
-            None
-        };
-        let passwordless = if !sudo_required {
-            true
-        } else if let Some(sudo) = sudo_path.as_deref() {
-            sudo_passwordless(sudo).await
-        } else {
-            false
-        };
-
         let Some((manager_name, _manager_path)) = self.detect_package_manager() else {
             let packages = curated_packages("none", tool);
             for package in &packages {
                 validate_package_name(package)?;
             }
+            let elevation = manager_elevation(self, "none").await;
+            let supported = PACKAGE_MANAGERS.join(", ");
             return Ok(HostToolInstallRequest {
                 tool: tool.to_string(),
                 package_manager: "none".to_string(),
                 packages,
                 install_command: String::new(),
                 requires_approval: true,
-                sudo_required,
-                reason: Some(
-                    "no supported package manager (apt-get, dnf, yum, apk, pacman) was found on \
-                     the host PATH; install the tool manually or install a supported manager"
-                        .to_string(),
-                ),
+                sudo_required: elevation.sudo_required,
+                reason: Some(format!(
+                    "no supported package manager ({supported}) was found on the host PATH; \
+                     install the tool manually or install a supported manager"
+                )),
             });
         };
 
@@ -508,25 +771,16 @@ impl LocalHostOperator {
             validate_package_name(package)?;
         }
         let argv = manager_argv(manager_name, &packages);
-        let install_command = display_install_command(sudo_required, manager_name, &argv);
-        let mut requires_approval = !passwordless;
-        let mut reason = None;
-        if sudo_required && sudo_path.is_none() {
-            requires_approval = true;
-            reason = Some(
-                "sudo was not found on the host PATH; install the package manually or run the \
-                 host bridge as root"
-                    .to_string(),
-            );
-        }
+        let elevation = manager_elevation(self, manager_name).await;
+        let install_command = display_install_command(elevation.sudo_required, manager_name, &argv);
         Ok(HostToolInstallRequest {
             tool: tool.to_string(),
             package_manager: manager_name.to_string(),
             packages,
             install_command,
-            requires_approval,
-            sudo_required,
-            reason,
+            requires_approval: elevation.requires_approval,
+            sudo_required: elevation.sudo_required,
+            reason: elevation.reason,
         })
     }
 
@@ -567,13 +821,12 @@ impl LocalHostOperator {
             validate_package_name(package)?;
         }
         let argv = manager_argv(manager_name, &packages);
-        let uid = host_uid();
+        let elevation = manager_elevation(self, manager_name).await;
         let secret = password.filter(|value| !value.is_empty());
-        let command_display = display_install_command(uid != 0, manager_name, &argv);
+        let command_display = display_install_command(elevation.sudo_required, manager_name, &argv);
 
-        let (status, stdout, stderr) = if uid == 0 {
-            run_capture(&manager_path, &argv, None, manager_name).await?
-        } else {
+        #[cfg(unix)]
+        let (status, stdout, stderr) = if elevation.sudo_required {
             let Some(sudo_path) = self.resolve_executable("sudo") else {
                 let message = format!(
                     "sudo was not found on the host PATH; cannot install host tool `{tool}`; \
@@ -622,7 +875,13 @@ impl LocalHostOperator {
                     credentials_required: true,
                 });
             }
+        } else {
+            run_capture(&manager_path, &argv, None, manager_name).await?
         };
+
+        #[cfg(not(unix))]
+        let (status, stdout, stderr) =
+            run_capture(&manager_path, &argv, None, manager_name).await?;
 
         let reprobe = self.probe(tool).await?;
         let available = reprobe.available;
@@ -664,16 +923,110 @@ impl LocalHostOperator {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManagerElevation {
+    sudo_required: bool,
+    requires_approval: bool,
+    reason: Option<String>,
+}
+
+#[cfg(unix)]
+async fn manager_elevation(operator: &LocalHostOperator, manager: &str) -> ManagerElevation {
+    if manager == "brew" {
+        if host_uid() == 0 {
+            ManagerElevation {
+                sudo_required: false,
+                requires_approval: true,
+                reason: Some(
+                    "Homebrew must not run as root; run the host bridge as a regular user"
+                        .to_string(),
+                ),
+            }
+        } else {
+            ManagerElevation {
+                sudo_required: false,
+                requires_approval: false,
+                reason: None,
+            }
+        }
+    } else if host_uid() == 0 {
+        ManagerElevation {
+            sudo_required: false,
+            requires_approval: false,
+            reason: None,
+        }
+    } else {
+        match operator.resolve_executable("sudo") {
+            Some(sudo) if sudo_passwordless(&sudo).await => ManagerElevation {
+                sudo_required: true,
+                requires_approval: false,
+                reason: None,
+            },
+            Some(_) => ManagerElevation {
+                sudo_required: true,
+                requires_approval: true,
+                reason: None,
+            },
+            None => ManagerElevation {
+                sudo_required: true,
+                requires_approval: true,
+                reason: Some(
+                    "sudo was not found on the host PATH; install the package manually or run \
+                     the host bridge as root"
+                        .to_string(),
+                ),
+            },
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn manager_elevation(_operator: &LocalHostOperator, manager: &str) -> ManagerElevation {
+    let (requires_approval, reason) = match manager {
+        "scoop" => (false, None),
+        "winget" => (
+            true,
+            Some(
+                "Windows installs via winget may require elevation; approve installation to run \
+                 it on the host"
+                    .to_string(),
+            ),
+        ),
+        "choco" => (
+            true,
+            Some(
+                "Chocolatey installs usually require administrator elevation; approve \
+                 installation to run it on the host"
+                    .to_string(),
+            ),
+        ),
+        other => (
+            true,
+            Some(format!(
+                "installing via `{other}` may require elevation; approve installation to run it \
+                 on the host"
+            )),
+        ),
+    };
+    ManagerElevation {
+        sudo_required: false,
+        requires_approval,
+        reason,
+    }
+}
+
 /// Run the host tool bridge on `socket`, serving requests until the accept
-/// loop fails.
+/// loop fails. A configured `token` authenticates every request.
 ///
 /// `maps` translates container project-path prefixes to host prefixes, and
-/// `extra_path` is an optional colon-separated list of additional PATH entries
-/// prepended (in order) to the host PATH.
+/// `extra_path` is an optional platform-separated list of additional PATH
+/// entries prepended (in order) to the host PATH.
+#[cfg(unix)]
 pub async fn run_host_bridge(
     socket: PathBuf,
     maps: Vec<(String, String)>,
     extra_path: Option<String>,
+    token: Option<String>,
 ) -> Result<(), String> {
     if let Some(parent) = socket.parent()
         && !parent.as_os_str().is_empty()
@@ -701,7 +1054,6 @@ pub async fn run_host_bridge(
             socket.display()
         )
     })?;
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let permissions = std::fs::Permissions::from_mode(0o600);
@@ -713,20 +1065,7 @@ pub async fn run_host_bridge(
         })?;
     }
 
-    let extra_entries = extra_path
-        .map(|value| {
-            value
-                .split(':')
-                .filter(|entry| !entry.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let operator = LocalHostOperator::new()
-        .with_maps(maps)
-        .with_extra_path(extra_entries);
-    let operator = std::sync::Arc::new(operator);
-
+    let operator = bridge_operator(maps, extra_path);
     loop {
         let (stream, _address) = listener.accept().await.map_err(|error| {
             format!(
@@ -734,34 +1073,118 @@ pub async fn run_host_bridge(
                 socket.display()
             )
         })?;
-        let operator = std::sync::Arc::clone(&operator);
+        let operator = Arc::clone(&operator);
+        let token = token.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle_bridge_connection(stream, &operator).await {
+            if let Err(error) = handle_bridge_connection(stream, &operator, token.as_deref()).await
+            {
                 // Connection errors contain only transport/protocol details;
-                // request payloads (which may carry a password) are never
-                // logged.
+                // request payloads (which may carry a password) and tokens
+                // are never logged.
                 eprintln!("unicron host bridge: connection error: {error}");
             }
         });
     }
 }
 
-async fn handle_bridge_connection(
-    stream: UnixStream,
-    operator: &LocalHostOperator,
+/// Run the host tool bridge on an authenticated TCP listener.
+///
+/// Refuses to start without a non-empty `token`, binds `address`, and serves
+/// the same newline-delimited JSON protocol as [`run_host_bridge`].
+pub async fn run_host_bridge_tcp(
+    address: String,
+    token: String,
+    maps: Vec<(String, String)>,
+    extra_path: Option<String>,
 ) -> Result<(), String> {
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-    let bytes = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|error| format!("failed to read host tool request: {error}"))?;
-    if bytes == 0 {
-        return Ok(());
+    if token.trim().is_empty() {
+        return Err(format!(
+            "host tool TCP bridge requires a non-empty {ENV_HOST_TOOLS_TOKEN} token"
+        ));
     }
-    let response = match serde_json::from_str::<HostRequest>(line.trim()) {
-        Ok(request) => dispatch_host_request(operator, request).await,
+    let listener = TcpListener::bind(&address)
+        .await
+        .map_err(|error| format!("failed to bind host tool TCP bridge at `{address}`: {error}"))?;
+    let operator = bridge_operator(maps, extra_path);
+    serve_tcp_listener(listener, operator, Some(token)).await
+}
+
+/// Serve the bridge protocol on an already-bound TCP listener.
+async fn serve_tcp_listener(
+    listener: TcpListener,
+    operator: Arc<LocalHostOperator>,
+    token: Option<String>,
+) -> Result<(), String> {
+    let local_address = listener
+        .local_addr()
+        .map(|address| address.to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string());
+    loop {
+        let (stream, peer) = listener.accept().await.map_err(|error| {
+            format!("host tool TCP bridge accept failed at `{local_address}`: {error}")
+        })?;
+        let operator = Arc::clone(&operator);
+        let token = token.clone();
+        tokio::spawn(async move {
+            if let Err(error) = handle_bridge_connection(stream, &operator, token.as_deref()).await
+            {
+                // Connection errors contain only transport/protocol details;
+                // request payloads and tokens are never logged.
+                eprintln!("unicron host bridge: connection error from {peer}: {error}");
+            }
+        });
+    }
+}
+
+fn bridge_operator(
+    maps: Vec<(String, String)>,
+    extra_path: Option<String>,
+) -> Arc<LocalHostOperator> {
+    let extra_entries = extra_path
+        .map(|value| {
+            std::env::split_paths(&value)
+                .filter(|entry| !entry.as_os_str().is_empty())
+                .map(|entry| entry.to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    Arc::new(
+        LocalHostOperator::new()
+            .with_maps(maps)
+            .with_extra_path(extra_entries),
+    )
+}
+
+async fn handle_bridge_connection<S>(
+    mut stream: S,
+    operator: &LocalHostOperator,
+    token: Option<&str>,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let mut line = String::new();
+    {
+        let mut reader = BufReader::new(&mut stream);
+        let bytes = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|error| format!("failed to read host tool request: {error}"))?;
+        if bytes == 0 {
+            return Ok(());
+        }
+    }
+    let response = match serde_json::from_str::<HostEnvelope>(line.trim()) {
+        Ok(envelope) => {
+            if token_matches(token, envelope.token.as_deref()) {
+                dispatch_host_request(operator, envelope.request).await
+            } else {
+                HostResponse::Error {
+                    message: "host tool bridge request unauthorized: missing or invalid token"
+                        .to_string(),
+                }
+            }
+        }
         Err(error) => HostResponse::Error {
             message: format!("invalid host tool request: {error}"),
         },
@@ -769,15 +1192,34 @@ async fn handle_bridge_connection(
     let mut encoded = serde_json::to_string(&response)
         .map_err(|error| format!("failed to encode host tool response: {error}"))?;
     encoded.push('\n');
-    writer
+    stream
         .write_all(encoded.as_bytes())
         .await
         .map_err(|error| format!("failed to write host tool response: {error}"))?;
-    writer
+    stream
         .flush()
         .await
         .map_err(|error| format!("failed to flush host tool response: {error}"))?;
     Ok(())
+}
+
+fn token_matches(configured: Option<&str>, provided: Option<&str>) -> bool {
+    match configured {
+        None => true,
+        Some(expected) => provided
+            .is_some_and(|provided| constant_time_eq(expected.as_bytes(), provided.as_bytes())),
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left_byte, right_byte) in left.iter().zip(right.iter()) {
+        diff |= left_byte ^ right_byte;
+    }
+    diff == 0
 }
 
 async fn dispatch_host_request(operator: &LocalHostOperator, request: HostRequest) -> HostResponse {
@@ -801,18 +1243,19 @@ async fn dispatch_host_request(operator: &LocalHostOperator, request: HostReques
     }
 }
 
-/// Execute a host tool through the configured bridge socket, returning the
+/// Execute a host tool through the configured bridge transport, returning the
 /// process exit code (or 125/127 on bridge/missing-tool failures).
 pub async fn run_host_exec(tool: String, args: Vec<String>) -> i32 {
-    let socket = match std::env::var(ENV_HOST_TOOLS_SOCKET) {
-        Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
-        _ => {
-            eprintln!(
-                "unicron host-exec: {ENV_HOST_TOOLS_SOCKET} is not set; start `unicron \
-                 host-bridge` on the host or configure the host bridge socket"
-            );
-            return 125;
-        }
+    let Some(backend) = backend_from_env() else {
+        let mut message = format!(
+            "unicron host-exec: no host tool bridge configured; set {ENV_HOST_TOOLS_TCP} (with \
+             {ENV_HOST_TOOLS_TOKEN})"
+        );
+        #[cfg(unix)]
+        message.push_str(&format!(" or {ENV_HOST_TOOLS_SOCKET}"));
+        message.push_str("; start `unicron host-bridge` on the host");
+        eprintln!("{message}");
+        return 125;
     };
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
@@ -821,7 +1264,6 @@ pub async fn run_host_exec(tool: String, args: Vec<String>) -> i32 {
             return 125;
         }
     };
-    let backend = UnixHostToolBackend::new(socket);
     match backend.run(&tool, args, cwd).await {
         Ok(result) => {
             if result.missing {
@@ -931,6 +1373,42 @@ fn curated_packages(manager: &str, tool: &str) -> Vec<String> {
             "mvn" => "maven",
             _ => tool,
         },
+        "brew" => match tool {
+            "tar" => "gnu-tar",
+            "zip" => "zip",
+            "unzip" => "unzip",
+            "gzip" => "gzip",
+            "jar" | "javac" | "java" => "openjdk",
+            "mvn" => "maven",
+            _ => tool,
+        },
+        "port" => match tool {
+            "tar" => "gnutar",
+            "zip" => "zip",
+            "unzip" => "unzip",
+            "gzip" => "gzip",
+            "jar" | "javac" | "java" => "openjdk21",
+            "mvn" => "maven",
+            _ => tool,
+        },
+        "winget" => match tool {
+            "tar" => "GnuWin32.Tar",
+            "zip" => "GnuWin32.Zip",
+            "unzip" => "GnuWin32.Unzip",
+            "gzip" => "GnuWin32.Gzip",
+            "jar" | "javac" | "java" => "Microsoft.OpenJDK.21",
+            "mvn" => "Apache.Maven",
+            _ => tool,
+        },
+        "choco" | "scoop" => match tool {
+            "tar" => "tar",
+            "zip" => "zip",
+            "unzip" => "unzip",
+            "gzip" => "gzip",
+            "jar" | "javac" | "java" => "openjdk",
+            "mvn" => "maven",
+            _ => tool,
+        },
         _ => tool,
     };
     vec![package.to_string()]
@@ -938,17 +1416,36 @@ fn curated_packages(manager: &str, tool: &str) -> Vec<String> {
 
 /// Build the package manager argv (without the manager executable itself).
 fn manager_argv(manager: &str, packages: &[String]) -> Vec<String> {
-    let mut argv: Vec<String> = match manager {
+    let leading: Vec<&str> = match manager {
         "apt-get" => vec!["install", "-y", "--no-install-recommends"],
         "dnf" | "yum" => vec!["install", "-y"],
         "apk" => vec!["add", "--no-cache"],
         "pacman" => vec!["-S", "--noconfirm"],
+        "brew" => vec!["install"],
+        "port" => vec!["-N", "install"],
+        "scoop" => vec!["install"],
+        "choco" => vec!["install", "-y"],
+        "winget" => vec!["install", "--id"],
         _ => Vec::new(),
+    };
+    let mut argv: Vec<String> = leading.into_iter().map(str::to_string).collect();
+    if manager == "winget" {
+        if let Some(first) = packages.first() {
+            argv.push(first.clone());
+            argv.extend(
+                [
+                    "--exact",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements",
+                    "--disable-interactivity",
+                ]
+                .into_iter()
+                .map(str::to_string),
+            );
+        }
+    } else {
+        argv.extend(packages.iter().cloned());
     }
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    argv.extend(packages.iter().cloned());
     argv
 }
 
@@ -979,6 +1476,104 @@ fn match_mapped_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
         .and_then(|rest| rest.strip_prefix('/'))
 }
 
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let key = "USERPROFILE";
+    #[cfg(not(windows))]
+    let key = "HOME";
+    std::env::var_os(key)
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+fn host_rest_path(rest: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let mut path = PathBuf::new();
+        for component in rest.split('/').filter(|component| !component.is_empty()) {
+            path.push(component);
+        }
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(rest)
+    }
+}
+
+/// Split `PATHEXT` into normalized executable suffixes, skipping duplicates
+/// case-insensitively. Defaults to the standard Windows suffixes when unset.
+#[cfg(any(windows, test))]
+fn executable_suffixes(pathext: Option<&str>) -> Vec<String> {
+    const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+    let raw = pathext.unwrap_or(DEFAULT_PATHEXT);
+    let mut suffixes: Vec<String> = Vec::new();
+    for part in raw.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let suffix = if part.starts_with('.') {
+            part.to_string()
+        } else {
+            format!(".{part}")
+        };
+        if !suffixes
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&suffix))
+        {
+            suffixes.push(suffix);
+        }
+    }
+    suffixes
+}
+
+/// Candidate executable file names in Windows lookup order: the exact name
+/// first when it already has a known executable suffix, then the name with
+/// each `PATHEXT` suffix appended.
+#[cfg(any(windows, test))]
+fn executable_candidate_names(name: &str, pathext: Option<&str>) -> Vec<String> {
+    let suffixes = executable_suffixes(pathext);
+    let mut candidates: Vec<String> = Vec::new();
+    let has_known_extension = suffixes.iter().any(|suffix| {
+        name.len() > suffix.len()
+            && name
+                .get(name.len() - suffix.len()..)
+                .is_some_and(|extension| extension.eq_ignore_ascii_case(suffix))
+    });
+    if has_known_extension {
+        candidates.push(name.to_string());
+    }
+    for suffix in suffixes {
+        let candidate = format!("{name}{suffix}");
+        if !candidates
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&candidate))
+        {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
+/// Build a command for a host executable or package manager. On Windows,
+/// `.cmd` and `.bat` scripts are launched through `cmd.exe /C`.
+fn host_command(program: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        let extension = program
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        if extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat") {
+            let mut command = Command::new("cmd.exe");
+            command.arg("/C").arg(program);
+            return command;
+        }
+    }
+    Command::new(program)
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -1000,6 +1595,7 @@ fn is_executable_file(path: &Path) -> bool {
 /// Effective uid of the host process: `/proc/self/status`'s `Uid:` line,
 /// falling back to `id -u`. A non-zero conservative fallback keeps approval
 /// gates engaged if neither source is readable.
+#[cfg(unix)]
 fn host_uid() -> u32 {
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
@@ -1020,6 +1616,7 @@ fn host_uid() -> u32 {
     u32::MAX
 }
 
+#[cfg(unix)]
 async fn sudo_passwordless(sudo: &Path) -> bool {
     let mut command = Command::new(sudo);
     command
@@ -1041,13 +1638,20 @@ async fn run_capture(
     stdin_bytes: Option<Vec<u8>>,
     manager: &str,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
-    let mut command = Command::new(program);
+    let mut command = host_command(program);
     command
         .args(args)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .env("NO_COLOR", "1");
     if manager == "apt-get" {
         command.env("DEBIAN_FRONTEND", "noninteractive");
+    }
+    if manager == "brew" {
+        command
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+            .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+            .env("NONINTERACTIVE", "1");
     }
     let output = if let Some(mut bytes) = stdin_bytes {
         command.stdin(std::process::Stdio::piped());
@@ -1175,6 +1779,36 @@ mod tests {
     }
 
     #[test]
+    fn curated_mappings_cover_macos_and_windows_managers() {
+        assert_eq!(curated_packages("brew", "tar"), vec!["gnu-tar"]);
+        assert_eq!(curated_packages("brew", "zip"), vec!["zip"]);
+        assert_eq!(curated_packages("brew", "unzip"), vec!["unzip"]);
+        assert_eq!(curated_packages("brew", "gzip"), vec!["gzip"]);
+        assert_eq!(curated_packages("brew", "java"), vec!["openjdk"]);
+        assert_eq!(curated_packages("brew", "mvn"), vec!["maven"]);
+        assert_eq!(curated_packages("brew", "ripgrep"), vec!["ripgrep"]);
+
+        assert_eq!(curated_packages("port", "tar"), vec!["gnutar"]);
+        assert_eq!(curated_packages("port", "javac"), vec!["openjdk21"]);
+        assert_eq!(curated_packages("port", "mvn"), vec!["maven"]);
+
+        assert_eq!(curated_packages("winget", "tar"), vec!["GnuWin32.Tar"]);
+        assert_eq!(curated_packages("winget", "zip"), vec!["GnuWin32.Zip"]);
+        assert_eq!(curated_packages("winget", "unzip"), vec!["GnuWin32.Unzip"]);
+        assert_eq!(curated_packages("winget", "gzip"), vec!["GnuWin32.Gzip"]);
+        assert_eq!(
+            curated_packages("winget", "jar"),
+            vec!["Microsoft.OpenJDK.21"]
+        );
+        assert_eq!(curated_packages("winget", "mvn"), vec!["Apache.Maven"]);
+        assert_eq!(curated_packages("winget", "rg"), vec!["rg"]);
+
+        assert_eq!(curated_packages("choco", "java"), vec!["openjdk"]);
+        assert_eq!(curated_packages("scoop", "mvn"), vec!["maven"]);
+        assert_eq!(curated_packages("scoop", "zip"), vec!["zip"]);
+    }
+
+    #[test]
     fn manager_argv_matches_package_managers() {
         let packages = vec!["zip".to_string()];
         assert_eq!(
@@ -1190,6 +1824,135 @@ mod tests {
         assert_eq!(
             manager_argv("pacman", &packages),
             vec!["-S", "--noconfirm", "zip"]
+        );
+        assert_eq!(manager_argv("brew", &packages), vec!["install", "zip"]);
+        assert_eq!(
+            manager_argv("port", &packages),
+            vec!["-N", "install", "zip"]
+        );
+        assert_eq!(manager_argv("scoop", &packages), vec!["install", "zip"]);
+        assert_eq!(
+            manager_argv("choco", &packages),
+            vec!["install", "-y", "zip"]
+        );
+        let winget = manager_argv("winget", &packages);
+        assert_eq!(
+            winget,
+            vec![
+                "install",
+                "--id",
+                "zip",
+                "--exact",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ]
+        );
+        let many = vec!["Apache.Maven".to_string(), "Extra.Package".to_string()];
+        let winget_many = manager_argv("winget", &many);
+        assert!(winget_many.contains(&"Apache.Maven".to_string()));
+        assert!(!winget_many.contains(&"Extra.Package".to_string()));
+    }
+
+    #[test]
+    fn display_install_command_prefixes_sudo_only_when_required() {
+        let packages = vec!["Apache.Maven".to_string()];
+        let argv = manager_argv("winget", &packages);
+        let command = display_install_command(false, "winget", &argv);
+        assert!(!command.starts_with("sudo "), "{command}");
+        assert!(
+            command.starts_with("winget install --id Apache.Maven"),
+            "{command}"
+        );
+
+        let brew_argv = manager_argv("brew", &packages);
+        let brew_command = display_install_command(false, "brew", &brew_argv);
+        assert!(!brew_command.starts_with("sudo "), "{brew_command}");
+
+        let sudo_command = display_install_command(
+            true,
+            "port",
+            &["-N".to_string(), "install".to_string(), "zip".to_string()],
+        );
+        assert_eq!(sudo_command, "sudo port -N install zip");
+    }
+
+    #[test]
+    fn token_matching_is_constant_time_and_enforced() {
+        assert!(constant_time_eq(b"shared", b"shared"));
+        assert!(!constant_time_eq(b"shared", b"secreT"));
+        assert!(!constant_time_eq(b"shared", b"share"));
+        assert!(token_matches(None, None));
+        assert!(token_matches(None, Some("anything")));
+        assert!(token_matches(Some("shared"), Some("shared")));
+        assert!(!token_matches(Some("shared"), Some("wrong")));
+        assert!(!token_matches(Some("shared"), None));
+        assert!(!token_matches(Some("shared"), Some("")));
+    }
+
+    #[test]
+    fn backend_selection_prioritizes_tcp_over_socket() {
+        let token = Some("secret");
+        assert_eq!(
+            backend_config_from_values(
+                Some(" host.docker.internal:7000 "),
+                Some("/tmp/host.sock"),
+                token
+            ),
+            BackendConfig::Tcp {
+                address: "host.docker.internal:7000".to_string(),
+                token: Some("secret".to_string()),
+            }
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            backend_config_from_values(Some("  "), Some("/tmp/host.sock"), token),
+            BackendConfig::Unix {
+                socket: PathBuf::from("/tmp/host.sock"),
+                token: Some("secret".to_string()),
+            }
+        );
+        #[cfg(not(unix))]
+        assert_eq!(
+            backend_config_from_values(Some("  "), Some("/tmp/host.sock"), token),
+            BackendConfig::None
+        );
+        assert_eq!(
+            backend_config_from_values(Some(""), Some(""), Some("")),
+            BackendConfig::None
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            backend_config_from_values(None, Some("/tmp/host.sock"), None),
+            BackendConfig::Unix {
+                socket: PathBuf::from("/tmp/host.sock"),
+                token: None,
+            }
+        );
+    }
+
+    #[test]
+    fn executable_candidate_names_follow_pathext() {
+        let names = executable_candidate_names("java", None);
+        assert_eq!(names, vec!["java.COM", "java.EXE", "java.BAT", "java.CMD"]);
+        let names = executable_candidate_names("java.exe", Some(".EXE;.CMD"));
+        assert_eq!(names, vec!["java.exe", "java.exe.EXE", "java.exe.CMD"]);
+        let names = executable_candidate_names("mvn", Some(".cmd;.bat;.CMD;"));
+        assert_eq!(names, vec!["mvn.cmd", "mvn.bat"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_map_translates_posix_container_cwd() {
+        let operator = LocalHostOperator::new().with_maps(vec![(
+            "/projects".to_string(),
+            r"C:\Users\operator\project".to_string(),
+        )]);
+        assert_eq!(
+            operator
+                .translate_cwd(Path::new("/projects/HelloWorld"))
+                .unwrap(),
+            PathBuf::from(r"C:\Users\operator\project").join("HelloWorld")
         );
     }
 
@@ -1241,20 +2004,46 @@ mod tests {
             },
         ];
         for request in &requests {
-            let json = serde_json::to_string(request).unwrap();
-            let decoded: HostRequest = serde_json::from_str(&json).unwrap();
-            assert_eq!(&decoded, request);
+            let envelope = HostEnvelope {
+                token: None,
+                request: request.clone(),
+            };
+            let json = serde_json::to_string(&envelope).unwrap();
+            assert!(!json.contains("\"token\""), "{json}");
+            let decoded: HostEnvelope = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.request, *request);
+            assert!(decoded.token.is_none());
         }
+        let probe_json = serde_json::to_string(&HostEnvelope {
+            token: None,
+            request: requests[0].clone(),
+        })
+        .unwrap();
+        assert!(probe_json.contains("\"op\":\"probe\""), "{probe_json}");
+        assert!(probe_json.contains("\"request\""), "{probe_json}");
+        let run_json = serde_json::to_string(&HostEnvelope {
+            token: None,
+            request: requests[1].clone(),
+        })
+        .unwrap();
+        assert!(run_json.contains("\"op\":\"run\""), "{run_json}");
+
+        let with_token = HostEnvelope {
+            token: Some("shared-secret".to_string()),
+            request: requests[0].clone(),
+        };
+        let token_json = serde_json::to_string(&with_token).unwrap();
         assert!(
-            serde_json::to_string(&requests[0])
-                .unwrap()
-                .contains("\"op\":\"probe\"")
+            token_json.contains("\"token\":\"shared-secret\""),
+            "{token_json}"
         );
-        assert!(
-            serde_json::to_string(&requests[1])
-                .unwrap()
-                .contains("\"op\":\"run\"")
-        );
+        let decoded: HostEnvelope = serde_json::from_str(&token_json).unwrap();
+        assert_eq!(decoded.request, requests[0]);
+        assert_eq!(decoded.token.as_deref(), Some("shared-secret"));
+        let debug = format!("{with_token:?}");
+        assert!(!debug.contains("shared-secret"), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
+        assert!(debug.contains("Probe"), "{debug}");
 
         let responses = vec![
             HostResponse::Probe(HostProbe {
@@ -1712,6 +2501,7 @@ mod tests {
             socket.clone(),
             Vec::new(),
             Some(extra_string.clone()),
+            None,
         ));
         let backend = UnixHostToolBackend::new(socket.clone());
         let mut ready = None;
@@ -1799,5 +2589,129 @@ mod tests {
 
         bridge.abort();
         let _ = bridge.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_bridge_with_token_refuses_missing_and_wrong_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let bridge = tokio::spawn(run_host_bridge(
+            socket.clone(),
+            Vec::new(),
+            None,
+            Some("unix-shared-secret".to_string()),
+        ));
+        let authed = UnixHostToolBackend::new(socket.clone())
+            .with_token(Some("unix-shared-secret".to_string()));
+        let mut ready = None;
+        for _ in 0..200 {
+            match authed.probe("sh").await {
+                Ok(probe) => {
+                    ready = Some(probe);
+                    break;
+                }
+                Err(_) => {
+                    if bridge.is_finished() {
+                        panic!("host bridge stopped before accepting connections");
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+        assert!(ready.expect("host bridge became ready").available);
+
+        let missing = UnixHostToolBackend::new(socket.clone());
+        let error = missing.probe("sh").await.unwrap_err();
+        assert!(error.contains("unauthorized"), "{error}");
+        assert!(!error.contains("unix-shared-secret"), "{error}");
+
+        let wrong = UnixHostToolBackend::new(socket).with_token(Some("wrong".to_string()));
+        let error = wrong.probe("sh").await.unwrap_err();
+        assert!(error.contains("unauthorized"), "{error}");
+
+        bridge.abort();
+        let _ = bridge.await;
+    }
+
+    #[tokio::test]
+    async fn tcp_bridge_rejects_empty_token_before_binding() {
+        let error = run_host_bridge_tcp(
+            "127.0.0.1:99999".to_string(),
+            "   ".to_string(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("requires a non-empty"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tcp_bridge_requires_token_and_refuses_unauthorized_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker.txt");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let operator = Arc::new(LocalHostOperator::new());
+        let token = "tcp-shared-secret".to_string();
+        let server_token = token.clone();
+        let bridge = tokio::spawn(async move {
+            serve_tcp_listener(listener, operator, Some(server_token)).await
+        });
+        tokio::task::yield_now().await;
+
+        let authed = TcpHostToolBackend::new(address.clone(), Some(token.clone()));
+        let probe = authed.probe("sh").await.unwrap();
+        assert!(probe.available);
+        let run = authed
+            .run(
+                "sh",
+                vec!["-c".to_string(), "exit 4".to_string()],
+                dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.exit_code, Some(4));
+        assert!(!run.missing);
+
+        let marker_command = format!("printf x > '{}'", marker.display());
+        let no_token = TcpHostToolBackend::new(address.clone(), None);
+        let error = no_token
+            .run(
+                "sh",
+                vec!["-c".to_string(), marker_command.clone()],
+                dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("unauthorized"), "{error}");
+        assert!(!error.contains(&token), "{error}");
+        assert!(!marker.exists());
+
+        let wrong = TcpHostToolBackend::new(address.clone(), Some("wrong-token".to_string()));
+        let error = wrong.probe("sh").await.unwrap_err();
+        assert!(error.contains("unauthorized"), "{error}");
+        assert!(!error.contains(&token), "{error}");
+        let error = wrong
+            .run(
+                "sh",
+                vec!["-c".to_string(), marker_command],
+                dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("unauthorized"), "{error}");
+        assert!(!error.contains("wrong-token"), "{error}");
+        assert!(!marker.exists());
+
+        bridge.abort();
+        let _ = bridge.await;
+
+        let closed = TcpHostToolBackend::new(address.clone(), Some(token));
+        let error = closed.probe("sh").await.unwrap_err();
+        assert!(error.contains("TCP"), "{error}");
+        assert!(error.contains(&address), "{error}");
     }
 }

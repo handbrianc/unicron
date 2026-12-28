@@ -1,0 +1,7 @@
+# Tasks
+
+- [x] 1.1 Hosttools transport: wrap requests in a token envelope, add constant-time token verification, `TcpHostToolBackend`, authenticated TCP bridge listener, `cfg(unix)` gating of Unix-socket code, backend selection from env (`UNICRON_HOST_TOOLS_TCP` > socket > direct), and tests for token refusal/TCP roundtrip/Unix compatibility.
+- [x] 1.2 Platform operators: add Homebrew/port and winget/choco/scoop package detection, curated mappings, argv, and elevation rules; platform-aware PATH splitting/joining and default tool dirs; Windows `PATHEXT` executable resolution and `.cmd`/`.bat` invocation; Windows absolute host paths in `--map`; Windows path translation; unit tests for all manager tables/argv/validation and platform helpers.
+- [x] 1.3 CLI/server wiring/Compose: add `host-bridge --tcp`, token env handling, Windows default transport, cross-platform `--map` parsing, exact backend selection in `server/src/real.rs`, and Compose `UNICRON_HOST_TOOLS_TCP`/`UNICRON_HOST_TOOLS_TOKEN` env.
+- [x] 1.4 Docs/config: document Linux socket and macOS/Windows TCP setup in `README.md`, update `openspec/config.yaml` context, and keep password-only-when-sudo-required UI behavior tested.
+- [x] 1.5 Validate: `cargo fmt --all -- --check`, workspace clippy, hydrate clippy, workspace tests, Playwright suite, native Windows/macOS compile checks where targets/toolchains are available, strict OpenSpec validation; archive change, commit, push, open PR, merge, and deploy.
