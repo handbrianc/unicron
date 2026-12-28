@@ -123,18 +123,25 @@ enum ConfigCommand {
 
 #[derive(clap::Args)]
 struct HostBridgeArgs {
-    /// Unix socket path the bridge listens on (default
+    /// Unix socket path the bridge listens on on Unix hosts (default
     /// `~/.local/share/unicron-host-tools/bridge.sock`)
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", conflicts_with = "tcp")]
     socket: Option<PathBuf>,
 
+    /// TCP listen address for macOS/Windows hosts or Docker Desktop
+    /// (`host:port`, for example `127.0.0.1:7890`); requires a non-empty
+    /// `UNICRON_HOST_TOOLS_TOKEN`. Default on Windows is `127.0.0.1:7890`.
+    #[arg(long, value_name = "ADDR")]
+    tcp: Option<String>,
+
     /// Container=host path prefix mapping for project commands (repeatable),
-    /// for example `--map /projects=/home/user/project`
+    /// for example `--map /projects=/home/user/project` or on Windows
+    /// `--map /projects=C:\Users\me\project`
     #[arg(long = "map", value_name = "CONTAINER=HOST")]
     maps: Vec<String>,
 
-    /// Colon-separated PATH prepended when resolving host tools (default adds
-    /// the bridge process PATH and `~/.local/bin`)
+    /// Platform-separated PATH prepended when resolving host tools (default
+    /// adds the bridge process PATH and common per-platform tool directories)
     #[arg(long, value_name = "PATH")]
     host_path: Option<String>,
 }
@@ -152,6 +159,7 @@ struct HostExecArgs {
 /// Default host-side socket path: `$HOME/.local/share/unicron-host-tools/bridge.sock`
 /// (or `/tmp/unicron-host-tools/bridge.sock` when HOME is unset). Compose
 /// mounts the host directory at `/run/unicron-host-tools`.
+#[cfg(unix)]
 fn default_host_bridge_socket() -> PathBuf {
     match std::env::var_os("HOME") {
         Some(home) if !home.is_empty() => {
@@ -161,6 +169,37 @@ fn default_host_bridge_socket() -> PathBuf {
     }
 }
 
+/// Whether `host` is an absolute host path on a POSIX or Windows host:
+/// Unix `/...`, Windows drive `C:\...` / `C:/...`, or a UNC `\\server\share`.
+fn is_absolute_host_path(host: &str) -> bool {
+    if host.starts_with('/') {
+        return true;
+    }
+    if host.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = host.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// Trim trailing separators from a host prefix while preserving roots
+/// (`/`, `C:\`, `C:/`, and UNC paths keep a meaningful prefix).
+fn trim_host_prefix(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    if bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+    {
+        return raw;
+    }
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() { raw } else { trimmed }
+}
+
 fn parse_host_path_maps(raw: &[String]) -> anyhow::Result<Vec<(String, String)>> {
     let mut maps = Vec::with_capacity(raw.len());
     for entry in raw {
@@ -168,13 +207,15 @@ fn parse_host_path_maps(raw: &[String]) -> anyhow::Result<Vec<(String, String)>>
             bail!("invalid --map `{entry}`: expected CONTAINER=HOST");
         };
         let container = container.trim_end_matches('/');
-        let host = host.trim_end_matches('/');
+        let host = trim_host_prefix(host);
         if container.is_empty()
             || host.is_empty()
             || !container.starts_with('/')
-            || !host.starts_with('/')
+            || !is_absolute_host_path(host)
         {
-            bail!("invalid --map `{entry}`: both prefixes must be absolute paths");
+            bail!(
+                "invalid --map `{entry}`: container prefix must be absolute POSIX and host prefix must be an absolute POSIX or Windows path"
+            );
         }
         maps.push((container.to_string(), host.to_string()));
     }
@@ -182,12 +223,56 @@ fn parse_host_path_maps(raw: &[String]) -> anyhow::Result<Vec<(String, String)>>
 }
 
 async fn host_bridge(args: HostBridgeArgs) -> anyhow::Result<()> {
-    let socket = args.socket.unwrap_or_else(default_host_bridge_socket);
     let maps = parse_host_path_maps(&args.maps)?;
-    eprintln!("unicron host-bridge listening on {}", socket.display());
-    unicron_server::hosttools::run_host_bridge(socket, maps, args.host_path)
+    let token = std::env::var(unicron_server::hosttools::ENV_HOST_TOOLS_TOKEN)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if let Some(address) = args.tcp {
+        let Some(token) = token else {
+            bail!(
+                "TCP host bridge requires a non-empty {}",
+                unicron_server::hosttools::ENV_HOST_TOOLS_TOKEN
+            );
+        };
+        eprintln!("unicron host-bridge listening on tcp://{address}");
+        return unicron_server::hosttools::run_host_bridge_tcp(
+            address,
+            token,
+            maps,
+            args.host_path,
+        )
         .await
-        .map_err(|error| anyhow!(error))
+        .map_err(|error| anyhow!(error));
+    }
+    #[cfg(unix)]
+    {
+        let socket = args.socket.unwrap_or_else(default_host_bridge_socket);
+        eprintln!("unicron host-bridge listening on {}", socket.display());
+        unicron_server::hosttools::run_host_bridge(socket, maps, args.host_path, token)
+            .await
+            .map_err(|error| anyhow!(error))
+    }
+    #[cfg(not(unix))]
+    {
+        if args.socket.is_some() {
+            bail!(
+                "Unix sockets are not supported on this platform; use --tcp <address> with {}",
+                unicron_server::hosttools::ENV_HOST_TOOLS_TOKEN
+            );
+        }
+        let Some(token) = token else {
+            bail!(
+                "TCP host bridge requires a non-empty {}",
+                unicron_server::hosttools::ENV_HOST_TOOLS_TOKEN
+            );
+        };
+        let address = "127.0.0.1:7890".to_string();
+        eprintln!("unicron host-bridge listening on tcp://{address}");
+        unicron_server::hosttools::run_host_bridge_tcp(address, token, maps, args.host_path)
+            .await
+            .map_err(|error| anyhow!(error))
+    }
 }
 
 #[tokio::main]
@@ -582,6 +667,59 @@ async fn serve() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_path_maps_accept_posix_and_windows_absolute_host_paths() {
+        let maps = parse_host_path_maps(&[
+            "/projects=/home/user/project/".to_string(),
+            "/projects=C:\\Users\\me\\project\\".to_string(),
+            "/projects=C:/Users/me/project".to_string(),
+            "/projects=\\\\server\\share\\project\\".to_string(),
+        ])
+        .expect("absolute maps parse");
+        assert_eq!(
+            maps,
+            vec![
+                ("/projects".to_string(), "/home/user/project".to_string()),
+                (
+                    "/projects".to_string(),
+                    "C:\\Users\\me\\project".to_string()
+                ),
+                ("/projects".to_string(), "C:/Users/me/project".to_string()),
+                (
+                    "/projects".to_string(),
+                    "\\\\server\\share\\project".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn host_path_maps_preserve_roots_and_reject_relative_paths() {
+        let maps = parse_host_path_maps(&[
+            "/projects=/".to_string(),
+            "/projects=C:\\".to_string(),
+            "/projects=C:/".to_string(),
+        ])
+        .expect("root maps parse");
+        assert_eq!(maps[0].1, "/");
+        assert_eq!(maps[1].1, "C:\\");
+        assert_eq!(maps[2].1, "C:/");
+
+        for bad in [
+            "relative=/tmp/project",
+            "/projects=relative/project",
+            "/projects=C:relative",
+            "C:/projects=C:/project",
+            "/projects=",
+            "no-separator",
+        ] {
+            assert!(
+                parse_host_path_maps(&[bad.to_string()]).is_err(),
+                "expected `{bad}` rejected"
+            );
+        }
+    }
+
     use super::*;
 
     /// The client crate deliberately does not depend on the config crate

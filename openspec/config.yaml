@@ -675,13 +675,24 @@ context: |
     initial `/fn/board` refetch before API-driven SSE assertions, reserving
     raw `page.goto` for no-JS, pre-paint, and theme-hydration tests.
 
-  ## Host tool bridge and installation approval (host-tools-on-host)
+  ## Host tool bridge and installation approval (host-tools-on-host, cross-platform-host-tools)
   - Host tool bridge: `unicron host-bridge` (host process over a Unix socket,
     default `~/.local/share/unicron-host-tools/bridge.sock` mounted at
-    `/run/unicron-host-tools/bridge.sock` in Compose; `--map
-    /projects=<host-projects>` maps container paths) probes and runs host
-    commands as argv without a shell and installs missing tools through the
-    host package manager (`apt-get`/`dnf`/`yum`/`apk`/`pacman`). A local
+    `/run/unicron-host-tools/bridge.sock` in Compose; or authenticated TCP via
+    `--tcp <addr>` plus a non-empty `UNICRON_HOST_TOOLS_TOKEN` for
+    macOS/Windows/Docker Desktop, with client env `UNICRON_HOST_TOOLS_TCP` >
+    socket > in-process direct backend priority; `--map
+    /projects=<host-projects>` accepts POSIX or Windows absolute host paths)
+    probes and runs host commands as argv without a shell and installs missing
+    tools through the platform package manager (`apt-get`/`dnf`/`yum`/`apk`/
+    `pacman` Linux, `brew`/`port` macOS with brew per-user auto-install,
+    `scoop`/`winget`/`choco` Windows with scoop auto-install and
+    winget/choco approval-gated without password piping; UAC cannot be driven
+    by stdin). TCP mode requires a token, refuses missing/mismatched tokens
+    without executing, and never logs the token; docs warn it is plaintext and
+    must stay off untrusted networks. Platform PATH handling uses the host
+    separator and common macOS/Windows tool directories; Windows resolves
+    executables via `PATHEXT` and runs `.cmd`/`.bat` through `cmd.exe`. A local
     `unicron serve` process uses the same logic in-process. Image shims for
     `tar`, `zip`, `unzip`, `jar`, `java`, `javac`, and `mvn` call `unicron
     host-exec`; arbitrary host commands use `unicron host-exec <tool>
@@ -694,7 +705,7 @@ context: |
     preserved, and a typed `HostToolInstallRequest` (tool, manager, packages,
     install command, approval/sudo flags) on the block.
   - Blocked drill-down UI shows the pending install request with an **Approve
-    installation** button and optional sudo password input;
+    installation** button and a sudo password input only when `sudo_required`;
     `POST /api/tickets/{id}/host-tool/approve` (and Leptos server fn
     `approve_host_tool_install`) pipes the request-scoped password to
     `sudo -S` via the bridge, never persists/logs/returns it, resumes the

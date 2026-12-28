@@ -256,12 +256,8 @@ pub async fn start(
     );
     let verifier_socket = std::env::var_os(ENV_LEAN_VERIFIER_SOCKET).map(PathBuf::from);
     let host_tools: Arc<dyn crate::hosttools::HostToolBackend> =
-        match std::env::var_os(crate::hosttools::ENV_HOST_TOOLS_SOCKET) {
-            Some(path) if !path.is_empty() => Arc::new(crate::hosttools::UnixHostToolBackend::new(
-                PathBuf::from(path),
-            )),
-            _ => Arc::new(crate::hosttools::DirectHostToolBackend::new()),
-        };
+        crate::hosttools::backend_from_env()
+            .unwrap_or_else(|| Arc::new(crate::hosttools::DirectHostToolBackend::new()));
     let services = AppServices {
         tickets: Arc::new(PgTicketRepository::new(pool.clone())),
         sessions: Arc::new(OpenCodeSessionGateway::new(

@@ -125,6 +125,14 @@ services:
       # Host package installation happens there; sudo credentials are piped
       # for a single approved install and never stored.
       UNICRON_HOST_TOOLS_SOCKET: ${UNICRON_HOST_TOOLS_SOCKET:-/run/unicron-host-tools/bridge.sock}
+      # Cross-platform TCP transport for macOS/Windows hosts or Docker Desktop
+      # where host Unix-socket bind mounts are unreliable. Set
+      # UNICRON_HOST_TOOLS_TCP (e.g. host.docker.internal:7890) together with
+      # the same UNICRON_HOST_TOOLS_TOKEN used by `unicron host-bridge --tcp`.
+      # TCP takes precedence over the socket when set; keep the port off
+      # untrusted networks because the token travels over plaintext TCP.
+      UNICRON_HOST_TOOLS_TCP: ${UNICRON_HOST_TOOLS_TCP:-}
+      UNICRON_HOST_TOOLS_TOKEN: ${UNICRON_HOST_TOOLS_TOKEN:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

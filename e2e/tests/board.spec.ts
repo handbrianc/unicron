@@ -1066,6 +1066,41 @@ test.describe("7.5 — blocked UX", () => {
     expect(JSON.stringify(detailJson)).not.toContain("e2e-sudo-pass");
     expect(detailJson.status).toBe("idea");
   });
+
+  test("host tool approval hides the password field when sudo is not required", async ({
+    page,
+  }) => {
+    await gotoHydratedBoard(page);
+    const created = await api("POST", "/api/tickets", {
+      title: "host tool no-sudo approval work",
+    });
+    const { id } = (await created.json()) as { id: string };
+    const escalated = await api("POST", `/api/tickets/${id}/escalate`, {
+      case: "host_tool_installation",
+      reason: "host tool `tar` requires installation approval",
+      evidence: ["host-tool:tar"],
+      host_tool: {
+        tool: "tar",
+        package_manager: "scoop",
+        packages: ["tar"],
+        install_command: "scoop install tar",
+        requires_approval: true,
+        sudo_required: false,
+      },
+    });
+    expect(escalated.status).toBe(200);
+
+    await expect(cardInColumn(page, id, "blocked")).toBeVisible();
+    await card(page, id).locator(".card-title").click();
+    const detail = page.locator(".detail");
+    const panel = detail.locator('[data-testid="host-tool-install"]');
+    await expect(panel).toBeVisible();
+    await expect(panel).toContainText("scoop install tar");
+    await expect(panel.locator('[data-testid="host-tool-sudo-password"]')).toHaveCount(0);
+    await panel.locator('[data-testid="approve-host-tool"]').click();
+    await expect(cardInColumn(page, id, "idea")).toBeVisible();
+    await expect(detail.locator(".escalation")).toHaveCount(0);
+  });
 });
 
 // --- audit-factory-runs — bestpractices audit ------------------------------

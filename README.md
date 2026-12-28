@@ -257,10 +257,14 @@ The runtime image installs `/usr/local/bin` shims for common host commands
 (`tar`, `zip`, `unzip`, `jar`, `java`, `javac`, `mvn`) that call
 `unicron host-exec <tool>`; any other host command can be run explicitly as
 `unicron host-exec <tool> [args...]`. Under Compose these execute on the Docker
-host through a host-side bridge process over a mounted Unix socket
-(`UNICRON_HOST_TOOLS_SOCKET`, default `/run/unicron-host-tools/bridge.sock`).
-Start the bridge on the host as the same user that owns the socket directory,
-mapping the container projects root to the host projects folder:
+host through a host-side bridge process. The bridge runs on Linux, macOS, and
+Windows hosts: Unix sockets are the Linux default, while an authenticated TCP
+transport covers macOS/Windows and Docker Desktop where host socket bind mounts
+are unreliable.
+
+**Linux (Unix socket, default):** start the bridge as the same user that owns
+the socket directory, mapping the container projects root to the host projects
+folder:
 
 ```bash
 mkdir -p ~/.local/share/unicron-host-tools
@@ -277,20 +281,69 @@ cargo run --release -- host-bridge \
 socket lives elsewhere. A local `unicron serve` process runs on the host
 already and uses its in-process host backend without a bridge.
 
+**macOS and Windows (authenticated TCP):** pick a shared secret, start the
+bridge with `--tcp` and the same `UNICRON_HOST_TOOLS_TOKEN`, and point the app
+container at the host with `UNICRON_HOST_TOOLS_TCP` (TCP takes precedence over
+the socket when set). For example, on macOS:
+
+```bash
+export UNICRON_HOST_TOOLS_TOKEN="$(openssl rand -hex 24)"
+cargo run --release -- host-bridge \
+  --tcp 127.0.0.1:7890 \
+  --map /projects="$HOME/project"
+# add to .env or your untracked Compose override:
+#   UNICRON_HOST_TOOLS_TCP=host.docker.internal:7890
+#   UNICRON_HOST_TOOLS_TOKEN=<the same secret>
+```
+
+On Windows (PowerShell), with the project folder mapped through WSL/Docker
+Desktop:
+
+```powershell
+$env:UNICRON_HOST_TOOLS_TOKEN = -join ((1..24) | ForEach-Object {
+  ("{0:x2}" -f (Get-Random -Maximum 256)) })
+cargo run --release -- host-bridge `
+  --tcp 127.0.0.1:7890 `
+  --map /projects=C:\Users\you\project
+# add to .env or your untracked Compose override:
+#   UNICRON_HOST_TOOLS_TCP=host.docker.internal:7890
+#   UNICRON_HOST_TOOLS_TOKEN=<the same secret>
+```
+
+Bare `unicron host-bridge` on Windows defaults to `127.0.0.1:7890` and still
+requires a non-empty token. If a container cannot reach a loopback-bound
+bridge, bind `0.0.0.0:7890` (or the Docker gateway address) and firewall the
+port: the token is a bearer secret sent over plaintext TCP, so never expose
+the bridge port on an untrusted network. TCP mode refuses to start without a
+token, refuses requests with a missing or mismatched token without executing
+anything, and never logs the token. Configure these values in `.env` (or an
+untracked `docker-compose.override.yml`) alongside `UNICRON_HOST_TOOLS_TCP`;
+the `app` service forwards both environment variables.
+
 When a required host tool is missing, `unicron host-exec` exits 127 and prints
 `UNICRON_HOST_TOOL_MISSING: <tool>`; agents report
-`unicron-verdict: host-tool-missing: <tool>`. If the host allows root or
-passwordless-sudo installation, Unicron installs the mapped host package and
-retries the role step without blocking. Otherwise the ticket moves to
-`blocked` with case `host_tool_installation`; its drill-down shows the tool,
-packages, install command, an **Approve installation** button, and a sudo
-password field when credentials are needed. The password is piped to
-`sudo -S` for that one install and is never persisted, logged, or returned; on
-success the ticket resumes to its prior status, and failures keep it blocked
-with the error shown. The bridge detects the host package manager (`apt-get`,
-`dnf`, `yum`, `apk`, or `pacman`), maps known tools to packages, runs argv
-without a shell, and exposes only validated tool names — never arbitrary
-install commands.
+`unicron-verdict: host-tool-missing: <tool>`. If the host allows unattended
+installation, Unicron installs the mapped host package and retries the role
+step without blocking. Otherwise the ticket moves to `blocked` with case
+`host_tool_installation`; its drill-down shows the tool, packages, install
+command, an **Approve installation** button, and a sudo password field only
+when credentials are needed. On Unix the password is piped to `sudo -S` for
+that one install and is never persisted, logged, or returned; on success the
+ticket resumes to its prior status, and failures keep it blocked with the
+error shown.
+
+The bridge detects the platform package manager — `brew`/`port` on macOS,
+`scoop`/`winget`/`choco` on Windows, `apt-get`/`dnf`/`yum`/`apk`/`pacman` on
+Linux — maps common tools to curated packages (`openjdk`, `maven`, etc.), and
+runs argv without a shell, exposing only validated tool names, never arbitrary
+install commands. Homebrew and Scoop install without elevation and run
+automatically; Windows `winget`/`choco` plans are approval-gated with no
+password field because UAC/elevation cannot be driven through stdin (an
+elevation failure keeps the ticket blocked with the manager error). Host PATH
+lookup includes common macOS Homebrew/MacPorts locations and Windows
+Scoop/Chocolatey/WindowsApps directories; Windows resolves `.exe`/`.cmd`/`.bat`
+via `PATHEXT` and runs `.cmd`/`.bat` shims through `cmd.exe`; `--map` accepts
+POSIX or Windows absolute host paths (`C:\...` or `\\server\share`).
 
 For either route, mount the same project root at the same absolute path in
 OpenCode, `app`, and `lean-verifier`: sessions and proof requests use absolute
