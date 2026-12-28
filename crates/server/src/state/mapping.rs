@@ -172,6 +172,10 @@ fn best_practices_audit(audit: &BestPracticesAudit) -> BestPracticesAuditInfo {
         task_effort: audit.task_effort.clone(),
         selection_model: audit.selection_model.clone(),
         selection_effort: audit.selection_effort.clone(),
+        memory_version: audit.memory_version.clone(),
+        memory_path: audit.memory_path.clone(),
+        memory_reused: audit.memory_reused,
+        memory_rebuilt: audit.memory_rebuilt,
         selected_documents: audit.selected_documents.clone(),
         requested_pieces: audit.requested_pieces.clone(),
         kept_pieces: audit
@@ -198,9 +202,7 @@ fn best_practices_audit(audit: &BestPracticesAudit) -> BestPracticesAuditInfo {
             })
             .collect(),
         total_chars: audit.total_chars,
-        budget_chars: audit.budget_chars,
         selection_ran: audit.selection_ran,
-        selection_reused: audit.selection_reused,
         selection_skipped_reason: audit.selection_skipped_reason.clone(),
         failure_stage: audit.failure_stage.clone(),
         qa_adherence: audit.qa_adherence.as_ref().map(|qa| match qa {
@@ -2110,14 +2112,23 @@ mod tests {
         assert!(lifecycle_dto.codegraph_updated);
         assert_eq!(lifecycle_dto.at, report.at.to_rfc3339());
 
-        let mut audit = BestPracticesAudit::new(ActorRole::Implementer, 10);
-        audit.selection_reused = true;
+        let mut audit = BestPracticesAudit::new(ActorRole::Implementer);
+        audit.memory_version = Some("sha256:abc".to_string());
+        audit.memory_path = Some(".unicron/memory/implementer.md".to_string());
+        audit.memory_reused = true;
+        audit.memory_rebuilt = false;
         let audit_dto = best_practices_audit(&audit);
-        assert!(audit_dto.selection_reused);
+        assert_eq!(audit_dto.memory_version.as_deref(), Some("sha256:abc"));
+        assert_eq!(
+            audit_dto.memory_path.as_deref(),
+            Some(".unicron/memory/implementer.md")
+        );
+        assert!(audit_dto.memory_reused);
+        assert!(!audit_dto.memory_rebuilt);
         assert_eq!(audit_dto.needed, None);
         assert_eq!(audit_dto.needfulness_reason, None);
 
-        let mut skipped = BestPracticesAudit::new(ActorRole::PrivacyComplianceEngineer, 10);
+        let mut skipped = BestPracticesAudit::new(ActorRole::PrivacyComplianceEngineer);
         skipped.outcome = StepOutcome::Skipped;
         skipped.needed = Some(false);
         skipped.needfulness_reason = Some("no privacy surface changed".to_string());

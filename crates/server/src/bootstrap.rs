@@ -10,7 +10,9 @@
 //!
 //! 1. Install missing role agent definitions in `.opencode/agents/<role>.md`
 //!    (existing hand-tuned definitions are preserved)
-//! 2. `git init -b main` (`.git` on the `main` branch)
+//! 2. `git init -b main` (`.git` on the `main` branch), then install the
+//!    project-memory git exclusion in the repository's real `info/exclude`
+//!    (`/.unicron/memory/`), unconditionally on fresh and existing projects
 //! 3. `openspec init --tools opencode --no-animation --force .`
 //!    (`openspec/config.yaml`)
 //! 4. OpenCode session + `/init` command (`AGENTS.md`)
@@ -466,6 +468,12 @@ impl ProjectBootstrapper for SystemProjectBootstrapper {
                 }
                 report.performed.push(BootstrapStep::GitInit);
             }
+
+            // Project memory lives under `.unicron/memory/` and must never be
+            // committed: ensure the real git `info/exclude` entry on every
+            // bootstrap/backfill (a no-op without `.git`).
+            unicron_config::ensure_project_memory_git_exclude(project)
+                .map_err(|error| BootstrapError::new(BootstrapStep::GitInit, error))?;
 
             if !has_openspec_marker(project) {
                 self.run_tool(
@@ -1317,6 +1325,19 @@ esac
             assert!(path.is_file(), "fresh bootstrap installs {path:?}");
         }
         assert!(project.join(".git").is_dir());
+        let exclude = std::fs::read_to_string(project.join(".git/info/exclude")).unwrap();
+        assert!(
+            exclude
+                .lines()
+                .any(|line| line.trim() == unicron_config::PROJECT_MEMORY_EXCLUDE_ENTRY),
+            "fresh bootstrap installs the memory exclusion: {exclude}"
+        );
+        assert_eq!(
+            exclude
+                .matches(unicron_config::PROJECT_MEMORY_EXCLUDE_ENTRY)
+                .count(),
+            1
+        );
         assert!(project.join("openspec/config.yaml").is_file());
         assert!(project.join(".codegraph/codegraph.db").is_file());
         assert!(project.join("opencode.jsonc").is_file());
@@ -1433,7 +1454,8 @@ esac
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         std::fs::create_dir_all(project.join("openspec")).unwrap();
-        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(project.join(".git/info")).unwrap();
+        std::fs::write(project.join(".git/info/exclude"), "# existing\n*.log").unwrap();
         std::fs::write(project.join("openspec/config.yaml"), "existing\n").unwrap();
         std::fs::write(
             project.join(PROJECT_AGENTS_FILE),
@@ -1461,12 +1483,124 @@ esac
         let agents = std::fs::read_to_string(project.join(PROJECT_AGENTS_FILE)).unwrap();
         assert!(agents.contains("Keep me."));
         assert!(agents.contains(CODEGRAPH_AGENTS_MARKER));
+        let exclude = std::fs::read_to_string(project.join(".git/info/exclude")).unwrap();
+        assert_eq!(
+            exclude,
+            format!(
+                "# existing\n*.log\n{}\n",
+                unicron_config::PROJECT_MEMORY_EXCLUDE_ENTRY
+            ),
+            "backfill adds the memory exclusion without dropping or duplicating lines"
+        );
+        let second = bootstrap.ensure(&project).await.expect("second backfill");
+        assert!(second.performed.is_empty(), "{second:?}");
+        assert_eq!(
+            std::fs::read_to_string(project.join(".git/info/exclude")).unwrap(),
+            exclude,
+            "repeated backfill is idempotent"
+        );
         let tool_log = std::fs::read_to_string(&log).unwrap();
         assert!(!tool_log.contains("git:"), "{tool_log}");
         assert!(!tool_log.contains("openspec:"), "{tool_log}");
         assert!(
             fake.create_calls.lock().unwrap().is_empty(),
             "no /init session when AGENTS.md exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_resolves_worktree_git_exclude_path() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        for args in [
+            vec!["init", "--quiet", "-b", "main"],
+            vec!["config", "user.email", "test@example.invalid"],
+            vec!["config", "user.name", "Unicron Test"],
+        ] {
+            let status = std::process::Command::new("git")
+                .current_dir(&main)
+                .args(&args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        std::fs::write(main.join("README.md"), "hi\n").unwrap();
+        for args in [
+            vec!["add", "README.md"],
+            vec!["commit", "--quiet", "-m", "init"],
+        ] {
+            let status = std::process::Command::new("git")
+                .current_dir(&main)
+                .args(&args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let worktree = root.path().join("worktree");
+        let status = std::process::Command::new("git")
+            .current_dir(&main)
+            .args([
+                "worktree",
+                "add",
+                "--quiet",
+                worktree.to_str().unwrap(),
+                "-b",
+                "wt",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "git worktree add");
+        assert!(worktree.join(".git").is_file());
+
+        // Pre-populate every bootstrap marker except the memory exclusion so
+        // the backfill only installs the exclusion.
+        std::fs::create_dir_all(worktree.join("openspec")).unwrap();
+        std::fs::write(worktree.join("openspec/config.yaml"), "config\n").unwrap();
+        std::fs::create_dir_all(worktree.join(".codegraph")).unwrap();
+        std::fs::write(
+            worktree.join(PROJECT_AGENTS_FILE),
+            "# Guidance\n\n<!-- CODEGRAPH_START -->\n<!-- CODEGRAPH_END -->\n",
+        )
+        .unwrap();
+        std::fs::write(
+            worktree.join("opencode.jsonc"),
+            r#"{"plugins":["oh-my-opencode-slim"],"mcp":{"codegraph":{"type":"local"}}}"#,
+        )
+        .unwrap();
+        install_agent_definitions(&worktree, false).unwrap();
+
+        let bin = root.path().join("bin");
+        let log = root.path().join("tool.log");
+        write_tool_scripts(&bin, &log, false);
+        let fake = FakeOpencode::new(1, true, false);
+        let base_url = spawn_fake_opencode(fake).await;
+        let bootstrap = bootstrapper(&base_url, &bin);
+
+        let report = bootstrap
+            .ensure(&worktree)
+            .await
+            .expect("worktree bootstrap");
+        assert!(report.performed.is_empty(), "{report:?}");
+
+        let output = std::process::Command::new("git")
+            .current_dir(&worktree)
+            .args(["rev-parse", "--git-path", "info/exclude"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let resolved = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        let resolved = if resolved.is_absolute() {
+            resolved
+        } else {
+            worktree.join(resolved)
+        };
+        let exclude = std::fs::read_to_string(resolved).unwrap();
+        assert!(
+            exclude
+                .lines()
+                .any(|line| line.trim() == unicron_config::PROJECT_MEMORY_EXCLUDE_ENTRY),
+            "{exclude}"
         );
     }
 

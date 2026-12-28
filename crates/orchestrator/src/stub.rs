@@ -6,20 +6,32 @@
 //! answer is an explicit `unicron-verdict: ok`: since honest-step-completion
 //! a transcript without a verdict line is a failed step, so an empty default
 //! would turn every unscripted test into a failure test.
+//!
+//! `transcript()` synthesizes entries from the prompts recorded for the
+//! session so slice-after-prompt parsing works: every recorded prompt becomes
+//! a user entry, tool-free needfulness/document/piece prompts get a
+//! synthesized marker-line assistant reply (configurable via the setters) plus
+//! an idle `run succeeded` marker, and the task prompt's user entry is followed
+//! by the scripted `set_transcript(...)` entries.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use unicron_core::{GatewayError, SessionGateway, SessionHandle, SessionRequest, TranscriptEntry};
 
-use crate::runner::VERDICT_PREFIX;
+use crate::runner::{DOCUMENTS_PREFIX, NEEDFULNESS_PREFIX, PIECES_PREFIX, VERDICT_PREFIX};
 
 #[derive(Debug, Default)]
 struct Inner {
     requests: Vec<SessionRequest>,
     prompts: Vec<(String, String)>,
+    /// Parallel to `prompts`: whether each prompt was delivered tool-free.
+    prompt_tool_free: Vec<bool>,
     tool_free_prompts: Vec<String>,
     transcript: Vec<TranscriptEntry>,
+    needfulness_reply: Option<String>,
+    documents_reply: Option<String>,
+    pieces_reply: Option<String>,
     open_error: Option<GatewayError>,
     tool_free_error: Option<GatewayError>,
     model_switches: Vec<(String, String)>,
@@ -31,8 +43,9 @@ struct Inner {
     next_id: u32,
 }
 
-/// A scripted session gateway: records every request and prompt, replays a
-/// fixed transcript for every session, and can fail every `open`.
+/// A scripted session gateway: records every request and prompt, synthesizes
+/// session transcripts from recorded prompts and a scripted task transcript,
+/// and can fail every `open`.
 #[derive(Debug, Default)]
 pub struct StubSessionGateway {
     inner: Mutex<Inner>,
@@ -82,10 +95,28 @@ impl StubSessionGateway {
         lock(&self.inner).tool_free_prompts.clone()
     }
 
-    /// Scripts the transcript every session reports (the stub "agent" always
-    /// answers the same way).
+    /// Scripts the task-turn transcript every session reports (the stub
+    /// "agent" always answers the same way).
     pub fn set_transcript(&self, transcript: Vec<TranscriptEntry>) {
         lock(&self.inner).transcript = transcript;
+    }
+
+    /// Overrides the synthesized assistant reply to the tool-free needfulness
+    /// prompt (default `unicron-needfulness: needed`).
+    pub fn set_needfulness_reply(&self, reply: impl Into<String>) {
+        lock(&self.inner).needfulness_reply = Some(reply.into());
+    }
+
+    /// Overrides the synthesized assistant reply to the tool-free
+    /// document-selection prompt (default `unicron-documents: none`).
+    pub fn set_documents_reply(&self, reply: impl Into<String>) {
+        lock(&self.inner).documents_reply = Some(reply.into());
+    }
+
+    /// Overrides the synthesized assistant reply to the tool-free
+    /// piece-selection prompt (default `unicron-pieces: none`).
+    pub fn set_pieces_reply(&self, reply: impl Into<String>) {
+        lock(&self.inner).pieces_reply = Some(reply.into());
     }
 
     /// Makes every `open` fail with the given error (the OpenCode server is
@@ -156,6 +187,7 @@ impl SessionGateway for StubSessionGateway {
             return Err(GatewayError::SessionNotFound(session_id.to_string()));
         }
         inner.prompts.push((session_id.to_string(), prompt));
+        inner.prompt_tool_free.push(false);
         Ok(())
     }
 
@@ -173,6 +205,7 @@ impl SessionGateway for StubSessionGateway {
         }
         inner.tool_free_prompts.push(session_id.to_string());
         inner.prompts.push((session_id.to_string(), prompt));
+        inner.prompt_tool_free.push(true);
         Ok(())
     }
 
@@ -201,7 +234,74 @@ impl SessionGateway for StubSessionGateway {
         if !inner.sessions.contains(session_id) {
             return Err(GatewayError::SessionNotFound(session_id.to_string()));
         }
-        Ok(inner.transcript.clone())
+        let session_prompts: Vec<(String, bool)> = inner
+            .prompts
+            .iter()
+            .zip(inner.prompt_tool_free.iter())
+            .filter(|((prompt_session, _), _)| prompt_session == session_id)
+            .map(|((_, prompt), tool_free)| (prompt.clone(), *tool_free))
+            .collect();
+        if session_prompts.is_empty() {
+            return Ok(inner.transcript.clone());
+        }
+        let mut transcript = Vec::new();
+        for (prompt, tool_free) in session_prompts {
+            transcript.push(TranscriptEntry {
+                speaker: "user".to_string(),
+                content: prompt.clone(),
+                at: unicron_core::time::now(),
+                model: None,
+                previous_model: None,
+                tools: Vec::new(),
+            });
+            if tool_free {
+                let reply = if prompt.contains(NEEDFULNESS_PREFIX) {
+                    Some(
+                        inner
+                            .needfulness_reply
+                            .clone()
+                            .unwrap_or_else(|| format!("{NEEDFULNESS_PREFIX} needed")),
+                    )
+                } else if prompt.contains(DOCUMENTS_PREFIX) {
+                    Some(
+                        inner
+                            .documents_reply
+                            .clone()
+                            .unwrap_or_else(|| format!("{DOCUMENTS_PREFIX} none")),
+                    )
+                } else if prompt.contains(PIECES_PREFIX) {
+                    Some(
+                        inner
+                            .pieces_reply
+                            .clone()
+                            .unwrap_or_else(|| format!("{PIECES_PREFIX} none")),
+                    )
+                } else {
+                    None
+                };
+                if let Some(reply) = reply {
+                    transcript.push(TranscriptEntry {
+                        speaker: "assistant".to_string(),
+                        content: reply,
+                        at: unicron_core::time::now(),
+                        model: None,
+                        previous_model: None,
+                        tools: Vec::new(),
+                    });
+                }
+                transcript.push(TranscriptEntry {
+                    speaker: crate::gateway::SPEAKER_IDLE.to_string(),
+                    content: "run succeeded".to_string(),
+                    at: unicron_core::time::now(),
+                    model: None,
+                    previous_model: None,
+                    tools: Vec::new(),
+                });
+            } else {
+                transcript.extend(inner.transcript.iter().cloned());
+            }
+        }
+        Ok(transcript)
     }
 
     async fn close(&self, session_id: &str) -> Result<(), GatewayError> {

@@ -1,0 +1,7 @@
+# Tasks
+
+- [x] 1.1 Config/core foundations: add project memory module (metadata/body parse+render, atomic write, git exclude helper), sidecar library fingerprint, catalog without length/total hints, sidecar source provider, remove budget env knob/parser/exports; update audit model (remove budget/over-budget, add memory fields, legacy decode) and tests.
+- [x] 1.2 Orchestrator flow: add needfulness-first tool-free turn and parser; resolve library per run via provider; read/reuse/rebuild per-agent project memory files; role/project-focused selection prompts; remove selection cache and budget; update task prompt guardrails/context and audit fields; update stub gateway/protocol tests/protocol docs.
+- [x] 1.3 Server/UI/bootstrap/lifecycle: update DTO/mapping/board audit rendering and tests, API/e2e fixtures; add bootstrap git exclude backfill, lifecycle commit exclusion/tracked refusal, cleanup/post-verification skip for `.unicron`; wire runtime sidecar provider; update stub OpenCode needfulness turn.
+- [x] 1.4 Docs/config: update `README.md` and `openspec/config.yaml` context; remove budget/cache prose and document project memory, git exclusion, needfulness-first runs, and no-budget guardrails.
+- [x] 1.5 Validate and archive: run cargo fmt, workspace clippy, hydrate clippy, workspace tests, Playwright/e2e tests, strict OpenSpec validation; fix failures; archive the change, sync specs, commit on the change branch, open PR.

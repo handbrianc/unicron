@@ -6,8 +6,9 @@
 //! The lifecycle is idempotent and runs these steps in order:
 //!
 //! 1. Cleanup: remove only verified ELF core dumps (`core`, `core.*`, ELF type
-//!    `ET_CORE`) under the project root, skipping `.git`, `node_modules`,
-//!    `target`, and `openspec/` (proof/evidence artifacts are never touched).
+//!    `ET_CORE`) under the project root, skipping `.git`, `.unicron`,
+//!    `node_modules`, `target`, and `openspec/` (proof/evidence artifacts are
+//!    never touched).
 //! 2. Archive/sync: run `openspec archive <change-id> --yes --json` in the
 //!    project root with a timeout unless an archived change directory matching
 //!    `openspec/changes/archive/YYYY-MM-DD-<change-id>` already exists, then
@@ -31,10 +32,11 @@
 //!    (`<!-- unicron:lifecycle:start -->` … `<!-- unicron:lifecycle:end -->`)
 //!    with `- <change-id>: <title>`, preserving human content outside the block
 //!    and existing bullet entries inside it.
-//! 6. Commit: verify the project root is a git work tree, stage all changes,
-//!    commit with the explicit Unicron identity and message
-//!    `unicron: complete <change-id>`, and capture the branch and commit sha.
-//!    Nothing-to-commit is a successful no-op.
+//! 6. Commit: verify the project root is a git work tree, ensure the project
+//!    memory exclusion, refuse any tracked `.unicron/memory` path, stage all
+//!    changes except `.unicron/memory`, commit with the explicit Unicron
+//!    identity and message `unicron: complete <change-id>`, and capture the
+//!    branch and commit sha. Nothing-to-commit is a successful no-op.
 //!
 //! Operational failures are returned as a failed [`LifecycleReport`] (rather
 //! than an `Err`) so the caller records a refused lifecycle with its reason;
@@ -68,8 +70,9 @@ pub const LIFECYCLE_BLOCK_END: &str = "<!-- unicron:lifecycle:end -->";
 const OUTPUT_EXCERPT_LIMIT: usize = 2000;
 
 /// Directory names never walked by the core-dump cleanup. `openspec/` holds
-/// proof and evidence artifacts that must never be deleted.
-const CLEANUP_SKIP_DIRS: [&str; 4] = [".git", "node_modules", "target", "openspec"];
+/// proof and evidence artifacts that must never be deleted; `.unicron/` is
+/// Unicron's internal project state (project memory).
+const CLEANUP_SKIP_DIRS: [&str; 5] = [".git", ".unicron", "node_modules", "target", "openspec"];
 
 /// Runs an OpenCode `/init` turn that updates the project's `AGENTS.md`.
 /// Production uses the configured OpenCode client and default model; tests
@@ -433,7 +436,38 @@ impl SystemProjectLifecycle {
             ));
         }
 
-        let add_args = ["add", "-A"];
+        unicron_config::ensure_project_memory_git_exclude(project_root)
+            .map_err(|error| format!("ensuring project memory git exclusion failed: {error}"))?;
+
+        let tracked_args = ["ls-files", "--", ".unicron/memory"];
+        let output = self
+            .run_command(&self.git_bin, &tracked_args, project_root)
+            .await
+            .map_err(|error| format!("checking tracked project memory failed: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "checking tracked project memory failed: {}",
+                command_failure(&self.git_bin, &tracked_args, &output)
+            ));
+        }
+        let tracked = String::from_utf8_lossy(&output.stdout);
+        let tracked: Vec<&str> = tracked
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if !tracked.is_empty() {
+            return Err(format!(
+                "project memory path is tracked in git and must not be committed: {}",
+                tracked.join(", ")
+            ));
+        }
+
+        // Exclude `.unicron` internal state (project memory lives under
+        // `.unicron/memory/`); excluding the ignored child directory directly
+        // makes `git add` refuse the ignored paths, while excluding the
+        // internal tree by glob stages every project change without it.
+        let add_args = ["add", "-A", "--", ".", ":(exclude).unicron/**"];
         let output = self
             .run_command(&self.git_bin, &add_args, project_root)
             .await
@@ -442,6 +476,30 @@ impl SystemProjectLifecycle {
             return Err(format!(
                 "staging repository changes failed: {}",
                 command_failure(&self.git_bin, &add_args, &output)
+            ));
+        }
+
+        let staged_memory_args = ["diff", "--cached", "--name-only", "--", ".unicron/memory"];
+        let output = self
+            .run_command(&self.git_bin, &staged_memory_args, project_root)
+            .await
+            .map_err(|error| format!("checking staged project memory failed: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "checking staged project memory failed: {}",
+                command_failure(&self.git_bin, &staged_memory_args, &output)
+            ));
+        }
+        let staged_memory = String::from_utf8_lossy(&output.stdout);
+        let staged_memory: Vec<&str> = staged_memory
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if !staged_memory.is_empty() {
+            return Err(format!(
+                "project memory path was staged for commit: {}",
+                staged_memory.join(", ")
             ));
         }
 
@@ -664,7 +722,7 @@ async fn rewrite_archived_change_references(project_root: &Path) -> Result<usize
                 let name = name.to_string_lossy();
                 if matches!(
                     name.as_ref(),
-                    ".git" | "node_modules" | "target" | ".codegraph" | ".opencode"
+                    ".git" | ".unicron" | "node_modules" | "target" | ".codegraph" | ".opencode"
                 ) {
                     continue;
                 }
@@ -1218,8 +1276,8 @@ fn relative_display(project_root: &Path, path: &Path) -> String {
 }
 
 /// Recursively remove verified ELF core dumps from `project_root`, skipping
-/// `.git`, `node_modules`, `target`, and `openspec/` directories. Returns the
-/// sorted repository-relative paths removed.
+/// `.git`, `.unicron`, `node_modules`, `target`, and `openspec/` directories.
+/// Returns the sorted repository-relative paths removed.
 async fn cleanup_core_dumps(project_root: &Path) -> Result<Vec<String>, String> {
     let mut stack = vec![project_root.to_path_buf()];
     let mut removed = Vec::new();
@@ -2633,6 +2691,7 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
         std::fs::create_dir_all(&project).unwrap();
         for dir in [
             ".git",
+            ".unicron/memory",
             "node_modules",
             "target",
             "openspec/evidence",
@@ -2652,6 +2711,7 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
         std::fs::write(project.join("notes.core"), elf_bytes(4)).unwrap();
         std::fs::write(project.join("src/deep/evidence.log"), b"log").unwrap();
         std::fs::write(project.join(".git/core"), elf_bytes(4)).unwrap();
+        std::fs::write(project.join(".unicron/memory/core"), elf_bytes(4)).unwrap();
         std::fs::write(project.join("node_modules/core"), elf_bytes(4)).unwrap();
         std::fs::write(project.join("target/core"), elf_bytes(4)).unwrap();
         std::fs::write(project.join("openspec/evidence/core"), elf_bytes(4)).unwrap();
@@ -2666,9 +2726,140 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
         assert!(project.join("notes.core").exists());
         assert!(project.join("src/deep/evidence.log").exists());
         assert!(project.join(".git/core").exists());
+        assert!(project.join(".unicron/memory/core").exists());
         assert!(project.join("node_modules/core").exists());
         assert!(project.join("target/core").exists());
         assert!(project.join("openspec/evidence/core").exists());
+    }
+
+    fn configure_git_identity(project: &Path) {
+        for args in [
+            ["config", "user.email", "test@example.invalid"],
+            ["config", "user.name", "Unicron Test"],
+        ] {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(project)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_commit_excludes_local_memory_files() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        std::fs::write(project.join("AGENTS.md"), "# Guidance\n").unwrap();
+        let memory = project.join(".unicron/memory/implementer.md");
+        std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
+        std::fs::write(&memory, "<!-- unicron:project-memory {} -->\n").unwrap();
+        std::fs::write(project.join("README.md"), "change\n").unwrap();
+        init_git(&project);
+        configure_git_identity(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+        let (guidance, _) = recording_guidance(InitBehavior::Leave);
+        let (proofs, _) = fake_proofs(HashMap::new());
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
+
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(report.completed, "{report:?}");
+        assert!(report.committed, "{report:?}");
+        assert!(memory.exists(), "memory file stays local");
+        assert_eq!(
+            git_output(&project, &["ls-files", "--", ".unicron/memory"]),
+            "",
+            "memory path must not be tracked"
+        );
+        let committed = git_output(
+            &project,
+            &["show", "--name-only", "--pretty=format:", "HEAD"],
+        );
+        assert!(
+            !committed.contains(".unicron/memory"),
+            "commit must exclude memory: {committed}"
+        );
+        assert!(
+            committed.contains("README.md"),
+            "other project changes are committed: {committed}"
+        );
+        assert!(
+            git_output(&project, &["status", "--porcelain"]).is_empty(),
+            "memory is ignored so the work tree is clean"
+        );
+        let exclude = std::fs::read_to_string(project.join(".git/info/exclude")).unwrap();
+        assert!(
+            exclude
+                .lines()
+                .any(|line| line.trim() == unicron_config::PROJECT_MEMORY_EXCLUDE_ENTRY),
+            "{exclude}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_commit_refuses_tracked_memory_naming_the_path() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        std::fs::write(project.join("AGENTS.md"), "# Guidance\n").unwrap();
+        let memory = project.join(".unicron/memory/implementer.md");
+        std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
+        std::fs::write(&memory, "tracked memory\n").unwrap();
+        init_git(&project);
+        configure_git_identity(&project);
+        for args in [
+            vec!["add", "--", ".unicron/memory/implementer.md"],
+            vec!["commit", "--quiet", "-m", "baseline"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&project)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+        let (guidance, _) = recording_guidance(InitBehavior::Leave);
+        let (proofs, _) = fake_proofs(HashMap::new());
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
+
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(!report.completed, "{report:?}");
+        assert!(!report.committed, "{report:?}");
+        let error = report.error.expect("failure reason");
+        assert!(
+            error.contains(".unicron/memory/implementer.md") && error.contains("tracked"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&memory).unwrap(),
+            "tracked memory\n",
+            "tracked memory is left untouched"
+        );
+        assert_eq!(
+            git_output(&project, &["log", "-1", "--pretty=%s"]),
+            "baseline",
+            "no lifecycle commit was created"
+        );
     }
 
     fn write_proof_marker(path: &Path, relative: &str) {

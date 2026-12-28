@@ -441,14 +441,10 @@ against the directory where `unicron serve` starts. An already-running
 OpenCode is reused as-is.
 
 More knobs tune the running factory without a rebuild:
-`UNICRON_PG_MAX_CONNECTIONS` (Postgres connection-pool size, default 5),
+`UNICRON_PG_MAX_CONNECTIONS` (Postgres connection-pool size, default 5) and
 `UNICRON_RUNNER_POLL_MS` (how often role runners poll for work, in
-milliseconds, default 250), and
-`UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` (maximum bestpractices piece text
-per role step, a character count defaulting to 12000; over-budget selections
-are omitted in selection order with a warning). All expect a positive
-integer; an unparsable or zero value refuses startup with an error naming the
-variable.
+milliseconds, default 250). Both expect a positive integer; an unparsable or
+zero value refuses startup with an error naming the variable.
 `UNICRON_TERMINAL=1` (also `true`, `yes`, or `on`; any other value refuses
 startup naming the variable) opts into the dashboard's **Host shell** terminal:
 the topbar terminal control opens an interactive `bash` PTY in the environment
@@ -542,17 +538,19 @@ columns (`ux_researcher`, `product_designer`, `frontend_engineer`,
 `support_engineer`, `privacy_compliance_engineer`), with per-role model
 configuration, installed agent definitions, and NATS durable consumers.
 
-Every status agent evaluates whether the ticket is **needed** for its role
-before doing work: needed means valuable outcomes will occur if the agent
-works through to conclusion of its role's goal before handoff to the next
-status on the board. When a role judges the ticket not needed (or not worth
-proceeding), it must not modify files and ends with
-`unicron-verdict: not-needed: <reason>`; the runner records the needfulness
-decision and reason in the step audit, counts no failure, and advances the
-ticket to the next status without performing that role's deliverable. A
-completed or failed verdict records the step as needed. Gates stay at their
-stage boundaries: the Proposal gate on leaving `idea`, the Definition of Ready
-on `ready` → `implementing`, and the Definition of Done on
+Every status agent first performs a quick tool-free needfulness determination
+for its role and ticket: needed means valuable outcomes will occur if the
+agent works through to conclusion of its role's goal before handoff to the
+next status on the board, justifying the time and tokens to support the work.
+It answers `unicron-needfulness: needed` or
+`unicron-needfulness: not-needed: <reason>`. When a role judges the ticket not
+needed, no memory or role work runs, no files are modified, the runner records
+the skipped decision and reason in the step audit and counts no failure, and
+the ticket advances to the next status through the existing skipped-step path
+without performing that role's deliverable. A protocol violation (missing
+marker, missing assistant message, errored run) fails the step. Gates stay at
+their stage boundaries: the Proposal gate on leaving `idea`, the Definition
+of Ready on `ready` → `implementing`, and the Definition of Done on
 `privacy_compliance_engineer` → `done`; a skip cannot cross an unmet gate.
 
 The four statuses after `verifying` (`devops_release_engineer`,
@@ -598,14 +596,15 @@ supplied the effective model. Model references accept an optional
 `#<variant>` suffix selecting an OpenCode V2 model variant (for example
 `litellm/deepseek-ai/DeepSeek-V4-Flash#low`), applied at session creation and
 model switches. Configuration also accepts an optional `selection_model` on
-`[defaults]` and on `[roles.<role>]` for the tool-free bestpractices selection
-turns: a role override beats the instance default, and when neither is set
-selection turns keep the role's task model. When a selection model is
-configured, the runner switches the session to it before selection and
-restores the task model before the task prompt, failing the step if either
-switch fails; `unicron config check` reports every role's effective selection
-model and its provenance (role override, instance default, or role model
-fallback). The built-in default is
+`[defaults]` and on `[roles.<role>]` for the tool-free bestpractices memory
+rebuild selection turns: a role override beats the instance default, and when
+neither is set selection turns keep the role's task model. When a selection
+model is configured and memory is rebuilt, the runner switches the session to
+it before document/piece selection and restores the task model before the
+task prompt, failing the step if either switch fails; memory reuse skips
+those switches. `unicron config check` reports every role's effective
+selection model and its provenance (role override, instance default, or role
+model fallback). The built-in default is
 `litellm/deepseek-ai/DeepSeek-V4-Flash`, the factory's LiteLLM gateway model:
 an instance that runs on it (no file or environment model configured) needs
 the `litellm` provider configured in OpenCode, while the Compose stack's baked
@@ -833,40 +832,57 @@ The specification-driven development workflow lives in `openspec/`; agent
 guardrails and best practices come from the companion
 [bestpractices](https://github.com/handbrianc/bestpractices) project, which
 unicron references read-only. Its Markdown documents are indexed into
-documents and selectable pieces; before each role step the role agent first
-chooses only the bestpractices documents needed for its role and the ticket,
-then prunes those documents to only the pieces its role and ticket context
-needs. Document catalogs (and the selected-document headers of piece
-catalogs) show a compact word-boundary summary excerpt capped at 160
-characters instead of the full summary. The piece catalog shows each piece's
-character length and total, and the pruning prompt states the configured
-character budget, asks for piece ids ordered by necessity, explains that the
-runner applies the ordered selection as a budget prefix without requiring
-exact-sum arithmetic, and prefers fewer genuinely necessary pieces over
-filling the budget; the runner applies selected pieces in that order up to
-the budget and omits any over-budget selection with a warning. Successful
-selections are cached per ticket, role, status, change, ticket-context
-fingerprint, and budget; a cache hit skips both selection turns and selection
-model switches, records `selection_reused` in the bestpractices audit, and
-re-resolves the cached ids into the task prompt with full ticket context.
-Document catalogs are precomputed once when the sidecar library is built.
-Selection prompts ask only for the marker line, and when selection turns already
-delivered the ticket's proposal and documentation in the session, the task
-prompt reuses that context instead of repeating it (current-state and
-supplemental documentation with identical content appear once). Task prompts
-carry concise operating rules (honor pinned versions, avoid speculative
-environment probing, rely on the ticket context and change artifacts instead
-of loading workflow-guide skills unless needed, avoid duplicate build/test
-runs within a role, scope CodeGraph use, prefer `cmp`/`sha256sum` byte
-checks, batch related shell/build/test actions into fewer tool calls, and keep
-harnesses and evidence inside the repository rather than `/tmp`), and the planner is directed to pin exact dependency, plugin,
-and named toolchain versions in `design.md`, or the project-provided
-resolution rule, so downstream roles do not re-research them. Task prompts
-require a plain final verdict line, and the parser tolerates one matching pair
-of inline-code backticks around a recognized verdict line. Unicron reads only those
-selected pieces into the task prompt; every sidecar `src/` document,
-including the role-foundations volume, is selectable, and the sidecar
-repository's own `AGENTS.md` and any fixed baseline text are never injected.
+documents and selectable pieces with a deterministic SHA-256 library
+fingerprint. Before any other work, every status agent makes a quick,
+tool-free needfulness determination for its role and ticket (whether the work
+adds value that justifies the time and tokens): it answers
+`unicron-needfulness: needed` or
+`unicron-needfulness: not-needed: <reason>`. A not-needed answer skips role
+and memory work without modifying files and hands off to the next lifecycle
+agent when gates allow; a protocol violation fails the step.
+
+Each agent's guardrails live in that project's local memory at
+`<project>/.unicron/memory/<role>.md`, never in the Unicron checkout. Memory
+files are Markdown with a metadata header (schema, role, bestpractices
+fingerprint, selected documents, kept pieces) plus rendered verbatim
+guardrail pieces. They are excluded from version control through the
+project's resolved `.git/info/exclude` (installed at bootstrap/backfill and
+before every write, with worktree support), and lifecycle commits and
+post-verification snapshots/cleanup never include `.unicron/memory`. On each
+needed run Unicron resolves the current bestpractices library (reloading a
+local sidecar, or checking a remote sidecar's HEAD revision and reusing the
+cached library until it changes) and compares its fingerprint with the
+agent's memory. A valid matching memory is reused without selection turns or
+selection model switches; a missing, stale, or corrupt memory is rebuilt with
+tool-free document and piece selection focused on the agent's ongoing role in
+this project (using the project's `AGENTS.md` and `openspec/config.yaml`
+context): documents and pieces are selected for completeness rather than a
+single ticket, with no character or token budget, and all resolved pieces
+are applied in full. Rebuilds write the memory atomically; a valid empty
+selection is written as an empty memory; write failures fail the step without
+a task prompt. Selection model switches/restores apply only around rebuild
+selection. Document catalogs show compact word-boundary summary excerpts
+capped at 160 characters; piece catalogs list ids and nested headings without
+length or budget hints. Selection prompts ask only for the marker line. Task
+prompts always carry the full ticket context once (identical current-state
+and supplemental documentation deduplicated), the agent's project-memory
+guardrails with per-piece attestation ids, and concise operating rules
+(honor pinned versions, avoid speculative environment probing, rely on the
+ticket context and change artifacts instead of loading workflow-guide skills
+unless needed, avoid duplicate build/test runs within a role, scope
+CodeGraph use, prefer `cmp`/`sha256sum` byte checks, batch related
+shell/build/test actions into fewer tool calls, and keep harnesses and
+evidence inside the repository rather than `/tmp`), and the planner is
+directed to pin exact dependency, plugin, and named toolchain versions in
+`design.md`, or the project-provided resolution rule, so downstream roles do
+not re-research them. Task prompts require a plain final verdict line, and
+the parser tolerates one matching pair of inline-code backticks around a
+recognized verdict line. Every sidecar `src/` document, including the
+role-foundations volume, is selectable; the sidecar repository's own
+`AGENTS.md` and any fixed baseline text are never injected into prompts,
+memory files, or projects. The bestpractices audit records each step's
+needfulness decision and project-memory version/path and reused/rebuilt
+state, with no budget fields.
 A spawned OpenCode server runs from a neutral empty working directory so a
 checkout's `AGENTS.md` is not ambient guidance.
 

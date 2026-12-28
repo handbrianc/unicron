@@ -253,36 +253,6 @@ transcript selectors (`.msg-model`, `.msg-effort`,
 - **WHEN** a user reloads a ticket drill-down whose session was closed before the server restarted
 - **THEN** the session row still shows the closed state and no longer offers an OpenCode deep link
 
-### Requirement: Ticket drill-down shows bestpractices audit
-
-The ticket drill-down SHALL render a bestpractices audit section for each
-role step recorded on the ticket, showing the step role and outcome, the
-selection and task models with effort levels, selected documents, kept pieces
-with their attestation status and evidence or reason, omitted pieces with
-reasons, budget and characters used, flagged missing attestations, and the
-verifier's QA adherence result. When a ticket has no audit records the section
-SHALL state that no bestpractices audit records exist.
-
-#### Scenario: Audit record renders pieces and attestations
-- **WHEN** a user opens a ticket drill-down with a completed role step that kept bestpractices pieces
-- **THEN** the bestpractices audit section shows the models, selected documents, kept pieces with attestation status, budget usage, and any omitted pieces
-
-#### Scenario: Missing attestation is flagged in the drill-down
-- **WHEN** a recorded step has a kept piece without an attestation
-- **THEN** the drill-down visibly flags that piece as missing attestation
-
-#### Scenario: Verifier QA result is shown
-- **WHEN** a verifier step recorded a QA adherence result
-- **THEN** the audit section shows whether QA adherence passed, failed, or was missing
-
-#### Scenario: Empty audit state
-- **WHEN** a ticket has no bestpractices audit records
-- **THEN** the drill-down states that no bestpractices audit records exist
-
-#### Scenario: Open drill-down refreshes audit on live ticket changes
-- **WHEN** an open ticket drill-down receives a live update for its ticket carrying new bestpractices audit records
-- **THEN** the audit section updates without closing or reloading the drawer
-
 ### Requirement: Drill-down shows verification plan, lifecycle, and honest suite evidence
 
 The ticket drill-down SHALL expose the ticket's verification plan (planned
@@ -292,9 +262,10 @@ its timestamp when the latest readiness gate result was refused), the recorded
 project lifecycle report (archived/synced/committed/cleaned state, verified
 project Lean proof change ids, CodeGraph update state, and guidance update
 state, or failure reason), each recorded suite's execution status, evidence and
-residual risk, and whether a bestpractices audit record reused a cached
-selection. Suite rows SHALL distinguish executed pass/fail from inapplicable,
-not-run, and manual states rather than showing only a boolean pass/fail chip.
+residual risk, and whether a bestpractices audit record reused or rebuilt
+project memory. Suite rows SHALL distinguish executed pass/fail from
+inapplicable, not-run, and manual states rather than showing only a boolean
+pass/fail chip.
 
 #### Scenario: Verification plan visible before implementation
 - **WHEN** a ticket carries an attached verification plan
@@ -416,3 +387,55 @@ The board's nineteen statuses SHALL form the ticket lifecycle routing order left
 
 - **WHEN** a ticket is in `blocked` or `done`
 - **THEN** no autonomous agent runs and no automatic advance occurs; `blocked` waits for human escalation handling and `done` is terminal
+
+### Requirement: Ticket drill-down shows project-memory audit records
+
+The ticket drill-down SHALL render a bestpractices audit section for each
+role step recorded on the ticket, showing the step role and outcome, the
+needfulness decision and skip reason when present, the selection and task
+models with effort levels, project memory version and path, whether project
+memory was reused or rebuilt, selected documents, kept pieces with their
+attestation status and evidence or reason, omitted pieces with reasons
+(`duplicate_subsumed` or `unknown`), total kept characters as a metric,
+flagged missing attestations, and the verifier's QA adherence result. The
+drill-down SHALL NOT render any bestpractices budget usage or over-budget
+omission reason. When a ticket has no audit records the section SHALL state
+that no bestpractices audit records exist.
+
+#### Scenario: Audit record renders memory and pieces
+
+- **WHEN** a user opens a ticket drill-down with a completed role step that recorded project memory guardrails
+- **THEN** the bestpractices audit section shows the models, memory
+  version/path and reused/rebuilt state, selected documents, kept pieces with
+  attestation status, kept character total, and any omitted pieces
+
+#### Scenario: Legacy over-budget omission renders safely
+
+- **WHEN** an older audit record contains a legacy `over_budget` omission
+- **THEN** it decodes as an unknown omission and the drill-down renders it
+  without failing or presenting any budget line
+
+#### Scenario: Memory reuse or rebuild state is visible
+
+- **WHEN** a role step's bestpractices audit record reused or rebuilt project memory
+- **THEN** the drill-down identifies the memory version/path and whether it was reused or rebuilt
+
+#### Scenario: Missing attestation is flagged in the drill-down
+
+- **WHEN** a recorded step has a kept piece without an attestation
+- **THEN** the drill-down visibly flags that piece as missing attestation
+
+#### Scenario: Verifier QA result is shown
+
+- **WHEN** a verifier step recorded a QA adherence result
+- **THEN** the audit section shows whether QA adherence passed, failed, or was missing
+
+#### Scenario: Empty audit state
+
+- **WHEN** a ticket has no bestpractices audit records
+- **THEN** the drill-down states that no bestpractices audit records exist
+
+#### Scenario: Open drill-down refreshes audit on live ticket changes
+
+- **WHEN** an open ticket drill-down receives a live update for its ticket carrying new bestpractices audit records
+- **THEN** the audit section updates without closing or reloading the drawer

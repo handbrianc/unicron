@@ -258,6 +258,8 @@ mod tests {
             "task_effort": null,
             "selection_model": null,
             "selection_effort": null,
+            "budget_chars": 100,
+            "selection_reused": true,
             "selection_skipped_reason": null,
             "failure_stage": null,
             "qa_adherence": null,
@@ -266,7 +268,14 @@ mod tests {
         .expect("legacy audit payload");
         assert!(audit.needed.is_none());
         assert!(audit.needfulness_reason.is_none());
+        assert!(audit.memory_version.is_none());
+        assert!(audit.memory_path.is_none());
+        assert!(!audit.memory_reused);
+        assert!(!audit.memory_rebuilt);
         assert!(audit.selected_documents.is_empty());
+        let encoded = serde_json::to_value(&audit).expect("serialize audit");
+        assert!(encoded.get("budget_chars").is_none(), "{encoded}");
+        assert!(encoded.get("selection_reused").is_none(), "{encoded}");
 
         let part: super::TranscriptPart = serde_json::from_value(serde_json::json!({
             "type": "tool",
@@ -441,7 +450,8 @@ pub struct PracticeAttestationInfo {
 }
 
 /// One requested bestpractices piece omitted from the applied set, with the
-/// reason it was omitted (`over_budget`, `duplicate_subsumed`, `unknown`).
+/// reason it was omitted (`duplicate_subsumed`, `unknown`; legacy
+/// `over_budget` decodes as `unknown`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct OmittedPieceInfo {
     pub id: String,
@@ -482,6 +492,19 @@ pub struct BestPracticesAuditInfo {
     pub task_effort: Option<String>,
     pub selection_model: Option<String>,
     pub selection_effort: Option<String>,
+    /// Bestpractices library fingerprint recorded in the reused/rewritten
+    /// project memory file.
+    #[serde(default)]
+    pub memory_version: Option<String>,
+    /// Path of the project memory file used for the step.
+    #[serde(default)]
+    pub memory_path: Option<String>,
+    /// True when the step reused an existing valid project memory file.
+    #[serde(default)]
+    pub memory_reused: bool,
+    /// True when the step rebuilt the project memory file.
+    #[serde(default)]
+    pub memory_rebuilt: bool,
     #[serde(default)]
     pub selected_documents: Vec<String>,
     #[serde(default)]
@@ -493,12 +516,7 @@ pub struct BestPracticesAuditInfo {
     #[serde(default)]
     pub total_chars: usize,
     #[serde(default)]
-    pub budget_chars: usize,
-    #[serde(default)]
     pub selection_ran: bool,
-    /// True when the step reused a cached selection from a previous step.
-    #[serde(default)]
-    pub selection_reused: bool,
     pub selection_skipped_reason: Option<String>,
     pub failure_stage: Option<String>,
     pub qa_adherence: Option<QaAdherenceInfo>,

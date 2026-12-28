@@ -14,10 +14,9 @@
 //!
 //! Deployment knobs are environment-only and resolved before any backing
 //! service is touched: `UNICRON_PG_MAX_CONNECTIONS`,
-//! `UNICRON_RUNNER_POLL_MS`, `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS`
-//! (positive integer character count, default 12,000), and `UNICRON_TERMINAL`
-//! (opt-in host terminal, disabled unless explicitly enabled). An unparsable
-//! or zero value refuses startup naming the variable.
+//! `UNICRON_RUNNER_POLL_MS`, and `UNICRON_TERMINAL` (opt-in host terminal,
+//! disabled unless explicitly enabled). An unparsable or zero value refuses
+//! startup naming the variable.
 //!
 //! What runs beside the board:
 //!
@@ -48,8 +47,8 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use tracing::{debug, error, info, warn};
 use unicron_config::{
-    Config, ProcessEnv, ROLES, ValueSource, load_sidecar, pg_max_connections, piece_budget_chars,
-    runner_poll_ms, terminal_enabled as resolve_terminal_enabled,
+    BestPracticesProvider, Config, ProcessEnv, ROLES, SidecarSourceProvider, ValueSource,
+    load_sidecar, pg_max_connections, runner_poll_ms, terminal_enabled as resolve_terminal_enabled,
 };
 use unicron_core::gate::{
     GateKind, GateResult, check_definition_of_done, check_definition_of_ready,
@@ -66,10 +65,9 @@ use unicron_core::{
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
-    DEFAULT_PIECE_BUDGET_CHARS, DEFAULT_RUNNER_POLL_MS, HostToolInstallOutcome,
-    HostToolProvisioner, NatsEventFanout, NatsWorkQueue, OpenCodeSessionGateway, RoleModels,
-    RoleRunner, RunnerOptions, SessionObserver, SharedWorkGate, TranscriptFinalizer,
-    TranscriptMirror, trigger_subject,
+    DEFAULT_RUNNER_POLL_MS, HostToolInstallOutcome, HostToolProvisioner, NatsEventFanout,
+    NatsWorkQueue, OpenCodeSessionGateway, RoleModels, RoleRunner, RunnerOptions, SessionObserver,
+    SharedWorkGate, TranscriptFinalizer, TranscriptMirror, trigger_subject,
 };
 
 use crate::bootstrap::{SystemProjectBootstrapper, parse_model_ref};
@@ -197,12 +195,15 @@ pub async fn start(
     // error naming the variable.
     let max_connections = pg_max_connections(&ProcessEnv)?;
     let poll_interval = runner_poll_ms(&ProcessEnv, DEFAULT_RUNNER_POLL_MS)?;
-    let piece_budget = piece_budget_chars(&ProcessEnv, DEFAULT_PIECE_BUDGET_CHARS)?;
     let terminal_enabled = resolve_terminal_enabled(&ProcessEnv)?;
     let terminal_allowed_hosts = crate::state::terminal_host_allowlist(config);
     let sidecar = load_sidecar(config.sidecar_source())
         .map_err(|error| anyhow::anyhow!("loading configured bestpractices sidecar: {error}"))?;
     let library = Arc::new(sidecar.library);
+    let provider: Arc<dyn BestPracticesProvider> = Arc::new(SidecarSourceProvider::new(
+        config.sidecar_source(),
+        Some((*library).clone()),
+    ));
     let database_url = config
         .postgres_url()
         .expect("require_endpoints validated the endpoints");
@@ -384,6 +385,7 @@ pub async fn start(
     }
     let options = RunnerOptions {
         library: Some(library),
+        bestpractices_provider: Some(provider),
         work_gate: Some(SharedWorkGate::new(Arc::new(services.clone()))),
         finalizer: Some(finalizer),
         // Post-Done project lifecycle (harden-factory-run-quality D3,
@@ -392,7 +394,6 @@ pub async fn start(
         // OpenCode `/init` guidance refresh, and git commit.
         lifecycle: Some(Arc::new(lifecycle)),
         poll_interval,
-        piece_budget_chars: piece_budget,
         failure_threshold: config
             .failure_threshold()
             .unwrap_or(DEFAULT_FAILURE_THRESHOLD),

@@ -967,7 +967,7 @@ mod tests {
     #[test]
     fn best_practices_audit_events_round_trip_on_the_ticket() {
         let mut ticket = Ticket::new("audit trail");
-        let audit = BestPracticesAudit::new(crate::event::ActorRole::Verifier, 10);
+        let audit = BestPracticesAudit::new(crate::event::ActorRole::Verifier);
         let event = ticket.record_best_practices_audit(
             Actor::agent(crate::event::ActorRole::Verifier, "v1"),
             audit.clone(),

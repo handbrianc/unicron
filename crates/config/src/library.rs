@@ -10,6 +10,17 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
+
+/// Schema tag mixed into [`SidecarLibrary::fingerprint`] so a future library
+/// format change is guaranteed to produce a distinct fingerprint.
+const FINGERPRINT_SCHEMA_TAG: &str = "unicron-sidecar-library-v1";
+
+fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
 /// Maximum characters of a document summary rendered in selection catalogs.
 /// Longer summaries are cut at a word boundary and end with an ellipsis.
 pub const DOCUMENT_CATALOG_SUMMARY_MAX_CHARS: usize = 160;
@@ -161,16 +172,53 @@ impl SidecarLibrary {
         self.catalog_for_documents(&ids)
     }
 
+    /// Deterministic SHA-256 fingerprint of the library's format/schema tag
+    /// and every document and piece in sorted order, with length-prefixed
+    /// encoding so concatenation cannot collide. Any added, removed, or
+    /// edited document or piece changes the fingerprint.
+    pub fn fingerprint(&self) -> String {
+        let mut hasher = Sha256::new();
+        hash_bytes(&mut hasher, FINGERPRINT_SCHEMA_TAG.as_bytes());
+
+        let mut documents: Vec<&SidecarDocument> = self.documents.iter().collect();
+        documents.sort_by(|left, right| {
+            left.id
+                .cmp(&right.id)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        hasher.update((documents.len() as u64).to_le_bytes());
+        for document in documents {
+            hash_bytes(&mut hasher, document.id.as_bytes());
+            hash_bytes(&mut hasher, document.path.as_bytes());
+            hash_bytes(&mut hasher, document.title.as_bytes());
+            hash_bytes(&mut hasher, document.summary.as_bytes());
+        }
+
+        let mut pieces: Vec<&SidecarPiece> = self.sections.iter().collect();
+        pieces.sort_by(|left, right| left.id.cmp(&right.id));
+        hasher.update((pieces.len() as u64).to_le_bytes());
+        for piece in pieces {
+            hash_bytes(&mut hasher, piece.id.as_bytes());
+            hash_bytes(&mut hasher, piece.document_id.as_bytes());
+            hash_bytes(&mut hasher, piece.document.as_bytes());
+            hasher.update(piece.level.to_le_bytes());
+            hasher.update((piece.line_start as u64).to_le_bytes());
+            hasher.update((piece.line_end as u64).to_le_bytes());
+            hash_bytes(&mut hasher, piece.heading.as_bytes());
+            hash_bytes(&mut hasher, piece.text.as_bytes());
+        }
+
+        format!("{:x}", hasher.finalize())
+    }
+
     /// Renders the deterministic piece catalog limited to the given selected
     /// document ids or paths, in selection order. Unknown document ids are
-    /// ignored. Each piece heading carries its character length and, when at
-    /// least one piece is listed, the catalog ends with the total character
-    /// length across all listed pieces.
+    /// ignored. Documents show their title, path, and summary; pieces show
+    /// their id and heading indented by heading level, without character
+    /// lengths or totals.
     pub fn catalog_for_documents(&self, document_ids: &[String]) -> String {
         let selected = self.resolve_documents(document_ids);
         let mut out = String::new();
-        let mut total_chars = 0usize;
-        let mut piece_count = 0usize;
         for document in selected {
             let pieces: Vec<&SidecarPiece> = self
                 .sections
@@ -190,19 +238,8 @@ impl SidecarLibrary {
             }
             for piece in pieces {
                 let indent = "  ".repeat(piece.level.saturating_sub(1) as usize);
-                let chars = piece.char_count();
-                total_chars += chars;
-                piece_count += 1;
-                out.push_str(&format!(
-                    "{indent}- [{}] {} ({}c)\n",
-                    piece.id, piece.heading, chars
-                ));
+                out.push_str(&format!("{indent}- [{}] {}\n", piece.id, piece.heading));
             }
-        }
-        if piece_count > 0 {
-            out.push_str(&format!(
-                "Total: {total_chars} chars across {piece_count} pieces"
-            ));
         }
         out.trim_end().to_string()
     }
@@ -939,24 +976,17 @@ mod tests {
             .filter(|piece| piece.document_id == "vol-01-code")
             .collect();
         for piece in &pieces {
-            let expected = format!(
-                "- [{}] {} ({}c)",
-                piece.id,
-                piece.heading,
-                piece.char_count()
-            );
+            let expected = format!("- [{}] {}", piece.id, piece.heading);
             assert!(catalog.contains(&expected), "{catalog}");
         }
-        let total: usize = pieces.iter().map(|piece| piece.char_count()).sum();
         assert!(catalog.contains("  - [vol-01-code#1-1-clarity] 1.1 Clarity"));
         assert!(catalog.contains("    - [vol-01-code#1-1-1-detail] 1.1.1 Detail"));
-        assert!(
-            catalog.ends_with(&format!(
-                "Total: {total} chars across {} pieces",
-                pieces.len()
-            )),
-            "{catalog}"
+        assert_eq!(
+            catalog,
+            "### 1. Scope (src/vol-01-code.md)\nBody.\n- [vol-01-code#1-scope] 1. Scope\n  - [vol-01-code#1-1-clarity] 1.1 Clarity\n    - [vol-01-code#1-1-1-detail] 1.1.1 Detail"
         );
+        assert!(!catalog.contains("Total:"), "{catalog}");
+        assert!(!catalog.contains("c)"), "{catalog}");
         assert!(!catalog.contains("vol-02-deps"));
         assert!(!catalog.contains("Dependency"));
     }
@@ -972,17 +1002,83 @@ mod tests {
     }
 
     #[test]
-    fn piece_catalog_renders_exact_lengths_total_and_no_total_when_empty() {
+    fn piece_catalog_omits_lengths_and_totals_and_is_empty_without_documents() {
         let library = SidecarLibrary::from_documents([document("src/notes.md", "Hello\n")]);
         let catalog = library.catalog_for_documents(&["notes".to_string()]);
         assert_eq!(
             catalog,
-            "### notes (src/notes.md)\nHello\n- [notes#document] notes (5c)\nTotal: 5 chars across 1 pieces"
+            "### notes (src/notes.md)\nHello\n- [notes#document] notes"
         );
+        assert!(!catalog.contains("5c"), "{catalog}");
+        assert!(!catalog.contains("Total:"), "{catalog}");
         assert_eq!(library.catalog(), catalog);
 
         assert_eq!(library.catalog_for_documents(&["missing".to_string()]), "");
         assert_eq!(SidecarLibrary::default().catalog(), "");
+    }
+
+    #[test]
+    fn fingerprint_is_stable_for_equal_libraries_and_differs_across_construction_order() {
+        let docs_a = [
+            document(
+                "src/vol-02-deps.md",
+                "# 2. Scope\n\nDependency summary.\n\n## 2.1 Selection\n\nPick.\n",
+            ),
+            document(
+                "src/vol-01-code.md",
+                "# 1. Scope\n\nCode summary.\n\n## 1.1 Clarity\n\nBe clear.\n",
+            ),
+        ];
+        let docs_b = [docs_a[1].clone(), docs_a[0].clone()];
+        let library_a = SidecarLibrary::from_documents(docs_a.clone());
+        let library_b = SidecarLibrary::from_documents(docs_b);
+        let library_same = SidecarLibrary::from_documents(docs_a);
+        assert_eq!(library_a.fingerprint(), library_b.fingerprint());
+        assert_eq!(library_a.fingerprint(), library_same.fingerprint());
+        assert_eq!(library_a.fingerprint().len(), 64);
+        assert!(
+            library_a
+                .fingerprint()
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit())
+        );
+    }
+
+    #[test]
+    fn fingerprint_changes_when_document_or_piece_content_changes_or_is_added() {
+        let base_docs = vec![document(
+            "src/vol-01-code.md",
+            "# 1. Scope\n\nCode summary.\n\n## 1.1 Clarity\n\nBe clear.\n",
+        )];
+        let base = SidecarLibrary::from_documents(base_docs.clone());
+
+        let edited_piece = SidecarLibrary::from_documents([document(
+            "src/vol-01-code.md",
+            "# 1. Scope\n\nCode summary.\n\n## 1.1 Clarity\n\nBe clear and concise.\n",
+        )]);
+        assert_ne!(base.fingerprint(), edited_piece.fingerprint());
+
+        let edited_document = SidecarLibrary::from_documents([document(
+            "src/vol-02-code.md",
+            "# 1. Scope\n\nCode summary.\n\n## 1.1 Clarity\n\nBe clear.\n",
+        )]);
+        assert_ne!(base.fingerprint(), edited_document.fingerprint());
+
+        let edited_summary = SidecarLibrary::from_documents([document(
+            "src/vol-01-code.md",
+            "# 1. Scope\n\nDifferent summary.\n\n## 1.1 Clarity\n\nBe clear.\n",
+        )]);
+        assert_ne!(base.fingerprint(), edited_summary.fingerprint());
+
+        let added = SidecarLibrary::from_documents([
+            base_docs.into_iter().next().expect("base document"),
+            document("src/vol-02-deps.md", "# 2. Scope\n\nDependency guidance.\n"),
+        ]);
+        assert_ne!(base.fingerprint(), added.fingerprint());
+
+        let empty = SidecarLibrary::default().fingerprint();
+        assert_ne!(empty, base.fingerprint());
+        assert_eq!(empty, SidecarLibrary::default().fingerprint());
     }
 
     #[test]

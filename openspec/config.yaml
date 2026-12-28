@@ -106,9 +106,11 @@ context: |
     invoke no autonomous agent. Every status agent evaluates whether the
     ticket is needed for its role before doing work (needed = valuable
     outcomes will occur by working the role's goal to conclusion before
-    handing off) and reports `unicron-verdict: not-needed: <reason>` without
-    modifying files; the runner records the needfulness decision and reason in
-    the step audit and advances to the next status with no failure counted.
+    handing off) in a tool-free turn before any other work, answering
+    `unicron-needfulness: needed` or `unicron-needfulness: not-needed:
+    <reason>`; a not-needed answer skips memory/role work, modifies no files,
+    records the skipped decision and reason in the step audit with no failure
+    counted, and advances to the next status through the skipped-step path.
     Gates stay on leaving `idea` (Proposal), `ready` → `implementing`
     (Definition of Ready), and `privacy_compliance_engineer` → `done`
     (Definition of Done). Post-verification statuses (devops_release_engineer,
@@ -127,12 +129,10 @@ context: |
     for the new role slugs and `skipped`.
   - Runtime tuning knobs are environment-only (no file sections), following
     the `UNICRON_RECONCILE_MS` idiom: `UNICRON_PG_MAX_CONNECTIONS` (Postgres
-    connection-pool size, default 5), `UNICRON_RUNNER_POLL_MS` (role-runner
-    poll interval in ms, default 250), and
-    `UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS` (maximum bestpractices piece
-    text per role step, positive character count, default 12000). Unlike the
-    reconcile knob, an unparsable value (or zero for the positive-integer
-    knobs) refuses startup naming the variable.
+    connection-pool size, default 5) and `UNICRON_RUNNER_POLL_MS` (role-runner
+    poll interval in ms, default 250). Unlike the reconcile knob, an
+    unparsable value (or zero for the positive-integer knobs) refuses startup
+    naming the variable.
   - Orchestration retry model: triggers publish only on status change; a
     failed step is terminal for its trigger — the reconcile loop re-derives
     triggers for quiet non-terminal tickets.
@@ -384,73 +384,64 @@ context: |
     payload, no migration) so the closed-session mirrored fallback retains
     assistant model/effort and model-switch records; existing rows without the
     fields render unchanged.
-  - Task-scoped bestpractices context (task-scoped-bestpractices-sections,
-    prune-bestpractices-document-pieces): the sidecar loader indexes every
-    `src/**/*.md` document including the role-foundations volume into
-    documents with stable ids, titles, and first-paragraph summaries, and
-    into selectable pieces delimited by Markdown headings at all levels with
-    stable ids, hierarchical text, deterministic document/piece catalogs, and
-    id resolution scoped to selected documents (ancestor selection subsumes
-    descendants). Before a role's task prompt, when the library is loaded, the
-    role agent receives the ticket task context and document catalog with tools
-    disabled, and
-    answers a `unicron-documents:` line naming only the documents necessary
-    for the ticket. For those selected documents, the agent then receives a
-    tool-free piece-pruning prompt with the ticket step context and a piece catalog
-    limited to the selected documents, and answers a `unicron-pieces:` line
-    naming only the pieces needed for its role and ticket context; the runner
-    reads only those pieces into the task prompt in the same session, then
-    sends the task prompt and parses the verdict only from the task turn.
-    `unicron-documents: none` skips the piece turn, `unicron-pieces: none` is
-    a valid empty piece selection, unknown/out-of-scope ids are ignored with a
-    warning, malformed/missing selections fail the step, and no/empty library
-    keeps the single-prompt behavior.
-  - Token-efficient agent runs (reduce-agent-token-verbosity,
-    trim-selection-prompt-overhead): document catalogs and selected-document
-    piece-catalog headers render compact summary excerpts capped at 160
-    characters (word-boundary truncated with an ellipsis, full summary
-    retained on the document); piece catalogs show each piece's character
-    length and the catalog total; piece-selection prompts state the
-    configured per-step character budget
-    (`UNICRON_BESTPRACTICES_PIECE_BUDGET_CHARS`, default 12000), ask for ids
-    ordered by necessity, explain that the runner applies the ordered
-    selection as a budget prefix without requiring exact-sum arithmetic, and
-    prefer fewer genuinely necessary pieces over filling the budget. The
-    runner applies selected pieces in selection order while their verbatim
-    text fits the budget, omits an over-budget piece and later selections
-    with a warning, and logs kept/omitted char totals. When a selection model
-    is configured the runner switches the same session to it before the first
-    selection prompt and restores the role task model before the task prompt;
-    switch/restore failures fail the step and send no later prompt. Selection
-    prompts ask only for the marker line. When selection turns already
-    carried the ticket's proposal/docs in the session, task prompts reuse that
-    context instead of repeating it (keeping applied pieces, verifier retry
-    context, role instructions, step ask, and verdict protocol) and
-    deduplicate identical current-state/supplemental docs; the no-library path
-    still sends full ticket context. All task prompts carry concise operating
-    rules (honor pinned versions, choose one default when requirements decide,
-    do not re-derive ticket facts, bound speculative environment probing and
-    fall back after a missing utility, rely on ticket context/change artifacts
-    instead of loading workflow-guide skills or CLI help unless a required
-    step is unclear, prefer `openspec instructions` and bound long output,
-    avoid duplicate build/test runs within a role unless inputs changed, scope
-    CodeGraph to non-trivial indexed lookups with direct-read fallback, prefer
-    `cmp`/`sha256sum` byte checks); task prompts require the verdict on its own
-    plain final line without markup, and the verdict parser normalizes one
-    matching pair of inline-code backticks around a recognized line; the planner
-    is directed to pin exact
-    versions of direct dependencies, build/test plugins, and named toolchain
-    commands in `design.md` (or the project-provided resolution rule), and
-    downstream roles use those pins rather than re-researching latest. Fresh
-    role agent definitions deny unused high-cost capabilities (`generate_image`,
-    `generate_video`, `browser`, `question`, `subagent`) while keeping needed
-    tools; existing definitions are preserved unless forced.
+  - Project memory and needfulness-first runs (project-memory-system): the
+    sidecar loader indexes every `src/**/*.md` document including the
+    role-foundations volume into documents with stable ids, titles, and
+    first-paragraph summaries, into selectable pieces delimited by Markdown
+    headings at all levels with stable ids, hierarchical text, deterministic
+    catalogs, and scoped id resolution (ancestor selection subsumes
+    descendants), and exposes a deterministic SHA-256 library fingerprint.
+    Catalog summaries use compact word-boundary excerpts capped at 160
+    characters; piece catalogs list ids/headings only with no length/total or
+    budget hints, and Unicron has no bestpractices piece budget concept
+    anywhere (prompts, audit, UI, config, docs). Before any other work, every
+    status agent receives a tool-free needfulness turn with the ticket
+    context and role step ask and answers `unicron-needfulness: needed` or
+    `unicron-needfulness: not-needed: <reason>`; a not-needed answer skips
+    memory/task work with no file changes and hands off to the next lifecycle
+    agent through the skipped-step path (gates still apply), while protocol
+    violations fail the step. After `needed`, the runner resolves the current
+    sidecar library per run (local reload; remote HEAD check with cached
+    library until the revision changes) and reads
+    `<project>/.unicron/memory/<role>.md` — project-local Markdown memory
+    baked into the active project, never the Unicron checkout, with a
+    first-line HTML-comment JSON metadata header (schema, role, bestpractices
+    fingerprint, documents, kept pieces) and rendered verbatim piece Markdown.
+    Memory is excluded from project git via the resolved `.git/info/exclude`
+    `/.unicron/memory/` entry (installed unconditionally at bootstrap/backfill
+    and before writes, worktree-aware, tracked memory refused), lifecycle
+    commits exclude the path, and post-verification snapshots/cleanup skip
+    `.unicron`. Matching fingerprint/schema/role/body markers reuse the stored
+    memory Markdown as guardrails and skip selection turns/switches, recording
+    memory reuse; missing/stale/corrupt memory is rebuilt by tool-free
+    document then piece selection focused on the role's ongoing project
+    responsibilities (project `AGENTS.md` and `openspec/config.yaml` context,
+    not single-ticket filtering, prefer completeness), with no budget/length
+    framing and all resolved pieces applied in order. Rebuild writes memory
+    atomically after ensuring git exclusion; write failure fails the step with
+    `project_memory_write` and no task prompt; empty selections cache empty
+    memory; selection model switches/restores wrap rebuild selection only.
+    Task prompts always carry full ticket context once (deduplicated
+    artifacts), the project-memory guardrail section with attestation ids, and
+    concise operating rules (honor pinned versions, choose one default when
+    requirements decide, do not re-derive ticket facts, bound speculative
+    environment probing, rely on ticket context/change artifacts instead of
+    workflow-guide skills or CLI help unless a step is unclear, prefer
+    `openspec instructions` and bound long output, avoid duplicate build/test
+    runs unless inputs changed, scope CodeGraph to non-trivial lookups, prefer
+    `cmp`/`sha256sum` byte checks, batch related shell/build/test calls, keep
+    harnesses/evidence in the repo); task verdicts exclude `not-needed` and
+    require a plain final verdict line (parser normalizes one matching pair of
+    inline-code backticks); planner prompts pin exact versions in `design.md`
+    for downstream roles. Fresh role agent definitions deny unused high-cost
+    capabilities while preserving existing definitions.
   - Scoped agent guidance (scope-agent-bestpractices): the sidecar repository's
-    root `AGENTS.md` is never read or injected and no fixed baseline role
-    guidance is prepended; all guidance reaches tasks only through pieces the
-    agent selected as relevant to its role and ticket. A locally spawned
-    OpenCode server runs from a neutral empty working directory so a repository
-    checkout's `AGENTS.md` is not discovered as ambient instructions.
+    root `AGENTS.md` is never read or injected into prompts, memory files, or
+    projects, and no fixed baseline role guidance is prepended; all guidance
+    reaches tasks only through the agent's project memory pieces. A locally
+    spawned OpenCode server runs from a neutral empty working directory so a
+    repository checkout's `AGENTS.md` is not discovered as ambient
+    instructions.
   - Project bootstrap (bootstrap-factory-projects): before ticket work, a
     factory project is bootstrapped with `.git` (git init), initialized
     OpenSpec (`openspec/config.yaml` via `openspec init --tools opencode`),
@@ -529,11 +520,15 @@ context: |
     blanks/reasoning, and the UI collapses system prompts.
   - Structured bestpractices audit: role steps emit
     `EventKind::BestPracticesAudit` ticket events (JSONB, no schema migration)
-    recording role, task/selection models, selected document ids,
-    requested/kept/omitted pieces, budget/chars, skip/failure stage, and
-    per-piece application/n-a attestations; verifier steps record QA adherence
-    attestations. Missing/unknown attestations are flagged, never change verdict
-    semantics; the ticket drill-down renders the audit section.
+    recording role, outcome, needfulness decision/reason, task/selection
+    models, project memory version/path and reused/rebuilt flags, selected
+    document ids, requested/kept/omitted pieces (duplicate_subsumed/unknown;
+    legacy over_budget decodes as unknown), total kept characters,
+    skip/failure stage, and per-piece application/n-a attestations; verifier
+    steps record QA adherence attestations. No budget fields exist; missing or
+    unknown attestations are flagged, never change verdict semantics; the
+    ticket drill-down renders the audit section with memory and kept-character
+    state.
   - Durable OpenCode volumes and deployment provenance: Compose mounts named
     volumes `opencode-data` and `opencode-cache` on `app` at
     `/home/unicron/.local/share/opencode` and `/home/unicron/.cache/opencode`
@@ -605,20 +600,22 @@ context: |
     index (`codegraph sync`, or `codegraph init --yes` when `.codegraph/` is
     absent), refreshes project `AGENTS.md` through OpenCode `/init` (preserving
     and updating the managed `<!-- unicron:lifecycle:start/end -->` block), and
-    commits with the Unicron identity (`git add -A`; nothing-to-commit is a
+    commits with the Unicron identity (staging everything except
+    `.unicron/memory` and refusing tracked memory; nothing-to-commit is a
     successful no-op). `LifecycleReport`/drill-down expose `proofs_verified`
     and `codegraph_updated` alongside archive/spec/cleanup/guidance/commit
     state. Failures refuse Done and become a failed final-status step.
-  - Prompt/cache/tool-churn reduction: task prompts lead with the
-    role-invariant verdict protocol and operating rules before dynamic pieces,
-    ticket context, step asks, and role blocks; retry failure context is
-    injected for non-verifier roles too; operating rules require batching
-    related shell/build/test calls and forbid harnesses/evidence outside the
-    repo. `RoleRunner` caches successful bestpractices selections keyed by
-    ticket/role/status/change/context fingerprint/budget: a hit skips both
-    selection turns and selection switches, records `selection_reused` in the
-    audit, and builds the task prompt with full ticket context. `SidecarLibrary`
-    precomputes its document catalog at construction.
+  - Prompt/tool-churn reduction: task prompts lead with the role-invariant
+    verdict protocol and operating rules before dynamic project-memory
+    guardrails, ticket context, step asks, and role blocks; retry failure
+    context is injected for non-verifier roles too; operating rules require
+    batching related shell/build/test calls and forbid harnesses/evidence
+    outside the repo. Project memory reuse replaces the old in-memory
+    selection cache: valid matching per-agent memory files skip selection
+    turns and selection model switches, record memory reuse/rebuilt state and
+    version/path in the audit, and task prompts always carry full ticket
+    context once. `SidecarLibrary` precomputes its document catalog and
+    content fingerprint at construction.
   - Transcript tool observability: `TranscriptEntry.tools` carries
     `TranscriptToolCall` values (id, name, status, bounded/redacted input and
     output, output_truncated, `opencode://` output_ref, exit, error) captured
@@ -667,7 +664,7 @@ context: |
   - Proportionate specialist records: specialist/post-verification asks scale
     deliverables to actual risk/blast radius, avoid duplicating other change
     artifacts, cite stable artifact references instead of paths that move on
-    archive, and use `unicron-verdict: not-needed: <reason>` without file
+    archive, and rely on the needfulness turn's not-needed skip without file
     changes when no role-specific obligation applies; technical-writer asks
     link stable `openspec/specs/` contracts, avoid TBD/volatile git metadata,
     and maintain project config context.

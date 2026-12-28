@@ -79,27 +79,31 @@ For every automated action taken on a ticket, the system SHALL record which agen
 
 When a role's step delivers its prompt, the system SHALL treat the run as
 finished only when the session reports idle for that run (the session
-detail's `time.idle` marks completion of the delivered prompt, not an
-earlier run on a reused session), and SHALL read the step's verdict from
-the transcript only afterwards. When the completion budget expires, the
-system SHALL continue polling until termination is known before recording a
-timeout failure and allowing a retry. A prompt delivery that does not
-return in time SHALL fall through to the completion poll rather than
-re-deliver the prompt (a re-delivery would run the agent twice).
+detail's `time.idle` marks completion of the delivered prompt, not an earlier
+run on a reused session), and SHALL read the turn's response from the
+transcript only afterwards. When the completion budget expires, the system
+SHALL continue polling until termination is known before recording a timeout
+failure and allowing a retry. A prompt delivery that does not return in time
+SHALL fall through to the completion poll rather than re-deliver the prompt
+(a re-delivery would run the agent twice).
 
 #### Scenario: Prompt response returns before the run finishes
+
 - **WHEN** the prompt request returns while the session is still running
-- **THEN** the runner polls the session detail until the delivered run reports idle, and only then reads the transcript and parses the verdict
+- **THEN** the runner polls the session detail until the delivered run reports idle, and only then reads the transcript and parses the turn response
 
 #### Scenario: A second prompt on a reused session
-- **WHEN** a role step delivers a second prompt to a session that already completed an earlier run (such as the section-selection turn followed by the task prompt)
-- **THEN** the earlier run's idle marker does not finish the second prompt, and the runner waits until the idle marker reflects the second run
+
+- **WHEN** a role step delivers a later prompt to a session that already completed an earlier run (such as the needfulness turn followed by memory-selection turns and the task prompt)
+- **THEN** the earlier run's idle marker does not finish the later prompt, and the runner waits until the idle marker reflects that later run
 
 #### Scenario: Session never reports idle
+
 - **WHEN** the session does not report idle within the step's wait budget
 - **THEN** the step remains non-retryable until termination is known, and only then is a named timeout failure recorded
 
 #### Scenario: Prompt delivery does not return in time
+
 - **WHEN** the prompt request does not return within its delivery budget
 - **THEN** the prompt is not re-sent, and the runner waits for completion by polling the session detail instead
 
@@ -261,135 +265,6 @@ When the verifier completes its step for a ticket linked to an OpenSpec change a
 - **WHEN** a completed or skipped final-status step runs after the on-disk intent proof artifacts were repaired
 - **THEN** the runner re-verifies the proof against the ticket's project root before the lifecycle and gate, replacing the stale failed result with the refreshed result
 
-### Requirement: Role steps load task-relevant bestpractices sections
-
-Before a role performs a ticket's step, the role agent SHALL first determine
-which bestpractices documents must be read into context to do the task
-requested by the ticket, and then prune only the pieces of those selected
-documents that are needed for the current agent's context of the current
-ticket. The selection prompts SHALL direct the agent to evaluate which
-documents and pieces are relevant to its role and the task being worked. The
-runner SHALL provide the agent with the ticket's task context and the sidecar
-document catalog in a document-selection turn, parse the agent's
-`unicron-documents:` line, resolve the selected documents, and run a
-piece-pruning turn offering the piece catalog only for those selected
-documents. The piece catalog SHALL include each piece's character length and
-the total character length of the listed pieces, and the piece-pruning prompt
-SHALL state the applicable character budget and direct the agent to order
-selected piece ids by necessity. The piece-pruning prompt SHALL tell the
-agent that the runner applies its ordered selection as a budget prefix, so it
-need not compute exact cumulative sums, and SHALL direct it to prefer fewer
-genuinely necessary pieces over filling the budget. It SHALL parse the
-agent's `unicron-pieces:` line, apply selected pieces in selection order
-while the accumulated verbatim piece text fits the budget, omit any
-over-budget pieces with a warning, read only the applied pieces' full text
-into the task prompt, and only then deliver the task prompt in the same
-session. The selection turns SHALL run with tools disabled and SHALL NOT
-perform the step or write files. When a selection model is configured, the
-runner SHALL switch the session to that model before the first selection
-prompt and restore the role's task model before delivering the task prompt; a
-failure to switch or restore SHALL fail the step and no later prompt SHALL be
-delivered. The runner SHALL NOT inject the sidecar's repository guidance
-(`AGENTS.md`) or any fixed baseline sidecar text outside the agent-selected
-pieces; the task prompt SHALL carry bestpractices text only from pieces
-selected for the current role and ticket.
-
-#### Scenario: Agent selects sections for the ticket task
-
-- **WHEN** a role step runs for a ticket and the sidecar library has documents
-- **THEN** the role agent receives a document-selection prompt containing the
-  ticket's task context and the document catalog (ids, titles, and compact
-  summaries), directed to evaluate relevance to its role and ticket, and
-  answers with a `unicron-documents:` line naming the documents it needs
-
-#### Scenario: Selected documents are pruned to needed pieces
-
-- **WHEN** the document selection names one or more valid document ids
-- **THEN** the role agent receives a piece-pruning prompt with the ticket
-  context and a piece catalog limited to those selected documents, directed to
-  prune to pieces needed for its role and ticket, and answers with a
-  `unicron-pieces:` line naming only those pieces
-
-#### Scenario: Piece catalog shows sizes and the budget
-
-- **WHEN** a piece-pruning prompt is built for selected documents
-- **THEN** the catalog shows each piece's character length and the total
-  character length, and the prompt states the configured character budget,
-  asks for piece ids ordered by necessity, explains that the runner applies
-  the ordered selection as a budget prefix without requiring exact sum
-  arithmetic, and directs the agent to prefer fewer genuinely necessary pieces
-  over filling the budget
-
-#### Scenario: Selected sections are read into the task prompt
-
-- **WHEN** the piece selection names one or more valid piece ids from the
-  selected documents and their combined text fits the budget
-- **THEN** the runner reads only those pieces' full text into the task prompt
-  before the step's ask and verdict protocol, in the same session
-
-#### Scenario: Over-budget pieces are omitted with a warning
-
-- **WHEN** applying the selected pieces in selection order reaches a piece
-  whose text would exceed the remaining character budget
-- **THEN** that piece and any remaining selected pieces are omitted with a
-  warning, only the pieces that fit are read into the task prompt, and the step
-  proceeds
-
-#### Scenario: Selection turns use the configured selection model
-
-- **WHEN** a selection model is configured for the role or instance and the
-  sidecar library has documents
-- **THEN** the runner switches the session to the selection model before the
-  document-selection prompt and restores the role's task model before the task
-  prompt, so selection turns run under the selection model and the task turn
-  runs under the role model
-
-#### Scenario: Selection model switch or restore failure fails the step
-
-- **WHEN** switching the session to the selection model or restoring the task
-  model fails
-- **THEN** the step is recorded as failed naming the model-switch failure, and
-  no later selection or task prompt is delivered
-
-#### Scenario: No sections are necessary
-
-- **WHEN** the agent answers `unicron-documents: none` (or an empty document
-  selection)
-- **THEN** the piece-pruning turn is skipped and the task prompt proceeds
-  without extra pieces in the same session
-- **AND WHEN** the agent answers `unicron-pieces: none` (or an empty piece
-  selection)
-- **THEN** the task prompt proceeds without extra pieces in the same session
-
-#### Scenario: Selection protocol violation fails the step
-
-- **WHEN** either selection turn ends without an assistant message, without
-  its selection line, with malformed ids, or with a terminal run error
-- **THEN** the step is recorded as failed with a summary naming the selection
-  failure, and no later selection or task prompt is delivered
-
-#### Scenario: Unknown section ids are ignored
-
-- **WHEN** the document selection names unknown document ids, or the piece
-  selection names unknown piece ids or pieces outside the selected documents
-- **THEN** those ids are ignored with a warning, valid selected pieces are
-  loaded into the task prompt, and the step proceeds
-
-#### Scenario: No library keeps single-prompt behavior
-
-- **WHEN** no bestpractices library is configured or it has no documents or
-  pieces
-- **THEN** no selection turns are sent and the role's task prompt is delivered
-  once as before
-
-#### Scenario: Sidecar repository guidance is never injected
-
-- **WHEN** the bestpractices sidecar repository has a root `AGENTS.md` or a
-  role-foundations document
-- **THEN** the root `AGENTS.md` is not read into any agent prompt, no fixed
-  sidecar baseline is prepended to the task prompt, and only pieces the agent
-  selected as relevant to its role and ticket appear as bestpractices content
-
 ### Requirement: Role steps require a bootstrapped project
 
 Before a role performs a ticket's step, the orchestrator SHALL consult a work
@@ -466,38 +341,6 @@ attempt to run Lean itself.
 - **WHEN** a planner, implementer, or gatekeeper task prompt is built
 - **THEN** it does not include the verifier's project-agnostic Lean
   verification guidance
-
-### Requirement: Role task prompts reuse selection context without repeating ticket artifacts
-
-When selection turns have already delivered the ticket's proposal and
-documentation in the same session, the task prompt SHALL NOT repeat those
-ticket artifacts; it SHALL carry only the applied bestpractices pieces (if
-any), the step ask, the verdict protocol, and role-specific instructions.
-When no selection turns ran, the task prompt SHALL continue to carry the full
-ticket context. Whenever ticket context is rendered, each distinct artifact
-SHALL appear once: current-state documentation that is also listed among
-supplemental documents SHALL be included only once.
-
-#### Scenario: Task prompt after selection omits repeated ticket artifacts
-
-- **WHEN** a task prompt is built in a session where document and piece
-  selection turns ran
-- **THEN** the task prompt does not repeat the ticket's proposal or
-  documentation already delivered in those selection prompts, while still
-  including the applied pieces, step ask, and verdict protocol
-
-#### Scenario: Task prompt without selection retains full context
-
-- **WHEN** a task prompt is built without selection turns (no library or empty
-  library)
-- **THEN** the task prompt carries the full ticket context as before
-
-#### Scenario: Current-state documentation is not duplicated
-
-- **WHEN** the linked change's current-state documentation is also present in
-  the ticket's supplemental documentation
-- **THEN** the rendered ticket context includes that documentation content only
-  once
 
 ### Requirement: Role prompts carry token-economical operating rules
 
@@ -597,67 +440,42 @@ name must match.
 - **THEN** it does not include the verifier's bare-theorem or maxRecDepth
   artifact-shape guidance
 
-### Requirement: Role steps record structured bestpractices selection audit
-
-Every role step SHALL record a structured bestpractices audit record on the
-ticket, stored in the ticket's existing audit event trail without requiring a
-SQL schema migration. The record SHALL include the role, step outcome, task
-model and effort, selection model and effort when selection ran, selected
-document ids, requested piece ids in selection order, kept pieces (id,
-document id, character length), omitted pieces with an omission reason
-(over-budget, duplicate/subsumed, or unknown), total kept characters,
-configured budget, and whether selection was skipped because no library or no
-documents were chosen. The record SHALL be exposed through the ticket
-detail API and dashboard drill-down so a reviewer can see what guidance each
-role actually received.
-
-#### Scenario: Successful selection is recorded
-- **WHEN** a role step selects documents and pieces within the budget and completes
-- **THEN** its ticket audit record names the selection model, task model, selected documents, kept piece ids and lengths, total characters, and budget
-
-#### Scenario: Omitted pieces and reasons are recorded
-- **WHEN** selected pieces exceed the budget or are subsumed or unknown
-- **THEN** the audit record lists each omitted piece with its omission reason while kept pieces remain applied
-
-#### Scenario: No selected documents is recorded
-- **WHEN** the agent answers `unicron-documents: none` or no library is configured
-- **THEN** the audit record still records the step's models and that selection produced no applied pieces
-
-#### Scenario: Selection failure is recorded
-- **WHEN** a selection turn fails a protocol or model-switch rule and the step fails
-- **THEN** the ticket audit record records the selection failure stage, the models involved, and any documents or pieces resolved before the failure
-
 ### Requirement: Role prompts require per-piece bestpractices attestation
 
-When a task prompt includes applied bestpractices pieces, the prompt SHALL
-direct the agent to attest, in its final assistant message, each kept piece id
-with either an applied statement carrying concrete evidence from the work or
-a not-applicable statement carrying a reason, using a machine-readable line
-format. The runner SHALL parse these attestation lines, match them against
-the kept pieces of that step, record each kept piece's status (applied,
-not-applicable, or missing) and evidence in the step's audit record, and
-flag any kept piece without an attestation. Unknown piece ids SHALL be
-ignored with a warning. A missing attestation SHALL be flagged in the audit
-record and ticket drill-down, and SHALL NOT by itself fail a step whose
-verdict is otherwise valid.
+When a task prompt includes applied bestpractices guardrails from project
+memory, the prompt SHALL direct the agent to attest, in its final assistant
+message, each kept piece id with either an applied statement carrying concrete
+evidence from the work or a not-applicable statement carrying a reason, using
+a machine-readable line format. The runner SHALL parse these attestation
+lines, match them against the kept pieces of that step, record each kept
+piece's status (applied, not-applicable, or missing) and evidence in the
+step's audit record, and flag any kept piece without an attestation. Unknown
+piece ids SHALL be ignored with a warning. A missing attestation SHALL be
+flagged in the audit record and ticket drill-down, and SHALL NOT by itself
+fail a step whose verdict is otherwise valid.
 
 #### Scenario: Prompt requests per-piece attestation
-- **WHEN** an implementer task prompt includes kept pieces `vol-01-code#1-1-clarity` and `vol-02-deps#1-scope`
+
+- **WHEN** an implementer task prompt includes project-memory guardrail pieces `vol-01-code#1-1-clarity` and `vol-02-deps#1-scope`
 - **THEN** the prompt lists those kept piece ids and shows the required attestation line format with applied and not-applicable variants
 
 #### Scenario: Applied and not-applicable attestations are recorded
+
 - **WHEN** the final assistant message attests one kept piece as applied with evidence and another as not applicable with a reason
 - **THEN** the audit record shows the applied piece with its evidence, the not-applicable piece with its reason, and no missing flags for those pieces
 
 #### Scenario: Missing attestation is flagged
+
 - **WHEN** a kept piece has no valid attestation line in the role's final assistant message
 - **THEN** the audit record marks that piece missing and the ticket drill-down flags it, while the step's verdict outcome is unchanged
 
 #### Scenario: Unknown piece attestation is ignored
+
 - **WHEN** an attestation line names a piece id that was not kept for the step
 - **THEN** the runner logs a warning and does not add it to the step's recorded attestations
 
 #### Scenario: No kept pieces needs no attestation
+
 - **WHEN** a step applies no bestpractices pieces
 - **THEN** no attestation lines are required and the audit record displays no missing-attestation flags
 
@@ -730,44 +548,24 @@ previous-attempt failure section.
 - **WHEN** a gatekeeper step is retried after a failed review recorded in the ticket's failure history
 - **THEN** the gatekeeper task prompt includes the latest failure summary so it can correct the verification plan or blocker
 
-### Requirement: Bestpractices selections are cached and reused
-
-The runner SHALL cache successful bestpractices document and piece selections
-per ticket context fingerprint, role, status, linked change, and piece budget.
-On a cache hit for a later attempt with the same key, the runner SHALL skip the
-tool-free document and piece selection turns and selection-model switches,
-resolve the cached pieces against the immutable library, apply the budget, fill
-the same audit fields, set `selection_ran=false` with a descriptive
-`selection_skipped_reason`, and record `selection_reused=true` in the audit
-record. The task prompt on a cache hit SHALL include full ticket context
-because no selection prompt carried context in that session. Changing the
-ticket's proposal, intake, supplemental docs, current state, status, role, or
-budget SHALL change the cache key so selections are not reused across changed
-context.
-
-#### Scenario: Retry reuses selection turns
-- **WHEN** a role step is retried for the same ticket context, role, status, and budget after a previous successful selection
-- **THEN** the selection turns are skipped, the cached pieces are applied, and the audit record marks the selection reused
-
-#### Scenario: Changed ticket context invalidates cache
-- **WHEN** the ticket's proposal or current-state documentation changes before the next role step
-- **THEN** the cache key changes and the selection turns run again against the updated context
-
 ### Requirement: Task prompts keep a stable static prefix and batch tool use
 
 The task prompt SHALL place role-invariant static blocks (verdict protocol and
-operating rules) before dynamic bestpractices pieces, ticket context, and step
-asks so shared static text forms a stable prompt prefix. Operating rules SHALL
-instruct agents to batch related shell/build/test actions into fewer tool calls
-and to avoid leaving verification harnesses or evidence only in `/tmp` or other
-ephemeral paths. Existing tool-free selection turns and role tool-denial rules
-SHALL remain in force; verification coverage requirements SHALL NOT be reduced.
+operating rules) before dynamic project-memory guardrails, ticket context,
+and step asks so shared static text forms a stable prompt prefix. Operating
+rules SHALL instruct agents to batch related shell/build/test actions into
+fewer tool calls and to avoid leaving verification harnesses or evidence only
+in `/tmp` or other ephemeral paths. Tool-free needfulness and memory-selection
+turns and role tool-denial rules SHALL remain in force; verification coverage
+requirements SHALL NOT be reduced.
 
 #### Scenario: Static prefix precedes dynamic context
+
 - **WHEN** a task prompt is built
-- **THEN** the verdict protocol and operating rules appear before the dynamic selected pieces and ticket context
+- **THEN** the verdict protocol and operating rules appear before the dynamic project-memory guardrails and ticket context
 
 #### Scenario: Tool batching rule present
+
 - **WHEN** a task prompt includes operating rules
 - **THEN** the rules direct batching related shell/build/test actions and keeping evidence in repository paths
 
@@ -867,35 +665,6 @@ ticket's project becomes active again, reconcile SHALL re-derive its work.
 - **WHEN** the operator activates project A again
 - **THEN** reconcile considers A's non-terminal tickets again and their triggers, sessions, and code work address A
 
-### Requirement: Status agents evaluate needfulness before performing role work
-
-Before a status-governing agent performs its role deliverable for a ticket, it SHALL evaluate whether the ticket is needed for its role. Needed SHALL mean valuable outcomes will occur if the agent works through to conclusion of that role's goal before the ticket hands off to the next status on the board. Every status agent's task prompt SHALL state this definition, the role's goal, and the not-needed verdict protocol. When the agent determines there is no value or it is not worth proceeding, it SHALL NOT perform the role deliverable or modify files, and SHALL report `unicron-verdict: not-needed: <reason>` as its final line. The runner SHALL treat a not-needed verdict as the step's outcome: record the role, the not-needed decision, and the reason in the ticket's step audit/activity, count no failure toward escalation, and advance the ticket to the next board status. When the agent judges the ticket needed, it proceeds with its role goal and ends with the normal verdict protocol; the step's audit records the needed decision. A completed or failed verdict records the step as needed; only a not-needed verdict skips the role work.
-
-#### Scenario: Task prompt carries the needfulness definition
-
-- **WHEN** a task prompt is built for any status-governing agent
-- **THEN** it defines needed as valuable outcomes occurring from working the role's goal to conclusion before handoff to the next status on the board and names the `unicron-verdict: not-needed: <reason>` protocol
-
-#### Scenario: Not-needed outcome skips role work and advances
-
-- **WHEN** a status agent ends its step with `unicron-verdict: not-needed: <reason>`
-- **THEN** the runner records the skipped decision and reason, treats the step as a successful non-failure, and moves the ticket to the next status on the board without the role's deliverable work
-
-#### Scenario: Needed outcome proceeds with the role goal
-
-- **WHEN** a status agent judges the ticket needed and does the role work
-- **THEN** the step proceeds under the normal verdict protocol and its audit records the needed decision
-
-#### Scenario: Skip crossing a gate is refused
-
-- **WHEN** a not-needed skip would cross a gate whose criteria are unmet (for example leaving `idea` with no proposal, or entering `done` without passing Definition of Done inputs)
-- **THEN** the gate refuses the transition, the refusal is recorded on the ticket, and the ticket does not advance
-
-#### Scenario: Needed decision is auditable
-
-- **WHEN** a reviewer inspects a ticket's step audit or drill-down after a status agent completes or skips
-- **THEN** the record shows whether the ticket was judged needed for that role and, for a skip, the stated reason
-
 ### Requirement: Completed and skipped steps advance to the next board status
 
 On a completed or not-needed-skipped step, the runner SHALL attempt to advance the ticket to the next status in board lifecycle order, invoking the next status's governing agent via a fresh work trigger when the advance succeeds. Gates SHALL remain at their stage boundaries on the expanded chain: the Proposal gate on `idea` → `ux_researcher`, the Definition of Ready gate on `ready` → `implementing`, and the Definition of Done gate on `privacy_compliance_engineer` → `done`. `blocked` and `done` SHALL NOT advance automatically.
@@ -936,7 +705,13 @@ When the final non-terminal status's completed or skipped step attempts the tran
 
 ### Requirement: Needfulness decisions are recorded in the step audit
 
-Every status step's bestpractices/audit record SHALL include the role's needfulness decision and, when skipped, the skip reason; the ticket detail API and dashboard drill-down SHALL render the decision so a reviewer can see why a role did or did not perform work. Existing audit records without the fields SHALL decode as before.
+Every status step's bestpractices/audit record SHALL include the role's
+needfulness decision and, when skipped, the skip reason, plus project memory
+fields (version, path, reused, rebuilt) when guardrails were evaluated; the
+ticket detail API and dashboard drill-down SHALL render these so a reviewer
+can see why a role did or did not perform work and which memory version
+supplied its guardrails. Existing audit records without the fields SHALL
+decode as before.
 
 #### Scenario: Skip reason rendered in drill-down
 
@@ -946,12 +721,14 @@ Every status step's bestpractices/audit record SHALL include the role's needfuln
 #### Scenario: Needed decision recorded
 
 - **WHEN** a status step proceeds because the ticket is needed for that role
-- **THEN** its audit record exposes the needed decision
+- **THEN** its audit record exposes the needed decision and its memory fields
 
 #### Scenario: Legacy audit records decode unchanged
 
 - **WHEN** a ticket carries audit records persisted before this change
-- **THEN** they decode and render without needfulness fields
+- **THEN** they decode and render without needfulness or memory fields and
+  any legacy `over_budget` omission decodes as an unknown omission rather
+  than failing drill-down
 
 ### Requirement: Post-verification status roles preserve verified behavior
 
@@ -1152,3 +929,204 @@ it blocked with an error on failure.
 
 - **WHEN** a ticket is blocked on `host_tool_installation`
 - **THEN** its drill-down shows the tool, packages, install command, an Approve installation button, and a sudo password field when credentials may be needed
+
+### Requirement: Role steps determine needfulness before any other work
+
+Before any other agent work begins for a ticket, the status-governing agent
+SHALL make a quick LLM determination whether the ticket would benefit from
+its role — whether working the role's goal to conclusion adds value that
+justifies the time and tokens to support the work in the ticket. The runner
+SHALL deliver this determination as a tool-free turn before memory
+evaluation, selection, model switching, or task work, containing the
+ticket's context and the role step ask and asking for only a
+`unicron-needfulness:` line: `unicron-needfulness: needed` or
+`unicron-needfulness: not-needed: <reason>`. A missing assistant message,
+errored or interrupted run, missing marker, or malformed marker SHALL fail
+the step with a `needfulness_*` failure stage and deliver no later prompt.
+
+When the agent answers `not-needed`, it SHALL NOT perform role work or modify
+files; the runner SHALL record the skipped decision and reason, count no
+failure, send no memory, selection, model-switch, or task prompt, and hand
+off to the next lifecycle agent through the existing skipped-step advance
+when gates allow (unmet Proposal, Definition of Ready, or Definition of Done
+gates still refuse crossing and record the refusal). When the agent answers
+`needed`, the runner records the needed decision and continues to project
+memory guardrail evaluation and the role task. The task prompt SHALL NOT ask
+for needfulness again and SHALL retain the normal verdict protocol without a
+`not-needed` verdict option.
+
+#### Scenario: Needfulness turn runs before memory and task work
+
+- **WHEN** a status agent step begins after its session opens
+- **THEN** the first prompt is a tool-free needfulness determination turn
+  with the ticket context and role step ask, before any memory read/rebuild,
+  selection turn, selection model switch, or task prompt
+
+#### Scenario: Needed determination proceeds
+
+- **WHEN** the needfulness turn answers `unicron-needfulness: needed`
+- **THEN** the step records the needed decision, evaluates the agent's
+  project memory guardrails, and proceeds to the role task
+
+#### Scenario: Not-needed determination skips work and hands off
+
+- **WHEN** the needfulness turn answers `unicron-needfulness: not-needed: <reason>`
+- **THEN** no memory or task work runs, no files are modified, the skipped
+  decision and reason are recorded without a failure, and the next lifecycle
+  agent is triggered when the advance is allowed
+
+#### Scenario: Needfulness protocol violation fails the step
+
+- **WHEN** the needfulness turn ends in a run error, has no assistant
+  message, lacks the marker line, or carries a malformed marker
+- **THEN** the step is recorded as failed naming the needfulness failure and
+  no later memory-selection or task prompt is delivered
+
+#### Scenario: Skip crossing a gate is refused
+
+- **WHEN** a not-needed step would cross an unmet gate (for example leaving
+  `idea` with no proposal or entering `done` without DoD inputs)
+- **THEN** the gate refuses the transition, the refusal is recorded on the
+  ticket, and the ticket does not advance
+
+### Requirement: Role steps evaluate and apply per-agent project memory guardrails
+
+After a status agent answers `needed` in its needfulness turn, the runner
+SHALL resolve the current bestpractices library and the agent's project
+memory guardrails before delivering the task prompt. With no configured or
+non-empty library it SHALL skip memory evaluation and record a skip reason.
+With a library it SHALL reuse a valid matching project memory file as
+specified in `project-memory`, applying its Markdown body as guardrails in the
+task prompt with per-piece attestation ids from its metadata; otherwise it
+SHALL rebuild the memory for this agent with tool-free role/project-focused
+document and piece selection, atomically write the memory file, and apply all
+resolved selected pieces with no budget. The task prompt SHALL carry the
+guardrails under an explicit project-memory guardrail section before the
+ticket context and step ask. Memory read/rebuild/write failures, selection
+protocol failures, or selection model-switch failures SHALL fail the step
+with a named failure stage and deliver no task prompt. Memory reuse SHALL skip
+selection turns and selection model switches; rebuild selection SHALL use the
+configured selection model when present and restore the role task model
+before the task prompt. The runner SHALL NOT inject the sidecar repository's
+root `AGENTS.md` or any fixed baseline sidecar text; guardrail content comes
+only from the agent's project memory.
+
+#### Scenario: Needed step reuses valid memory guardrails
+
+- **WHEN** a needed role step finds a valid project memory file matching the
+  current bestpractices fingerprint
+- **THEN** the task prompt carries the memory's Markdown guardrails and its
+  kept piece attestation ids, no selection turns or selection model switches
+  run, and the audit marks memory reused
+
+#### Scenario: Needed step rebuilds stale or missing memory first
+
+- **WHEN** a needed role step finds no memory file or one whose fingerprint,
+  role, schema, metadata, or body markers do not match
+- **THEN** the runner runs role/project-focused document and piece selection,
+  writes the rebuilt memory file atomically, and uses its pieces for the task
+  prompt guardrails
+
+#### Scenario: Selection model switches around memory rebuild
+
+- **WHEN** a selection model is configured for the role or instance and
+  memory rebuild selection runs
+- **THEN** the runner switches the session to the selection model before the
+  document-selection prompt and restores the role task model before the task
+  prompt; a switch or restore failure fails the step and sends no later prompt
+
+#### Scenario: Memory reuse skips selection model switches
+
+- **WHEN** memory is reused without selection turns
+- **THEN** no selection model switch or restore call is made and the task
+  prompt runs on the role task model
+
+#### Scenario: No library keeps the needfulness-first task path
+
+- **WHEN** no bestpractices library is configured or it is empty
+- **THEN** the needfulness turn still runs, memory is skipped with a recorded
+  reason, and a needed step proceeds to the task prompt without guardrails
+
+#### Scenario: Project memory write failure delivers no task prompt
+
+- **WHEN** rebuilding memory fails to write the project memory file
+- **THEN** the step fails naming `project_memory_write`, no task prompt or
+  verdict parsing runs, and the previously valid memory remains intact
+
+#### Scenario: Sidecar root guidance is never injected
+
+- **WHEN** the bestpractices sidecar repository has a root `AGENTS.md` or a
+  role-foundations document
+- **THEN** the root `AGENTS.md` is not read into any agent prompt or memory
+  file, no fixed sidecar baseline is prepended, and only pieces selected into
+  the agent's project memory appear as bestpractices guardrails
+
+### Requirement: Role steps record structured project-memory audit
+
+Every role step SHALL record a structured bestpractices audit record on the
+ticket, stored in the ticket's existing audit event trail without requiring a
+SQL schema migration. The record SHALL include the role, step outcome, the
+needfulness decision and reason, task model and effort, selection model and
+effort when memory rebuild selection ran, project memory version, path,
+reused and rebuilt flags, selected document ids, requested piece ids in
+selection order, kept pieces (id, document id, character length), omitted
+pieces with an omission reason (`duplicate_subsumed` or `unknown`), total
+kept characters, and whether selection was skipped (for example no library
+configured, no documents selected, or memory reused). The record SHALL NOT
+include any budget field or over-budget omission reason. The record SHALL be
+exposed through the ticket detail API and dashboard drill-down so a reviewer
+can see what guidance each role actually received and whether project memory
+was reused or rebuilt.
+
+#### Scenario: Memory rebuild selection is recorded
+
+- **WHEN** a role step rebuilds its project memory and completes
+- **THEN** its audit record names the models, memory version and path, rebuilt
+  flag, selected documents, kept piece ids and lengths, omitted duplicate or
+  unknown pieces, and total kept characters
+
+#### Scenario: Memory reuse is recorded
+
+- **WHEN** a role step reuses a valid project memory file
+- **THEN** its audit record records the memory version, path, reused flag,
+  selected documents/pieces from memory metadata, and no selection run
+
+#### Scenario: Omitted pieces and reasons are recorded
+
+- **WHEN** selected pieces are subsumed by an ancestor or unknown
+- **THEN** the audit record lists each omitted piece with `duplicate_subsumed`
+  or `unknown` while kept pieces remain applied
+
+#### Scenario: No selected documents is recorded
+
+- **WHEN** the agent answers `unicron-documents: none` or no library is configured
+- **THEN** the audit record still records the step's models and that selection produced no applied pieces
+
+#### Scenario: Selection failure is recorded
+
+- **WHEN** a memory-selection turn fails a protocol or model-switch rule and the step fails
+- **THEN** the ticket audit record records the selection failure stage, the models involved, and any documents or pieces resolved before the failure
+
+### Requirement: Role task prompts carry full ticket context without duplicates
+
+Every role task prompt SHALL carry the current ticket context (guided intake,
+linked OpenSpec proposal, supplemental docs, and current-state documentation)
+because memory-selection prompts do not carry ticket artifacts. Whenever
+ticket context is rendered, each distinct artifact SHALL appear once:
+current-state documentation that is also listed among supplemental documents,
+or duplicate supplemental documents, SHALL be included only once. Verifier
+retry failure context and role-specific instructions remain after the ticket
+context and before the step ask as before.
+
+#### Scenario: Task prompt always includes full ticket context
+
+- **WHEN** a task prompt is built after memory reuse or rebuild selection
+- **THEN** it includes the ticket intro, guided intake, proposal,
+  supplemental documentation, and current-state documentation once each
+
+#### Scenario: Current-state documentation is not duplicated
+
+- **WHEN** the linked change's current-state documentation is also present in
+  the ticket's supplemental documentation
+- **THEN** the rendered ticket context includes that documentation content
+  only once
