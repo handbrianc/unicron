@@ -166,9 +166,55 @@ pub struct HostInstallResult {
     pub credentials_required: bool,
 }
 
+/// Why an endpoint probe failed, so lifecycle callers such as `unicron up`
+/// can distinguish a missing/stale endpoint from a live bridge refusing
+/// authentication or returning a protocol error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostBridgeProbeErrorKind {
+    /// Connection was refused or the socket path was missing: no live
+    /// listener was found and starting a bridge is safe.
+    EndpointAbsent,
+    /// A live endpoint answered with an authentication or protocol error;
+    /// replacing it blindly could break existing clients.
+    BridgeRejected,
+    /// The probe timed out or failed without confirming absence.
+    Unknown,
+}
+
+/// Detailed probe failure carrying whether the endpoint is safe to replace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostBridgeProbeError {
+    pub kind: HostBridgeProbeErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for HostBridgeProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HostBridgeProbeError {}
+
 /// Backend the server uses for host tool probe/run/install operations.
 pub trait HostToolBackend: Send + Sync {
     fn probe<'a>(&'a self, tool: &'a str) -> BoxFuture<'a, Result<HostProbe, String>>;
+
+    /// Probe with a classified failure so lifecycle code only replaces an
+    /// endpoint confirmed absent, never a live bridge rejecting requests.
+    fn probe_detailed<'a>(
+        &'a self,
+        tool: &'a str,
+    ) -> BoxFuture<'a, Result<HostProbe, HostBridgeProbeError>> {
+        Box::pin(async move {
+            self.probe(tool)
+                .await
+                .map_err(|message| HostBridgeProbeError {
+                    kind: HostBridgeProbeErrorKind::Unknown,
+                    message,
+                })
+        })
+    }
 
     fn run<'a>(
         &'a self,
@@ -205,14 +251,31 @@ impl UnixHostToolBackend {
         self
     }
 
-    async fn request(&self, request: &HostRequest) -> Result<HostResponse, String> {
+    async fn request_detailed(
+        &self,
+        request: &HostRequest,
+    ) -> Result<HostResponse, HostBridgeProbeError> {
         let socket_display = self.socket.display();
         let stream = UnixStream::connect(&self.socket).await.map_err(|error| {
-            format!("failed to connect to host tool bridge socket `{socket_display}`: {error}")
+            let kind = match error.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                    HostBridgeProbeErrorKind::EndpointAbsent
+                }
+                _ => HostBridgeProbeErrorKind::Unknown,
+            };
+            HostBridgeProbeError {
+                kind,
+                message: format!(
+                    "failed to connect to host tool bridge socket `{socket_display}`: {error}"
+                ),
+            }
         })?;
         exchange_with_bridge(stream, self.token.clone(), request)
             .await
-            .map_err(|error| format!("host tool bridge socket `{socket_display}` failed: {error}"))
+            .map_err(|error| HostBridgeProbeError {
+                kind: HostBridgeProbeErrorKind::BridgeRejected,
+                message: format!("host tool bridge socket `{socket_display}` failed: {error}"),
+            })
     }
 }
 
@@ -220,11 +283,25 @@ impl UnixHostToolBackend {
 impl HostToolBackend for UnixHostToolBackend {
     fn probe<'a>(&'a self, tool: &'a str) -> BoxFuture<'a, Result<HostProbe, String>> {
         Box::pin(async move {
+            self.probe_detailed(tool)
+                .await
+                .map_err(|error| error.message)
+        })
+    }
+
+    fn probe_detailed<'a>(
+        &'a self,
+        tool: &'a str,
+    ) -> BoxFuture<'a, Result<HostProbe, HostBridgeProbeError>> {
+        Box::pin(async move {
             let request = HostRequest::Probe {
                 tool: tool.to_string(),
             };
-            let response = self.request(&request).await;
-            expect_probe_response(response)
+            let response = self.request_detailed(&request).await?;
+            expect_probe_response(Ok(response)).map_err(|message| HostBridgeProbeError {
+                kind: HostBridgeProbeErrorKind::BridgeRejected,
+                message,
+            })
         })
     }
 
@@ -240,7 +317,10 @@ impl HostToolBackend for UnixHostToolBackend {
                 args,
                 cwd: cwd.to_string_lossy().into_owned(),
             };
-            let response = self.request(&request).await;
+            let response = self
+                .request_detailed(&request)
+                .await
+                .map_err(|error| error.message);
             expect_run_response(response)
         })
     }
@@ -255,7 +335,10 @@ impl HostToolBackend for UnixHostToolBackend {
                 tool: tool.to_string(),
                 password: password.map(str::to_string),
             };
-            let response = self.request(&request).await;
+            let response = self
+                .request_detailed(&request)
+                .await
+                .map_err(|error| error.message);
             expect_install_response(response)
         })
     }
@@ -272,37 +355,69 @@ impl TcpHostToolBackend {
         Self { address, token }
     }
 
-    async fn request(&self, request: &HostRequest) -> Result<HostResponse, String> {
+    async fn request_detailed(
+        &self,
+        request: &HostRequest,
+    ) -> Result<HostResponse, HostBridgeProbeError> {
         let address = &self.address;
         let stream =
             match tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(address)).await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => {
-                    return Err(format!(
-                        "failed to connect to host tool TCP bridge at `{address}`: {error}"
-                    ));
+                    let kind = match error.kind() {
+                        std::io::ErrorKind::ConnectionRefused => {
+                            HostBridgeProbeErrorKind::EndpointAbsent
+                        }
+                        _ => HostBridgeProbeErrorKind::Unknown,
+                    };
+                    return Err(HostBridgeProbeError {
+                        kind,
+                        message: format!(
+                            "failed to connect to host tool TCP bridge at `{address}`: {error}"
+                        ),
+                    });
                 }
                 Err(_) => {
-                    return Err(format!(
-                        "timed out after {}s connecting to host tool TCP bridge at `{address}`",
-                        TCP_CONNECT_TIMEOUT.as_secs()
-                    ));
+                    return Err(HostBridgeProbeError {
+                        kind: HostBridgeProbeErrorKind::Unknown,
+                        message: format!(
+                            "timed out after {}s connecting to host tool TCP bridge at `{address}`",
+                            TCP_CONNECT_TIMEOUT.as_secs()
+                        ),
+                    });
                 }
             };
         exchange_with_bridge(stream, self.token.clone(), request)
             .await
-            .map_err(|error| format!("host tool TCP bridge at `{address}` failed: {error}"))
+            .map_err(|error| HostBridgeProbeError {
+                kind: HostBridgeProbeErrorKind::BridgeRejected,
+                message: format!("host tool TCP bridge at `{address}` failed: {error}"),
+            })
     }
 }
 
 impl HostToolBackend for TcpHostToolBackend {
     fn probe<'a>(&'a self, tool: &'a str) -> BoxFuture<'a, Result<HostProbe, String>> {
         Box::pin(async move {
+            self.probe_detailed(tool)
+                .await
+                .map_err(|error| error.message)
+        })
+    }
+
+    fn probe_detailed<'a>(
+        &'a self,
+        tool: &'a str,
+    ) -> BoxFuture<'a, Result<HostProbe, HostBridgeProbeError>> {
+        Box::pin(async move {
             let request = HostRequest::Probe {
                 tool: tool.to_string(),
             };
-            let response = self.request(&request).await;
-            expect_probe_response(response)
+            let response = self.request_detailed(&request).await?;
+            expect_probe_response(Ok(response)).map_err(|message| HostBridgeProbeError {
+                kind: HostBridgeProbeErrorKind::BridgeRejected,
+                message,
+            })
         })
     }
 
@@ -318,7 +433,10 @@ impl HostToolBackend for TcpHostToolBackend {
                 args,
                 cwd: cwd.to_string_lossy().into_owned(),
             };
-            let response = self.request(&request).await;
+            let response = self
+                .request_detailed(&request)
+                .await
+                .map_err(|error| error.message);
             expect_run_response(response)
         })
     }
@@ -333,7 +451,10 @@ impl HostToolBackend for TcpHostToolBackend {
                 tool: tool.to_string(),
                 password: password.map(str::to_string),
             };
-            let response = self.request(&request).await;
+            let response = self
+                .request_detailed(&request)
+                .await
+                .map_err(|error| error.message);
             expect_install_response(response)
         })
     }
@@ -2657,10 +2778,22 @@ mod tests {
         let error = missing.probe("sh").await.unwrap_err();
         assert!(error.contains("unauthorized"), "{error}");
         assert!(!error.contains("unix-shared-secret"), "{error}");
+        let rejected = missing.probe_detailed("sh").await.unwrap_err();
+        assert_eq!(rejected.kind, HostBridgeProbeErrorKind::BridgeRejected);
 
         let wrong = UnixHostToolBackend::new(socket).with_token(Some("wrong".to_string()));
         let error = wrong.probe("sh").await.unwrap_err();
         assert!(error.contains("unauthorized"), "{error}");
+        let rejected = wrong.probe_detailed("sh").await.unwrap_err();
+        assert_eq!(rejected.kind, HostBridgeProbeErrorKind::BridgeRejected);
+
+        let absent = UnixHostToolBackend::new(dir.path().join("missing.sock")).with_token(None);
+        let absent_error = absent.probe_detailed("sh").await.unwrap_err();
+        assert_eq!(
+            absent_error.kind,
+            HostBridgeProbeErrorKind::EndpointAbsent,
+            "{absent_error}"
+        );
 
         bridge.abort();
         let _ = bridge.await;
@@ -2726,6 +2859,8 @@ mod tests {
         let error = wrong.probe("sh").await.unwrap_err();
         assert!(error.contains("unauthorized"), "{error}");
         assert!(!error.contains(&token), "{error}");
+        let rejected = wrong.probe_detailed("sh").await.unwrap_err();
+        assert_eq!(rejected.kind, HostBridgeProbeErrorKind::BridgeRejected);
         let error = wrong
             .run(
                 "sh",
@@ -2745,5 +2880,11 @@ mod tests {
         let error = closed.probe("sh").await.unwrap_err();
         assert!(error.contains("TCP"), "{error}");
         assert!(error.contains(&address), "{error}");
+        let absent = closed.probe_detailed("sh").await.unwrap_err();
+        assert_eq!(
+            absent.kind,
+            HostBridgeProbeErrorKind::EndpointAbsent,
+            "{absent}"
+        );
     }
 }

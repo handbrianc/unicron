@@ -698,10 +698,13 @@ context: |
   - Compose host-bridge startup (ensure-host-bridge-on-compose-up):
     `unicron up [args...]` is the host-side wrapper around `docker compose up`
     that ensures the configured host tool bridge answers a real protocol probe
-    before starting containers. It resolves the same settings as Compose
-    (process environment > working-directory `.env` > defaults; a
-    present-but-empty process variable overrides `.env` then uses the default
-    like Compose `:-` interpolation): `UNICRON_PROJECTS_ROOT` mapped to
+    before starting containers. It resolves bridge settings from the host
+    process environment and working-directory `.env` (not Compose override
+    files; process environment > `.env` > defaults; a present-but-empty process
+    variable overrides `.env` then uses the default like Compose `:-`
+    interpolation; unquoted and double-quoted `.env` values support
+    Compose-style `${VAR}`/`$VAR`/default interpolation while single-quoted
+    values stay literal): `UNICRON_PROJECTS_ROOT` mapped to
     `UNICRON_PROJECTS_HOST_PATH` (`~` and relative paths resolved on the
     host; `projects` named volume skips the map with a warning), Unix socket
     host path from `UNICRON_HOST_TOOLS_HOST_SOCKET` or
@@ -713,18 +716,21 @@ context: |
     (port must match the container-facing port) or loopback on the configured
     port (Windows requires TCP). A reachable bridge is reused only when its
     probe reports matching path maps; different or unreported maps fail with a
-    restart instruction before Compose runs. Otherwise the current executable
-    is launched detached (`setsid` on Unix,
-    `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` on Windows) as
-    `host-bridge`, appending output to `<host-tools-dir>/bridge.log`, writing
-    `<host-tools-dir>/bridge.pid`, and polling a bounded probe (15s deadline,
-    early-exit detection, spawned child killed on failure) before forwarding
-    args/exit status to `docker compose up`. No Compose service is added; the
-    bridge remains a host process because it executes host binaries and
-    package managers. `unicron serve` startup probes a configured external
-    bridge once with a 2s bound, logs a non-fatal warning explicitly naming
-    the configured endpoint and remediation even on timeout/auth errors, and
-    keeps serving.
+    restart instruction before Compose runs. Probe failures classified as
+    authentication/protocol rejection or timeout fail without replacing a live
+    endpoint; only a confirmed missing or refused endpoint launches a
+    replacement. Otherwise the current executable is launched detached
+    (`setsid` on Unix, `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` on Windows)
+    as `host-bridge`, appending output to `<host-tools-dir>/bridge.log`,
+    writing `<host-tools-dir>/bridge.pid`, and polling a bounded probe (15s
+    deadline, early-exit detection, spawned child killed on failure); every
+    readiness response validates path maps and cleans up the spawned child on
+    mismatch or rejection before forwarding args/exit status to
+    `docker compose up`. No Compose service is added; the bridge remains a
+    host process because it executes host binaries and package managers.
+    `unicron serve` startup probes a configured external bridge once with a 2s
+    bound, logs a non-fatal warning explicitly naming the configured endpoint
+    and remediation even on timeout/auth errors, and keeps serving.
   - Agents report `unicron-verdict: host-tool-missing: <tool>`; the runner
     probes the host and auto-installs when root or passwordless sudo permits,
     then retries the same role status without counting a failure. Otherwise it

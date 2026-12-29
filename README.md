@@ -280,11 +280,14 @@ cargo run --release -- up -d
 unicron up -d
 ```
 
-Before `docker compose up` starts containers, `unicron up` resolves the same
-environment and working-directory `.env` settings Compose uses: a non-empty
-process environment value wins, and a process variable that is present but
-empty overrides `.env` and falls back to the default (matching Compose's `:-`
-interpolation):
+Before `docker compose up` starts containers, `unicron up` resolves bridge
+settings from the host process environment and `./.env` (it does not read
+Compose override files for these settings): a non-empty process environment
+value wins, and a process variable that is present but empty overrides `.env`
+and falls back to the default (matching Compose's `:-` interpolation).
+Unquoted and double-quoted `.env` values support Compose-style variable
+interpolation (`${VAR}`, `$VAR`, and defaults such as `${VAR:-fallback}`);
+single-quoted values stay literal.
 
 - Projects map: `UNICRON_PROJECTS_ROOT` (default `/projects`) to
   `UNICRON_PROJECTS_HOST_PATH` (default `~/project`; `~` and relative paths
@@ -314,15 +317,20 @@ interpolation):
 protocol. If it answers and reports the same path map, the bridge is reused. A
 bridge started with different maps, or an older bridge that does not report
 its maps, fails with an instruction to restart the bridge before Compose
-starts containers. Otherwise the wrapper launches the current `unicron`
+starts containers. If the endpoint rejects authentication or returns a
+protocol error, `unicron up` fails with that error instead of replacing the
+live bridge; a replacement is launched only when the endpoint is confirmed
+missing or refused. Otherwise the wrapper launches the current `unicron`
 executable as a detached `unicron host-bridge` process (Unix `setsid`,
 Windows detached creation flags), appends its output to
 `<host-tools-dir>/bridge.log`, records its PID in
 `<host-tools-dir>/bridge.pid`, and waits up to 15 seconds for a probe response
-before invoking `docker compose up`. An early bridge exit, bind failure, or
-timeout fails `unicron up` with the endpoint and log path and does not start
-containers. Bridge logs and PIDs are diagnostics only: a stale PID is never
-treated as a running bridge.
+before invoking `docker compose up`. Each readiness response is verified
+against the resolved path map, and a mismatched or rejected response cleans up
+the spawned child. An early bridge exit, bind failure, or timeout fails
+`unicron up` with the endpoint and log path and does not start containers.
+Bridge logs and PIDs are diagnostics only: a stale PID is never treated as a
+running bridge.
 
 `docker-compose.yml` mounts
 `${UNICRON_HOST_TOOLS_HOST_DIR:-~/.local/share/unicron-host-tools}` at
@@ -347,17 +355,18 @@ cargo run --release -- host-bridge \
 ```
 
 **macOS and Windows (authenticated TCP):** pick a shared secret, configure
-`UNICRON_HOST_TOOLS_TCP` and `UNICRON_HOST_TOOLS_TOKEN` in `.env` (or an
-untracked Compose override), then let `unicron up` start the bridge. For a
-manual start, run the bridge with `--tcp` and the same
-`UNICRON_HOST_TOOLS_TOKEN`. For example, on macOS:
+`UNICRON_HOST_TOOLS_TCP` and `UNICRON_HOST_TOOLS_TOKEN` in `.env` or the host
+process environment (not only in a Compose override, since automatic
+`unicron up` startup reads `./.env` and the host environment), then let
+`unicron up` start the bridge. For a manual start, run the bridge with `--tcp`
+and the same `UNICRON_HOST_TOOLS_TOKEN`. For example, on macOS:
 
 ```bash
 export UNICRON_HOST_TOOLS_TOKEN="$(openssl rand -hex 24)"
 cargo run --release -- host-bridge \
   --tcp 127.0.0.1:7890 \
   --map /projects="$HOME/project"
-# add to .env or your untracked Compose override:
+# add to .env or export in the host environment:
 #   UNICRON_HOST_TOOLS_TCP=host.docker.internal:7890
 #   UNICRON_HOST_TOOLS_TOKEN=<the same secret>
 ```
@@ -384,9 +393,11 @@ address) and firewall the port: the token is a bearer secret sent over
 plaintext TCP, so never expose the bridge port on an untrusted network. TCP
 mode refuses to start without a token, refuses requests with a missing or
 mismatched token without executing anything, and never logs the token.
-Configure these values in `.env` (or an untracked `docker-compose.override.yml`)
-alongside `UNICRON_HOST_TOOLS_TCP`; the `app` service forwards both environment
-variables.
+Configure these values in `.env` or the host process environment alongside
+`UNICRON_HOST_TOOLS_TCP`; automatic `unicron up` startup does not read Compose
+override files, so if you place them only in a `docker-compose.override.yml`,
+also export them for `unicron up` or use a manual bridge. The `app` service
+forwards both environment variables.
 
 When a required host tool is missing, `unicron host-exec` exits 127 and prints
 `UNICRON_HOST_TOOL_MISSING: <tool>`; agents report

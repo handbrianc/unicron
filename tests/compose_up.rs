@@ -262,4 +262,99 @@ mod unix {
         );
         assert!(!host_exec.stdout.is_empty());
     }
+
+    #[test]
+    fn up_does_not_replace_live_bridge_on_authentication_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let projects = dir.path().join("projects");
+        let host_tools = dir.path().join("host-tools");
+        let docker_log = dir.path().join("docker.log");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&projects).expect("projects");
+
+        let fake_docker = dir.path().join("fake-docker");
+        std::fs::write(
+            &fake_docker,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${FAKE_DOCKER_LOG:?}\"\nexit 0\n",
+        )
+        .expect("fake docker");
+        let mut permissions = std::fs::metadata(&fake_docker)
+            .expect("fake docker metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_docker, permissions).expect("chmod fake docker");
+
+        let run_up = |token: &str| {
+            Command::new(env!("CARGO_BIN_EXE_unicron"))
+                .args(["up", "-d"])
+                .current_dir(dir.path())
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("UNICRON_PROJECTS_ROOT", dir.path())
+                .env("UNICRON_PROJECTS_HOST_PATH", &projects)
+                .env("UNICRON_HOST_TOOLS_HOST_DIR", &host_tools)
+                .env("UNICRON_HOST_TOOLS_TOKEN", token)
+                .env("UNICRON_DOCKER_BIN", &fake_docker)
+                .env("FAKE_DOCKER_LOG", &docker_log)
+                .output()
+                .expect("run unicron up")
+        };
+
+        let first = run_up("right-secret");
+        let pid_path = host_tools.join("bridge.pid");
+        let _guard = BridgeGuard::from_pid_file(&pid_path);
+        assert!(
+            first.status.success(),
+            "first up failed: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let pid_before = std::fs::read_to_string(&pid_path).expect("pid");
+
+        let rejected = run_up("wrong-secret");
+        assert!(
+            !rejected.status.success(),
+            "a live bridge rejecting auth must not be replaced"
+        );
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            stderr.contains("rejected the probe") && stderr.contains("unauthorized"),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("right-secret") && !stderr.contains("wrong-secret"),
+            "tokens must never be logged: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pid_path).expect("pid"),
+            pid_before,
+            "the live bridge PID must not change on an auth failure"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&docker_log)
+                .expect("docker log")
+                .trim(),
+            "compose up -d",
+            "Compose must not run after an auth rejection"
+        );
+
+        let host_exec = Command::new(env!("CARGO_BIN_EXE_unicron"))
+            .args(["host-exec", "tar", "--version"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("UNICRON_HOST_TOOLS_SOCKET", host_tools.join("bridge.sock"))
+            .env("UNICRON_HOST_TOOLS_TOKEN", "right-secret")
+            .output()
+            .expect("host-exec");
+        assert!(
+            host_exec.status.success(),
+            "original bridge must still answer: stdout={} stderr={}",
+            String::from_utf8_lossy(&host_exec.stdout),
+            String::from_utf8_lossy(&host_exec.stderr)
+        );
+        assert!(!host_exec.stdout.is_empty());
+    }
 }

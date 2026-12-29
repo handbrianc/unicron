@@ -201,14 +201,19 @@ plaintext shared-secret transport that must not be exposed publicly.
 `unicron up` SHALL act as the host-side start path for the Compose stack:
 before starting containers it SHALL verify the configured host tool bridge
 answers a bridge protocol probe and reports a host path map compatible with
-the resolved Compose mapping, and when it is unreachable SHALL launch
-`unicron host-bridge` as a detached host process with the matching transport,
-path map, and authentication token, then wait until the bridge answers before
-invoking `docker compose up`. A reachable bridge whose reported path map
-differs from the resolved mapping, or that does not report maps, SHALL be
-refused with a restart instruction instead of reused. `unicron up` SHALL
-forward its trailing arguments to `docker compose up` and preserve the Compose
-command's exit status.
+the resolved Compose mapping, and when the endpoint is confirmed missing or
+refused SHALL launch `unicron host-bridge` as a detached host process with the
+matching transport, path map, and authentication token, then wait until the
+bridge answers before invoking `docker compose up`. A reachable bridge whose
+reported path map differs from the resolved mapping, or that does not report
+maps, SHALL be refused with a restart instruction instead of reused. Probe
+failures classified as authentication or protocol errors, or timeouts, SHALL
+be reported without replacing a live or unresponsive endpoint. During
+readiness polling after launch, each successful probe response SHALL also be
+verified for matching path maps, and a mismatched or rejected response SHALL
+clean up the spawned child before failing. `unicron up` SHALL forward its
+trailing arguments to `docker compose up` and preserve the Compose command's
+exit status.
 
 #### Scenario: Bridge missing is started before Compose starts containers
 
@@ -225,6 +230,16 @@ command's exit status.
 - **WHEN** `unicron up` reaches a running bridge whose reported path map differs from the resolved Compose mapping, or that predates map reporting
 - **THEN** `unicron up` exits non-zero with an instruction to restart the bridge naming the expected and actual maps, and does not invoke `docker compose up`
 
+#### Scenario: Live bridge rejecting authentication is not replaced
+
+- **WHEN** `unicron up` probes a live bridge whose token does not match the configured token
+- **THEN** it exits non-zero reporting the authentication failure, leaves the live bridge and its PID/socket untouched, and does not invoke `docker compose up`
+
+#### Scenario: Readiness probe rejects a bridge with mismatched maps
+
+- **WHEN** a launched child loses a bind race and the readiness probe answers from a bridge reporting different path maps
+- **THEN** `unicron up` kills and reaps its spawned child, exits non-zero naming the path-map mismatch, and does not invoke `docker compose up`
+
 #### Scenario: Bridge cannot become ready
 
 - **WHEN** the launched bridge exits early, fails to bind, or does not answer within the readiness deadline
@@ -232,11 +247,14 @@ command's exit status.
 
 ### Requirement: Compose bridge startup uses Compose configuration on every platform
 
-`unicron up` SHALL resolve host bridge settings with the same precedence and
-variable names Compose uses (process environment over the working directory
-`.env` over defaults), where a process variable that is present but empty
-overrides `.env` and then falls back to the default as Compose's `:-`
-interpolation does: `UNICRON_PROJECTS_ROOT` mapped from
+`unicron up` SHALL resolve host bridge settings from the host process
+environment and working directory `.env` only (not Compose override files),
+with Compose precedence (process environment over `.env` over defaults), where
+a process variable that is present but empty overrides `.env` and then falls
+back to the default as Compose's `:-` interpolation does, and unquoted or
+double-quoted `.env` values SHALL expand variable references (`${VAR}`,
+`$VAR`, and default forms) like Compose while single-quoted values stay
+literal: `UNICRON_PROJECTS_ROOT` mapped from
 `UNICRON_PROJECTS_HOST_PATH`, Unix socket mode from
 `UNICRON_HOST_TOOLS_HOST_DIR`/`UNICRON_HOST_TOOLS_SOCKET` on Unix preserving
 subdirectories relative to the mounted `/run/unicron-host-tools` directory and
@@ -268,6 +286,11 @@ sockets.
 
 - **WHEN** a host-tools variable is present but empty in the process environment while `.env` sets a non-empty value
 - **THEN** `unicron up` uses the Compose default instead of the `.env` value, matching the container's environment
+
+#### Scenario: Dotenv variable references match Compose interpolation
+
+- **WHEN** `.env` defines `BRIDGE_SECRET=secret` and `UNICRON_HOST_TOOLS_TOKEN=${BRIDGE_SECRET}` while another value is single-quoted with `${BRIDGE_SECRET}`
+- **THEN** the bridge and readiness probe use `secret` for the token, the single-quoted value stays literal, and unresolved required references fail before starting containers
 
 #### Scenario: TCP mode on macOS and Windows
 

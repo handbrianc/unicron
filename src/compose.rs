@@ -19,7 +19,8 @@ use anyhow::{Context, anyhow, bail};
 #[cfg(unix)]
 use unicron_server::hosttools::{ENV_HOST_TOOLS_SOCKET, UnixHostToolBackend};
 use unicron_server::hosttools::{
-    ENV_HOST_TOOLS_TCP, ENV_HOST_TOOLS_TOKEN, HostProbe, HostToolBackend, TcpHostToolBackend,
+    ENV_HOST_TOOLS_TCP, ENV_HOST_TOOLS_TOKEN, HostBridgeProbeErrorKind, HostProbe, HostToolBackend,
+    TcpHostToolBackend,
 };
 
 const ENV_PROJECTS_ROOT: &str = "UNICRON_PROJECTS_ROOT";
@@ -118,10 +119,27 @@ enum BridgeStart {
     Started { pid: u32 },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeOutcome {
+    Reachable(HostProbe),
+    EndpointAbsent,
+    Failed(String),
+}
+
 /// Parse the working directory `.env` file with the subset of Compose dotenv
 /// syntax the bridge settings need: comments, optional `export`, quoted
-/// values, and `#` comments after whitespace on unquoted values.
-fn load_dotenv(contents: &str) -> BTreeMap<String, String> {
+/// values, and Compose-style variable interpolation in unquoted and
+/// double-quoted values (single-quoted values stay literal).
+fn load_dotenv(contents: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    let process_env =
+        |key: &str| std::env::var_os(key).map(|value| value.to_string_lossy().into_owned());
+    load_dotenv_with(contents, &process_env)
+}
+
+fn load_dotenv_with(
+    contents: &str,
+    process_env: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
     for (index, raw_line) in contents.lines().enumerate() {
         let line = if index == 0 {
@@ -145,41 +163,55 @@ fn load_dotenv(contents: &str) -> BTreeMap<String, String> {
         if key.is_empty() {
             continue;
         }
-        values.insert(key.to_string(), parse_dotenv_value(raw_value.trim_start()));
+        let parsed = {
+            let lookup = |lookup_key: &str| {
+                process_env(lookup_key).or_else(|| values.get(lookup_key).cloned())
+            };
+            parse_dotenv_value(raw_value.trim_start(), &lookup)
+                .with_context(|| format!("invalid interpolation for {key}"))?
+        };
+        values.insert(key.to_string(), parsed);
     }
-    values
+    Ok(values)
 }
 
-fn parse_dotenv_value(raw: &str) -> String {
+const ESCAPED_DOLLAR: char = '\u{1}';
+
+fn parse_dotenv_value(
+    raw: &str,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
     let raw = raw.trim_end();
     if let Some(rest) = raw.strip_prefix('\'') {
-        return rest
+        return Ok(rest
             .find('\'')
             .map(|end| rest[..end].to_string())
-            .unwrap_or_else(|| rest.to_string());
+            .unwrap_or_else(|| rest.to_string()));
     }
     if let Some(rest) = raw.strip_prefix('"') {
-        let mut value = String::new();
+        let mut literal = String::new();
         let mut chars = rest.chars();
         while let Some(character) = chars.next() {
             match character {
                 '"' => break,
                 '\\' => match chars.next() {
-                    Some('n') => value.push('\n'),
-                    Some('r') => value.push('\r'),
-                    Some('t') => value.push('\t'),
-                    Some('\\') => value.push('\\'),
-                    Some('"') => value.push('"'),
+                    Some('n') => literal.push('\n'),
+                    Some('r') => literal.push('\r'),
+                    Some('t') => literal.push('\t'),
+                    Some('\\') => literal.push('\\'),
+                    Some('"') => literal.push('"'),
+                    Some('$') => literal.push(ESCAPED_DOLLAR),
                     Some(other) => {
-                        value.push('\\');
-                        value.push(other);
+                        literal.push('\\');
+                        literal.push(other);
                     }
-                    None => value.push('\\'),
+                    None => literal.push('\\'),
                 },
-                other => value.push(other),
+                other => literal.push(other),
             }
         }
-        return value;
+        let value = interpolate_dotenv(&literal, lookup)?;
+        return Ok(value.replace(ESCAPED_DOLLAR, "$"));
     }
     let mut value = raw;
     if let Some(position) = [" #", "\t#"]
@@ -189,7 +221,154 @@ fn parse_dotenv_value(raw: &str) -> String {
     {
         value = &value[..position];
     }
-    value.trim_end().to_string()
+    let value = interpolate_dotenv(value.trim_end(), lookup)?;
+    Ok(value.replace(ESCAPED_DOLLAR, "$"))
+}
+
+fn interpolate_dotenv(
+    value: &str,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    let mut output = String::new();
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '$' {
+            output.push(character);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('$') => {
+                chars.next();
+                output.push('$');
+            }
+            Some('{') => {
+                chars.next();
+                let expression = read_braced_expression(&mut chars)
+                    .ok_or_else(|| anyhow!("unterminated variable reference in `{value}`"))?;
+                output.push_str(&evaluate_interpolation(&expression, lookup)?);
+            }
+            Some(next) if is_variable_start(next) => {
+                let mut name = String::new();
+                name.push(next);
+                chars.next();
+                while let Some(next) = chars.peek().copied() {
+                    if is_variable_continue(next) {
+                        name.push(next);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                output.push_str(&lookup(&name).unwrap_or_default());
+            }
+            _ => output.push('$'),
+        }
+    }
+    Ok(output)
+}
+
+fn read_braced_expression(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    let mut expression = String::new();
+    let mut depth = 1usize;
+    for character in chars {
+        match character {
+            '{' => {
+                depth += 1;
+                expression.push(character);
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(expression);
+                }
+                expression.push(character);
+            }
+            _ => expression.push(character),
+        }
+    }
+    None
+}
+
+fn is_variable_start(character: char) -> bool {
+    character == '_' || character.is_ascii_alphabetic()
+}
+
+fn is_variable_continue(character: char) -> bool {
+    character == '_' || character.is_ascii_alphanumeric()
+}
+
+fn evaluate_interpolation(
+    expression: &str,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    let mut name = String::new();
+    let mut chars = expression.chars();
+    if let Some(first) = chars.next()
+        && is_variable_start(first)
+    {
+        name.push(first);
+        loop {
+            let mut peek = chars.clone();
+            let Some(next) = peek.next() else { break };
+            if is_variable_continue(next) {
+                name.push(next);
+                chars = peek;
+            } else {
+                break;
+            }
+        }
+    }
+    if name.is_empty() {
+        anyhow::bail!("invalid variable reference `${{{expression}}}` in .env");
+    }
+    let rest = &expression[name.len()..];
+    let value = lookup(&name);
+    if rest.is_empty() {
+        return Ok(value.unwrap_or_default());
+    }
+    if let Some(argument) = rest.strip_prefix(":-") {
+        return match value.filter(|value| !value.is_empty()) {
+            Some(value) => Ok(value),
+            None => interpolate_dotenv(argument, lookup),
+        };
+    }
+    if let Some(argument) = rest.strip_prefix('-') {
+        return match value {
+            Some(value) => Ok(value),
+            None => interpolate_dotenv(argument, lookup),
+        };
+    }
+    if let Some(argument) = rest.strip_prefix(":+") {
+        return match value.filter(|value| !value.is_empty()) {
+            Some(_) => interpolate_dotenv(argument, lookup),
+            None => Ok(String::new()),
+        };
+    }
+    if let Some(argument) = rest.strip_prefix('+') {
+        return match value {
+            Some(_) => interpolate_dotenv(argument, lookup),
+            None => Ok(String::new()),
+        };
+    }
+    if let Some(argument) = rest.strip_prefix(":?") {
+        return match value.filter(|value| !value.is_empty()) {
+            Some(value) => Ok(value),
+            None => {
+                let message = interpolate_dotenv(argument, lookup)?;
+                anyhow::bail!("required variable `{name}` is unset or empty: {message}");
+            }
+        };
+    }
+    if let Some(argument) = rest.strip_prefix('?') {
+        return match value {
+            Some(value) => Ok(value),
+            None => {
+                let message = interpolate_dotenv(argument, lookup)?;
+                anyhow::bail!("required variable `{name}` is unset: {message}");
+            }
+        };
+    }
+    anyhow::bail!("invalid variable operator in `${{{expression}}}`");
 }
 
 /// Resolve one Compose variable: a process-environment entry (even an empty
@@ -500,7 +679,9 @@ where
 fn resolve_up_plan(cwd: &Path) -> anyhow::Result<UpPlan> {
     let dotenv_path = cwd.join(".env");
     let dotenv = match std::fs::read_to_string(&dotenv_path) {
-        Ok(contents) => load_dotenv(&contents),
+        Ok(contents) => {
+            load_dotenv(&contents).with_context(|| format!("parsing {}", dotenv_path.display()))?
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
         Err(error) => {
             return Err(error).with_context(|| format!("reading {}", dotenv_path.display()));
@@ -525,10 +706,19 @@ fn backend_for(plan: &UpPlan) -> Arc<dyn HostToolBackend> {
     }
 }
 
-async fn probe_bridge(backend: &Arc<dyn HostToolBackend>) -> Option<HostProbe> {
-    match tokio::time::timeout(PROBE_ATTEMPT_TIMEOUT, backend.probe(PROBE_TOOL)).await {
-        Ok(Ok(probe)) => Some(probe),
-        _ => None,
+async fn probe_bridge(backend: &Arc<dyn HostToolBackend>) -> ProbeOutcome {
+    match tokio::time::timeout(PROBE_ATTEMPT_TIMEOUT, backend.probe_detailed(PROBE_TOOL)).await {
+        Ok(Ok(probe)) => ProbeOutcome::Reachable(probe),
+        Ok(Err(error)) => match error.kind {
+            HostBridgeProbeErrorKind::EndpointAbsent => ProbeOutcome::EndpointAbsent,
+            HostBridgeProbeErrorKind::BridgeRejected | HostBridgeProbeErrorKind::Unknown => {
+                ProbeOutcome::Failed(error.message)
+            }
+        },
+        Err(_) => ProbeOutcome::Failed(format!(
+            "probe timed out after {}s",
+            PROBE_ATTEMPT_TIMEOUT.as_secs()
+        )),
     }
 }
 
@@ -557,9 +747,18 @@ fn detach_command(command: &mut Command) {
 
 async fn ensure_host_bridge(plan: &UpPlan) -> anyhow::Result<BridgeStart> {
     let backend = backend_for(plan);
-    if let Some(probe) = probe_bridge(&backend).await {
-        verify_bridge_path_maps(plan, &probe)?;
-        return Ok(BridgeStart::Reused);
+    match probe_bridge(&backend).await {
+        ProbeOutcome::Reachable(probe) => {
+            verify_bridge_path_maps(plan, &probe)?;
+            return Ok(BridgeStart::Reused);
+        }
+        ProbeOutcome::EndpointAbsent => {}
+        ProbeOutcome::Failed(error) => {
+            bail!(
+                "host tool bridge at {} rejected the probe or is unresponsive ({error}); refusing to replace a live or unresponsive endpoint — fix its token or transport, then run `unicron up` again",
+                plan.endpoint.display()
+            );
+        }
     }
     std::fs::create_dir_all(&plan.host_dir).with_context(|| {
         format!(
@@ -600,8 +799,34 @@ async fn ensure_host_bridge(plan: &UpPlan) -> anyhow::Result<BridgeStart> {
 
     let deadline = Instant::now() + READINESS_DEADLINE;
     loop {
-        if probe_bridge(&backend).await.is_some() {
-            return Ok(BridgeStart::Started { pid });
+        match probe_bridge(&backend).await {
+            ProbeOutcome::Reachable(probe) => {
+                if let Err(error) = verify_bridge_path_maps(plan, &probe) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+                if child
+                    .try_wait()
+                    .context("checking host tool bridge process")?
+                    .is_some()
+                {
+                    // Our child lost a bind race to an existing compatible
+                    // endpoint; report the endpoint as reused, not as started.
+                    return Ok(BridgeStart::Reused);
+                }
+                return Ok(BridgeStart::Started { pid });
+            }
+            ProbeOutcome::EndpointAbsent => {}
+            ProbeOutcome::Failed(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "host tool bridge at {} answered with an incompatible endpoint ({error}); see {}",
+                    plan.endpoint.display(),
+                    log_path.display()
+                );
+            }
         }
         if let Some(status) = child
             .try_wait()
@@ -677,7 +902,8 @@ mod tests {
              UNICRON_HOST_TOOLS_HOST_DIR='~/bridge dir'\n\
              UNICRON_PROJECTS_HOST_PATH=/srv/foo # inline comment\n\
              UNICRON_TAB_COMMENT=secret\t# comment # more\n",
-        );
+        )
+        .expect("dotenv parse");
         assert_eq!(
             values.get("UNICRON_PROJECTS_ROOT").map(String::as_str),
             Some("/work/projects")
@@ -701,6 +927,47 @@ mod tests {
             Some("secret"),
             "comment stripping must use the earliest whitespace-before-# marker"
         );
+    }
+
+    #[test]
+    fn dotenv_interpolates_like_compose_but_keeps_single_quotes_literal() {
+        let process = |key: &str| match key {
+            "COMPOSE_SECRET" => Some("from-process".to_string()),
+            _ => None,
+        };
+        let values = load_dotenv_with(
+            "BRIDGE_SECRET=file-secret\n\
+             UNICRON_HOST_TOOLS_TOKEN=${BRIDGE_SECRET}\n\
+             DOUBLE=\"prefix-${BRIDGE_SECRET}-${MISSING:-fallback}\"\n\
+             SINGLE='${BRIDGE_SECRET}'\n\
+             SIMPLE=$BRIDGE_SECRET\n\
+             ESCAPED=\"\\${BRIDGE_SECRET}\"\n\
+             PRECEDENCE=${COMPOSE_SECRET}\n\
+             DEFAULT_EMPTY=${EMPTY_VAR:-dflt}\n\
+             EMPTY_IN_DOTENV=\n\
+             DEFAULT_EMPTY_FROM_DOTENV=${EMPTY_IN_DOTENV:-dflt}\n\
+             ALT=${BRIDGE_SECRET:+alternate}\n",
+            &process,
+        )
+        .expect("interpolated dotenv");
+        assert_eq!(values["UNICRON_HOST_TOOLS_TOKEN"], "file-secret");
+        assert_eq!(values["DOUBLE"], "prefix-file-secret-fallback");
+        assert_eq!(values["SINGLE"], "${BRIDGE_SECRET}");
+        assert_eq!(values["SIMPLE"], "file-secret");
+        assert_eq!(values["ESCAPED"], "${BRIDGE_SECRET}");
+        assert_eq!(values["PRECEDENCE"], "from-process");
+        assert_eq!(values["DEFAULT_EMPTY"], "dflt");
+        assert_eq!(values["DEFAULT_EMPTY_FROM_DOTENV"], "dflt");
+        assert_eq!(values["ALT"], "alternate");
+    }
+
+    #[test]
+    fn dotenv_required_interpolation_failure_is_reported() {
+        let error = load_dotenv_with("TOKEN=${MISSING:?set MISSING}\n", &|_| None)
+            .expect_err("required missing interpolation must fail");
+        let text = format!("{error:#}");
+        assert!(text.contains("MISSING"), "{text}");
+        assert!(text.contains("set MISSING"), "{text}");
     }
 
     #[cfg(unix)]
@@ -875,7 +1142,7 @@ mod tests {
         std::fs::write(
             dir.path().join(".env"),
             format!(
-                "UNICRON_PROJECTS_HOST_PATH=self\nUNICRON_HOST_TOOLS_HOST_DIR={}\nUNICRON_DOCKER_BIN=/opt/docker\nUNICRON_HOST_TOOLS_TCP=host.docker.internal:7890\nUNICRON_HOST_TOOLS_TOKEN=abc\n",
+                "BRIDGE_SECRET=compose-secret\nUNICRON_PROJECTS_HOST_PATH=self\nUNICRON_HOST_TOOLS_HOST_DIR={}\nUNICRON_DOCKER_BIN=/opt/docker\nUNICRON_HOST_TOOLS_TCP=host.docker.internal:7890\nUNICRON_HOST_TOOLS_TOKEN=${{BRIDGE_SECRET}}\n",
                 bridge.display()
             ),
         )
@@ -885,7 +1152,7 @@ mod tests {
         // injected cwd and home, keeping process-environment leakage out of
         // the assertion.
         let contents = std::fs::read_to_string(env_dir.join(".env")).expect(".env");
-        let dotenv = load_dotenv(&contents);
+        let dotenv = load_dotenv_with(&contents, &|_| None).expect("dotenv parse");
         let lookup = |key: &str| dotenv.get(key).cloned();
         let plan = resolve_plan_with(env_dir, &lookup, Some(&home), true).expect("plan");
         assert_eq!(
@@ -894,6 +1161,7 @@ mod tests {
         );
         assert_eq!(plan.host_dir, bridge);
         assert_eq!(plan.docker_bin, "/opt/docker");
+        assert_eq!(plan.token.as_deref(), Some("compose-secret"));
     }
 
     #[test]
@@ -969,7 +1237,8 @@ mod tests {
     #[test]
     fn empty_process_variable_overrides_dotenv_and_falls_back_to_default() {
         let dotenv =
-            load_dotenv("UNICRON_HOST_TOOLS_TOKEN=from-file\nUNICRON_DOCKER_BIN=/from/file\n");
+            load_dotenv("UNICRON_HOST_TOOLS_TOKEN=from-file\nUNICRON_DOCKER_BIN=/from/file\n")
+                .expect("dotenv parse");
         let process = |key: &str| match key {
             "UNICRON_HOST_TOOLS_TOKEN" => Some(String::new()),
             "UNICRON_DOCKER_BIN" => None,

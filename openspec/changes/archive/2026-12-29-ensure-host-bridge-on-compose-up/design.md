@@ -28,13 +28,18 @@ bridge separately, and the docs direct Compose users to `unicron up`.
 
 ### D2 — Configuration resolution mirrors Compose
 
-Resolve each variable with Compose precedence: a process environment entry
-(including an explicitly empty one, which overrides `.env` and then uses the
-default like Compose's `:-` interpolation), else a non-empty value from `.env`
-in the current working directory, else the default. A minimal `.env` reader
-handles comments (using the earliest whitespace-before-`#` marker), `export`
-prefixes, and single/double quotes; values are literal (no shell expansion
-beyond leading `~` for paths).
+Resolve host bridge settings from the host process environment and `./.env`
+in the current working directory only; Compose override files are not read for
+the bridge plan (documented in README). Apply Compose precedence: a process
+environment entry (including an explicitly empty one, which overrides `.env`
+and then uses the default like Compose's `:-` interpolation), else a non-empty
+value from `.env`, else the default. A minimal `.env` reader handles comments
+(using the earliest whitespace-before-`#` marker), `export` prefixes,
+single/double quotes, and Compose-style variable interpolation in unquoted and
+double-quoted values (`${VAR}`, `$VAR`, defaults/alternates/required forms;
+single-quoted values stay literal), resolving references against the process
+environment and earlier `.env` entries. Values remain otherwise literal (no
+shell expansion beyond leading `~` for paths).
 
 - Projects map: container root `UNICRON_PROJECTS_ROOT` (default `/projects`)
   mapped to host path `UNICRON_PROJECTS_HOST_PATH` (default `~/project`).
@@ -71,8 +76,12 @@ new bridges report their maps, while older bridges omit it (`None`), and
 clients ignore the field when talking to older peers. A mismatch, or a bridge
 that does not report maps, fails with a restart instruction naming both maps
 before Compose starts containers instead of silently routing host commands to
-the wrong directory. Otherwise spawn the current executable as `host-bridge`
-with `--socket` or `--tcp` and repeatable `--map`:
+the wrong directory. Probe failures are classified through
+`HostToolBackend::probe_detailed`: only a confirmed missing/refused endpoint
+(`EndpointAbsent`) launches a replacement; authentication/protocol rejections
+and timeouts fail with a diagnostic without touching a live bridge. Otherwise
+spawn the current executable as `host-bridge` with `--socket` or `--tcp` and
+repeatable `--map`:
 
 - stdin is null; stdout/stderr append to `<host-dir>/bridge.log` (host-dir is
   the socket directory or `UNICRON_HOST_TOOLS_HOST_DIR` for TCP). The child
@@ -82,9 +91,13 @@ with `--socket` or `--tcp` and repeatable `--map`:
   terminal exit.
 - Windows: `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` creation flags.
 - Readiness polls the probe with a bounded per-attempt timeout for a total
-  deadline (15s), checking the child status each tick; early exit or timeout
-  kills the spawned child (if still running) and returns an error naming the
-  endpoint and log path before Compose is invoked. The token is not logged.
+  deadline (15s), checking the child status each tick; every successful probe
+  response is verified for matching path maps, and a mismatch or rejected
+  response kills/reaps the spawned child before failing (a child that exited
+  after losing a bind race to a compatible endpoint is reported as reused).
+  Early exit or timeout kills the spawned child (if still running) and returns
+  an error naming the endpoint and log path before Compose is invoked. The
+  token is not logged.
 
 ### D4 — Server startup warning
 
@@ -99,32 +112,38 @@ is unchanged.
 
 ## Risks / Trade-offs
 
-- Two concurrent `unicron up` invocations can race to start a bridge; Unix
-  socket creation unlinks the path, TCP bind fails for the loser. Readiness
-  still succeeds for at least one live process; no persistent lock is added in
-  this change.
-- `unicron up` reads only `./.env` (Compose's default project file). Custom
-  Compose env-file locations remain usable by exporting the variables or
-  running `docker compose` with a separately managed bridge.
+- Two concurrent `unicron up` invocations with compatible maps can race to
+  start a bridge; Unix socket creation unlinks the path, TCP bind fails for the
+  loser. Readiness verifies path maps and cleans up the spawned child on a
+  mismatch or rejected response, but no persistent lock is added in this
+  change.
+- `unicron up` reads bridge settings only from the host environment and
+  `./.env` (Compose's default project file), not service environment settings
+  in Compose override files. Custom env-file/override locations remain usable
+  by exporting the variables or running `docker compose` with a separately
+  managed bridge.
 - Startup probe may add up to 2 seconds to boot when a configured TCP bridge
   is unreachable; the warning is non-fatal.
 
 ## Testing
 
 - Unit tests in `src/compose.rs` for `.env` precedence (including
-  present-but-empty process overrides and earliest comment-marker stripping),
-  tilde/relative path expansion, Unix default endpoint/map, custom and nested
-  socket paths (rejecting mount escapes), TCP bind derivation/port matching
-  and token requirement/whitespace rejection, named-volume map skipping,
-  path-map mismatch reuse refusal, and Windows/missing TCP error behavior via
+  present-but-empty process overrides, earliest comment-marker stripping, and
+  Compose-style interpolation with single-quoted literals), tilde/relative
+  path expansion, Unix default endpoint/map, custom and nested socket paths
+  (rejecting mount escapes), TCP bind derivation/port matching and token
+  requirement/whitespace rejection, named-volume map skipping, path-map
+  mismatch reuse refusal, and Windows/missing TCP error behavior via
   platform-neutral resolver helpers with Unix-only tests gated on `cfg(unix)`.
-- Unix integration test in `tests/compose_up.rs`: runs `unicron up -d` against
-  a fake `docker` script via `UNICRON_DOCKER_BIN`, asserts the script receives
+- Unix integration tests in `tests/compose_up.rs`: run `unicron up -d` against
+  a fake `docker` script via `UNICRON_DOCKER_BIN`, assert the script receives
   `compose up -d`, the detached bridge answers `unicron host-exec`, bridge
   log/PID exist, a second `unicron up` reuses the same bridge PID, a changed
-  project path fails before Compose with a restart instruction, and a failing
-  fake Docker exit status is preserved; cleans up the bridge process.
+  project path fails before Compose with a restart instruction, a live bridge
+  rejecting the configured token is not replaced (same PID, no Compose run),
+  and a failing fake Docker exit status is preserved; cleans up the bridge
+  process.
 - Server probe/warning tests in `crates/server/src/real.rs` and bridge probe
-  compatibility tests in `hosttools`.
+  classification/compatibility tests in `hosttools`.
 - Workspace tests (`cargo test --workspace`), fmt, clippy, OpenSpec
   validation.
