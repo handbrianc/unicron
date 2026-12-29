@@ -15,6 +15,7 @@ use unicron_server::bootstrap::{ProjectBootstrapper, SystemProjectBootstrapper};
 
 // The commands that talk to the running instance (design D3) live in cli.rs.
 mod cli;
+mod compose;
 
 /// Reads an environment variable as an optional override: an empty value
 /// means unset — the same rule every config layer applies, so
@@ -38,6 +39,8 @@ enum Command {
     Init(InitArgs),
     /// Run the unicron server (dashboard + API + orchestrator)
     Serve,
+    /// Start the Compose stack after ensuring the host tool bridge is running
+    Up(UpArgs),
     /// Manage tickets
     Ticket {
         #[command(subcommand)]
@@ -59,6 +62,13 @@ enum Command {
     HostBridge(HostBridgeArgs),
     /// Execute a command on the host through the configured host tool bridge
     HostExec(HostExecArgs),
+}
+
+#[derive(clap::Args)]
+struct UpArgs {
+    /// Arguments forwarded verbatim to `docker compose up` (for example `-d`)
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -288,6 +298,13 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Init(args) => init(&args).await,
         Command::Serve => serve().await,
+        Command::Up(args) => {
+            let code = compose::compose_up(args.args).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Command::Ticket { command } => match command {
             TicketCommand::Create(args) => {
                 let base = cli::base_url()?;

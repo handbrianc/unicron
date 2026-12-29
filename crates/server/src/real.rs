@@ -254,9 +254,22 @@ pub async fn start(
             .map_err(|error| anyhow::anyhow!("configuring project bootstrap: {error}"))?,
     );
     let verifier_socket = std::env::var_os(ENV_LEAN_VERIFIER_SOCKET).map(PathBuf::from);
-    let host_tools: Arc<dyn crate::hosttools::HostToolBackend> =
-        crate::hosttools::backend_from_env()
-            .unwrap_or_else(|| Arc::new(crate::hosttools::DirectHostToolBackend::new()));
+    let configured_host_tools = crate::hosttools::backend_from_env();
+    if let Some(backend) = configured_host_tools.as_ref() {
+        // Surface an unreachable external bridge at startup instead of only
+        // when an agent first calls a host tool. This is a warning, never a
+        // startup failure: deployments that do not need host tools keep
+        // working, and the per-command failure contract is unchanged.
+        match probe_configured_host_bridge(backend.as_ref()).await {
+            Ok(()) => info!("host tool bridge reachable"),
+            Err(error) => warn!(
+                %error,
+                "host tool bridge is not reachable; host tool commands will fail until it is started — run `unicron up` or `unicron host-bridge` on the host"
+            ),
+        }
+    }
+    let host_tools: Arc<dyn crate::hosttools::HostToolBackend> = configured_host_tools
+        .unwrap_or_else(|| Arc::new(crate::hosttools::DirectHostToolBackend::new()));
     let services = AppServices {
         tickets: Arc::new(PgTicketRepository::new(pool.clone())),
         sessions: Arc::new(OpenCodeSessionGateway::new(
@@ -579,6 +592,27 @@ async fn nats_bridge(services: AppServices, client: async_nats::Client) {
             }
         }
         warn!("the orchestrator lane subscription ended; resubscribing");
+    }
+}
+
+/// Bound for the startup probe of a configured external host tool bridge:
+/// connect-refused is immediate, while an unreachable TCP host should not
+/// delay server startup by the client's full connect timeout.
+const HOST_BRIDGE_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Probe a configured external host tool bridge once at startup. Returns the
+/// endpoint-bearing client error (or a timeout reason) when unreachable; the
+/// caller logs a non-fatal warning.
+async fn probe_configured_host_bridge(
+    backend: &dyn crate::hosttools::HostToolBackend,
+) -> Result<(), String> {
+    match tokio::time::timeout(HOST_BRIDGE_STARTUP_PROBE_TIMEOUT, backend.probe("tar")).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(format!(
+            "host tool bridge probe timed out after {}s",
+            HOST_BRIDGE_STARTUP_PROBE_TIMEOUT.as_secs()
+        )),
     }
 }
 
@@ -1070,5 +1104,34 @@ mod resolve_binding_tiers {
             ))
         };
         assert_eq!(resolve_binding(&config, lookup).await, Some(persisted));
+    }
+}
+
+#[cfg(test)]
+mod host_bridge_probe_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreachable_unix_bridge_probe_names_the_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("missing.sock");
+        let backend = crate::hosttools::UnixHostToolBackend::new(socket.clone());
+        let error = probe_configured_host_bridge(&backend)
+            .await
+            .expect_err("missing bridge must be reported");
+        assert!(
+            error.contains(&socket.display().to_string()),
+            "probe error must name the configured endpoint: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_direct_backend_probe_succeeds() {
+        let backend = crate::hosttools::DirectHostToolBackend::new();
+        probe_configured_host_bridge(&backend)
+            .await
+            .expect("in-process backend must answer a probe");
     }
 }

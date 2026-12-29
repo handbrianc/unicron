@@ -695,6 +695,30 @@ context: |
     host-exec`; arbitrary host commands use `unicron host-exec <tool>
     [args...]`. Missing tools print `UNICRON_HOST_TOOL_MISSING: <tool>` and
     exit 127.
+  - Compose host-bridge startup (ensure-host-bridge-on-compose-up):
+    `unicron up [args...]` is the host-side wrapper around `docker compose up`
+    that ensures the configured host tool bridge answers a real protocol probe
+    before starting containers. It resolves the same settings as Compose
+    (process environment > working-directory `.env` > defaults):
+    `UNICRON_PROJECTS_ROOT` mapped to `UNICRON_PROJECTS_HOST_PATH` (`~` and
+    relative paths resolved on the host; `projects` named volume skips the map
+    with a warning), Unix socket host path from
+    `UNICRON_HOST_TOOLS_HOST_SOCKET` or
+    `${UNICRON_HOST_TOOLS_HOST_DIR}/<basename of UNICRON_HOST_TOOLS_SOCKET>`,
+    and authenticated TCP when `UNICRON_HOST_TOOLS_TCP` is non-empty with
+    non-empty `UNICRON_HOST_TOOLS_TOKEN` and bind address
+    `UNICRON_HOST_BRIDGE_TCP` or loopback on the configured port (Windows
+    requires TCP). A reachable bridge is reused; otherwise the current
+    executable is launched detached (`setsid` on Unix,
+    `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` on Windows) as
+    `host-bridge`, appending output to `<host-tools-dir>/bridge.log`, writing
+    `<host-tools-dir>/bridge.pid`, and polling a bounded probe (15s deadline,
+    early-exit detection, spawned child killed on failure) before forwarding
+    args/exit status to `docker compose up`. No Compose service is added; the
+    bridge remains a host process because it executes host binaries and
+    package managers. `unicron serve` startup probes a configured external
+    bridge once with a 2s bound, logs a non-fatal warning naming the endpoint
+    and remediation when unreachable, and keeps serving.
   - Agents report `unicron-verdict: host-tool-missing: <tool>`; the runner
     probes the host and auto-installs when root or passwordless sudo permits,
     then retries the same role status without counting a failure. Otherwise it

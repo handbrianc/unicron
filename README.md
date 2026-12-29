@@ -20,13 +20,22 @@ CLI), and reuses an already-running one otherwise.
 
 1. Create the host projects directory as yourself, record your host UID/GID
    in `.env` (Compose reads it automatically; unset defaults to `1000:1000`),
-   and start the stack (Postgres + NATS + the unicron app):
+   and start the stack (Postgres + NATS + the unicron app) through the
+   host-side startup wrapper:
 
    ```bash
    mkdir -p ~/project
    printf 'UNICRON_UID=%s\nUNICRON_GID=%s\n' "$(id -u)" "$(id -g)" >> .env
-   docker compose up -d
+   cargo run --release -- up -d
    ```
+
+   `unicron up` is a host-side precondition around `docker compose up`: it
+   checks the configured host tool bridge, starts a detached
+   `unicron host-bridge` when it is not answering, waits for a real bridge
+   probe, then forwards its arguments to `docker compose up` and preserves its
+   exit status. A reachable bridge is reused. Plain `docker compose up -d`
+   remains available when you manage the bridge yourself (see "Host tool
+   bridge and installation approval" below).
 
    The app/e2e-app, postgres, and nats services start their entrypoint as root
    only long enough to prepare runtime identity state and their dedicated named
@@ -262,9 +271,63 @@ Windows hosts: Unix sockets are the Linux default, while an authenticated TCP
 transport covers macOS/Windows and Docker Desktop where host socket bind mounts
 are unreliable.
 
-**Linux (Unix socket, default):** start the bridge as the same user that owns
-the socket directory, mapping the container projects root to the host projects
-folder:
+**Compose automatic startup (`unicron up`):** start the stack through the
+host-side wrapper instead of calling `docker compose up` directly:
+
+```bash
+cargo run --release -- up -d
+# or, with the binary installed:
+unicron up -d
+```
+
+Before `docker compose up` starts containers, `unicron up` resolves the same
+environment and working-directory `.env` settings Compose uses (process
+environment wins over `.env`; empty values count as unset):
+
+- Projects map: `UNICRON_PROJECTS_ROOT` (default `/projects`) to
+  `UNICRON_PROJECTS_HOST_PATH` (default `~/project`; `~` and relative paths
+  resolve on the host). If `UNICRON_PROJECTS_HOST_PATH=projects` selects the
+  named Docker volume, no host map is passed and a warning explains that host
+  tools cannot access project files on a named volume.
+- Linux/Unix socket default: host socket
+  `UNICRON_HOST_TOOLS_HOST_SOCKET` when set, otherwise
+  `${UNICRON_HOST_TOOLS_HOST_DIR:-~/.local/share/unicron-host-tools}/<file name of UNICRON_HOST_TOOLS_SOCKET>`
+  (`UNICRON_HOST_TOOLS_SOCKET` defaults to
+  `/run/unicron-host-tools/bridge.sock`). `UNICRON_HOST_TOOLS_TOKEN` is
+  passed to the bridge when non-empty.
+- TCP mode: when `UNICRON_HOST_TOOLS_TCP` is non-empty (for example
+  `host.docker.internal:7890`), `UNICRON_HOST_TOOLS_TOKEN` MUST be non-empty.
+  The host bridge binds `UNICRON_HOST_BRIDGE_TCP` when set, otherwise
+  `127.0.0.1:<port>` derived from the container-facing port; a wildcard bind
+  is probed through loopback. Windows has no Unix sockets and therefore
+  requires this TCP configuration; macOS/Docker Desktop should use it because
+  host socket bind mounts are unreliable there.
+
+`unicron up` first probes the configured bridge using the real bridge
+protocol. If it answers, the bridge is reused; otherwise the wrapper launches
+the current `unicron` executable as a detached `unicron host-bridge` process
+(Unix `setsid`, Windows detached creation flags), appends its output to
+`<host-tools-dir>/bridge.log`, records its PID in
+`<host-tools-dir>/bridge.pid`, and waits up to 15 seconds for a probe response
+before invoking `docker compose up`. An early bridge exit, bind failure, or
+timeout fails `unicron up` with the endpoint and log path and does not start
+containers. Bridge logs and PIDs are diagnostics only: a stale PID is never
+treated as a running bridge.
+
+`docker-compose.yml` mounts
+`${UNICRON_HOST_TOOLS_HOST_DIR:-~/.local/share/unicron-host-tools}` at
+`/run/unicron-host-tools`; pre-create that host directory as the runtime user
+(Docker creates a missing bind source root-owned) if you use a manual bridge.
+Set `UNICRON_HOST_TOOLS_HOST_DIR`/`UNICRON_HOST_TOOLS_SOCKET` together if the
+socket lives elsewhere (or set `UNICRON_HOST_TOOLS_HOST_SOCKET` to the exact
+host path). `unicron serve` also probes a configured external bridge once at
+startup and logs a warning with remediation if it is unreachable, without
+failing startup. A local `unicron serve` process runs on the host already and
+uses its in-process host backend without a bridge.
+
+**Linux (Unix socket, manual/fallback):** start the bridge as the same user
+that owns the socket directory, mapping the container projects root to the
+host projects folder:
 
 ```bash
 mkdir -p ~/.local/share/unicron-host-tools
@@ -273,18 +336,11 @@ cargo run --release -- host-bridge \
   --map /projects="$HOME/project"
 ```
 
-`docker-compose.yml` mounts
-`${UNICRON_HOST_TOOLS_HOST_DIR:-~/.local/share/unicron-host-tools}` at
-`/run/unicron-host-tools`; pre-create that host directory as the runtime user
-(Docker creates a missing bind source root-owned). Set
-`UNICRON_HOST_TOOLS_HOST_DIR`/`UNICRON_HOST_TOOLS_SOCKET` together if the
-socket lives elsewhere. A local `unicron serve` process runs on the host
-already and uses its in-process host backend without a bridge.
-
-**macOS and Windows (authenticated TCP):** pick a shared secret, start the
-bridge with `--tcp` and the same `UNICRON_HOST_TOOLS_TOKEN`, and point the app
-container at the host with `UNICRON_HOST_TOOLS_TCP` (TCP takes precedence over
-the socket when set). For example, on macOS:
+**macOS and Windows (authenticated TCP):** pick a shared secret, configure
+`UNICRON_HOST_TOOLS_TCP` and `UNICRON_HOST_TOOLS_TOKEN` in `.env` (or an
+untracked Compose override), then let `unicron up` start the bridge. For a
+manual start, run the bridge with `--tcp` and the same
+`UNICRON_HOST_TOOLS_TOKEN`. For example, on macOS:
 
 ```bash
 export UNICRON_HOST_TOOLS_TOKEN="$(openssl rand -hex 24)"
@@ -305,20 +361,22 @@ $env:UNICRON_HOST_TOOLS_TOKEN = -join ((1..24) | ForEach-Object {
 cargo run --release -- host-bridge `
   --tcp 127.0.0.1:7890 `
   --map /projects=C:\Users\you\project
-# add to .env or your untracked Compose override:
+# add to .env (or configure in the environment):
 #   UNICRON_HOST_TOOLS_TCP=host.docker.internal:7890
 #   UNICRON_HOST_TOOLS_TOKEN=<the same secret>
+# then start the stack with: cargo run --release -- up -d
 ```
 
 Bare `unicron host-bridge` on Windows defaults to `127.0.0.1:7890` and still
 requires a non-empty token. If a container cannot reach a loopback-bound
-bridge, bind `0.0.0.0:7890` (or the Docker gateway address) and firewall the
-port: the token is a bearer secret sent over plaintext TCP, so never expose
-the bridge port on an untrusted network. TCP mode refuses to start without a
-token, refuses requests with a missing or mismatched token without executing
-anything, and never logs the token. Configure these values in `.env` (or an
-untracked `docker-compose.override.yml`) alongside `UNICRON_HOST_TOOLS_TCP`;
-the `app` service forwards both environment variables.
+bridge, set `UNICRON_HOST_BRIDGE_TCP=0.0.0.0:7890` (or the Docker gateway
+address) and firewall the port: the token is a bearer secret sent over
+plaintext TCP, so never expose the bridge port on an untrusted network. TCP
+mode refuses to start without a token, refuses requests with a missing or
+mismatched token without executing anything, and never logs the token.
+Configure these values in `.env` (or an untracked `docker-compose.override.yml`)
+alongside `UNICRON_HOST_TOOLS_TCP`; the `app` service forwards both environment
+variables.
 
 When a required host tool is missing, `unicron host-exec` exits 127 and prints
 `UNICRON_HOST_TOOL_MISSING: <tool>`; agents report

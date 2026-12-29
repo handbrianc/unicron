@@ -1,0 +1,244 @@
+//! `unicron up` must ensure the host tool bridge is running before Docker
+//! Compose starts containers, reuse it on the next run, and preserve the
+//! Compose command's exit status.
+
+#[cfg(unix)]
+mod unix {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    struct BridgeGuard(Option<i32>);
+
+    impl BridgeGuard {
+        fn from_pid_file(path: &Path) -> Self {
+            let pid = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<i32>().ok());
+            Self(pid)
+        }
+    }
+
+    impl Drop for BridgeGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                // SAFETY: sending SIGTERM to the bridge this test started.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    // SAFETY: liveness probe for the same PID.
+                    let alive = unsafe { libc::kill(pid, 0) } == 0;
+                    if !alive {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn up_starts_reuses_and_reports_the_bridge_before_docker_compose() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let projects = dir.path().join("projects");
+        let host_tools = dir.path().join("host-tools");
+        let docker_log = dir.path().join("docker.log");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&projects).expect("projects");
+
+        let fake_docker = dir.path().join("fake-docker");
+        std::fs::write(
+            &fake_docker,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${FAKE_DOCKER_LOG:?}\"\nexit \"${FAKE_DOCKER_EXIT:-0}\"\n",
+        )
+        .expect("fake docker");
+        let mut permissions = std::fs::metadata(&fake_docker)
+            .expect("fake docker metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_docker, permissions).expect("chmod fake docker");
+
+        let run_up = |extra_env: &[(&str, &str)]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_unicron"));
+            command
+                .args(["up", "-d", "--build"])
+                .current_dir(dir.path())
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                // Map the test project root to itself so the test can exercise
+                // host-exec from the same absolute path on this host.
+                .env("UNICRON_PROJECTS_ROOT", dir.path())
+                .env("UNICRON_PROJECTS_HOST_PATH", &projects)
+                .env("UNICRON_HOST_TOOLS_HOST_DIR", &host_tools)
+                .env("UNICRON_DOCKER_BIN", &fake_docker)
+                .env("FAKE_DOCKER_LOG", &docker_log);
+            for (key, value) in extra_env {
+                command.env(key, value);
+            }
+            command.output().expect("run unicron up")
+        };
+
+        let pid_path = host_tools.join("bridge.pid");
+        let first = run_up(&[]);
+        let _guard = BridgeGuard::from_pid_file(&pid_path);
+        assert!(
+            first.status.success(),
+            "first up failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&first.stdout),
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let first_stderr = String::from_utf8_lossy(&first.stderr);
+        assert!(
+            first_stderr.contains("started host tool bridge"),
+            "{first_stderr}"
+        );
+        assert!(host_tools.join("bridge.log").is_file());
+        assert!(host_tools.join("bridge.sock").exists());
+        assert_eq!(
+            std::fs::read_to_string(&docker_log)
+                .expect("docker log")
+                .trim(),
+            "compose up -d --build"
+        );
+
+        // The bridge launched before Compose must answer host-exec through the
+        // same Unix socket configuration.
+        let host_exec = Command::new(env!("CARGO_BIN_EXE_unicron"))
+            .args(["host-exec", "tar", "--version"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("UNICRON_HOST_TOOLS_SOCKET", host_tools.join("bridge.sock"))
+            .output()
+            .expect("host-exec");
+        assert!(
+            host_exec.status.success(),
+            "host-exec failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&host_exec.stdout),
+            String::from_utf8_lossy(&host_exec.stderr)
+        );
+        assert!(!host_exec.stdout.is_empty());
+
+        let pid_after_first = std::fs::read_to_string(&pid_path).expect("pid");
+        let second = run_up(&[]);
+        assert!(
+            second.status.success(),
+            "second up failed: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let second_stderr = String::from_utf8_lossy(&second.stderr);
+        assert!(
+            second_stderr.contains("already reachable"),
+            "{second_stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pid_path).expect("pid"),
+            pid_after_first,
+            "second up must reuse the running bridge"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&docker_log).expect("docker log"),
+            "compose up -d --build\ncompose up -d --build\n"
+        );
+
+        let failing = run_up(&[("FAKE_DOCKER_EXIT", "7")]);
+        assert_eq!(
+            failing.status.code(),
+            Some(7),
+            "exit status must pass through"
+        );
+    }
+
+    #[test]
+    fn up_starts_authenticated_tcp_bridge_from_dotenv() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let projects = dir.path().join("projects");
+        let host_tools = dir.path().join("host-tools");
+        let docker_log = dir.path().join("docker.log");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&projects).expect("projects");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+
+        let fake_docker = dir.path().join("fake-docker");
+        std::fs::write(
+            &fake_docker,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${FAKE_DOCKER_LOG:?}\"\nexit 0\n",
+        )
+        .expect("fake docker");
+        let mut permissions = std::fs::metadata(&fake_docker)
+            .expect("fake docker metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_docker, permissions).expect("chmod fake docker");
+
+        std::fs::write(
+            dir.path().join(".env"),
+            format!(
+                "UNICRON_PROJECTS_ROOT={}\n\
+                 UNICRON_PROJECTS_HOST_PATH={}\n\
+                 UNICRON_HOST_TOOLS_HOST_DIR={}\n\
+                 UNICRON_HOST_TOOLS_TCP=host.docker.internal:{port}\n\
+                 UNICRON_HOST_TOOLS_TOKEN=secret-test-token\n\
+                 UNICRON_DOCKER_BIN={}\n",
+                dir.path().display(),
+                projects.display(),
+                host_tools.display(),
+                fake_docker.display(),
+            ),
+        )
+        .expect("write .env");
+
+        // Only HOME/PATH/FAKE_DOCKER_LOG are in the process environment: the
+        // bridge settings and token come from the working-directory `.env`.
+        let up = Command::new(env!("CARGO_BIN_EXE_unicron"))
+            .args(["up", "-d"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("FAKE_DOCKER_LOG", &docker_log)
+            .output()
+            .expect("run unicron up");
+        let pid_path = host_tools.join("bridge.pid");
+        let _guard = BridgeGuard::from_pid_file(&pid_path);
+        assert!(
+            up.status.success(),
+            "up failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&up.stdout),
+            String::from_utf8_lossy(&up.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&up.stderr);
+        assert!(stderr.contains("started host tool bridge"), "{stderr}");
+        assert!(
+            !stderr.contains("secret-test-token"),
+            "the token must never be logged: {stderr}"
+        );
+
+        let host_exec = Command::new(env!("CARGO_BIN_EXE_unicron"))
+            .args(["host-exec", "tar", "--version"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("UNICRON_HOST_TOOLS_TCP", format!("127.0.0.1:{port}"))
+            .env("UNICRON_HOST_TOOLS_TOKEN", "secret-test-token")
+            .output()
+            .expect("host-exec tcp");
+        assert!(
+            host_exec.status.success(),
+            "tcp host-exec failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&host_exec.stdout),
+            String::from_utf8_lossy(&host_exec.stderr)
+        );
+        assert!(!host_exec.stdout.is_empty());
+    }
+}
