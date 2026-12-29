@@ -137,6 +137,11 @@ pub struct HostProbe {
     pub available: bool,
     pub path: Option<String>,
     pub plan: Option<HostToolInstallRequest>,
+    /// Container-to-host path maps configured on the bridge, in
+    /// `CONTAINER=HOST` form. `None` when a bridge predates this field, so
+    /// clients can tell "not reported" from "no maps configured".
+    #[serde(default)]
+    pub path_maps: Option<Vec<String>>,
 }
 
 /// Result of running a tool on the host.
@@ -414,6 +419,20 @@ pub fn backend_from_env() -> Option<Arc<dyn HostToolBackend>> {
     backend_from_values(tcp.as_deref(), socket.as_deref(), token.as_deref())
 }
 
+/// Human-readable endpoint selected by [`backend_from_env`], or `None` when
+/// no external bridge is configured. Used by startup diagnostics so timeout
+/// and authentication failures still name the configured endpoint.
+pub fn configured_bridge_endpoint_from_env() -> Option<String> {
+    let tcp = std::env::var(ENV_HOST_TOOLS_TCP).ok();
+    let socket = std::env::var(ENV_HOST_TOOLS_SOCKET).ok();
+    match backend_config_from_values(tcp.as_deref(), socket.as_deref(), None) {
+        BackendConfig::Tcp { address, .. } => Some(format!("tcp://{address}")),
+        #[cfg(unix)]
+        BackendConfig::Unix { socket, .. } => Some(format!("unix socket `{}`", socket.display())),
+        BackendConfig::None => None,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum BackendConfig {
     Tcp {
@@ -531,6 +550,15 @@ impl LocalHostOperator {
     fn with_maps(mut self, maps: Vec<(String, String)>) -> Self {
         self.maps = maps;
         self
+    }
+
+    fn path_maps_wire(&self) -> Option<Vec<String>> {
+        Some(
+            self.maps
+                .iter()
+                .map(|(container, host)| format!("{container}={host}"))
+                .collect(),
+        )
     }
 
     fn with_extra_path(mut self, extra_path: Vec<String>) -> Self {
@@ -685,12 +713,14 @@ impl LocalHostOperator {
 
     async fn probe(&self, tool: &str) -> Result<HostProbe, String> {
         validate_tool_name(tool)?;
+        let path_maps = self.path_maps_wire();
         if let Some(path) = self.resolve_executable(tool) {
             return Ok(HostProbe {
                 tool: tool.to_string(),
                 available: true,
                 path: Some(path.to_string_lossy().into_owned()),
                 plan: None,
+                path_maps,
             });
         }
         let plan = self.compute_plan(tool).await?;
@@ -699,6 +729,7 @@ impl LocalHostOperator {
             available: false,
             path: None,
             plan: Some(plan),
+            path_maps,
         })
     }
 
@@ -2051,6 +2082,7 @@ mod tests {
                 available: false,
                 path: None,
                 plan: Some(plan.clone()),
+                path_maps: Some(vec!["/projects=/srv/projects".to_string()]),
             }),
             HostResponse::Run(HostRunResult {
                 exit_code: Some(7),

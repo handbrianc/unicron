@@ -997,6 +997,7 @@ impl unicron_server::hosttools::HostToolBackend for FakeHostTools {
                 tool: tool.to_string(),
                 available: false,
                 path: None,
+                path_maps: None,
                 plan: Some(unicron_core::HostToolInstallRequest {
                     tool: tool.to_string(),
                     package_manager: "apt-get".to_string(),

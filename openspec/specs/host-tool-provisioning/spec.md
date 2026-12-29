@@ -200,12 +200,15 @@ plaintext shared-secret transport that must not be exposed publicly.
 
 `unicron up` SHALL act as the host-side start path for the Compose stack:
 before starting containers it SHALL verify the configured host tool bridge
-answers a bridge protocol probe, and when it is unreachable SHALL launch
+answers a bridge protocol probe and reports a host path map compatible with
+the resolved Compose mapping, and when it is unreachable SHALL launch
 `unicron host-bridge` as a detached host process with the matching transport,
 path map, and authentication token, then wait until the bridge answers before
-invoking `docker compose up`. `unicron up` SHALL forward its trailing
-arguments to `docker compose up` and preserve the Compose command's exit
-status.
+invoking `docker compose up`. A reachable bridge whose reported path map
+differs from the resolved mapping, or that does not report maps, SHALL be
+refused with a restart instruction instead of reused. `unicron up` SHALL
+forward its trailing arguments to `docker compose up` and preserve the Compose
+command's exit status.
 
 #### Scenario: Bridge missing is started before Compose starts containers
 
@@ -214,8 +217,13 @@ status.
 
 #### Scenario: Reachable bridge is reused
 
-- **WHEN** `unicron up -d` runs and the configured bridge already answers a probe
+- **WHEN** `unicron up -d` runs and the configured bridge already answers a probe and reports the same path map
 - **THEN** no second bridge process is started and `docker compose up -d` runs with the forwarded arguments
+
+#### Scenario: Reachable bridge has incompatible path map
+
+- **WHEN** `unicron up` reaches a running bridge whose reported path map differs from the resolved Compose mapping, or that predates map reporting
+- **THEN** `unicron up` exits non-zero with an instruction to restart the bridge naming the expected and actual maps, and does not invoke `docker compose up`
 
 #### Scenario: Bridge cannot become ready
 
@@ -226,24 +234,55 @@ status.
 
 `unicron up` SHALL resolve host bridge settings with the same precedence and
 variable names Compose uses (process environment over the working directory
-`.env` over defaults): `UNICRON_PROJECTS_ROOT` mapped from
+`.env` over defaults), where a process variable that is present but empty
+overrides `.env` and then falls back to the default as Compose's `:-`
+interpolation does: `UNICRON_PROJECTS_ROOT` mapped from
 `UNICRON_PROJECTS_HOST_PATH`, Unix socket mode from
-`UNICRON_HOST_TOOLS_HOST_DIR`/`UNICRON_HOST_TOOLS_SOCKET` on Unix, and
+`UNICRON_HOST_TOOLS_HOST_DIR`/`UNICRON_HOST_TOOLS_SOCKET` on Unix preserving
+subdirectories relative to the mounted `/run/unicron-host-tools` directory and
+refusing escaping paths unless `UNICRON_HOST_TOOLS_HOST_SOCKET` is set, and
 authenticated TCP mode when `UNICRON_HOST_TOOLS_TCP` is non-empty with a
-non-empty `UNICRON_HOST_TOOLS_TOKEN` and a host bind address
-(`UNICRON_HOST_BRIDGE_TCP` or loopback on the configured port). Detached
-launching SHALL work on Unix and Windows, and Windows SHALL refuse a missing
-TCP configuration with an actionable error rather than attempting Unix sockets.
+non-empty `UNICRON_HOST_TOOLS_TOKEN` containing no leading or trailing
+whitespace and a host bind address (`UNICRON_HOST_BRIDGE_TCP` or loopback on
+the configured port) whose port matches the container-facing TCP port.
+Detached launching SHALL work on Unix and Windows, and Windows SHALL refuse a
+missing TCP configuration with an actionable error rather than attempting Unix
+sockets.
 
 #### Scenario: Linux Unix-socket default
 
 - **WHEN** `unicron up` runs on Linux with no host-tools variables set in `.env` or the environment
 - **THEN** the bridge starts on `~/.local/share/unicron-host-tools/bridge.sock` with `/projects` mapped to `~/project`
 
+#### Scenario: Nested container socket path is preserved
+
+- **WHEN** `UNICRON_HOST_TOOLS_SOCKET=/run/unicron-host-tools/nested/bridge.sock`
+- **THEN** the host bridge starts on `<UNICRON_HOST_TOOLS_HOST_DIR>/nested/bridge.sock`
+
+#### Scenario: Socket outside the mount requires an explicit host path
+
+- **WHEN** `UNICRON_HOST_TOOLS_SOCKET` is outside `/run/unicron-host-tools` or escapes it with `..` and `UNICRON_HOST_TOOLS_HOST_SOCKET` is not set
+- **THEN** `unicron up` exits non-zero naming `UNICRON_HOST_TOOLS_SOCKET` before starting containers
+
+#### Scenario: Empty process variable overrides .env
+
+- **WHEN** a host-tools variable is present but empty in the process environment while `.env` sets a non-empty value
+- **THEN** `unicron up` uses the Compose default instead of the `.env` value, matching the container's environment
+
 #### Scenario: TCP mode on macOS and Windows
 
 - **WHEN** `UNICRON_HOST_TOOLS_TCP=host.docker.internal:7890` and a non-empty `UNICRON_HOST_TOOLS_TOKEN` are configured
 - **THEN** the bridge starts in authenticated TCP mode with the token supplied through the bridge process environment, and readiness probes that TCP endpoint with the same token
+
+#### Scenario: TCP host bind port must match container endpoint
+
+- **WHEN** `UNICRON_HOST_BRIDGE_TCP` names a different port from `UNICRON_HOST_TOOLS_TCP`
+- **THEN** `unicron up` exits non-zero naming both ports before starting the bridge or containers
+
+#### Scenario: Token with surrounding whitespace is refused
+
+- **WHEN** `UNICRON_HOST_TOOLS_TOKEN` has leading or trailing whitespace
+- **THEN** `unicron up` and `unicron host-bridge` exit non-zero without echoing the token
 
 #### Scenario: Windows without TCP configuration fails clearly
 
@@ -254,10 +293,11 @@ TCP configuration with an actionable error rather than attempting Unix sockets.
 
 When a non-direct host tool bridge is configured through environment variables,
 `unicron serve` startup SHALL probe the configured bridge with a bounded wait
-and log a warning naming the bridge endpoint and remediation when it is
-unreachable, without aborting server startup.
+and log a warning naming the configured bridge endpoint and remediation when
+it is unreachable, including when the probe times out or fails authentication,
+without aborting server startup.
 
 #### Scenario: Bridge down at server startup
 
 - **WHEN** `unicron serve` starts with `UNICRON_HOST_TOOLS_SOCKET` or `UNICRON_HOST_TOOLS_TCP` configured but the bridge does not answer
-- **THEN** startup logs a warning that host tool commands will fail until the bridge is started, and the server continues serving the board
+- **THEN** startup logs a warning that names the configured endpoint and says host tool commands will fail until the bridge is started, and the server continues serving the board

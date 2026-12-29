@@ -260,12 +260,11 @@ pub async fn start(
         // when an agent first calls a host tool. This is a warning, never a
         // startup failure: deployments that do not need host tools keep
         // working, and the per-command failure contract is unchanged.
+        let endpoint = crate::hosttools::configured_bridge_endpoint_from_env()
+            .unwrap_or_else(|| "configured host tool bridge".to_string());
         match probe_configured_host_bridge(backend.as_ref()).await {
-            Ok(()) => info!("host tool bridge reachable"),
-            Err(error) => warn!(
-                %error,
-                "host tool bridge is not reachable; host tool commands will fail until it is started — run `unicron up` or `unicron host-bridge` on the host"
-            ),
+            Ok(()) => info!(endpoint = %endpoint, "host tool bridge reachable"),
+            Err(error) => warn!("{}", host_bridge_unreachable_warning(&endpoint, &error)),
         }
     }
     let host_tools: Arc<dyn crate::hosttools::HostToolBackend> = configured_host_tools
@@ -614,6 +613,15 @@ async fn probe_configured_host_bridge(
             HOST_BRIDGE_STARTUP_PROBE_TIMEOUT.as_secs()
         )),
     }
+}
+
+/// Startup warning text. The endpoint is always named explicitly because
+/// timeout and authentication errors from the probe client do not carry it;
+/// the underlying error is appended without exposing any token.
+fn host_bridge_unreachable_warning(endpoint: &str, error: &str) -> String {
+    format!(
+        "host tool bridge at {endpoint} is not reachable ({error}); host tool commands will fail until it is started — run `unicron up` or `unicron host-bridge` on the host"
+    )
 }
 
 /// The reconcile-loop interval (`UNICRON_RECONCILE_MS`, default 2 s). The
@@ -1133,5 +1141,18 @@ mod host_bridge_probe_tests {
         probe_configured_host_bridge(&backend)
             .await
             .expect("in-process backend must answer a probe");
+    }
+
+    #[test]
+    fn startup_warning_always_names_the_configured_endpoint() {
+        for error in [
+            "host tool bridge probe timed out after 2s",
+            "host tool bridge request unauthorized: missing or invalid token",
+        ] {
+            let warning = host_bridge_unreachable_warning("tcp://127.0.0.1:7890", error);
+            assert!(warning.contains("tcp://127.0.0.1:7890"), "{warning}");
+            assert!(warning.contains("unicron up"), "{warning}");
+            assert!(warning.contains(error), "{warning}");
+        }
     }
 }

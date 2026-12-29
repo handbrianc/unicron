@@ -147,6 +147,27 @@ mod unix {
             "compose up -d --build\ncompose up -d --build\n"
         );
 
+        // A reachable bridge with a different path map must be refused with a
+        // restart instruction before Compose starts containers.
+        let other_projects = dir.path().join("other-projects");
+        std::fs::create_dir_all(&other_projects).expect("other projects");
+        let other_projects_arg = other_projects.to_str().expect("utf8 path");
+        let mismatch = run_up(&[("UNICRON_PROJECTS_HOST_PATH", other_projects_arg)]);
+        assert!(
+            !mismatch.status.success(),
+            "map mismatch must fail before Compose"
+        );
+        let mismatch_stderr = String::from_utf8_lossy(&mismatch.stderr);
+        assert!(
+            mismatch_stderr.contains("path maps") && mismatch_stderr.contains("restart"),
+            "{mismatch_stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&docker_log).expect("docker log"),
+            "compose up -d --build\ncompose up -d --build\n",
+            "Compose must not run after a path map mismatch"
+        );
+
         let failing = run_up(&[("FAKE_DOCKER_EXIT", "7")]);
         assert_eq!(
             failing.status.code(),

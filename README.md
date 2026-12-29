@@ -281,8 +281,10 @@ unicron up -d
 ```
 
 Before `docker compose up` starts containers, `unicron up` resolves the same
-environment and working-directory `.env` settings Compose uses (process
-environment wins over `.env`; empty values count as unset):
+environment and working-directory `.env` settings Compose uses: a non-empty
+process environment value wins, and a process variable that is present but
+empty overrides `.env` and falls back to the default (matching Compose's `:-`
+interpolation):
 
 - Projects map: `UNICRON_PROJECTS_ROOT` (default `/projects`) to
   `UNICRON_PROJECTS_HOST_PATH` (default `~/project`; `~` and relative paths
@@ -291,22 +293,30 @@ environment wins over `.env`; empty values count as unset):
   tools cannot access project files on a named volume.
 - Linux/Unix socket default: host socket
   `UNICRON_HOST_TOOLS_HOST_SOCKET` when set, otherwise
-  `${UNICRON_HOST_TOOLS_HOST_DIR:-~/.local/share/unicron-host-tools}/<file name of UNICRON_HOST_TOOLS_SOCKET>`
+  `${UNICRON_HOST_TOOLS_HOST_DIR:-~/.local/share/unicron-host-tools}/<path of UNICRON_HOST_TOOLS_SOCKET relative to /run/unicron-host-tools>`
   (`UNICRON_HOST_TOOLS_SOCKET` defaults to
-  `/run/unicron-host-tools/bridge.sock`). `UNICRON_HOST_TOOLS_TOKEN` is
-  passed to the bridge when non-empty.
+  `/run/unicron-host-tools/bridge.sock`). Subdirectories under that mount are
+  preserved; a container socket outside the mounted directory (or containing
+  `..`) is refused unless `UNICRON_HOST_TOOLS_HOST_SOCKET` names the exact
+  host path. `UNICRON_HOST_TOOLS_TOKEN`, when non-empty, is passed to the
+  bridge and must not have leading or trailing whitespace.
 - TCP mode: when `UNICRON_HOST_TOOLS_TCP` is non-empty (for example
-  `host.docker.internal:7890`), `UNICRON_HOST_TOOLS_TOKEN` MUST be non-empty.
-  The host bridge binds `UNICRON_HOST_BRIDGE_TCP` when set, otherwise
-  `127.0.0.1:<port>` derived from the container-facing port; a wildcard bind
-  is probed through loopback. Windows has no Unix sockets and therefore
-  requires this TCP configuration; macOS/Docker Desktop should use it because
-  host socket bind mounts are unreliable there.
+  `host.docker.internal:7890`), `UNICRON_HOST_TOOLS_TOKEN` MUST be non-empty
+  without surrounding whitespace. The host bridge binds
+  `UNICRON_HOST_BRIDGE_TCP` when set (its port MUST match the port in
+  `UNICRON_HOST_TOOLS_TCP`), otherwise `127.0.0.1:<port>` derived from the
+  container-facing port; a wildcard bind is probed through loopback. Windows
+  has no Unix sockets and therefore requires this TCP configuration;
+  macOS/Docker Desktop should use it because host socket bind mounts are
+  unreliable there.
 
 `unicron up` first probes the configured bridge using the real bridge
-protocol. If it answers, the bridge is reused; otherwise the wrapper launches
-the current `unicron` executable as a detached `unicron host-bridge` process
-(Unix `setsid`, Windows detached creation flags), appends its output to
+protocol. If it answers and reports the same path map, the bridge is reused. A
+bridge started with different maps, or an older bridge that does not report
+its maps, fails with an instruction to restart the bridge before Compose
+starts containers. Otherwise the wrapper launches the current `unicron`
+executable as a detached `unicron host-bridge` process (Unix `setsid`,
+Windows detached creation flags), appends its output to
 `<host-tools-dir>/bridge.log`, records its PID in
 `<host-tools-dir>/bridge.pid`, and waits up to 15 seconds for a probe response
 before invoking `docker compose up`. An early bridge exit, bind failure, or

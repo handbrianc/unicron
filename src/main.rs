@@ -236,8 +236,15 @@ async fn host_bridge(args: HostBridgeArgs) -> anyhow::Result<()> {
     let maps = parse_host_path_maps(&args.maps)?;
     let token = std::env::var(unicron_server::hosttools::ENV_HOST_TOOLS_TOKEN)
         .ok()
-        .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    if let Some(value) = token.as_deref()
+        && (value.trim().is_empty() || value.trim() != value)
+    {
+        bail!(
+            "{} must be non-empty without leading or trailing whitespace",
+            unicron_server::hosttools::ENV_HOST_TOOLS_TOKEN
+        );
+    }
     if let Some(address) = args.tcp {
         let Some(token) = token else {
             bail!(
