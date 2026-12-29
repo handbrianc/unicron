@@ -183,10 +183,23 @@ fn parse_dotenv_value(
 ) -> anyhow::Result<String> {
     let raw = raw.trim_end();
     if let Some(rest) = raw.strip_prefix('\'') {
-        return Ok(rest
-            .find('\'')
-            .map(|end| rest[..end].to_string())
-            .unwrap_or_else(|| rest.to_string()));
+        let mut value = String::new();
+        let mut chars = rest.chars();
+        while let Some(character) = chars.next() {
+            match character {
+                '\'' => break,
+                '\\' => match chars.next() {
+                    Some('\'') => value.push('\''),
+                    Some(other) => {
+                        value.push('\\');
+                        value.push(other);
+                    }
+                    None => value.push('\\'),
+                },
+                other => value.push(other),
+            }
+        }
+        return Ok(value);
     }
     if let Some(rest) = raw.strip_prefix('"') {
         let mut literal = String::new();
@@ -244,7 +257,7 @@ fn interpolate_dotenv(
             Some('{') => {
                 chars.next();
                 let expression = read_braced_expression(&mut chars)
-                    .ok_or_else(|| anyhow!("unterminated variable reference in `{value}`"))?;
+                    .ok_or_else(|| anyhow!("unterminated variable reference in .env value"))?;
                 output.push_str(&evaluate_interpolation(&expression, lookup)?);
             }
             Some(next) if is_variable_start(next) => {
@@ -319,7 +332,7 @@ fn evaluate_interpolation(
         }
     }
     if name.is_empty() {
-        anyhow::bail!("invalid variable reference `${{{expression}}}` in .env");
+        anyhow::bail!("invalid variable reference in .env value");
     }
     let rest = &expression[name.len()..];
     let value = lookup(&name);
@@ -350,25 +363,19 @@ fn evaluate_interpolation(
             None => Ok(String::new()),
         };
     }
-    if let Some(argument) = rest.strip_prefix(":?") {
+    if rest.starts_with(":?") {
         return match value.filter(|value| !value.is_empty()) {
             Some(value) => Ok(value),
-            None => {
-                let message = interpolate_dotenv(argument, lookup)?;
-                anyhow::bail!("required variable `{name}` is unset or empty: {message}");
-            }
+            None => anyhow::bail!("required variable `{name}` is unset or empty in .env"),
         };
     }
-    if let Some(argument) = rest.strip_prefix('?') {
+    if rest.starts_with('?') {
         return match value {
             Some(value) => Ok(value),
-            None => {
-                let message = interpolate_dotenv(argument, lookup)?;
-                anyhow::bail!("required variable `{name}` is unset: {message}");
-            }
+            None => anyhow::bail!("required variable `{name}` is unset in .env"),
         };
     }
-    anyhow::bail!("invalid variable operator in `${{{expression}}}`");
+    anyhow::bail!("invalid variable operator for variable `{name}` in .env value");
 }
 
 /// Resolve one Compose variable: a process-environment entry (even an empty
@@ -745,6 +752,13 @@ fn detach_command(command: &mut Command) {
     command.creation_flags(CREATE_DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
 }
 
+fn probe_failed_error(plan: &UpPlan, error: &str) -> anyhow::Error {
+    anyhow!(
+        "host tool bridge at {} rejected the probe or is unresponsive ({error}); refusing to replace a live or unresponsive endpoint — fix its token or transport, then run `unicron up` again",
+        plan.endpoint.display()
+    )
+}
+
 async fn ensure_host_bridge(plan: &UpPlan) -> anyhow::Result<BridgeStart> {
     let backend = backend_for(plan);
     match probe_bridge(&backend).await {
@@ -753,12 +767,7 @@ async fn ensure_host_bridge(plan: &UpPlan) -> anyhow::Result<BridgeStart> {
             return Ok(BridgeStart::Reused);
         }
         ProbeOutcome::EndpointAbsent => {}
-        ProbeOutcome::Failed(error) => {
-            bail!(
-                "host tool bridge at {} rejected the probe or is unresponsive ({error}); refusing to replace a live or unresponsive endpoint — fix its token or transport, then run `unicron up` again",
-                plan.endpoint.display()
-            );
-        }
+        ProbeOutcome::Failed(error) => return Err(probe_failed_error(plan, &error)),
     }
     std::fs::create_dir_all(&plan.host_dir).with_context(|| {
         format!(
@@ -766,6 +775,36 @@ async fn ensure_host_bridge(plan: &UpPlan) -> anyhow::Result<BridgeStart> {
             plan.host_dir.display()
         )
     })?;
+    // Serialize startup per endpoint across processes; re-probe under the
+    // lock so a concurrent wrapper that just started a bridge is reused.
+    let lock_path = plan.host_dir.join("bridge.lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| {
+            format!(
+                "opening host tool bridge startup lock `{}`",
+                lock_path.display()
+            )
+        })?;
+    lock_file.lock().with_context(|| {
+        format!(
+            "acquiring host tool bridge startup lock `{}`",
+            lock_path.display()
+        )
+    })?;
+    let _lock = lock_file;
+    match probe_bridge(&backend).await {
+        ProbeOutcome::Reachable(probe) => {
+            verify_bridge_path_maps(plan, &probe)?;
+            return Ok(BridgeStart::Reused);
+        }
+        ProbeOutcome::EndpointAbsent => {}
+        ProbeOutcome::Failed(error) => return Err(probe_failed_error(plan, &error)),
+    }
     let log_path = plan.log_path();
     let log = OpenOptions::new()
         .create(true)
@@ -853,7 +892,17 @@ async fn ensure_host_bridge(plan: &UpPlan) -> anyhow::Result<BridgeStart> {
 }
 
 fn status_code(status: ExitStatus) -> i32 {
-    status.code().unwrap_or(1)
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    1
 }
 
 pub(crate) async fn compose_up(args: Vec<String>) -> anyhow::Result<i32> {
@@ -940,6 +989,7 @@ mod tests {
              UNICRON_HOST_TOOLS_TOKEN=${BRIDGE_SECRET}\n\
              DOUBLE=\"prefix-${BRIDGE_SECRET}-${MISSING:-fallback}\"\n\
              SINGLE='${BRIDGE_SECRET}'\n\
+             SINGLE_ESCAPED='abc\\'def'\n\
              SIMPLE=$BRIDGE_SECRET\n\
              ESCAPED=\"\\${BRIDGE_SECRET}\"\n\
              PRECEDENCE=${COMPOSE_SECRET}\n\
@@ -953,6 +1003,7 @@ mod tests {
         assert_eq!(values["UNICRON_HOST_TOOLS_TOKEN"], "file-secret");
         assert_eq!(values["DOUBLE"], "prefix-file-secret-fallback");
         assert_eq!(values["SINGLE"], "${BRIDGE_SECRET}");
+        assert_eq!(values["SINGLE_ESCAPED"], "abc'def");
         assert_eq!(values["SIMPLE"], "file-secret");
         assert_eq!(values["ESCAPED"], "${BRIDGE_SECRET}");
         assert_eq!(values["PRECEDENCE"], "from-process");
@@ -966,8 +1017,27 @@ mod tests {
         let error = load_dotenv_with("TOKEN=${MISSING:?set MISSING}\n", &|_| None)
             .expect_err("required missing interpolation must fail");
         let text = format!("{error:#}");
+        assert!(text.contains("TOKEN"), "{text}");
         assert!(text.contains("MISSING"), "{text}");
-        assert!(text.contains("set MISSING"), "{text}");
+        assert!(!text.contains("set MISSING"), "{text}");
+    }
+
+    #[test]
+    fn dotenv_errors_do_not_echo_secret_values_or_expressions() {
+        for line in [
+            "UNICRON_HOST_TOOLS_TOKEN=private-secret${MISSING\n",
+            "UNICRON_HOST_TOOLS_TOKEN=${MISSING:?private-secret}\n",
+            "UNICRON_HOST_TOOLS_TOKEN=${BAD!private-secret}\n",
+        ] {
+            let error = load_dotenv_with(line, &|_| None)
+                .expect_err("malformed dotenv interpolation must fail");
+            let text = format!("{error:#}");
+            assert!(text.contains("UNICRON_HOST_TOOLS_TOKEN"), "{text}");
+            assert!(
+                !text.contains("private-secret"),
+                "error must redact the dotenv value: {text}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1172,6 +1242,14 @@ mod tests {
         assert_eq!(parse_port("host.docker.internal:0"), None);
         assert_eq!(parse_port(":7890"), None);
         assert!(default_tcp_bind("host.docker.internal").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_code_preserves_exit_codes_and_signals() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status_code(ExitStatus::from_raw(7 << 8)), 7);
+        assert_eq!(status_code(ExitStatus::from_raw(15)), 143);
     }
 
     #[cfg(unix)]

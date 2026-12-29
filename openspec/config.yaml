@@ -704,7 +704,8 @@ context: |
     variable overrides `.env` then uses the default like Compose `:-`
     interpolation; unquoted and double-quoted `.env` values support
     Compose-style `${VAR}`/`$VAR`/default interpolation while single-quoted
-    values stay literal): `UNICRON_PROJECTS_ROOT` mapped to
+    values stay literal with `\'` escaping apostrophes; malformed interpolation
+    errors name the key without echoing values/tokens): `UNICRON_PROJECTS_ROOT` mapped to
     `UNICRON_PROJECTS_HOST_PATH` (`~` and relative paths resolved on the
     host; `projects` named volume skips the map with a warning), Unix socket
     host path from `UNICRON_HOST_TOOLS_HOST_SOCKET` or
@@ -719,13 +720,17 @@ context: |
     restart instruction before Compose runs. Probe failures classified as
     authentication/protocol rejection or timeout fail without replacing a live
     endpoint; only a confirmed missing or refused endpoint launches a
-    replacement. Otherwise the current executable is launched detached
-    (`setsid` on Unix, `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` on Windows)
-    as `host-bridge`, appending output to `<host-tools-dir>/bridge.log`,
-    writing `<host-tools-dir>/bridge.pid`, and polling a bounded probe (15s
-    deadline, early-exit detection, spawned child killed on failure); every
-    readiness response validates path maps and cleans up the spawned child on
-    mismatch or rejection before forwarding args/exit status to
+    replacement (a refused Unix path must be a real socket; non-socket files
+    are never removed). Startup is serialized per host tools directory by a
+    `<host-tools-dir>/bridge.lock` cross-process file lock and re-probed under
+    the lock before spawning. Otherwise the current executable is launched
+    detached (`setsid` on Unix, `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` on
+    Windows) as `host-bridge`, appending output to
+    `<host-tools-dir>/bridge.log`, writing `<host-tools-dir>/bridge.pid`, and
+    polling a bounded probe (15s deadline, early-exit detection, spawned child
+    killed on failure); every readiness response validates path maps and cleans
+    up the spawned child on mismatch or rejection before forwarding args/exit
+    status (128+signal for signal-terminated Docker on Unix) to
     `docker compose up`. No Compose service is added; the bridge remains a
     host process because it executes host binaries and package managers.
     `unicron serve` startup probes a configured external bridge once with a 2s

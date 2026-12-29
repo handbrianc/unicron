@@ -21,7 +21,8 @@ with `Connection refused`.
 Add `Command::Up` to the CLI. It resolves a bridge plan from the same
 environment Compose interpolates, ensures the bridge is reachable, then
 invokes `<docker> compose up <forwarded args>` with inherited stdio and exits
-with the child's status. The Docker executable defaults to `docker` and can be
+with the child's status, mapping signal termination on Unix to `128 + signal`.
+The Docker executable defaults to `docker` and can be
 overridden with `UNICRON_DOCKER_BIN` for wrappers/tests. No Compose service is
 added; plain `docker compose up` keeps working for operators who manage the
 bridge separately, and the docs direct Compose users to `unicron up`.
@@ -37,9 +38,11 @@ value from `.env`, else the default. A minimal `.env` reader handles comments
 (using the earliest whitespace-before-`#` marker), `export` prefixes,
 single/double quotes, and Compose-style variable interpolation in unquoted and
 double-quoted values (`${VAR}`, `$VAR`, defaults/alternates/required forms;
-single-quoted values stay literal), resolving references against the process
-environment and earlier `.env` entries. Values remain otherwise literal (no
-shell expansion beyond leading `~` for paths).
+single-quoted values stay literal apart from `\'` escaping an apostrophe),
+resolving references against the process environment and earlier `.env`
+entries. Malformed interpolation diagnostics name the variable key but never
+echo values or expressions (which may carry a token). Values remain otherwise
+literal (no shell expansion beyond leading `~` for paths).
 
 - Projects map: container root `UNICRON_PROJECTS_ROOT` (default `/projects`)
   mapped to host path `UNICRON_PROJECTS_HOST_PATH` (default `~/project`).
@@ -78,10 +81,14 @@ that does not report maps, fails with a restart instruction naming both maps
 before Compose starts containers instead of silently routing host commands to
 the wrong directory. Probe failures are classified through
 `HostToolBackend::probe_detailed`: only a confirmed missing/refused endpoint
-(`EndpointAbsent`) launches a replacement; authentication/protocol rejections
-and timeouts fail with a diagnostic without touching a live bridge. Otherwise
-spawn the current executable as `host-bridge` with `--socket` or `--tcp` and
-repeatable `--map`:
+(`EndpointAbsent`) launches a replacement; authentication/protocol rejections,
+timeouts, and refused non-socket paths fail with a diagnostic without touching
+a live bridge or file (a Unix `ECONNREFUSED` endpoint is replaced only when
+`symlink_metadata` confirms it is a socket, since bridge startup unlinks the
+path). Startup is serialized per host tools directory with a cross-process
+`<host-dir>/bridge.lock` file lock (`std::fs::File::lock`), and the endpoint is
+re-probed after acquiring the lock before spawning. Otherwise spawn the current
+executable as `host-bridge` with `--socket` or `--tcp` and repeatable `--map`:
 
 - stdin is null; stdout/stderr append to `<host-dir>/bridge.log` (host-dir is
   the socket directory or `UNICRON_HOST_TOOLS_HOST_DIR` for TCP). The child
@@ -112,11 +119,11 @@ is unchanged.
 
 ## Risks / Trade-offs
 
-- Two concurrent `unicron up` invocations with compatible maps can race to
-  start a bridge; Unix socket creation unlinks the path, TCP bind fails for the
-  loser. Readiness verifies path maps and cleans up the spawned child on a
-  mismatch or rejected response, but no persistent lock is added in this
-  change.
+- Concurrent `unicron up` invocations are serialized by the startup lock and
+  re-probe under it, so compatible concurrent calls share one listener;
+  readiness still verifies path maps and cleans up the spawned child on a
+  mismatch or rejected response. A separately launched manual bridge can still
+  race if it does not take the lock.
 - `unicron up` reads bridge settings only from the host environment and
   `./.env` (Compose's default project file), not service environment settings
   in Compose override files. Custom env-file/override locations remain usable
@@ -128,22 +135,25 @@ is unchanged.
 ## Testing
 
 - Unit tests in `src/compose.rs` for `.env` precedence (including
-  present-but-empty process overrides, earliest comment-marker stripping, and
-  Compose-style interpolation with single-quoted literals), tilde/relative
-  path expansion, Unix default endpoint/map, custom and nested socket paths
-  (rejecting mount escapes), TCP bind derivation/port matching and token
+  present-but-empty process overrides, earliest comment-marker stripping,
+  Compose-style interpolation with single-quoted literals, escaped
+  apostrophes, and redacted diagnostics), tilde/relative path expansion, Unix
+  default endpoint/map, custom and nested socket paths (rejecting mount
+  escapes), TCP bind derivation/port matching and token
   requirement/whitespace rejection, named-volume map skipping, path-map
-  mismatch reuse refusal, and Windows/missing TCP error behavior via
-  platform-neutral resolver helpers with Unix-only tests gated on `cfg(unix)`.
+  mismatch reuse refusal, signal exit-status mapping, and Windows/missing TCP
+  error behavior via platform-neutral resolver helpers with Unix-only tests
+  gated on `cfg(unix)`.
 - Unix integration tests in `tests/compose_up.rs`: run `unicron up -d` against
   a fake `docker` script via `UNICRON_DOCKER_BIN`, assert the script receives
   `compose up -d`, the detached bridge answers `unicron host-exec`, bridge
-  log/PID exist, a second `unicron up` reuses the same bridge PID, a changed
-  project path fails before Compose with a restart instruction, a live bridge
-  rejecting the configured token is not replaced (same PID, no Compose run),
-  and a failing fake Docker exit status is preserved; cleans up the bridge
-  process.
+  log/PID/lock exist, a second `unicron up` reuses the same bridge PID,
+  concurrent `unicron up` calls start exactly one bridge, a changed project
+  path fails before Compose with a restart instruction, a live bridge rejecting
+  the configured token is not replaced (same PID, no Compose run), and a
+  failing fake Docker exit status is preserved; cleans up the bridge process.
 - Server probe/warning tests in `crates/server/src/real.rs` and bridge probe
-  classification/compatibility tests in `hosttools`.
+  classification/compatibility tests in `hosttools` (including missing/stale
+  socket vs non-socket file).
 - Workspace tests (`cargo test --workspace`), fmt, clippy, OpenSpec
   validation.

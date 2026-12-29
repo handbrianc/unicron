@@ -17,6 +17,8 @@
 //! sudo passwords to `sudo -S` over stdin, and captured install output is
 //! defensively scrubbed of the secret.
 
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
@@ -258,8 +260,17 @@ impl UnixHostToolBackend {
         let socket_display = self.socket.display();
         let stream = UnixStream::connect(&self.socket).await.map_err(|error| {
             let kind = match error.kind() {
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
-                    HostBridgeProbeErrorKind::EndpointAbsent
+                std::io::ErrorKind::NotFound => HostBridgeProbeErrorKind::EndpointAbsent,
+                std::io::ErrorKind::ConnectionRefused => {
+                    // ECONNREFUSED also happens for a non-socket file at the
+                    // path; only a real (stale) Unix socket may be replaced,
+                    // since bridge startup unlinks the endpoint path.
+                    match std::fs::symlink_metadata(&self.socket) {
+                        Ok(metadata) if metadata.file_type().is_socket() => {
+                            HostBridgeProbeErrorKind::EndpointAbsent
+                        }
+                        _ => HostBridgeProbeErrorKind::Unknown,
+                    }
                 }
                 _ => HostBridgeProbeErrorKind::Unknown,
             };
@@ -2794,6 +2805,28 @@ mod tests {
             HostBridgeProbeErrorKind::EndpointAbsent,
             "{absent_error}"
         );
+
+        let stale_socket = dir.path().join("stale.sock");
+        let listener = UnixListener::bind(&stale_socket).unwrap();
+        drop(listener);
+        let stale = UnixHostToolBackend::new(stale_socket);
+        let stale_error = stale.probe_detailed("sh").await.unwrap_err();
+        assert_eq!(
+            stale_error.kind,
+            HostBridgeProbeErrorKind::EndpointAbsent,
+            "{stale_error}"
+        );
+
+        let regular_file = dir.path().join("not-a-socket");
+        std::fs::write(&regular_file, b"keep-me").unwrap();
+        let regular = UnixHostToolBackend::new(regular_file.clone());
+        let regular_error = regular.probe_detailed("sh").await.unwrap_err();
+        assert_eq!(
+            regular_error.kind,
+            HostBridgeProbeErrorKind::Unknown,
+            "{regular_error}"
+        );
+        assert_eq!(std::fs::read(&regular_file).unwrap(), b"keep-me");
 
         bridge.abort();
         let _ = bridge.await;

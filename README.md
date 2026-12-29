@@ -287,7 +287,9 @@ value wins, and a process variable that is present but empty overrides `.env`
 and falls back to the default (matching Compose's `:-` interpolation).
 Unquoted and double-quoted `.env` values support Compose-style variable
 interpolation (`${VAR}`, `$VAR`, and defaults such as `${VAR:-fallback}`);
-single-quoted values stay literal.
+single-quoted values stay literal (with `\'` escaping an apostrophe).
+Malformed interpolation errors name the variable key without echoing values
+or tokens.
 
 - Projects map: `UNICRON_PROJECTS_ROOT` (default `/projects`) to
   `UNICRON_PROJECTS_HOST_PATH` (default `~/project`; `~` and relative paths
@@ -320,17 +322,21 @@ its maps, fails with an instruction to restart the bridge before Compose
 starts containers. If the endpoint rejects authentication or returns a
 protocol error, `unicron up` fails with that error instead of replacing the
 live bridge; a replacement is launched only when the endpoint is confirmed
-missing or refused. Otherwise the wrapper launches the current `unicron`
-executable as a detached `unicron host-bridge` process (Unix `setsid`,
-Windows detached creation flags), appends its output to
-`<host-tools-dir>/bridge.log`, records its PID in
+missing or refused (a refused Unix endpoint must be a real socket, so a
+non-socket file at the path is left untouched and fails). Startup is serialized
+by a `<host-tools-dir>/bridge.lock` cross-process lock and re-probed under that
+lock before spawning, so concurrent wrappers reuse one listener. Otherwise the
+wrapper launches the current `unicron` executable as a detached
+`unicron host-bridge` process (Unix `setsid`, Windows detached creation
+flags), appends its output to `<host-tools-dir>/bridge.log`, records its PID in
 `<host-tools-dir>/bridge.pid`, and waits up to 15 seconds for a probe response
 before invoking `docker compose up`. Each readiness response is verified
 against the resolved path map, and a mismatched or rejected response cleans up
 the spawned child. An early bridge exit, bind failure, or timeout fails
 `unicron up` with the endpoint and log path and does not start containers.
 Bridge logs and PIDs are diagnostics only: a stale PID is never treated as a
-running bridge.
+running bridge. Docker termination by signal on Unix maps to exit status
+`128 + signal`.
 
 `docker-compose.yml` mounts
 `${UNICRON_HOST_TOOLS_HOST_DIR:-~/.local/share/unicron-host-tools}` at

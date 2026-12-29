@@ -98,6 +98,7 @@ mod unix {
             "{first_stderr}"
         );
         assert!(host_tools.join("bridge.log").is_file());
+        assert!(host_tools.join("bridge.lock").is_file());
         assert!(host_tools.join("bridge.sock").exists());
         assert_eq!(
             std::fs::read_to_string(&docker_log)
@@ -356,5 +357,85 @@ mod unix {
             String::from_utf8_lossy(&host_exec.stderr)
         );
         assert!(!host_exec.stdout.is_empty());
+    }
+
+    #[test]
+    fn concurrent_up_calls_start_one_bridge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let projects = dir.path().join("projects");
+        let host_tools = dir.path().join("host-tools");
+        let docker_log = dir.path().join("docker.log");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&projects).expect("projects");
+
+        let fake_docker = dir.path().join("fake-docker");
+        std::fs::write(
+            &fake_docker,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${FAKE_DOCKER_LOG:?}\"\nexit 0\n",
+        )
+        .expect("fake docker");
+        let mut permissions = std::fs::metadata(&fake_docker)
+            .expect("fake docker metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_docker, permissions).expect("chmod fake docker");
+
+        let spawn_up = || {
+            Command::new(env!("CARGO_BIN_EXE_unicron"))
+                .args(["up", "-d"])
+                .current_dir(dir.path())
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("UNICRON_PROJECTS_ROOT", dir.path())
+                .env("UNICRON_PROJECTS_HOST_PATH", &projects)
+                .env("UNICRON_HOST_TOOLS_HOST_DIR", &host_tools)
+                .env("UNICRON_DOCKER_BIN", &fake_docker)
+                .env("FAKE_DOCKER_LOG", &docker_log)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn unicron up")
+        };
+        let first = spawn_up();
+        let second = spawn_up();
+        let first = first.wait_with_output().expect("wait first");
+        let second = second.wait_with_output().expect("wait second");
+        let pid_path = host_tools.join("bridge.pid");
+        let _guard = BridgeGuard::from_pid_file(&pid_path);
+        assert!(
+            first.status.success(),
+            "first up failed: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert!(
+            second.status.success(),
+            "second up failed: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let stderr = format!(
+            "{}{}",
+            String::from_utf8_lossy(&first.stderr),
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert_eq!(
+            stderr.matches("started host tool bridge").count(),
+            1,
+            "exactly one wrapper must start the bridge: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches("already reachable").count(),
+            1,
+            "the other wrapper must reuse the bridge: {stderr}"
+        );
+        let docker_log_contents = std::fs::read_to_string(&docker_log).expect("docker log");
+        let lines: Vec<&str> = docker_log_contents.lines().collect();
+        assert_eq!(lines.len(), 2, "{docker_log_contents}");
+        assert!(
+            lines.iter().all(|line| *line == "compose up -d"),
+            "{docker_log_contents}"
+        );
+        assert!(host_tools.join("bridge.lock").is_file());
     }
 }

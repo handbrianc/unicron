@@ -8,16 +8,20 @@ answers a bridge protocol probe and reports a host path map compatible with
 the resolved Compose mapping, and when the endpoint is confirmed missing or
 refused SHALL launch `unicron host-bridge` as a detached host process with the
 matching transport, path map, and authentication token, then wait until the
-bridge answers before invoking `docker compose up`. A reachable bridge whose
-reported path map differs from the resolved mapping, or that does not report
-maps, SHALL be refused with a restart instruction instead of reused. Probe
-failures classified as authentication or protocol errors, or timeouts, SHALL
-be reported without replacing a live or unresponsive endpoint. During
-readiness polling after launch, each successful probe response SHALL also be
-verified for matching path maps, and a mismatched or rejected response SHALL
-clean up the spawned child before failing. `unicron up` SHALL forward its
-trailing arguments to `docker compose up` and preserve the Compose command's
-exit status.
+bridge answers before invoking `docker compose up`. A refused Unix endpoint
+SHALL be replaced only when it is a Unix socket; a non-socket file at that
+path SHALL be reported and left untouched. Startup SHALL be serialized per host
+tools directory with a cross-process lock and re-probed after lock acquisition
+before spawning. A reachable bridge whose reported path map differs from the
+resolved mapping, or that does not report maps, SHALL be refused with a
+restart instruction instead of reused. Probe failures classified as
+authentication or protocol errors, or timeouts, SHALL be reported without
+replacing a live or unresponsive endpoint. During readiness polling after
+launch, each successful probe response SHALL also be verified for matching
+path maps, and a mismatched or rejected response SHALL clean up the spawned
+child before failing. `unicron up` SHALL forward its trailing arguments to
+`docker compose up` and preserve the Compose command's exit status, mapping
+signal termination on Unix to `128 + signal`.
 
 #### Scenario: Bridge missing is started before Compose starts containers
 
@@ -44,6 +48,21 @@ exit status.
 - **WHEN** a launched child loses a bind race and the readiness probe answers from a bridge reporting different path maps
 - **THEN** `unicron up` kills and reaps its spawned child, exits non-zero naming the path-map mismatch, and does not invoke `docker compose up`
 
+#### Scenario: Concurrent startup shares one listener
+
+- **WHEN** two `unicron up` commands run concurrently against an absent endpoint
+- **THEN** the cross-process startup lock serializes them, one starts the bridge, the other reuses it, and only one bridge process is started
+
+#### Scenario: Non-socket Unix endpoint file is not deleted
+
+- **WHEN** the Unix endpoint path is an existing regular file and connecting is refused
+- **THEN** `unicron up` exits non-zero without spawning a bridge, deleting the file, or invoking `docker compose up`
+
+#### Scenario: Signal termination preserves Docker status
+
+- **WHEN** `docker compose up` terminates due to signal 15 on Unix
+- **THEN** `unicron up` exits with status 143
+
 #### Scenario: Bridge cannot become ready
 
 - **WHEN** the launched bridge exits early, fails to bind, or does not answer within the readiness deadline
@@ -58,7 +77,9 @@ a process variable that is present but empty overrides `.env` and then falls
 back to the default as Compose's `:-` interpolation does, and unquoted or
 double-quoted `.env` values SHALL expand variable references (`${VAR}`,
 `$VAR`, and default forms) like Compose while single-quoted values stay
-literal: `UNICRON_PROJECTS_ROOT` mapped from
+literal with `\'` escaping an apostrophe; malformed interpolation diagnostics
+SHALL name the variable key without echoing values or tokens:
+`UNICRON_PROJECTS_ROOT` mapped from
 `UNICRON_PROJECTS_HOST_PATH`, Unix socket mode from
 `UNICRON_HOST_TOOLS_HOST_DIR`/`UNICRON_HOST_TOOLS_SOCKET` on Unix preserving
 subdirectories relative to the mounted `/run/unicron-host-tools` directory and
@@ -93,8 +114,13 @@ sockets.
 
 #### Scenario: Dotenv variable references match Compose interpolation
 
-- **WHEN** `.env` defines `BRIDGE_SECRET=secret` and `UNICRON_HOST_TOOLS_TOKEN=${BRIDGE_SECRET}` while another value is single-quoted with `${BRIDGE_SECRET}`
-- **THEN** the bridge and readiness probe use `secret` for the token, the single-quoted value stays literal, and unresolved required references fail before starting containers
+- **WHEN** `.env` defines `BRIDGE_SECRET=secret`, `UNICRON_HOST_TOOLS_TOKEN=${BRIDGE_SECRET}`, and single-quoted values containing `${BRIDGE_SECRET}` and an escaped apostrophe
+- **THEN** the bridge and readiness probe use `secret` for the token, the single-quoted interpolation stays literal, the escaped apostrophe is preserved, and unresolved required references fail before starting containers
+
+#### Scenario: Malformed dotenv diagnostics do not echo secrets
+
+- **WHEN** a `.env` value with a secret token has malformed interpolation
+- **THEN** `unicron up` fails naming the variable key without echoing the value or token
 
 #### Scenario: TCP mode on macOS and Windows
 
