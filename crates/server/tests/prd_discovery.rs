@@ -492,6 +492,34 @@ async fn unsupported_corrupt_empty_and_oversize_uploads_refuse_without_artifacts
 }
 
 #[tokio::test]
+async fn non_tangible_only_upload_refuses_with_named_reason_and_no_artifacts() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"# Concept\n\n\
+| Field | Value |\n\
+| --- | --- |\n\
+| Owner | Scope |\n\n\
+- This document describes the game concept.\n\
+- Pac-Man is a classic maze-chase game.\n\
+- The game MUST be fun.\n\
+- Players SHOULD feel immersed and nostalgic.\n";
+
+    let (status, error) = post_multipart(&app, &[("files", "concept.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], "invalid_input");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no tangible-outcome requirement intents"),
+        "{error}"
+    );
+    assert!(!project.join("openspec/prd-discovery").exists());
+    assert!(app.services.tickets.list().await.unwrap().is_empty());
+    assert!(app.triggers.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn prd_discovery_requires_a_bound_project() {
     let app = test_app_with_verifier(None, Some(Arc::new(StructuralPrdProofVerifier)));
     let (status, error) = post_multipart(

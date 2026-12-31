@@ -5,11 +5,14 @@
 //! names the directory dashboard-created factory projects live under — one of
 //! the two bindings is required. Environment variables override file values:
 //! `UNICRON_PROJECT_PATH`, `UNICRON_PROJECTS_ROOT`, `DATABASE_URL`, `NATS_URL`,
-//! `OPENCODE_BASE_URL`, `UNICRON_BIND`.
+//! `OPENCODE_BASE_URL`, `UNICRON_BIND`, `UNICRON_DEFAULT_MODEL`, and
+//! `UNICRON_PLANNER_MODEL` (role-scoped planner model override, applied to
+//! `roles.planner.model`; empty means unset).
 //! Deployment knobs that are environment-only (there is no file section for
 //! them, like `UNICRON_RECONCILE_MS`): `UNICRON_PG_MAX_CONNECTIONS` (Postgres
 //! pool size), `UNICRON_RUNNER_POLL_MS` (role-runner poll interval),
-//! `UNICRON_TERMINAL` (opt-in host terminal, disabled
+//! `UNICRON_PLANNER_WORKERS` (bounded planner concurrency, default 3, range
+//! 1..=4), `UNICRON_TERMINAL` (opt-in host terminal, disabled
 //! by default), and `UNICRON_TERMINAL_ALLOWED_HOSTS` (extra trusted Host/Origin
 //! hosts beyond loopback defaults); an unparsable value for any is a startup
 //! error naming the variable.
@@ -56,6 +59,21 @@ pub const ENV_BIND: &str = "UNICRON_BIND";
 /// Instance default model override: beats `[defaults]` `model` in
 /// `unicron.toml`, which beats [`DEFAULT_MODEL`].
 pub const ENV_DEFAULT_MODEL: &str = "UNICRON_DEFAULT_MODEL";
+/// Role-scoped planner model override: applied to `roles.planner.model`
+/// during config loading, beating `[roles.planner].model` in `unicron.toml`
+/// while every other role keeps the instance default or its own override.
+/// Empty means unset.
+pub const ENV_PLANNER_MODEL: &str = "UNICRON_PLANNER_MODEL";
+
+/// Environment knob for bounded planner concurrency (number of planner
+/// role-runner workers over the planner durable consumer). Environment-only;
+/// default [`DEFAULT_PLANNER_WORKERS`], accepted range 1..=[`MAX_PLANNER_WORKERS`].
+/// Unparsable, zero, or over-limit values refuse startup naming the variable.
+pub const ENV_PLANNER_WORKERS: &str = "UNICRON_PLANNER_WORKERS";
+/// Default number of planner role-runner workers.
+pub const DEFAULT_PLANNER_WORKERS: usize = 3;
+/// Hard maximum number of planner role-runner workers.
+pub const MAX_PLANNER_WORKERS: usize = 4;
 
 /// Environment knob for the Postgres connection-pool size. Environment-only
 /// (there is no `unicron.toml` section for it); the built-in default is
@@ -489,6 +507,12 @@ impl Config {
             self.defaults.model = Some(value);
             self.sources.default_model = ValueSource::Env;
         }
+        if let Some(value) = env.get(ENV_PLANNER_MODEL) {
+            self.roles
+                .planner
+                .get_or_insert_with(RoleConfig::default)
+                .model = Some(value);
+        }
     }
 
     /// Structural validation beyond parsing: required bindings, model id
@@ -870,6 +894,30 @@ pub fn pg_max_connections(env: &dyn EnvSource) -> Result<u32, ConfigError> {
     Ok(parsed)
 }
 
+/// The bounded planner worker count: `UNICRON_PLANNER_WORKERS` when set (and
+/// non-empty), else [`DEFAULT_PLANNER_WORKERS`]. The accepted range is
+/// `1..=MAX_PLANNER_WORKERS`; an unparsable, zero, or over-limit value is a
+/// startup error naming the variable and the accepted range.
+pub fn planner_workers(env: &dyn EnvSource) -> Result<usize, ConfigError> {
+    let Some(raw) = env.get(ENV_PLANNER_WORKERS) else {
+        return Ok(DEFAULT_PLANNER_WORKERS);
+    };
+    let parsed = raw.parse::<usize>().map_err(|_| {
+        invalid_env_value(
+            ENV_PLANNER_WORKERS,
+            &raw,
+            "an integer planner worker count in the accepted range 1..=4",
+        )
+    })?;
+    if parsed == 0 || parsed > MAX_PLANNER_WORKERS {
+        return Err(ConfigError::Invalid(format!(
+            "`{ENV_PLANNER_WORKERS}` value `{raw}` is outside the accepted range 1..=4 \
+             (allowed: 1..={MAX_PLANNER_WORKERS})"
+        )));
+    }
+    Ok(parsed)
+}
+
 /// The role-runner poll interval: `UNICRON_RUNNER_POLL_MS` (milliseconds)
 /// when set (and non-empty), else `default` — the runner's own
 /// `DEFAULT_RUNNER_POLL_MS`, passed in by the wiring so the cadence has one
@@ -1118,6 +1166,129 @@ source = \"/tmp/bestpractices\"
     }
 
     #[test]
+    fn env_planner_model_overrides_file_and_default_for_planner_only() {
+        // A file with both an instance default and a planner override, plus
+        // another role's own override: the env planner model wins for planner
+        // and leaves every other role alone.
+        let dir = temp_dir("env-planner-model");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/default-model\"
+
+[roles.planner]
+model = \"opencode/file-planner\"
+
+[roles.verifier]
+model = \"anthropic/claude-sonnet-4\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let env = StaticEnv(&[(
+            ENV_PLANNER_MODEL,
+            "litellm/deepseek-ai/DeepSeek-V4-Flash#low",
+        )]);
+        let config = Config::load_from_with(&dir, &env).expect("load");
+
+        let (planner, source) = config
+            .effective_model_with_source(Role::Planner)
+            .expect("planner");
+        assert_eq!(planner, "litellm/deepseek-ai/DeepSeek-V4-Flash#low");
+        assert_eq!(source, ModelSource::RoleOverride);
+        assert_eq!(
+            config
+                .roles
+                .planner
+                .as_ref()
+                .and_then(|r| r.model.as_deref()),
+            Some("litellm/deepseek-ai/DeepSeek-V4-Flash#low")
+        );
+        assert_eq!(
+            config.effective_model(Role::Verifier).expect("verifier"),
+            "anthropic/claude-sonnet-4"
+        );
+        assert_eq!(
+            config
+                .effective_model(Role::Implementer)
+                .expect("implementer"),
+            "opencode/default-model"
+        );
+
+        // Without a file planner override, the env still wins over the
+        // instance default for planner while other roles keep the default.
+        let dir_default = temp_dir("env-planner-model-default");
+        write_config(&dir_default, MINIMAL);
+        let config = Config::load_from_with(&dir_default, &env).expect("load default");
+        let (planner, source) = config
+            .effective_model_with_source(Role::Planner)
+            .expect("planner default");
+        assert_eq!(planner, "litellm/deepseek-ai/DeepSeek-V4-Flash#low");
+        assert_eq!(source, ModelSource::RoleOverride);
+        let (implementer, source) = config
+            .effective_model_with_source(Role::Implementer)
+            .expect("implementer default");
+        assert_eq!(implementer, "opencode/deepseek-v4.1-flash-free");
+        assert_eq!(source, ModelSource::InstanceDefault);
+    }
+
+    #[test]
+    fn empty_env_planner_model_means_unset_and_falls_back() {
+        let dir = temp_dir("env-planner-model-empty");
+        write_config(
+            &dir,
+            "\
+[project]
+path = \"/tmp/factory\"
+
+[defaults]
+model = \"opencode/default-model\"
+
+[roles.planner]
+model = \"opencode/file-planner#low\"
+
+[sidecar]
+source = \"/tmp/bestpractices\"
+",
+        );
+        let env = StaticEnv(&[(ENV_PLANNER_MODEL, "")]);
+        let config = Config::load_from_with(&dir, &env).expect("load");
+        let (planner, source) = config
+            .effective_model_with_source(Role::Planner)
+            .expect("planner");
+        assert_eq!(planner, "opencode/file-planner#low");
+        assert_eq!(source, ModelSource::RoleOverride);
+
+        // Without a file planner override the empty env still falls through
+        // to the instance default.
+        let dir_default = temp_dir("env-planner-model-empty-default");
+        write_config(&dir_default, MINIMAL);
+        let config = Config::load_from_with(&dir_default, &env).expect("load default");
+        let (planner, source) = config
+            .effective_model_with_source(Role::Planner)
+            .expect("planner default");
+        assert_eq!(planner, "opencode/deepseek-v4.1-flash-free");
+        assert_eq!(source, ModelSource::InstanceDefault);
+    }
+
+    #[test]
+    fn malformed_env_planner_model_is_rejected_naming_the_planner_path() {
+        let dir = temp_dir("env-planner-model-invalid");
+        write_config(&dir, MINIMAL);
+        let env = StaticEnv(&[(ENV_PLANNER_MODEL, "not-a-model")]);
+        let error = Config::load_from_with(&dir, &env).expect_err("malformed planner model");
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("roles.planner"), "{message}");
+        assert!(message.contains("not-a-model"), "{message}");
+    }
+
+    #[test]
     fn role_section_without_model_falls_back_to_default() {
         let dir = temp_dir("empty-role");
         write_config(
@@ -1251,6 +1422,51 @@ source = \"/tmp/bestpractices\"
         let error = runner_poll_ms(&StaticEnv(&[(ENV_RUNNER_POLL_MS, "0")]), default)
             .expect_err("zero interval");
         assert!(error.to_string().contains(ENV_RUNNER_POLL_MS), "{error}");
+    }
+
+    #[test]
+    fn planner_workers_knob_parses_or_refuses() {
+        // Absent — and empty — resolves to the built-in default.
+        assert_eq!(
+            planner_workers(&StaticEnv(&[])).expect("absent"),
+            DEFAULT_PLANNER_WORKERS
+        );
+        assert_eq!(
+            planner_workers(&StaticEnv(&[(ENV_PLANNER_WORKERS, "")])).expect("empty"),
+            DEFAULT_PLANNER_WORKERS
+        );
+        // Every accepted bound passes through.
+        assert_eq!(
+            planner_workers(&StaticEnv(&[(ENV_PLANNER_WORKERS, "1")])).expect("1"),
+            1
+        );
+        assert_eq!(
+            planner_workers(&StaticEnv(&[(ENV_PLANNER_WORKERS, "2")])).expect("2"),
+            2
+        );
+        assert_eq!(
+            planner_workers(&StaticEnv(&[(ENV_PLANNER_WORKERS, "4")])).expect("4"),
+            4
+        );
+        // Unparsable: refused, naming the variable, bad value, and range.
+        let error =
+            planner_workers(&StaticEnv(&[(ENV_PLANNER_WORKERS, "abc")])).expect_err("unparsable");
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains(ENV_PLANNER_WORKERS), "{message}");
+        assert!(message.contains("abc"), "{message}");
+        assert!(message.contains("1..=4"), "{message}");
+        // Zero and over-limit values refuse startup naming the variable and
+        // the accepted range.
+        for value in ["0", "5"] {
+            let error =
+                planner_workers(&OneEnv(ENV_PLANNER_WORKERS, value)).expect_err("out of range");
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(ENV_PLANNER_WORKERS), "{message}");
+            assert!(message.contains(value), "{message}");
+            assert!(message.contains("1..=4"), "{message}");
+        }
     }
 
     /// A single environment value backed by a runtime string, so table-driven

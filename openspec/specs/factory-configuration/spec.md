@@ -53,7 +53,7 @@ Creating or activating a project rebinds the instance to it immediately.
 
 ### Requirement: Per-role model configuration
 
-Configuration SHALL assign an LLM model to each agent role, and the orchestrator SHALL invoke each role with its configured model. The factory has sixteen agent roles: the four existing roles (`planner`, `implementer`, `verifier`, `gatekeeper`) and the twelve specialist status agents (`ux_researcher`, `product_designer`, `frontend_engineer`, `data_engineer`, `ai_ml_engineer`, `platform_engineer`, `security_engineer`, `technical_writer`, `devops_release_engineer`, `site_reliability_engineer`, `support_engineer`, `privacy_compliance_engineer`). Model references SHALL have the form `<provider>/<model>` with an optional `#variant` suffix selecting an OpenCode V2 model variant. Provider, model id, and variant (when present) SHALL be non-empty and contain no whitespace; a reference SHALL NOT contain more than one `#` separator. Configuration SHALL also accept an optional selection model for bestpractices selection turns, resolvable per role and as an instance default: a role selection-model override beats the instance default, and when neither is configured selection turns use the role model. `unicron config check` SHALL report where the effective selection model came from when one is configured.
+Configuration SHALL assign an LLM model to each agent role, and the orchestrator SHALL invoke each role with its configured model. The factory has sixteen agent roles: the four existing roles (`planner`, `implementer`, `verifier`, `gatekeeper`) and the twelve specialist status agents (`ux_researcher`, `product_designer`, `frontend_engineer`, `data_engineer`, `ai_ml_engineer`, `platform_engineer`, `security_engineer`, `technical_writer`, `devops_release_engineer`, `site_reliability_engineer`, `support_engineer`, `privacy_compliance_engineer`). Model references SHALL have the form `<provider>/<model>` with an optional `#variant` suffix selecting an OpenCode V2 model variant. Provider, model id, and variant (when present) SHALL be non-empty and contain no whitespace; a reference SHALL NOT contain more than one `#` separator. The `UNICRON_PLANNER_MODEL` environment variable SHALL override the `roles.planner.model` file setting; empty or unset means no environment override. Configuration SHALL also accept an optional selection model for bestpractices selection turns, resolvable per role and as an instance default: a role selection-model override beats the instance default, and when neither is configured selection turns use the role model. `unicron config check` SHALL report where the effective selection model came from when one is configured.
 
 #### Scenario: Role override honored
 
@@ -106,6 +106,16 @@ Configuration SHALL assign an LLM model to each agent role, and the orchestrator
   check` prints its summary
 - **THEN** the selection model's source (role override, instance default, or
   role model fallback) is reported
+
+#### Scenario: Planner model environment override is role-scoped
+
+- **WHEN** `UNICRON_PLANNER_MODEL` is set to a model reference (for example `litellm/deepseek-ai/DeepSeek-V4-Flash#low`)
+- **THEN** the planner resolves to that model and effort while every other role keeps the instance default or its own role override
+
+#### Scenario: Empty planner model environment value means unset
+
+- **WHEN** `UNICRON_PLANNER_MODEL` is set to an empty string
+- **THEN** the planner falls back to `[roles.planner].model`, then the instance default
 
 ### Requirement: CLI controls the factory
 
@@ -990,3 +1000,46 @@ deployment does not reconcile every second.
 
 - **WHEN** `UNICRON_RECONCILE_MS=500` is set and the server starts
 - **THEN** the reconcile loop runs at a 500-millisecond cadence
+
+### Requirement: Planner worker concurrency is bounded and configurable
+
+The server SHALL spawn planner role runners according to the deployment-only
+`UNICRON_PLANNER_WORKERS` environment variable. The default SHALL be 3, the
+accepted range SHALL be 1..=4, and an unparsable, zero, or over-limit value
+SHALL refuse startup with an error naming `UNICRON_PLANNER_WORKERS`. Every
+planner worker SHALL share the same project step locks so concurrent planner
+artifact steps remain safe alongside exclusive mutating steps.
+
+#### Scenario: Default planner worker count
+- **WHEN** `UNICRON_PLANNER_WORKERS` is unset and the server starts
+- **THEN** the server starts 3 planner workers over the planner durable
+  consumer
+
+#### Scenario: Planner worker override accepted within bound
+- **WHEN** `UNICRON_PLANNER_WORKERS=2` is set and the server starts
+- **THEN** the server starts 2 planner workers
+
+#### Scenario: Over-limit planner workers refused
+- **WHEN** `UNICRON_PLANNER_WORKERS=5` is set and the server starts
+- **THEN** startup refuses with an error naming `UNICRON_PLANNER_WORKERS`
+
+### Requirement: Shipped planner configuration runs the planner at lower reasoning effort
+
+The shipped Compose/baked configuration SHALL configure the planner role model
+with the low OpenCode variant so planner steps run at lower reasoning effort
+than the instance default, and the Compose app service SHALL pass through
+`UNICRON_PLANNER_MODEL` for deployments that override the planner model. The
+runner SHALL report the planner's effective model effort (`low`) in session
+and audit records.
+
+#### Scenario: Compose default planner runs low effort
+- **WHEN** the Compose stack starts with its baked configuration and no
+  planner model override
+- **THEN** the planner role model carries the `#low` variant while other roles
+  keep the baked instance default
+
+#### Scenario: Deployment planner override carries low effort
+- **WHEN** `UNICRON_PLANNER_MODEL=litellm/deepseek-ai/DeepSeek-V4-Flash#low`
+  is set for the app service
+- **THEN** planner sessions are created with that model and `low` variant
+  while other roles keep `UNICRON_DEFAULT_MODEL`

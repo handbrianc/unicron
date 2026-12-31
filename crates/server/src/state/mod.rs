@@ -2882,6 +2882,7 @@ fn map_prd_error(error: PrdError) -> MutationError {
         | PrdError::FileTooLarge { .. }
         | PrdError::TotalTooLarge { .. }
         | PrdError::TooManyIntents { .. }
+        | PrdError::NoTangibleIntents
         | PrdError::Extraction { .. }
         | PrdError::InvalidDiscoveryId { .. } => {
             MutationError::new("invalid_input", error.to_string())

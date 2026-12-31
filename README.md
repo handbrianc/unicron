@@ -557,10 +557,15 @@ against the directory where `unicron serve` starts. An already-running
 OpenCode is reused as-is.
 
 More knobs tune the running factory without a rebuild:
-`UNICRON_PG_MAX_CONNECTIONS` (Postgres connection-pool size, default 5) and
+`UNICRON_PG_MAX_CONNECTIONS` (Postgres connection-pool size, default 5),
 `UNICRON_RUNNER_POLL_MS` (how often role runners poll for work, in
-milliseconds, default 250). Both expect a positive integer; an unparsable or
-zero value refuses startup with an error naming the variable.
+milliseconds, default 250), and `UNICRON_PLANNER_WORKERS` (bounded planner
+worker count, default 3, accepted range 1..=4). Each expects a positive
+integer; an unparsable or zero value (or a planner worker count above 4)
+refuses startup with an error naming the variable. `UNICRON_PLANNER_MODEL`
+optionally overrides only the planner role's model reference (for example
+`litellm/deepseek-ai/DeepSeek-V4-Flash#low`); other roles keep the instance
+default `UNICRON_DEFAULT_MODEL` or their own `[roles.<role>]` model.
 `UNICRON_TERMINAL=1` (also `true`, `yes`, or `on`; any other value refuses
 startup naming the variable) opts into the dashboard's **Host shell** terminal:
 the topbar terminal control opens an interactive `bash` PTY in the environment
@@ -784,10 +789,16 @@ those refreshed inputs at the final transition into `done`. The instance
 default model is a third: `UNICRON_DEFAULT_MODEL` overrides `[defaults]`
 `model` in `unicron.toml` (an empty value means unset); `unicron config
 check` reports which layer — environment, file, or built-in default —
-supplied the effective model. Model references accept an optional
-`#<variant>` suffix selecting an OpenCode V2 model variant (for example
-`litellm/deepseek-ai/DeepSeek-V4-Flash#low`), applied at session creation and
-model switches. Legacy `selection_model` keys under `[defaults]` and
+supplied the effective model. The planner role is additionally overridable
+through `UNICRON_PLANNER_MODEL`, which beats `[roles.planner].model` without
+changing any other role; empty means unset. Model references accept an
+optional `#<variant>` suffix selecting an OpenCode V2 model variant (for
+example `litellm/deepseek-ai/DeepSeek-V4-Flash#low`), applied at session
+creation and model switches; the runner records the variant as the step's
+task effort. The shipped Compose/baked configuration sets the planner role to
+`opencode/deepseek-v4.1-flash-free#low` so planner turns run at lower
+reasoning effort out of the box, and the Compose app service passes
+`UNICRON_PLANNER_MODEL` through for deployments using a gateway model. Legacy `selection_model` keys under `[defaults]` and
 `[roles.<role>]` remain parseable but are ignored; `unicron config check`
 warns for each ignored key naming the key and provenance and reports no
 effective selection model. Every role step runs on its configured task model
@@ -976,19 +987,29 @@ formats (`.doc`/`.ppt`/`.xls`), empty files, corrupt archives or XML, and
 oversized inputs; rejected uploads create no manifest or tickets.
 
 The server extracts normalised text and deterministic atomic requirement
-intents with source locators. Markdown and extracted office/web/PDF text are
+intents with source locators, then retains only intents that would result in
+a tangible outcome: application/source code or behavior, test code and QA
+artifacts, explicitly requested documentation, application assets
+(sprites/images/audio/fonts/textures/media/copy), configuration/build
+scripts, schemas, APIs/endpoints/CLI, UI screens/layouts, or data/log/report
+artifacts. Metadata and navigation rows, table headers, document-meta prose,
+narrative/lore descriptions, and purely aspirational or experiential
+statements (for example "The game MUST be fun" or "Players SHOULD feel
+immersed") are excluded. Markdown and extracted office/web/PDF text are
 reconstructed into logical blocks before atomization: wrapped paragraphs and
 list continuations join, blank lines keep paragraphs separate, common bullet
 markers (including Unicode bullets) are recognised, and fenced code blocks,
 table delimiter rows, horizontal rules, and headings are skipped. XML
 requirement elements and draw.io node labels drive explicit intents when
 present; otherwise normative statements, list/table rows, and a non-empty
-paragraph fallback apply. Under the bestpractices requirements-to-epics
+paragraph fallback apply. If no uploaded document yields a tangible intent,
+discovery refuses with a named reason before creating any manifest or idea
+ticket. Under the bestpractices requirements-to-epics
 (`vol-16-requirements-to-epics`) and story-mapping (`vol-17-story-mapping`)
-guidance, it drafts one atomic idea candidate per unique normalised
+guidance, it drafts one atomic idea candidate per unique normalised retained
 requirement statement (equivalent duplicate source intents share one idea),
-so every document intent is covered by exactly one idea and each idea's
-intent statement equals the document statements it covers. Each idea receives
+so every retained document intent is covered by exactly one idea and each
+idea's intent statement equals the document statements it covers. Each idea receives
 a deterministic summarized title: Markdown table/link/emphasis/code noise,
 ID/priority columns, and normative boilerplate are stripped to a concise
 human-readable phrase (bounded to 72 characters). Ideas are drafted in a
@@ -1001,7 +1022,8 @@ Before candidates become tickets, the server stores the raw uploaded bytes
 and manifest under the bound project's
 `openspec/prd-discovery/<discovery-id>/` and verifies the discovery in Lean 4
 against those actual stored sources. Verification recomputes each source's
-SHA-256 digest, re-extracts document intents from the stored bytes, and
+SHA-256 digest, re-extracts the retained tangible document intents from the
+stored bytes, and
 generates evidence, `by decide` theorems over the embedded
 `Unicron.PrdDiscovery` library, and a trusted checker that rejects axioms
 outside `propext`, `Quot.sound`, and `Classical.choice`. The kernel-checked
@@ -1035,12 +1057,20 @@ roles (`planner`, `ux_researcher`, `product_designer`, `gatekeeper`) hold a
 shared lock and may overlap on separate tickets, while mutating roles take an
 exclusive lock for the step and its apply/lifecycle/commit work; a busy
 project queues the trigger in a fair lock order instead of acknowledging and
-dropping it, rechecking ticket status after the wait. Reconcile re-derivation
-applies per-ticket/status exponential backoff (15 s base, doubling to a
-10-minute cap, deterministic jitter, reset on status or `updated_at` change)
-and the default `UNICRON_RECONCILE_MS` cadence is 5 s. The NATS `unicron`
-stream retention is bounded (256 MiB, 500,000 messages, 24 h) on creation and
-is tightened in place for an older unbounded stream.
+dropping it, rechecking ticket status after the wait. Planner work runs with
+bounded concurrency: the server starts `UNICRON_PLANNER_WORKERS` planner
+runners (default 3, maximum 4) over the planner durable consumer, all sharing
+the same project step locks and per-project `.unicron` memory mutex, while
+every other role keeps one runner. Reconcile re-derivation applies
+per-ticket/status exponential backoff (15 s base, doubling to a 6-hour cap,
+deterministic jitter, reset on status or `updated_at` change); a
+pending-queued marker suppresses immediate republishing of an unchanged ticket
+whose trigger may still be queued or unstarted (about 15 minutes), and
+reconcile skips publishing for a role whose consumer pending backlog is at or
+above the bounded limit (8) while capping publishes per pass. The default
+`UNICRON_RECONCILE_MS` cadence is 5 s. The NATS `unicron` stream retention is
+bounded (256 MiB, 500,000 messages, 24 h) on creation and is tightened in
+place for an older unbounded stream.
 
 Each role session receives the full deduplicated ticket context (including a
 bounded PRD source excerpt carried on verified PRD-promoted tickets and the

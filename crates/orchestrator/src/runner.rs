@@ -12723,6 +12723,16 @@ mod tests {
     }
 
     #[test]
+    fn cloned_runner_options_share_project_step_locks() {
+        let options = RunnerOptions::default();
+        let cloned = options.clone();
+        assert!(
+            Arc::ptr_eq(&options.step_locks, &cloned.step_locks),
+            "cloned options must share the same Arc<ProjectStepLocks>"
+        );
+    }
+
+    #[test]
     fn project_step_locks_are_exclusive_and_reusable_after_release() {
         let dir = tempfile::tempdir().expect("tempdir");
         let locks = ProjectStepLocks::new();

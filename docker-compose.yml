@@ -116,6 +116,12 @@ services:
       # OpenCode to know that provider — mount a provider-only opencode.json
       # (see README, "When the effective default names a gateway model").
       UNICRON_DEFAULT_MODEL: ${UNICRON_DEFAULT_MODEL:-}
+      # Role-scoped planner model override ([roles.planner].model). Set
+      # UNICRON_PLANNER_MODEL in .env (e.g.
+      # litellm/deepseek-ai/DeepSeek-V4-Flash#low) to run planner steps at low
+      # reasoning effort; other roles keep UNICRON_DEFAULT_MODEL / the baked
+      # default. Unset or empty keeps the baked [roles.planner] model.
+      UNICRON_PLANNER_MODEL: ${UNICRON_PLANNER_MODEL:-}
       # Opt-in host terminal (`/api/terminal` + dashboard panel): disabled
       # unless set to 1/true/yes/on. When enabled the terminal runs bash
       # inside this app container as the configured host user and grants

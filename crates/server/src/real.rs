@@ -14,16 +14,18 @@
 //!
 //! Deployment knobs are environment-only and resolved before any backing
 //! service is touched: `UNICRON_PG_MAX_CONNECTIONS`,
-//! `UNICRON_RUNNER_POLL_MS`, and `UNICRON_TERMINAL` (opt-in host terminal,
-//! disabled unless explicitly enabled). An unparsable or zero value refuses
-//! startup naming the variable.
+//! `UNICRON_RUNNER_POLL_MS`, `UNICRON_PLANNER_WORKERS` (bounded planner
+//! worker count), and `UNICRON_TERMINAL` (opt-in host terminal, disabled
+//! unless explicitly enabled). An unparsable or zero value refuses startup
+//! naming the variable.
 //!
 //! What runs beside the board:
 //!
 //! - the transcript mirror (binds runner sessions by title into the session
 //!   store and persists their transcripts),
-//! - one [`RoleRunner`] per factory role, each with its own durable NATS
-//!   consumer (`factory.ticket.*.trigger.<role>`),
+//! - one [`RoleRunner`] per role over its durable NATS consumer
+//!   (`factory.ticket.*.trigger.<role>`); the planner role spawns its bounded
+//!   worker count over the same consumer, every other role one worker,
 //! - the NATS → board bridge (the orchestrator's domain events on
 //!   `factory.ticket.<id>.<event>` become board refetch hints),
 //! - the reconcile loop: failed steps are never re-published by the runner
@@ -36,7 +38,7 @@
 //!   except the proposal gate: there the loop links the planner's drafted
 //!   `proposal.md` back onto the ticket and advances it (design D3).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -48,8 +50,9 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use tracing::{debug, error, info, warn};
 use unicron_config::{
-    BestPracticesProvider, Config, ProcessEnv, ROLES, SidecarSourceProvider, ValueSource,
-    load_sidecar, pg_max_connections, runner_poll_ms, terminal_enabled as resolve_terminal_enabled,
+    BestPracticesProvider, Config, ProcessEnv, ROLES, Role, SidecarSourceProvider, ValueSource,
+    load_sidecar, pg_max_connections, planner_workers, runner_poll_ms,
+    terminal_enabled as resolve_terminal_enabled,
 };
 use unicron_core::gate::{
     GateKind, GateResult, check_definition_of_done, check_definition_of_ready,
@@ -94,6 +97,11 @@ const ENV_LEAN_VERIFIER_SOCKET: &str = "UNICRON_LEAN_VERIFIER_SOCKET";
 
 /// Default cadence for the reconcile loop (5 s; `UNICRON_RECONCILE_MS` wins).
 const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Bound on per-role pending triggers reconcile tolerates before it skips
+/// republishing for that role. Small on purpose: it caps both a noisy broker
+/// backlog and how many triggers one reconcile pass can add to a quiet role.
+pub const RECONCILE_ROLE_PENDING_LIMIT: u64 = 8;
 
 /// Reconnect pause for the NATS bridge subscription.
 const BRIDGE_BACKOFF: Duration = Duration::from_secs(1);
@@ -290,6 +298,7 @@ pub async fn start(
     // error naming the variable.
     let max_connections = pg_max_connections(&ProcessEnv)?;
     let poll_interval = runner_poll_ms(&ProcessEnv, DEFAULT_RUNNER_POLL_MS)?;
+    let planner_worker_count = planner_workers(&ProcessEnv)?;
     let terminal_enabled = resolve_terminal_enabled(&ProcessEnv)?;
     let terminal_allowed_hosts = crate::state::terminal_host_allowlist(config);
     let sidecar = load_sidecar(config.sidecar_source())
@@ -526,23 +535,33 @@ pub async fn start(
         .await
         .map_err(|error| anyhow::anyhow!("connecting the event fan-out: {error}"))?;
     for role in ROLES {
+        let workers = if role == Role::Planner {
+            planner_worker_count
+        } else {
+            1
+        };
         let queue = NatsWorkQueue::connect(nats_url, role)
             .await
             .map_err(|error| anyhow::anyhow!("connecting the {role} work queue: {error}"))?;
-        let repo = PgTicketRepository::new(pool.clone());
-        let gateway =
-            OpenCodeSessionGateway::new((*services.client).clone(), gateway_fallback.clone());
-        let runner = RoleRunner::new(
-            queue,
-            repo,
-            gateway,
-            fanout.clone(),
-            models.clone(),
-            options.clone(),
-        );
-        let shutdown = shutdown_rx.clone();
-        tokio::spawn(async move { runner.run_loop(shutdown).await });
-        info!(%role, "orchestrator runner started");
+        for _ in 0..workers {
+            // Each worker clones the same durable consumer handle (concurrent
+            // pull batches) and the shared `RunnerOptions`, so every planner
+            // worker shares the same `Arc<ProjectStepLocks>`.
+            let repo = PgTicketRepository::new(pool.clone());
+            let gateway =
+                OpenCodeSessionGateway::new((*services.client).clone(), gateway_fallback.clone());
+            let runner = RoleRunner::new(
+                queue.clone(),
+                repo,
+                gateway,
+                fanout.clone(),
+                models.clone(),
+                options.clone(),
+            );
+            let shutdown = shutdown_rx.clone();
+            tokio::spawn(async move { runner.run_loop(shutdown).await });
+        }
+        info!(%role, workers, "orchestrator runner started");
     }
 
     // The orchestrator's domain events become board refetch hints.
@@ -801,8 +820,12 @@ fn lean_bin() -> PathBuf {
 /// - tickets whose role opened a session since the last save: the step may
 ///   still be running (the runner saves the ticket only at step end),
 /// - tickets whose per-ticket/status backoff is not due yet (exponential from
-///   15 s to a 10-minute cap, plus deterministic jitter; reset when the
-///   ticket's `updated_at` or status changes).
+///   15 s to a 6-hour cap, plus deterministic jitter; reset when the
+///   ticket's `updated_at` or status changes, with a pending-queued marker on
+///   the first publish), and
+/// - tickets whose role consumer already has a pending backlog at or above
+///   [`RECONCILE_ROLE_PENDING_LIMIT`] (or whose role reached the per-pass
+///   publish cap).
 async fn reconcile_loop(services: AppServices, interval: Duration) {
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -821,6 +844,21 @@ pub async fn reconcile_once(
     services: &AppServices,
     interval: Duration,
 ) -> Result<(), unicron_core::StorageError> {
+    // Fetch the broker's per-role pending counts once per pass so a role with
+    // a large backlog is skipped and a single pass cannot flood a quiet role.
+    // Missing metrics (in-memory harness) or a transient error disable the
+    // guard; the throttle and queued marker still protect.
+    let mut pending_by_role = match services.triggers.as_ref() {
+        Some(sink) => match sink.queue_metrics().await {
+            Ok(Some(metrics)) => Some(initial_role_pending(&metrics)),
+            Ok(None) => None,
+            Err(error) => {
+                debug!(%error, "queue metrics unavailable; reconcile role pending guard disabled");
+                None
+            }
+        },
+        None => None,
+    };
     let tickets = services.tickets.list().await?;
     let interval =
         chrono::Duration::from_std(interval).unwrap_or_else(|_| chrono::Duration::seconds(1));
@@ -1004,6 +1042,18 @@ pub async fn reconcile_once(
             );
             continue;
         }
+        if let Some(pending) = pending_by_role.as_mut() {
+            let role_pending = pending.entry(role).or_insert(0);
+            if *role_pending >= RECONCILE_ROLE_PENDING_LIMIT {
+                debug!(
+                    ticket = %ticket.id,
+                    %role,
+                    pending = *role_pending,
+                    "role pending backlog at limit; skipping the trigger"
+                );
+                continue;
+            }
+        }
         if let Err(error) = services
             .ensure_ticket_project_bootstrapped_locked(&ticket)
             .await
@@ -1016,9 +1066,24 @@ pub async fn reconcile_once(
         }
         debug!(ticket = %ticket.id, status = %ticket.status, "re-deriving the work trigger");
         services.publish_status_trigger(&ticket);
+        if let Some(pending) = pending_by_role.as_mut() {
+            *pending.entry(role).or_insert(0) += 1;
+        }
         throttle.record_publish(ticket.id, ticket.status, ticket.updated_at, now);
     }
     Ok(())
+}
+
+/// Builds the initial per-role pending count from broker consumer metrics.
+/// Consumer role strings use the same snake_case spellings as [`ActorRole`].
+fn initial_role_pending(metrics: &QueueMetrics) -> HashMap<ActorRole, u64> {
+    let mut pending = HashMap::new();
+    for consumer in &metrics.consumers {
+        if let Ok(role) = consumer.role.parse::<ActorRole>() {
+            *pending.entry(role).or_insert(0) += consumer.pending;
+        }
+    }
+    pending
 }
 
 /// Whether a refused gate leaves the ticket waiting for human input (the

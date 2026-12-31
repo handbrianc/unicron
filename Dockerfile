@@ -46,7 +46,7 @@ RUN --mount=type=cache,id=cargo-registry-musl,target=/usr/local/cargo/registry \
     && install -m 0755 target/x86_64-unknown-linux-musl/release/unicron /out/bin/ \
     && install -m 0755 target/x86_64-unknown-linux-musl/release/intent-proof-verifier /out/bin/ \
     && strip /out/bin/unicron /out/bin/intent-proof-verifier \
-    && printf '[defaults]\nmodel = "opencode/deepseek-v4.1-flash-free"\n\n[sidecar]\nsource = "https://github.com/handbrianc/bestpractices"\n\n[orchestration]\nfailure_threshold = 2\n' > /out/unicron.toml
+    && printf '[defaults]\nmodel = "opencode/deepseek-v4.1-flash-free"\n\n[roles.planner]\nmodel = "opencode/deepseek-v4.1-flash-free#low"\n\n[sidecar]\nsource = "https://github.com/handbrianc/bestpractices"\n\n[orchestration]\nfailure_threshold = 2\n' > /out/unicron.toml
 
 # ---------------------------------------------------------------------------
 # 3. WASM islands (trunk): the board's hydrate bundle into dist/pkg/.

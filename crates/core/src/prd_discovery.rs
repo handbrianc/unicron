@@ -142,6 +142,10 @@ pub enum PrdError {
         "PRD discovery extracted too many document intents: {count} exceeds the limit of {MAX_PRD_DOCUMENT_INTENTS}"
     )]
     TooManyIntents { count: usize },
+    #[error(
+        "PRD discovery extracted no tangible-outcome requirement intents from the uploaded documents; requirements must request a concrete deliverable such as code behavior, tests, documentation, assets, configuration, schemas/APIs/CLI/UI, or data/log/report artifacts"
+    )]
+    NoTangibleIntents,
     #[error("could not extract PRD document `{filename}`: {reason}")]
     Extraction { filename: String, reason: String },
     #[error("invalid PRD discovery id `{id}`")]
@@ -2157,6 +2161,671 @@ pub fn extract_document_intents(
         .collect())
 }
 
+fn normalized_words(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn word_has_root(word: &str, root: &str) -> bool {
+    word == root || (root.len() >= 4 && word.starts_with(root))
+}
+
+fn is_metadata_key(cell: &str) -> bool {
+    let normalized = clean_inline_markdown(cell)
+        .trim_end_matches(':')
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "field"
+            | "fields"
+            | "value"
+            | "values"
+            | "name"
+            | "title"
+            | "document title"
+            | "doc title"
+            | "document version"
+            | "doc version"
+            | "document id"
+            | "doc id"
+            | "description"
+            | "summary"
+            | "status"
+            | "owner"
+            | "owners"
+            | "author"
+            | "authors"
+            | "date"
+            | "change"
+            | "created"
+            | "created by"
+            | "updated"
+            | "updated by"
+            | "modified"
+            | "last modified"
+            | "last updated"
+            | "version"
+            | "revision"
+            | "revision history"
+            | "change history"
+            | "document history"
+            | "version history"
+            | "open questions"
+            | "open question"
+            | "table of contents"
+            | "toc"
+            | "overview"
+            | "scope"
+            | "audience"
+            | "category"
+            | "type"
+            | "note"
+            | "notes"
+            | "reference"
+    )
+}
+
+fn is_table_header_cell(cell: &str) -> bool {
+    let normalized = clean_inline_markdown(cell)
+        .trim_end_matches(':')
+        .trim()
+        .to_ascii_lowercase();
+    is_header_label(&normalized)
+        || is_metadata_key(&normalized)
+        || matches!(
+            normalized.as_str(),
+            "id" | "req id"
+                | "requirement id"
+                | "priority"
+                | "acceptance criteria"
+                | "acceptance criterion"
+                | "acceptance"
+                | "change"
+                | "date"
+                | "modified"
+                | "updated"
+                | "reviewer"
+                | "assignee"
+                | "tags"
+                | "tag"
+                | "goal"
+                | "metrics"
+                | "user story"
+                | "constraint"
+                | "constraints"
+                | "dependencies"
+                | "dependency"
+                | "risks"
+                | "risk"
+                | "mitigation"
+                | "impact"
+                | "effort"
+                | "estimate"
+                | "comments"
+                | "comment"
+                | "overview"
+        )
+}
+
+fn table_row_is_metadata(statement: &str) -> bool {
+    let raw_cells: Vec<String> = statement
+        .split('|')
+        .map(clean_inline_markdown)
+        .filter(|cell| !cell.is_empty())
+        .collect();
+    if raw_cells.len() < 2 {
+        return false;
+    }
+    let all_header_like = raw_cells.iter().all(|cell| {
+        is_separator_cell(cell)
+            || is_id_or_data_cell(cell)
+            || is_priority_keyword(cell)
+            || is_table_header_cell(cell)
+    }) && raw_cells.iter().any(|cell| {
+        is_table_header_cell(cell) || is_separator_cell(cell) || is_id_or_data_cell(cell)
+    });
+    if all_header_like {
+        return true;
+    }
+    let meaningful: Vec<String> = raw_cells
+        .into_iter()
+        .filter(|cell| {
+            !is_separator_cell(cell) && !is_id_or_data_cell(cell) && !is_priority_keyword(cell)
+        })
+        .collect();
+    if meaningful.is_empty() {
+        return true;
+    }
+    if meaningful.iter().all(|cell| is_table_header_cell(cell)) {
+        return true;
+    }
+    meaningful
+        .first()
+        .is_some_and(|first| is_metadata_key(first))
+}
+
+fn is_navigation_or_metadata_statement(statement: &str, cleaned: &str, words: &[String]) -> bool {
+    if statement.contains('|') && table_row_is_metadata(statement) {
+        return true;
+    }
+    let normalized = words.join(" ");
+    let exact_navigation = [
+        "table of contents",
+        "contents",
+        "toc",
+        "revision history",
+        "change history",
+        "document history",
+        "version history",
+        "open questions",
+        "open question",
+        "document title",
+        "document description",
+        "document overview",
+        "document summary",
+        "document purpose",
+        "overview",
+    ];
+    if exact_navigation.contains(&normalized.as_str()) {
+        return true;
+    }
+    let navigation_prefixes = [
+        "table of contents",
+        "revision history",
+        "change history",
+        "document history",
+        "version history",
+        "open questions",
+        "open question",
+        "document title",
+        "doc title",
+        "document description",
+        "document overview",
+        "document summary",
+        "document purpose",
+    ];
+    if navigation_prefixes
+        .iter()
+        .any(|prefix| normalized == *prefix || normalized.starts_with(&format!("{prefix} ")))
+    {
+        return true;
+    }
+    // `Owner: ...`, `Date: ...`, `Status: ...` key/value metadata prose.
+    if let Some((key, _)) = cleaned.split_once(':')
+        && is_metadata_key(key)
+    {
+        return true;
+    }
+    // Document-meta prose such as "This document describes ..." is not a
+    // deliverable requirement.
+    if words.len() >= 3
+        && words[0] == "this"
+        && matches!(
+            words[1].as_str(),
+            "document" | "doc" | "prd" | "specification" | "spec"
+        )
+    {
+        let meta_verbs = [
+            "describe", "outline", "summariz", "summaris", "explain", "captur", "cover",
+            "introduc", "defin", "present", "provid", "contain", "includ", "list", "give", "serve",
+            "is", "are", "was", "were",
+        ];
+        if meta_verbs.iter().any(|root| word_has_root(&words[2], root)) {
+            return true;
+        }
+    }
+    // A bare table-of-contents/navigation link row.
+    let (without_bullet, _) = strip_list_prefix(statement.trim());
+    let without_bullet = without_bullet.trim();
+    if without_bullet.starts_with('[')
+        && without_bullet.contains("](")
+        && without_bullet.ends_with(')')
+    {
+        return true;
+    }
+    false
+}
+
+const CONCRETE_ACTION_ROOTS: &[&str] = &[
+    "implement",
+    "creat",
+    "build",
+    "render",
+    "display",
+    "config",
+    "test",
+    "verif",
+    "valid",
+    "document",
+    "includ",
+    "accept",
+    "parse",
+    "pars",
+    "store",
+    "storag",
+    "persist",
+    "model",
+    "simulat",
+    "export",
+    "import",
+    "generat",
+    "writ",
+    "add",
+    "design",
+    "record",
+    "move",
+    "approv",
+    "reject",
+    "deny",
+    "send",
+    "receive",
+    "press",
+    "pause",
+    "resume",
+];
+
+fn has_concrete_action(words: &[String]) -> bool {
+    words.iter().any(|word| {
+        CONCRETE_ACTION_ROOTS
+            .iter()
+            .any(|root| word_has_root(word, root))
+    })
+}
+
+fn has_normative_modal(words: &[String]) -> bool {
+    words.iter().any(|word| {
+        matches!(
+            word.as_str(),
+            "must" | "shall" | "should" | "may" | "will" | "required"
+        )
+    })
+}
+
+fn is_narrative_or_lore_statement(normalized: &str, words: &[String]) -> bool {
+    // Always narrative: unambiguous lore/story/description markers.
+    const STRONG_NARRATIVE_PHRASES: &[&str] = &[
+        "once upon a time",
+        "the story follows",
+        "story follows",
+        "backstory",
+        "in a world",
+        "a long time ago",
+        "is a classic",
+        "is an classic",
+        "the game features",
+        "is set in",
+        "takes place",
+        "depicts",
+        "centers on",
+    ];
+    // Weak markers can also appear inside a concrete requirement ("the hero
+    // controller MUST ...", "the game is configurable via ..."). They count as
+    // narrative only when the statement is descriptive: no normative modal
+    // and no concrete action verb.
+    const WEAK_NARRATIVE_PHRASES: &[&str] = &[
+        "the protagonist",
+        "the hero",
+        "the heroine",
+        "the villain",
+        "the game is",
+    ];
+    if normalized.starts_with("the story ") {
+        return true;
+    }
+    if STRONG_NARRATIVE_PHRASES
+        .iter()
+        .any(|phrase| normalized.contains(phrase))
+    {
+        return true;
+    }
+    WEAK_NARRATIVE_PHRASES
+        .iter()
+        .any(|phrase| normalized.contains(phrase))
+        && !has_normative_modal(words)
+        && !has_concrete_action(words)
+}
+
+fn is_aspirational_or_experiential_statement(words: &[String]) -> bool {
+    const EXPERIENTIAL: &[&str] = &[
+        "fun",
+        "funny",
+        "enjoyable",
+        "enjoyment",
+        "immersive",
+        "immersion",
+        "immersed",
+        "nostalgic",
+        "nostalgia",
+        "engaging",
+        "exciting",
+        "excited",
+        "excitement",
+        "thrilling",
+        "thrill",
+        "joy",
+        "joyful",
+        "satisfying",
+        "satisfaction",
+        "rewarding",
+        "polished",
+        "beautiful",
+        "charming",
+        "delightful",
+        "atmospheric",
+        "addictive",
+        "compelling",
+        "memorable",
+        "pleasant",
+        "captivating",
+        "entertaining",
+        "entertainment",
+        "intuitive",
+        "friendly",
+        "seamless",
+        "smooth",
+        "responsive",
+        "easy",
+        "simple",
+    ];
+    if !words
+        .iter()
+        .any(|word| EXPERIENTIAL.contains(&word.as_str()))
+    {
+        return false;
+    }
+    !has_concrete_action(words)
+}
+
+fn has_tangible_term(words: &[String]) -> bool {
+    const TANGIBLE_ROOTS: &[&str] = &[
+        "accept",
+        "accessib",
+        "add",
+        "algorithm",
+        "animation",
+        "api",
+        "apis",
+        "app",
+        "application",
+        "approv",
+        "reject",
+        "deny",
+        "art",
+        "artwork",
+        "asset",
+        "audio",
+        "authenticate",
+        "backup",
+        "behavio",
+        "buffer",
+        "build",
+        "button",
+        "cache",
+        "calculate",
+        "changelog",
+        "check",
+        "cli",
+        "click",
+        "code",
+        "coding",
+        "collision",
+        "command",
+        "communicat",
+        "compile",
+        "component",
+        "compute",
+        "config",
+        "connect",
+        "content",
+        "control",
+        "convert",
+        "copy",
+        "copies",
+        "copywriting",
+        "creat",
+        "cue",
+        "cues",
+        "dashboard",
+        "data",
+        "database",
+        "db",
+        "delete",
+        "design",
+        "detect",
+        "dialog",
+        "directional",
+        "display",
+        "doc",
+        "docs",
+        "document",
+        "download",
+        "draw",
+        "engine",
+        "endpoint",
+        "event",
+        "execute",
+        "export",
+        "file",
+        "filter",
+        "font",
+        "form",
+        "function",
+        "gameplay",
+        "generate",
+        "glossary",
+        "graphic",
+        "guide",
+        "handle",
+        "harness",
+        "health",
+        "icon",
+        "image",
+        "import",
+        "ingest",
+        "initiali",
+        "init",
+        "input",
+        "inspect",
+        "install",
+        "integrat",
+        "interface",
+        "inventory",
+        "json",
+        "layout",
+        "level",
+        "lifecycle",
+        "link",
+        "log",
+        "logs",
+        "logging",
+        "logo",
+        "logic",
+        "manual",
+        "mechanic",
+        "media",
+        "menu",
+        "metric",
+        "migration",
+        "model",
+        "module",
+        "movement",
+        "move",
+        "network",
+        "notif",
+        "output",
+        "package",
+        "page",
+        "panel",
+        "pars",
+        "parse",
+        "persist",
+        "physics",
+        "pitch",
+        "play",
+        "playback",
+        "plugin",
+        "present",
+        "process",
+        "program",
+        "proof",
+        "protocol",
+        "provider",
+        "qa",
+        "query",
+        "queue",
+        "read",
+        "readme",
+        "record",
+        "render",
+        "report",
+        "repositor",
+        "repo",
+        "request",
+        "reset",
+        "response",
+        "result",
+        "route",
+        "rule",
+        "run",
+        "save",
+        "scaffold",
+        "schema",
+        "schedule",
+        "score",
+        "send",
+        "receive",
+        "pause",
+        "resume",
+        "press",
+        "session",
+        "email",
+        "scoring",
+        "screen",
+        "script",
+        "search",
+        "service",
+        "setup",
+        "shell",
+        "show",
+        "simulat",
+        "socket",
+        "sound",
+        "source",
+        "spec",
+        "sprite",
+        "state",
+        "statistic",
+        "storag",
+        "store",
+        "storing",
+        "style",
+        "support",
+        "sync",
+        "synthesi",
+        "template",
+        "test",
+        "texture",
+        "theme",
+        "timer",
+        "toml",
+        "tool",
+        "tooling",
+        "track",
+        "tutorial",
+        "turn",
+        "ui",
+        "ux",
+        "upgrade",
+        "upload",
+        "valid",
+        "verif",
+        "verify",
+        "video",
+        "view",
+        "visual",
+        "widget",
+        "window",
+        "workspace",
+        "writ",
+        "yaml",
+        "music",
+    ];
+    if words
+        .iter()
+        .any(|word| TANGIBLE_ROOTS.iter().any(|root| word_has_root(word, root)))
+    {
+        return true;
+    }
+    words
+        .windows(2)
+        .any(|pair| pair[0] == "set" && pair[1] == "up")
+}
+
+/// Deterministic classifier deciding whether a requirement statement implies
+/// at least one tangible deliverable (code/behavior, tests, requested
+/// documentation, assets, configuration/build scripts, schemas/APIs/CLI/UI,
+/// or data/log/report artifacts). Metadata/navigation rows, document-meta
+/// prose, narrative/lore descriptions, and purely aspirational or experiential
+/// outcomes are rejected.
+pub fn is_tangible_outcome(statement: &str) -> bool {
+    let trimmed = statement.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let cleaned = clean_inline_markdown(trimmed);
+    if cleaned.is_empty() {
+        return false;
+    }
+    let words = normalized_words(&cleaned);
+    if words.is_empty() {
+        return false;
+    }
+    if is_navigation_or_metadata_statement(trimmed, &cleaned, &words) {
+        return false;
+    }
+    let normalized = words.join(" ");
+    if is_narrative_or_lore_statement(&normalized, &words) {
+        return false;
+    }
+    if is_aspirational_or_experiential_statement(&words) {
+        return false;
+    }
+    has_tangible_term(&words)
+}
+
+fn retain_tangible_intents(intents: Vec<DocumentIntent>) -> Vec<DocumentIntent> {
+    let mut retained = Vec::with_capacity(intents.len());
+    for intent in intents {
+        if !is_tangible_outcome(&intent.statement) {
+            continue;
+        }
+        let id = format!("{}-i{}", intent.source_id, retained.len() + 1);
+        retained.push(DocumentIntent {
+            id,
+            source_id: intent.source_id,
+            locator: intent.locator,
+            statement: intent.statement,
+        });
+    }
+    retained
+}
+
+/// Extracts only tangible-outcome document intents from one source's actual
+/// bytes, deterministically renumbering retained intents contiguously per
+/// source (`src-XX-i1`, `src-XX-i2`, ...).
+pub fn extract_tangible_document_intents(
+    source_id: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<Vec<DocumentIntent>, PrdError> {
+    let intents = extract_document_intents(source_id, filename, bytes)?;
+    Ok(retain_tangible_intents(intents))
+}
+
 fn markdown_links_to_labels(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -3110,7 +3779,7 @@ pub fn draft_atomic_ideas(intents: &[DocumentIntent]) -> Vec<IdeaCandidate> {
     let mut index_by_statement: HashMap<String, usize> = HashMap::new();
     for intent in intents {
         let statement = normalize_ws(&intent.statement);
-        if statement.is_empty() {
+        if statement.is_empty() || !is_tangible_outcome(&statement) {
             continue;
         }
         match index_by_statement.get(&statement).copied() {
@@ -3319,13 +3988,7 @@ pub fn prepare_discovery(
             }
         })?;
         let source_id = source_id_for(index);
-        let intents = extract_document_intents(&source_id, &file.filename, &file.bytes)?;
-        if intents.is_empty() {
-            return Err(PrdError::Extraction {
-                filename: file.filename.clone(),
-                reason: "no requirement intents were extracted from the document".to_string(),
-            });
-        }
+        let intents = extract_tangible_document_intents(&source_id, &file.filename, &file.bytes)?;
         let stored_path = safe_stored_name(index, &file.filename);
         let sha256 = sha256_bytes(&file.bytes);
         let byte_len = file.bytes.len();
@@ -3347,6 +4010,9 @@ pub fn prepare_discovery(
             stored_path,
             bytes: file.bytes,
         });
+    }
+    if document_intents.is_empty() {
+        return Err(PrdError::NoTangibleIntents);
     }
     let ideas = draft_atomic_ideas(&document_intents);
     let guideline_documents = if guideline_documents.is_empty() {
@@ -3868,8 +4534,9 @@ pub fn validate_sources_and_intents(
                 actual_format.as_str()
             ));
         }
-        let actual_intents = extract_document_intents(&source.id, &source.filename, &bytes)
-            .map_err(|error| error.to_string())?;
+        let actual_intents =
+            extract_tangible_document_intents(&source.id, &source.filename, &bytes)
+                .map_err(|error| error.to_string())?;
         let manifest_intents: Vec<&DocumentIntent> = manifest
             .document_intents
             .iter()
@@ -4541,6 +5208,73 @@ mod tests {
     }
 
     #[test]
+    fn tangible_outcome_classifier_accepts_deliverables_and_rejects_non_tangible() {
+        for statement in [
+            "The system SHALL implement the core movement rules in source code.",
+            "The QA suite MUST verify every requirement with deterministic tests.",
+            "The documentation MUST include a README guide and changelog.",
+            "The audio engine MUST play original cues with authentic pitch.",
+            "The dashboard SHALL render a responsive layout.",
+            "The CLI MUST expose an export command.",
+            "The input API MUST accept directional events.",
+            "The system SHALL configure foundation build settings.",
+            "The service SHALL persist game state to the database schema.",
+            "The system MUST write audit logs and coverage reports.",
+            "The system SHALL provide documentation metadata and a glossary.",
+            "Step 1: The system SHALL document metadata and glossary.",
+            "The network interface MUST buffer four-way directional turns.",
+            "The system SHALL accept XML documents.",
+            "| INP-01 | The input API MUST accept four-way directional events. | MUST |",
+            "The player MUST move the character with arrow keys.",
+            "Admins MUST approve submitted proposals.",
+            "The hero controller MUST implement movement logic in source code.",
+            "The game is configurable through a YAML schema.",
+        ] {
+            assert!(
+                is_tangible_outcome(statement),
+                "expected tangible outcome for: {statement}"
+            );
+        }
+
+        for statement in [
+            "| Field | Value |",
+            "Owner | Scope",
+            "| ID | Requirement | Priority |",
+            "| Document title | Pac-Man maze chase |",
+            "| Requirement | Description | Acceptance Criteria | Priority |",
+            "Document version | 1.2",
+            "| Change | Date | Owner |",
+            "Revision history",
+            "Open questions",
+            "Table of Contents",
+            "- [Overview](#overview)",
+            "Owner: Alice",
+            "Date: 2026-12-31",
+            "Status: Draft",
+            "Version: 1.0",
+            "This document describes the game concept.",
+            "This document provides an overview of the project.",
+            "Overview: This document describes the game concept.",
+            "Pac-Man is a classic maze-chase game.",
+            "The story follows a hero who builds a village.",
+            "Once upon a time there was a maze.",
+            "The game features a maze-chase mechanic.",
+            "The game MUST be fun.",
+            "The game MUST be fun to play.",
+            "Players SHOULD feel immersed/nostalgic.",
+            "The audio MUST feel nostalgic.",
+            "Players SHOULD experience joy.",
+            "The application MUST be user-friendly.",
+            "Just a sentence.",
+        ] {
+            assert!(
+                !is_tangible_outcome(statement),
+                "expected non-tangible rejection for: {statement}"
+            );
+        }
+    }
+
+    #[test]
     fn markdown_extracts_normative_and_fallback_intents_deterministically() {
         let md = b"# Requirements\n\nThe system SHALL accept Markdown uploads.\n\n- Users MUST see a proof result.\n";
         let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
@@ -4713,7 +5447,7 @@ mod tests {
                 id: "src-01-i2".to_string(),
                 source_id: "src-01".to_string(),
                 locator: "b".to_string(),
-                statement: "Users MUST see results.".to_string(),
+                statement: "Users MUST see a proof result.".to_string(),
             },
             DocumentIntent {
                 id: "src-02-i1".to_string(),
@@ -5265,6 +5999,40 @@ mod tests {
     }
 
     #[test]
+    fn drafting_skips_non_tangible_statements_and_preserves_tangible_order() {
+        let intents = vec![
+            intent("i-metadata", "| Field | Value |"),
+            intent("i-aspirational", "The game MUST be fun."),
+            intent(
+                "i-docs",
+                "The system SHALL provide documentation metadata and a glossary.",
+            ),
+            intent(
+                "i-core",
+                "The system SHALL implement core domain data logic model rules.",
+            ),
+            intent(
+                "i-foundation",
+                "The system SHALL provide foundation setup build configuration.",
+            ),
+            intent(
+                "i-ui",
+                "The system SHALL render the UI presentation layout.",
+            ),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        let covers: Vec<&str> = ideas.iter().map(|idea| idea.covers[0].as_str()).collect();
+        assert_eq!(covers, vec!["i-foundation", "i-core", "i-ui", "i-docs"]);
+        let ids: Vec<&str> = ideas.iter().map(|idea| idea.id.as_str()).collect();
+        assert_eq!(ids, vec!["idea-1", "idea-2", "idea-3", "idea-4"]);
+        assert!(
+            ideas[0].title.starts_with("Provide foundation setup"),
+            "unexpected title: {}",
+            ideas[0].title
+        );
+    }
+
+    #[test]
     fn source_excerpt_for_idea_is_bounded_and_includes_covered_and_nearby_intents() {
         let mut other = intent("src-02-i1", "Users SHALL export reports.");
         other.source_id = "src-02".to_string();
@@ -5460,6 +6228,168 @@ mod tests {
         let tampered = verify_prd_discovery_structure(root.path(), "prd-1");
         assert!(!tampered.verified);
         assert!(tampered.error.unwrap().contains("digest mismatch"));
+    }
+
+    #[test]
+    fn prepare_discovery_filters_non_tangible_intents_and_verifies_retained_coverage() {
+        let root = tempfile::tempdir().unwrap();
+        let md = b"# PRD\n\n\
+| Field | Value |\n\
+| --- | --- |\n\
+| Owner | Scope |\n\
+| Document title | Pac-Man maze chase |\n\n\
+- This document describes a Pac-Man style game.\n\
+- Pac-Man is a classic maze-chase game.\n\
+- The game MUST be fun.\n\
+- Players SHOULD feel immersed and nostalgic.\n\n\
+- The system SHALL implement the maze movement rules in code.\n\
+- The QA suite MUST verify scoring with deterministic tests.\n\
+| INP-01 | The input API MUST accept directional events. | MUST |\n";
+        let prepared = prepare_discovery(
+            "prd-tangible",
+            vec![PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: md.to_vec(),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(prepared.manifest.sources.len(), 1);
+        let statements: Vec<&str> = prepared
+            .manifest
+            .document_intents
+            .iter()
+            .map(|intent| intent.statement.as_str())
+            .collect();
+        assert_eq!(
+            statements,
+            vec![
+                "The system SHALL implement the maze movement rules in code.",
+                "The QA suite MUST verify scoring with deterministic tests.",
+                "| INP-01 | The input API MUST accept directional events. | MUST |",
+            ]
+        );
+        let ids: Vec<&str> = prepared
+            .manifest
+            .document_intents
+            .iter()
+            .map(|intent| intent.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["src-01-i1", "src-01-i2", "src-01-i3"]);
+        assert_eq!(prepared.manifest.ideas.len(), 3);
+        let mut covered: Vec<&str> = prepared
+            .manifest
+            .ideas
+            .iter()
+            .flat_map(|idea| idea.covers.iter().map(String::as_str))
+            .collect();
+        covered.sort_unstable();
+        let mut expected_ids = ids.clone();
+        expected_ids.sort_unstable();
+        assert_eq!(covered, expected_ids);
+
+        for stored in &prepared.source_files {
+            write_discovery_source(
+                root.path(),
+                "prd-tangible",
+                &stored.stored_path,
+                &stored.bytes,
+            )
+            .unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let (bindings, recomputed) =
+            validate_sources_and_intents(root.path(), "prd-tangible", &prepared.manifest).unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(recomputed, prepared.manifest.document_intents);
+        let result = verify_prd_discovery_structure(root.path(), "prd-tangible");
+        assert!(result.verified, "{:?}", result.error);
+        assert_eq!(result.document_intents, 3);
+        assert_eq!(result.ideas, 3);
+        assert_eq!(result.theorems, proof_theorem_names());
+    }
+
+    #[test]
+    fn prepare_discovery_refuses_upload_with_no_tangible_intents() {
+        let files = vec![PrdFile {
+            filename: "concept.md".to_string(),
+            bytes: b"# Concept\n\n\
+| Field | Value |\n\
+| --- | --- |\n\
+| Owner | Scope |\n\n\
+- Pac-Man is a classic maze-chase game.\n\
+- The game MUST be fun.\n\
+- Players SHOULD feel immersed/nostalgic.\n"
+                .to_vec(),
+        }];
+        let err = prepare_discovery("prd-concept", files, Vec::new()).unwrap_err();
+        assert!(matches!(err, PrdError::NoTangibleIntents), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("no tangible-outcome requirement intents"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn prepare_discovery_keeps_zero_intent_sources_and_renumbers_retained_intents() {
+        let root = tempfile::tempdir().unwrap();
+        let files = vec![
+            PrdFile {
+                filename: "concept.md".to_string(),
+                bytes: b"- Pac-Man is a classic maze-chase game.\n\n\
+- The game MUST be fun.\n"
+                    .to_vec(),
+            },
+            PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: b"- The game MUST be fun.\n\
+- The system SHALL implement the core engine logic in code.\n\
+- The QA suite MUST verify tests.\n"
+                    .to_vec(),
+            },
+        ];
+        let prepared = prepare_discovery("prd-renumber", files, Vec::new()).unwrap();
+        assert_eq!(prepared.manifest.sources.len(), 2);
+        assert_eq!(prepared.manifest.sources[0].id, "src-01");
+        assert_eq!(prepared.manifest.sources[1].id, "src-02");
+        let ids: Vec<&str> = prepared
+            .manifest
+            .document_intents
+            .iter()
+            .map(|intent| intent.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["src-02-i1", "src-02-i2"]);
+        assert!(
+            prepared
+                .manifest
+                .document_intents
+                .iter()
+                .all(|intent| intent.source_id == "src-02")
+        );
+        assert!(
+            prepared
+                .manifest
+                .document_intents
+                .iter()
+                .all(|intent| !intent.statement.contains("fun"))
+        );
+        assert_eq!(prepared.manifest.ideas.len(), 2);
+
+        for stored in &prepared.source_files {
+            write_discovery_source(
+                root.path(),
+                "prd-renumber",
+                &stored.stored_path,
+                &stored.bytes,
+            )
+            .unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let result = verify_prd_discovery_structure(root.path(), "prd-renumber");
+        assert!(result.verified, "{:?}", result.error);
+        assert_eq!(result.document_intents, 2);
+        assert_eq!(result.ideas, 2);
     }
 
     #[test]
@@ -5693,7 +6623,11 @@ mod tests {
     fn raised_intent_limit_accepts_large_discovery_and_refuses_beyond_bound() {
         let markdown = |count: usize| -> Vec<u8> {
             (1..=count)
-                .map(|i| format!("- Requirement {i} SHALL hold.\n"))
+                .map(|i| {
+                    format!(
+                        "- Requirement {i} SHALL be verified with deterministic test coverage.\n"
+                    )
+                })
                 .collect::<String>()
                 .into_bytes()
         };
@@ -5884,7 +6818,7 @@ mod tests {
 
         let files = vec![PrdFile {
             filename: "prd.md".to_string(),
-            bytes: b"The system SHALL stay confined.".to_vec(),
+            bytes: b"The system SHALL store confined project files.".to_vec(),
         }];
 
         // Manifest symlink pointing outside the project.
@@ -5965,7 +6899,11 @@ mod tests {
             .join("prd-4")
             .join(&prepared.manifest.sources[0].stored_path);
         let outside_source = outside.path().join("source.md");
-        std::fs::write(&outside_source, b"The system SHALL stay confined.").unwrap();
+        std::fs::write(
+            &outside_source,
+            b"The system SHALL store confined project files.",
+        )
+        .unwrap();
         std::fs::remove_file(&source_path).unwrap();
         symlink(&outside_source, &source_path).unwrap();
         let result = verify_prd_discovery_structure(root.path(), "prd-4");

@@ -22,13 +22,15 @@ pub use agents::{AGENT_DIR, InstalledAgents, install_agent_definitions};
 pub use bundle::{BUNDLE_SCHEMA, BundleManifest, BundlePiece, ResolvedBundles, ResolvedRoleBundle};
 pub use config::{
     CONFIG_FILE_NAME, Config, ConfigSources, DEFAULT_BIND, DEFAULT_MODEL, DEFAULT_NATS_URL,
-    DEFAULT_OPENCODE_BASE_URL, DEFAULT_PG_MAX_CONNECTIONS, DEFAULT_POSTGRES_URL, DefaultsConfig,
-    ENV_BIND, ENV_DATABASE_URL, ENV_DEFAULT_MODEL, ENV_NATS_URL, ENV_OPENCODE_BASE_URL,
-    ENV_PG_MAX_CONNECTIONS, ENV_PROJECT_PATH, ENV_PROJECTS_ROOT, ENV_RUNNER_POLL_MS, ENV_TERMINAL,
-    ENV_TERMINAL_ALLOWED_HOSTS, EndpointsConfig, EnvSource, IgnoredSelectionModel, ModelSource,
-    OrchestrationConfig, ProcessEnv, ProjectConfig, ProjectsConfig, RoleConfig, RolesConfig,
-    SelectionModelSource, ServerConfig, SidecarConfig, StaticEnv, ValueSource, pg_max_connections,
-    runner_poll_ms, terminal_allowed_hosts, terminal_enabled,
+    DEFAULT_OPENCODE_BASE_URL, DEFAULT_PG_MAX_CONNECTIONS, DEFAULT_PLANNER_WORKERS,
+    DEFAULT_POSTGRES_URL, DefaultsConfig, ENV_BIND, ENV_DATABASE_URL, ENV_DEFAULT_MODEL,
+    ENV_NATS_URL, ENV_OPENCODE_BASE_URL, ENV_PG_MAX_CONNECTIONS, ENV_PLANNER_MODEL,
+    ENV_PLANNER_WORKERS, ENV_PROJECT_PATH, ENV_PROJECTS_ROOT, ENV_RUNNER_POLL_MS, ENV_TERMINAL,
+    ENV_TERMINAL_ALLOWED_HOSTS, EndpointsConfig, EnvSource, IgnoredSelectionModel,
+    MAX_PLANNER_WORKERS, ModelSource, OrchestrationConfig, ProcessEnv, ProjectConfig,
+    ProjectsConfig, RoleConfig, RolesConfig, SelectionModelSource, ServerConfig, SidecarConfig,
+    StaticEnv, ValueSource, pg_max_connections, planner_workers, runner_poll_ms,
+    terminal_allowed_hosts, terminal_enabled,
 };
 pub use error::ConfigError;
 pub use library::{SidecarDocument, SidecarLibrary, SidecarPiece, SidecarSection};
