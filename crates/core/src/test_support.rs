@@ -5,6 +5,7 @@ use crate::event::{Actor, ActorRole};
 use crate::gate::RuleBasedGateDecider;
 use crate::intent_proof::IntentProofResult;
 use crate::machine::advance;
+use crate::preflight::{EnvironmentPreflight, ProbedExecutable};
 use crate::status::Status;
 use crate::ticket::{
     LifecycleReport, PlannedSuite, SuiteResult, SuiteStatus, TestResults, Ticket, VerificationPlan,
@@ -31,6 +32,7 @@ pub fn dor_ready_ticket() -> Ticket {
     );
     ticket.write_current_state_doc("current state: auth is hand-rolled per page");
     ticket.attach_verification_plan(passing_verification_plan(false));
+    ticket.attach_environment_preflight(passing_preflight());
     ticket
 }
 
@@ -73,6 +75,7 @@ pub fn fully_loaded_ticket() -> Ticket {
     );
     ticket.write_current_state_doc("current state: auth is hand-rolled per page");
     ticket.attach_verification_plan(passing_verification_plan(false));
+    ticket.attach_environment_preflight(passing_preflight());
     ticket.attach_test_results(passing_results(false));
     ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
     ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
@@ -85,8 +88,28 @@ pub fn planned_suite(label: &str) -> PlannedSuite {
     PlannedSuite {
         command: format!("cargo test --{label}"),
         runnable: true,
-        evidence: format!("{label} command dry-run confirmed in the execution environment"),
+        evidence: format!(
+            "{label} command dry-run confirmed in the execution environment (environment-preflight.json)"
+        ),
         test_paths: vec![format!("tests/{label}.rs")],
+    }
+}
+
+/// A canonical preflight covering the `cargo` executable used by fixtures.
+pub fn passing_preflight() -> EnvironmentPreflight {
+    EnvironmentPreflight {
+        schema: "1".to_string(),
+        environment: "execution environment probed: rust toolchain runnable".to_string(),
+        tools: vec![ProbedExecutable {
+            name: "cargo".to_string(),
+            available: true,
+            path: Some("/usr/bin/cargo".to_string()),
+            version: Some("cargo 1.97.0".to_string()),
+            probe_command: "cargo --version".to_string(),
+            exit_code: Some(0),
+            probe_output: Some("cargo 1.97.0".to_string()),
+        }],
+        missing_required: Vec::new(),
     }
 }
 
@@ -94,8 +117,10 @@ pub fn planned_suite(label: &str) -> PlannedSuite {
 /// criterion; browser E2E is included only for dashboard-facing tickets.
 pub fn passing_verification_plan(dashboard_facing: bool) -> VerificationPlan {
     VerificationPlan {
+        browser_facing: Some(dashboard_facing),
         unit: Some(planned_suite("unit")),
         integration: Some(planned_suite("integration")),
+        host_e2e: None,
         e2e: dashboard_facing.then(|| planned_suite("e2e")),
         environment: "execution environment probed: toolchain and suite commands runnable"
             .to_string(),
@@ -128,6 +153,7 @@ pub fn passing_intent_proof(change_id: &str) -> IntentProofResult {
         error: None,
         lean_version: Some("Lean (test fixture)".to_string()),
         output: None,
+        proof_kind: crate::intent_proof::EVIDENCE_BINDING_PROOF_KIND.to_string(),
     }
 }
 
@@ -149,7 +175,20 @@ pub fn passing_suite(summary: &str) -> SuiteResult {
             format!("openspec/changes/{CHANGE_ID}/evidence/verification.log"),
         ],
         residual_risk: None,
+        browser_engine: None,
+        browser_runner_evidence: None,
     }
+}
+
+/// An executed passing browser E2E result declaring its browser engine and
+/// repository-relative browser-runner evidence.
+pub fn passing_browser_e2e_suite(summary: &str) -> SuiteResult {
+    let mut suite = passing_suite(summary);
+    suite.browser_engine = Some("chromium".to_string());
+    suite.browser_runner_evidence = Some(format!(
+        "openspec/changes/{CHANGE_ID}/evidence/browser-e2e.log"
+    ));
+    suite
 }
 
 pub fn failing_suite(summary: &str, output_ref: Option<String>) -> SuiteResult {
@@ -165,6 +204,8 @@ pub fn failing_suite(summary: &str, output_ref: Option<String>) -> SuiteResult {
         status: SuiteStatus::Executed,
         evidence,
         residual_risk: None,
+        browser_engine: None,
+        browser_runner_evidence: None,
     }
 }
 
@@ -174,7 +215,8 @@ pub fn passing_results(dashboard_facing: bool) -> TestResults {
     TestResults {
         unit: Some(passing_suite("12 passed")),
         integration: Some(passing_suite("5 passed")),
-        e2e: dashboard_facing.then(|| passing_suite("3 scenarios passed")),
+        host_e2e: None,
+        e2e: dashboard_facing.then(|| passing_browser_e2e_suite("3 scenarios passed")),
         residual_risk: None,
     }
 }

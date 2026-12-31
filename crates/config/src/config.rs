@@ -163,6 +163,15 @@ impl SelectionModelSource {
     }
 }
 
+/// One legacy `selection_model` key found in configuration. It remains
+/// parseable for compatibility but is ignored at runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IgnoredSelectionModel {
+    pub key: String,
+    pub value: String,
+    pub provenance: String,
+}
+
 /// Source of environment overrides; abstracted so unit tests can inject values
 /// without mutating process state.
 pub trait EnvSource {
@@ -523,17 +532,11 @@ impl Config {
         if let Some(model) = &self.defaults.model {
             validate_model(model, "defaults.model")?;
         }
-        if let Some(model) = &self.defaults.selection_model {
-            validate_model(model, "defaults.selection_model")?;
-        }
         for role in ROLES {
-            if let Some(role_config) = self.role_config(role) {
-                if let Some(model) = role_config.model.as_deref() {
-                    validate_model(model, &format!("roles.{role}"))?;
-                }
-                if let Some(model) = role_config.selection_model.as_deref() {
-                    validate_model(model, &format!("roles.{role}.selection_model"))?;
-                }
+            if let Some(role_config) = self.role_config(role)
+                && let Some(model) = role_config.model.as_deref()
+            {
+                validate_model(model, &format!("roles.{role}"))?;
             }
         }
 
@@ -706,27 +709,46 @@ impl Config {
         Ok((self.default_model(), ModelSource::Builtin))
     }
 
-    /// The explicitly configured bestpractices selection model for `role`:
-    /// the role override, else the instance default, else `None` (selection
-    /// turns use the role's task model).
-    pub fn selection_model(&self, role: Role) -> Option<&str> {
-        self.selection_model_with_source(role).0
+    /// Legacy `selection_model` keys are accepted for parse compatibility but
+    /// ignored: no role has an effective selection model.
+    pub fn selection_model(&self, _role: Role) -> Option<&str> {
+        None
     }
 
-    /// [`Config::selection_model`] plus where the selection model came from.
-    /// A `None` model with [`SelectionModelSource::RoleModelFallback`] means
-    /// selection turns use the role's configured task model.
-    pub fn selection_model_with_source(&self, role: Role) -> (Option<&str>, SelectionModelSource) {
-        if let Some(model) = self
-            .role_config(role)
-            .and_then(|role_config| role_config.selection_model.as_deref())
-        {
-            return (Some(model), SelectionModelSource::RoleOverride);
-        }
-        if let Some(model) = self.defaults.selection_model.as_deref() {
-            return (Some(model), SelectionModelSource::InstanceDefault);
-        }
+    /// Legacy `selection_model` lookups always report the task-model fallback
+    /// and no effective selection model.
+    pub fn selection_model_with_source(&self, _role: Role) -> (Option<&str>, SelectionModelSource) {
         (None, SelectionModelSource::RoleModelFallback)
+    }
+
+    /// Every legacy `selection_model` key present in configuration, in
+    /// deterministic order, with its configured value and provenance.
+    pub fn ignored_selection_models(&self) -> Vec<IgnoredSelectionModel> {
+        let provenance = self
+            .config_dir
+            .as_ref()
+            .map(|dir| dir.join(CONFIG_FILE_NAME).display().to_string())
+            .unwrap_or_else(|| CONFIG_FILE_NAME.to_string());
+        let mut ignored = Vec::new();
+        if let Some(value) = self.defaults.selection_model.as_deref() {
+            ignored.push(IgnoredSelectionModel {
+                key: "defaults.selection_model".to_string(),
+                value: value.to_string(),
+                provenance: provenance.clone(),
+            });
+        }
+        for role in ROLES {
+            if let Some(role_config) = self.role_config(role)
+                && let Some(value) = role_config.selection_model.as_deref()
+            {
+                ignored.push(IgnoredSelectionModel {
+                    key: format!("roles.{role}.selection_model"),
+                    value: value.to_string(),
+                    provenance: provenance.clone(),
+                });
+            }
+        }
+        ignored
     }
 }
 
@@ -1934,13 +1956,21 @@ source = \"/tmp/bestpractices\"
             config.effective_model(Role::Verifier).expect("verifier"),
             "opencode/deepseek-v4.1-flash-free#high"
         );
-        assert_eq!(
-            config.selection_model(Role::Verifier),
-            Some("opencode/mimo-v2.6-flash-free#low")
+        assert_eq!(config.selection_model(Role::Verifier), None);
+        assert_eq!(config.selection_model(Role::Planner), None);
+        let ignored = config.ignored_selection_models();
+        assert_eq!(ignored.len(), 2);
+        assert!(
+            ignored
+                .iter()
+                .any(|entry| entry.key == "defaults.selection_model"
+                    && entry.value == "litellm/deepseek-ai/deepseek-v4-flash#minimal")
         );
-        assert_eq!(
-            config.selection_model(Role::Planner),
-            Some("litellm/deepseek-ai/deepseek-v4-flash#minimal")
+        assert!(
+            ignored
+                .iter()
+                .any(|entry| entry.key == "roles.verifier.selection_model"
+                    && entry.value == "opencode/mimo-v2.6-flash-free#low")
         );
     }
 
@@ -2009,29 +2039,34 @@ source = \"/tmp/bestpractices\"
         );
         let config = Config::load_from(&dir).expect("load");
 
-        // Role override beats the instance default.
-        assert_eq!(
-            config.selection_model(Role::Verifier),
-            Some("opencode/selection-verifier")
-        );
+        // Legacy selection_model keys are ignored: no role has an effective
+        // selection model, and every configured key is reported with its
+        // provenance.
+        for role in ROLES {
+            assert_eq!(config.selection_model(role), None);
+            assert_eq!(
+                config.selection_model_with_source(role),
+                (None, SelectionModelSource::RoleModelFallback)
+            );
+        }
         assert_eq!(
             config.selection_model_with_source(Role::Verifier),
-            (
-                Some("opencode/selection-verifier"),
-                SelectionModelSource::RoleOverride
-            )
+            (None, SelectionModelSource::RoleModelFallback)
         );
-        // A role without an override inherits the instance default.
-        assert_eq!(
-            config.selection_model(Role::Implementer),
-            Some("opencode/selection-default")
+        let ignored = config.ignored_selection_models();
+        assert_eq!(ignored.len(), 2);
+        assert!(
+            ignored
+                .iter()
+                .any(|entry| entry.key == "defaults.selection_model"
+                    && entry.value == "opencode/selection-default"
+                    && entry.provenance.contains("unicron.toml"))
         );
-        assert_eq!(
-            config.selection_model_with_source(Role::Implementer),
-            (
-                Some("opencode/selection-default"),
-                SelectionModelSource::InstanceDefault
-            )
+        assert!(
+            ignored
+                .iter()
+                .any(|entry| entry.key == "roles.verifier.selection_model"
+                    && entry.value == "opencode/selection-verifier")
         );
         // Diagnostics carry the human-readable provenance.
         assert_eq!(
@@ -2073,36 +2108,49 @@ source = \"/tmp/bestpractices\"
     }
 
     #[test]
-    fn invalid_selection_models_name_the_offending_key() {
-        for (section, expected_key) in [
-            (
-                "[defaults]\nselection_model = \"bad\"\n",
-                "defaults.selection_model",
-            ),
-            (
-                "[roles.gatekeeper]\nselection_model = \"provider/model#\"\n",
-                "roles.gatekeeper.selection_model",
-            ),
-        ] {
-            let dir = temp_dir("bad-selection-model");
-            write_config(
-                &dir,
-                &format!(
-                    "\
+    fn invalid_selection_models_are_accepted_and_warn_ignored() {
+        let dir = temp_dir("bad-selection-model");
+        write_config(
+            &dir,
+            "\
 [project]
 path = \"/tmp/factory\"
 
-{section}
+[defaults]
+selection_model = \"bad\"
+
+[roles.gatekeeper]
+selection_model = \"provider/model#\"
+
 [sidecar]
 source = \"/tmp/bestpractices\"
-"
-                ),
+",
+        );
+        let config = Config::load_from(&dir).expect("legacy keys are accepted but ignored");
+        let ignored = config.ignored_selection_models();
+        assert_eq!(ignored.len(), 2);
+        assert!(
+            ignored
+                .iter()
+                .any(|entry| entry.key == "defaults.selection_model" && entry.value == "bad")
+        );
+        assert!(
+            ignored
+                .iter()
+                .any(|entry| entry.key == "roles.gatekeeper.selection_model"
+                    && entry.value == "provider/model#")
+        );
+        for role in ROLES {
+            assert_eq!(config.selection_model(role), None);
+            assert_eq!(
+                config.selection_model_with_source(role),
+                (None, SelectionModelSource::RoleModelFallback)
             );
-            let error = Config::load_from(&dir).expect_err(expected_key);
-            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
-            let message = error.to_string();
-            assert!(message.contains(expected_key), "{message}");
-            assert!(message.contains("<provider>/<model>"), "{message}");
+            assert_eq!(
+                config.effective_model(role).expect("task model"),
+                DEFAULT_MODEL,
+                "selection_model must not replace the task model"
+            );
         }
     }
 
@@ -2133,14 +2181,9 @@ source = \"/tmp/bestpractices\"
         let dir_roundtrip = temp_dir("selection-roundtrip-reload");
         write_config(&dir_roundtrip, &body);
         let reloaded = Config::load_from(&dir_roundtrip).expect("reload");
-        assert_eq!(
-            reloaded.selection_model(Role::Planner),
-            Some("opencode/selection-planner#low")
-        );
-        assert_eq!(
-            reloaded.selection_model(Role::Implementer),
-            Some("opencode/selection-default")
-        );
+        assert_eq!(reloaded.selection_model(Role::Planner), None);
+        assert_eq!(reloaded.selection_model(Role::Implementer), None);
+        assert_eq!(reloaded.ignored_selection_models().len(), 2);
 
         let dir_unset = temp_dir("selection-omit");
         write_config(&dir_unset, MINIMAL);
@@ -2175,7 +2218,8 @@ source = \"/tmp/bestpractices\"
         );
         let config = Config::load_from(&dir).expect("load");
 
-        // A specialist role override is honored for task and selection models.
+        // A specialist role override is honored for the task model; legacy
+        // selection_model keys are ignored with warnings.
         assert_eq!(
             config
                 .effective_model_with_source(Role::SecurityEngineer)
@@ -2184,12 +2228,9 @@ source = \"/tmp/bestpractices\"
         );
         assert_eq!(
             config.selection_model_with_source(Role::SecurityEngineer),
-            (
-                Some("opencode/security-selection"),
-                SelectionModelSource::RoleOverride
-            )
+            (None, SelectionModelSource::RoleModelFallback)
         );
-        // A specialist with only a task model inherits the instance selection model.
+        // A specialist with only a task model uses that task model.
         assert_eq!(
             config
                 .effective_model_with_source(Role::AiMlEngineer)
@@ -2198,10 +2239,7 @@ source = \"/tmp/bestpractices\"
         );
         assert_eq!(
             config.selection_model_with_source(Role::AiMlEngineer),
-            (
-                Some("opencode/instance-selection"),
-                SelectionModelSource::InstanceDefault
-            )
+            (None, SelectionModelSource::RoleModelFallback)
         );
         // A specialist without an override falls back to the instance default.
         assert_eq!(
@@ -2212,11 +2250,9 @@ source = \"/tmp/bestpractices\"
         );
         assert_eq!(
             config.selection_model_with_source(Role::DataEngineer),
-            (
-                Some("opencode/instance-selection"),
-                SelectionModelSource::InstanceDefault
-            )
+            (None, SelectionModelSource::RoleModelFallback)
         );
+        assert_eq!(config.ignored_selection_models().len(), 2);
 
         // Without an instance selection model, a specialist falls back to its task model.
         let dir_fallback = temp_dir("specialist-selection-fallback");

@@ -10,7 +10,10 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ticket::{PlannedSuite, SuiteResult, Ticket, is_repo_relative_path};
+use crate::preflight::command_executable;
+use crate::ticket::{
+    BrowserVerification, PlannedSuite, SuiteResult, SuiteStatus, Ticket, is_repo_relative_path,
+};
 
 /// Which gate is being evaluated on a pipeline transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -194,7 +197,22 @@ fn push_verification_plan_unmet(ticket: &Ticket, unmet: &mut Vec<String>) {
         if ticket.dashboard_facing {
             unmet.push("the verification plan names a runnable browser E2E command".to_string());
         }
+        unmet.push(
+            "the canonical environment preflight (environment-preflight.json) is recorded"
+                .to_string(),
+        );
         return;
+    };
+    let browser_facing = match plan.browser_facing {
+        Some(value) => value,
+        None => {
+            unmet.push(
+                "the verification plan declares whether the ticket is browser-facing \
+                 (missing `browser_facing` boolean)"
+                    .to_string(),
+            );
+            ticket.dashboard_facing
+        }
     };
     if plan.environment.trim().is_empty() {
         unmet.push(
@@ -204,12 +222,139 @@ fn push_verification_plan_unmet(ticket: &Ticket, unmet: &mut Vec<String>) {
     }
     validate_planned_suite("unit", plan.unit.as_ref(), true, unmet);
     validate_planned_suite("integration", plan.integration.as_ref(), true, unmet);
-    validate_planned_suite(
-        "browser E2E",
-        plan.e2e.as_ref(),
-        ticket.dashboard_facing,
-        unmet,
-    );
+    validate_planned_suite("host E2E", plan.host_e2e.as_ref(), false, unmet);
+    let waiver = ticket
+        .browser_verification
+        .as_ref()
+        .is_some_and(BrowserVerification::is_valid);
+    if browser_facing && waiver {
+        // A recorded human waiver permits a manual browser-smoke plan instead
+        // of claiming browser E2E ran; the plan must record that manual smoke
+        // plan and evidence, and any listed paths still stay in-repo.
+        match plan.e2e.as_ref() {
+            None => unmet.push(
+                "the browser-facing verification plan records the manual browser smoke plan \
+                 and evidence approved by the recorded human waiver (no browser E2E suite \
+                 entry)"
+                    .to_string(),
+            ),
+            Some(e2e) => {
+                validate_planned_suite("browser E2E", Some(e2e), false, unmet);
+                if e2e.evidence.trim().is_empty() {
+                    unmet.push(
+                        "the browser E2E verification plan records the manual smoke plan and \
+                         evidence approved by the recorded human waiver (evidence is empty)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    } else {
+        validate_planned_suite("browser E2E", plan.e2e.as_ref(), browser_facing, unmet);
+        if browser_facing
+            && let Some(e2e) = plan.e2e.as_ref()
+            && !e2e.runnable
+            && e2e.evidence.trim().is_empty()
+        {
+            unmet.push(
+                "the browser E2E verification plan records how manual smoke or browser E2E \
+                 runnability was confirmed (evidence is empty)"
+                    .to_string(),
+            );
+        }
+    }
+    cite_preflight_evidence("unit", plan.unit.as_ref(), true, unmet);
+    cite_preflight_evidence("integration", plan.integration.as_ref(), true, unmet);
+    if browser_facing && !waiver {
+        cite_preflight_evidence("browser E2E", plan.e2e.as_ref(), true, unmet);
+    }
+    push_environment_preflight_unmet(ticket, plan, browser_facing, &waiver, unmet);
+}
+
+fn cite_preflight_evidence(
+    label: &str,
+    suite: Option<&PlannedSuite>,
+    required: bool,
+    unmet: &mut Vec<String>,
+) {
+    if !required {
+        return;
+    }
+    let Some(suite) = suite else { return };
+    if !suite.evidence.to_lowercase().contains("preflight") {
+        unmet.push(format!(
+            "the {label} verification capability evidence cites the canonical environment preflight (environment-preflight.json)"
+        ));
+    }
+}
+
+fn push_environment_preflight_unmet(
+    ticket: &Ticket,
+    plan: &crate::ticket::VerificationPlan,
+    browser_facing: bool,
+    waiver: &bool,
+    unmet: &mut Vec<String>,
+) {
+    let Some(preflight) = ticket.environment_preflight.as_ref() else {
+        unmet.push(
+            "the canonical environment preflight (environment-preflight.json) is recorded and \
+             covers every planned suite executable"
+                .to_string(),
+        );
+        return;
+    };
+    if let Err(reason) = preflight.validate() {
+        unmet.push(format!(
+            "the canonical environment preflight (environment-preflight.json) is valid ({reason})"
+        ));
+        return;
+    }
+    let mut check_suite = |label: &str, suite: Option<&PlannedSuite>, required: bool| {
+        let Some(suite) = suite else { return };
+        if !required && (!suite.runnable || suite.command.trim().is_empty()) {
+            // Optional suites explicitly marked not applicable are not
+            // executed, so no preflight executable coverage is required.
+            return;
+        }
+        let Some(executable) = command_executable(&suite.command) else {
+            unmet.push(format!(
+                "the verification plan records a {label} command with an executable (command is empty or malformed)"
+            ));
+            return;
+        };
+        match preflight.tool(executable) {
+            None => unmet.push(format!(
+                "the canonical environment preflight covers the {label} suite executable `{executable}`"
+            )),
+            Some(tool) => {
+                if preflight.is_missing(executable) && suite.runnable {
+                    let detail = if tool.probe_command.trim().is_empty() {
+                        "recorded unavailable".to_string()
+                    } else {
+                        format!(
+                            "recorded unavailable by probe `{}` (exit {:?})",
+                            tool.probe_command, tool.exit_code
+                        )
+                    };
+                    unmet.push(format!(
+                        "the {label} verification command is confirmed runnable in the execution environment (preflight: `{executable}` {detail})"
+                    ));
+                }
+                if preflight.is_missing(executable) && !suite.runnable {
+                    let detail = suite.evidence.trim();
+                    if detail.is_empty() {
+                        unmet.push(format!(
+                            "the {label} verification plan records the recorded preflight blocker for `{executable}` in its capability evidence"
+                        ));
+                    }
+                }
+            }
+        }
+    };
+    check_suite("unit", plan.unit.as_ref(), true);
+    check_suite("integration", plan.integration.as_ref(), true);
+    check_suite("host E2E", plan.host_e2e.as_ref(), false);
+    check_suite("browser E2E", plan.e2e.as_ref(), browser_facing && !waiver);
 }
 
 fn validate_planned_suite(
@@ -342,15 +487,59 @@ fn definition_of_done_unmet_without_lifecycle(ticket: &Ticket) -> Vec<String> {
         &mut unmet,
         &mut inapplicable_required,
     );
-    if ticket.dashboard_facing {
-        push_suite_unmet(
-            "browser E2E",
-            results.and_then(|r| r.e2e.as_ref()),
-            true,
-            results.and_then(|r| r.residual_risk.as_deref()),
-            &mut unmet,
-            &mut inapplicable_required,
-        );
+    let browser_facing = ticket.is_browser_facing();
+    let browser_verification = ticket.browser_verification.as_ref();
+    let valid_human_verification = browser_verification.is_some_and(BrowserVerification::is_valid);
+    if browser_facing {
+        if valid_human_verification {
+            // Human manual-smoke sign-off or waiver satisfies browser
+            // verification; still reject an explicitly failing, evidenced-
+            // missing, or inapplicable browser E2E record.
+            if let Some(suite) = results.and_then(|r| r.e2e.as_ref())
+                && (suite.status == SuiteStatus::Inapplicable
+                    || suite.status == SuiteStatus::Executed)
+            {
+                let suite_unmet = suite.required_suite_unmet(
+                    "browser E2E",
+                    results.and_then(|r| r.residual_risk.as_deref()),
+                );
+                if suite.status == SuiteStatus::Inapplicable || !suite_unmet.is_empty() {
+                    unmet.extend(suite_unmet);
+                }
+            }
+        } else {
+            let e2e_suite = results.and_then(|r| r.e2e.as_ref());
+            let e2e_satisfies = e2e_suite.is_some_and(|suite| {
+                suite.status == SuiteStatus::Executed
+                    && suite
+                        .required_suite_unmet(
+                            "browser E2E",
+                            results.and_then(|r| r.residual_risk.as_deref()),
+                        )
+                        .is_empty()
+            });
+            if !e2e_satisfies {
+                push_suite_unmet(
+                    "browser E2E",
+                    e2e_suite,
+                    true,
+                    results.and_then(|r| r.residual_risk.as_deref()),
+                    &mut unmet,
+                    &mut inapplicable_required,
+                );
+                if browser_verification.is_some() {
+                    unmet.push(
+                        "browser verification records a valid human manual-smoke sign-off (with repository-relative evidence path) or waiver (with reason)"
+                            .to_string(),
+                    );
+                } else {
+                    unmet.push(
+                        "browser verification is satisfied by executed browser E2E or a recorded human manual-smoke sign-off/waiver"
+                            .to_string(),
+                    );
+                }
+            }
+        }
     }
     if let Some(results) = results {
         if let Some(risk) = results.residual_risk.as_deref()
@@ -362,6 +551,7 @@ fn definition_of_done_unmet_without_lifecycle(ticket: &Ticket) -> Vec<String> {
         for (label, suite) in [
             ("unit", results.unit.as_ref()),
             ("integration", results.integration.as_ref()),
+            ("host E2E", results.host_e2e.as_ref()),
             ("browser E2E", results.e2e.as_ref()),
         ] {
             let Some(suite) = suite else { continue };
@@ -385,7 +575,7 @@ fn definition_of_done_unmet_without_lifecycle(ticket: &Ticket) -> Vec<String> {
     }
 
     match &ticket.intent_proof {
-        None => unmet.push("the Lean intent proof is verified".to_string()),
+        None => unmet.push("the evidence-binding Lean intent proof is verified".to_string()),
         Some(proof) if !proof.verified => {
             let reason = proof
                 .error
@@ -393,7 +583,9 @@ fn definition_of_done_unmet_without_lifecycle(ticket: &Ticket) -> Vec<String> {
                 .map(str::trim)
                 .filter(|reason| !reason.is_empty())
                 .unwrap_or("verification did not report a reason");
-            unmet.push(format!("the Lean intent proof verifies ({reason})"));
+            unmet.push(format!(
+                "the evidence-binding Lean intent proof verifies ({reason})"
+            ));
         }
         Some(_) => {}
     }
@@ -427,13 +619,54 @@ fn push_suite_unmet(
 mod tests {
     use super::*;
     use crate::event::{Actor, ActorRole};
+    use crate::preflight::{EnvironmentPreflight, ProbedExecutable};
     use crate::test_support::{
         CHANGE_ID, dor_ready_ticket, failing_intent_proof, passing_intent_proof, passing_lifecycle,
-        passing_results, passing_verification_plan, planned_suite, proposed_ticket,
-        verifying_ticket,
+        passing_preflight, passing_results, passing_suite, passing_verification_plan,
+        planned_suite, proposed_ticket, verifying_ticket,
     };
     use crate::ticket::SuiteStatus;
-    use crate::ticket::{OpenSpecLink, SuiteResult, TestResults, VerificationPlan};
+    use crate::ticket::{
+        BrowserVerification, BrowserVerificationStatus, OpenSpecLink, SuiteResult, TestResults,
+        VerificationPlan,
+    };
+
+    fn manual_smoke(evidence_path: Option<&str>) -> BrowserVerification {
+        BrowserVerification {
+            status: BrowserVerificationStatus::ManualSmokePassed,
+            actor: "alice".to_string(),
+            recorded_at: chrono::Utc::now(),
+            summary: "checked login flow in local Chromium".to_string(),
+            evidence_path: evidence_path.map(str::to_string),
+            waiver_reason: None,
+        }
+    }
+
+    fn waiver(reason: &str) -> BrowserVerification {
+        BrowserVerification {
+            status: BrowserVerificationStatus::Waived,
+            actor: "alice".to_string(),
+            recorded_at: chrono::Utc::now(),
+            summary: "waived browser smoke for this release".to_string(),
+            evidence_path: None,
+            waiver_reason: Some(reason.to_string()),
+        }
+    }
+
+    fn preflight_with_playwright_unavailable() -> EnvironmentPreflight {
+        let mut preflight = passing_preflight();
+        preflight.tools.push(ProbedExecutable {
+            name: "playwright".to_string(),
+            available: false,
+            path: None,
+            version: None,
+            probe_command: "playwright --version".to_string(),
+            exit_code: Some(127),
+            probe_output: Some("command not found".to_string()),
+        });
+        preflight.missing_required = vec!["playwright".to_string()];
+        preflight
+    }
 
     #[test]
     fn proposal_gate_refused_without_a_linked_change() {
@@ -468,12 +701,13 @@ mod tests {
         let ticket = proposed_ticket();
         let verdict = check_definition_of_ready(&ticket);
         assert!(!verdict.approved);
-        assert_eq!(verdict.unmet_criteria.len(), 4);
+        assert_eq!(verdict.unmet_criteria.len(), 5);
         let joined = verdict.unmet_criteria.join("; ");
         assert!(joined.contains("approved by a human"));
         assert!(joined.contains("broken down atomically"));
         assert!(joined.contains("current-state documentation"));
         assert!(joined.contains("verification plan"));
+        assert!(joined.contains("environment preflight"));
     }
 
     #[test]
@@ -482,8 +716,10 @@ mod tests {
         ticket.verification_plan = None;
         let verdict = check_definition_of_ready(&ticket);
         assert!(!verdict.approved);
-        assert_eq!(verdict.unmet_criteria.len(), 1);
-        assert!(verdict.unmet_criteria[0].contains("verification plan"));
+        assert_eq!(verdict.unmet_criteria.len(), 2);
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(joined.contains("verification plan"));
+        assert!(joined.contains("environment preflight"));
     }
 
     #[test]
@@ -497,15 +733,20 @@ mod tests {
         ticket.attach_verification_plan(plan);
         let verdict = check_definition_of_ready(&ticket);
         assert!(!verdict.approved);
-        assert_eq!(verdict.unmet_criteria.len(), 1);
-        assert!(verdict.unmet_criteria[0].contains("unit verification command"));
-        assert!(verdict.unmet_criteria[0].contains("cargo unavailable"));
+        assert_eq!(verdict.unmet_criteria.len(), 2);
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(joined.contains("unit verification command"));
+        assert!(joined.contains("cargo unavailable"));
+        assert!(joined.contains("cites the canonical environment preflight"));
     }
 
     #[test]
     fn dor_dashboard_facing_ticket_requires_planned_browser_e2e() {
         let mut ticket = dor_ready_ticket();
         ticket.dashboard_facing = true;
+        let mut plan = passing_verification_plan(true);
+        plan.e2e = None;
+        ticket.attach_verification_plan(plan);
         let verdict = check_definition_of_ready(&ticket);
         assert!(!verdict.approved);
         assert!(
@@ -648,6 +889,8 @@ mod tests {
                 status: SuiteStatus::Executed,
                 evidence: vec!["tests/integration.rs".to_string()],
                 residual_risk: None,
+                browser_engine: None,
+                browser_runner_evidence: None,
             }),
             ..results
         });
@@ -663,6 +906,7 @@ mod tests {
     fn dod_requires_browser_e2e_only_for_dashboard_facing_tickets() {
         let mut dashboard_ticket = verifying_ticket();
         dashboard_ticket.dashboard_facing = true;
+        dashboard_ticket.attach_verification_plan(passing_verification_plan(true));
         dashboard_ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
         dashboard_ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
         dashboard_ticket.attach_test_results(passing_results(true));
@@ -671,8 +915,18 @@ mod tests {
         dashboard_ticket.test_results.as_mut().unwrap().e2e = None;
         let verdict = check_definition_of_done(&dashboard_ticket);
         assert!(!verdict.approved);
-        assert_eq!(verdict.unmet_criteria.len(), 1);
-        assert!(verdict.unmet_criteria[0].contains("browser E2E"));
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("browser E2E"))
+        );
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("browser verification"))
+        );
 
         let mut plain_ticket = verifying_ticket();
         plain_ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
@@ -690,14 +944,14 @@ mod tests {
         assert!(!verdict.approved);
         assert_eq!(
             verdict.unmet_criteria,
-            vec!["the Lean intent proof is verified".to_string()]
+            vec!["the evidence-binding Lean intent proof is verified".to_string()]
         );
 
         ticket.attach_intent_proof(failing_intent_proof(CHANGE_ID, "forbidden axiom sorryAx"));
         let verdict = check_definition_of_done(&ticket);
         assert!(!verdict.approved);
         assert_eq!(verdict.unmet_criteria.len(), 1);
-        assert!(verdict.unmet_criteria[0].contains("the Lean intent proof verifies"));
+        assert!(verdict.unmet_criteria[0].contains("Lean intent proof verifies"));
         assert!(verdict.unmet_criteria[0].contains("forbidden axiom sorryAx"));
 
         ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
@@ -800,6 +1054,7 @@ mod tests {
     fn dod_dashboard_facing_e2e_cannot_be_inapplicable() {
         let mut ticket = verifying_ticket();
         ticket.dashboard_facing = true;
+        ticket.attach_verification_plan(passing_verification_plan(true));
         ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
         ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
         let mut results = passing_results(true);
@@ -838,5 +1093,375 @@ mod tests {
         assert!(verdict.unmet_criteria[0].contains("openspec archive exited 1"));
         // The pre-lifecycle helper is satisfied by the other gate inputs.
         assert!(check_definition_of_done_without_lifecycle(&ticket).approved);
+    }
+
+    #[test]
+    fn dor_requires_a_valid_recorded_preflight() {
+        let mut missing = dor_ready_ticket();
+        missing.environment_preflight = None;
+        let verdict = check_definition_of_ready(&missing);
+        assert!(!verdict.approved);
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(
+            joined.contains("environment preflight") && joined.contains("recorded"),
+            "{joined}"
+        );
+
+        let mut malformed = dor_ready_ticket();
+        malformed.attach_environment_preflight(EnvironmentPreflight::default());
+        let verdict = check_definition_of_ready(&malformed);
+        assert!(!verdict.approved);
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(
+            joined.contains("environment preflight")
+                && joined.contains("valid")
+                && joined.contains("schema"),
+            "{joined}"
+        );
+
+        let mut empty_tools = passing_preflight();
+        empty_tools.tools.clear();
+        let mut incomplete = dor_ready_ticket();
+        incomplete.attach_environment_preflight(empty_tools);
+        let verdict = check_definition_of_ready(&incomplete);
+        assert!(!verdict.approved);
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("no probed executables")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn dor_rejects_a_planned_executable_missing_from_preflight() {
+        let mut ticket = dor_ready_ticket();
+        let mut plan = passing_verification_plan(false);
+        let mut unit = planned_suite("unit");
+        unit.command = "pytest tests/unit.py".to_string();
+        plan.unit = Some(unit);
+        ticket.attach_verification_plan(plan);
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(!verdict.approved, "{verdict:?}");
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(
+            joined.contains("covers the unit suite executable `pytest`"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn dor_refuses_a_blocker_that_disagrees_with_preflight() {
+        let mut ticket = dor_ready_ticket();
+        ticket.dashboard_facing = true;
+        let mut plan = passing_verification_plan(true);
+        let mut e2e = planned_suite("e2e");
+        e2e.command = "playwright test".to_string();
+        e2e.runnable = false;
+        e2e.evidence =
+            "browser smoke not run: playwright recorded unavailable by environment-preflight.json"
+                .to_string();
+        plan.e2e = Some(e2e);
+        ticket.attach_verification_plan(plan);
+        ticket.attach_environment_preflight(preflight_with_playwright_unavailable());
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(!verdict.approved, "{verdict:?}");
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(
+            joined.contains("browser E2E")
+                && joined.contains("confirmed runnable")
+                && joined.contains("playwright"),
+            "{joined}"
+        );
+
+        // Claiming the suite is runnable when preflight recorded its executable
+        // unavailable is refused with the recorded preflight blocker.
+        let mut claimed_runnable = ticket.clone();
+        let mut plan = passing_verification_plan(true);
+        let mut e2e = planned_suite("e2e");
+        e2e.command = "playwright test".to_string();
+        e2e.runnable = true;
+        e2e.evidence = "dry-run confirmed (environment-preflight.json)".to_string();
+        plan.e2e = Some(e2e);
+        claimed_runnable.attach_verification_plan(plan);
+        let verdict = check_definition_of_ready(&claimed_runnable);
+        assert!(!verdict.approved, "{verdict:?}");
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(
+            joined.contains("browser E2E")
+                && joined.contains("recorded unavailable")
+                && joined.contains("playwright"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn dor_requires_browser_facing_declaration_and_honors_human_waiver() {
+        let mut missing = dor_ready_ticket();
+        let mut plan = passing_verification_plan(false);
+        plan.browser_facing = None;
+        missing.attach_verification_plan(plan);
+        let verdict = check_definition_of_ready(&missing);
+        assert!(!verdict.approved);
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("whether the ticket is browser-facing")),
+            "{verdict:?}"
+        );
+
+        let mut browser = dor_ready_ticket();
+        browser.dashboard_facing = true;
+        let mut plan = passing_verification_plan(true);
+        let mut manual_e2e = planned_suite("e2e");
+        manual_e2e.command = "manual browser smoke".to_string();
+        manual_e2e.runnable = false;
+        manual_e2e.evidence =
+            "human waiver recorded; manual smoke checklist documented".to_string();
+        manual_e2e.test_paths.clear();
+        plan.e2e = Some(manual_e2e);
+        browser.attach_verification_plan(plan.clone());
+        let verdict = check_definition_of_ready(&browser);
+        assert!(!verdict.approved, "no waiver yet: {verdict:?}");
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("browser E2E")),
+            "{verdict:?}"
+        );
+
+        // A waiver with an empty reason is invalid and does not accept manual
+        // smoke.
+        let _ = browser.record_browser_verification("alice", waiver("   "));
+        let verdict = check_definition_of_ready(&browser);
+        assert!(!verdict.approved, "invalid waiver: {verdict:?}");
+
+        let _ = browser.record_browser_verification("alice", waiver("browser runtime unavailable"));
+        let verdict = check_definition_of_ready(&browser);
+        assert!(verdict.approved, "valid waiver: {verdict:?}");
+
+        // With a valid waiver the plan still records the manual smoke plan and
+        // evidence instead of omitting the browser entry or leaving it blank.
+        let mut missing_manual_plan = browser.clone();
+        let mut plan_without_e2e = plan.clone();
+        plan_without_e2e.e2e = None;
+        missing_manual_plan.attach_verification_plan(plan_without_e2e);
+        let verdict = check_definition_of_ready(&missing_manual_plan);
+        assert!(!verdict.approved, "{verdict:?}");
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("manual browser smoke plan")),
+            "{verdict:?}"
+        );
+
+        let mut empty_manual_evidence = browser.clone();
+        let mut plan_without_evidence = plan.clone();
+        if let Some(e2e) = plan_without_evidence.e2e.as_mut() {
+            e2e.evidence.clear();
+        }
+        empty_manual_evidence.attach_verification_plan(plan_without_evidence);
+        let verdict = check_definition_of_ready(&empty_manual_evidence);
+        assert!(!verdict.approved, "{verdict:?}");
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("manual smoke plan and evidence")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn dor_keeps_host_e2e_distinct_from_browser_e2e() {
+        let mut ticket = dor_ready_ticket();
+        ticket.dashboard_facing = true;
+        let mut plan = passing_verification_plan(true);
+        plan.host_e2e = Some(planned_suite("host-e2e"));
+        plan.e2e = None;
+        ticket.attach_verification_plan(plan.clone());
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(!verdict.approved, "{verdict:?}");
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("browser E2E")),
+            "{verdict:?}"
+        );
+
+        plan.e2e = Some(planned_suite("e2e"));
+        ticket.attach_verification_plan(plan);
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(verdict.approved, "{verdict:?}");
+    }
+
+    #[test]
+    fn dod_rejects_host_harness_results_labelled_browser_e2e() {
+        let mut ticket = verifying_ticket();
+        ticket.dashboard_facing = true;
+        ticket.attach_verification_plan(passing_verification_plan(true));
+        ticket.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        ticket.record_lifecycle(passing_lifecycle(CHANGE_ID));
+        let mut results = passing_results(true);
+        let e2e = results.e2e.as_mut().unwrap();
+        e2e.browser_engine = None;
+        e2e.browser_runner_evidence = None;
+        e2e.summary = "Node fake-DOM scenarios passed".to_string();
+        ticket.attach_test_results(results);
+        let verdict = check_definition_of_done(&ticket);
+        assert!(!verdict.approved, "{verdict:?}");
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(
+            joined.contains("browser engine")
+                && joined.contains("browser-runner evidence")
+                && joined.contains("browser verification"),
+            "{joined}"
+        );
+
+        // A distinct host E2E result does not satisfy browser verification.
+        let mut host_only = verifying_ticket();
+        host_only.dashboard_facing = true;
+        host_only.attach_verification_plan(passing_verification_plan(true));
+        host_only.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        host_only.record_lifecycle(passing_lifecycle(CHANGE_ID));
+        let mut results = passing_results(false);
+        results.host_e2e = Some(passing_suite("Node harness passed"));
+        host_only.attach_test_results(results);
+        let verdict = check_definition_of_done(&host_only);
+        assert!(!verdict.approved, "{verdict:?}");
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("browser verification")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn dod_human_browser_signoff_or_waiver_satisfies_browser_verification() {
+        let mut signed = verifying_ticket();
+        signed.dashboard_facing = true;
+        signed.attach_verification_plan(passing_verification_plan(true));
+        signed.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        signed.record_lifecycle(passing_lifecycle(CHANGE_ID));
+        signed.attach_test_results(passing_results(false));
+        let verdict = check_definition_of_done(&signed);
+        assert!(!verdict.approved);
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(
+            joined.contains("browser verification") && joined.contains("satisfied"),
+            "{joined}"
+        );
+
+        let _ = signed.record_browser_verification(
+            "alice",
+            manual_smoke(Some("openspec/changes/add-login/evidence/manual-smoke.md")),
+        );
+        assert!(check_definition_of_done(&signed).approved);
+
+        // A host harness relabelled as browser E2E is still rejected even when
+        // a valid human browser sign-off is present.
+        let mut signed_fake_browser = signed.clone();
+        let mut fake_results = passing_results(true);
+        fake_results.e2e = Some(passing_suite("host DOM harness passed"));
+        signed_fake_browser.attach_test_results(fake_results);
+        let verdict = check_definition_of_done(&signed_fake_browser);
+        assert!(!verdict.approved, "{verdict:?}");
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("browser engine")),
+            "{verdict:?}"
+        );
+
+        // A sign-off with an escaping path is not valid human verification.
+        let mut bad_path = verifying_ticket();
+        bad_path.dashboard_facing = true;
+        bad_path.attach_verification_plan(passing_verification_plan(true));
+        bad_path.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        bad_path.record_lifecycle(passing_lifecycle(CHANGE_ID));
+        bad_path.attach_test_results(passing_results(false));
+        let _ = bad_path.record_browser_verification("alice", manual_smoke(Some("/tmp/smoke.md")));
+        let verdict = check_definition_of_done(&bad_path);
+        assert!(!verdict.approved, "{verdict:?}");
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("valid human manual-smoke sign-off")),
+            "{verdict:?}"
+        );
+
+        let mut waived = verifying_ticket();
+        waived.dashboard_facing = true;
+        waived.attach_verification_plan(passing_verification_plan(true));
+        waived.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        waived.record_lifecycle(passing_lifecycle(CHANGE_ID));
+        waived.attach_test_results(passing_results(false));
+        let _ = waived.record_browser_verification(
+            "alice",
+            waiver("browser runtime unavailable in the execution environment"),
+        );
+        assert!(check_definition_of_done(&waived).approved);
+
+        // Agent-authored test text is never the human decision.
+        let mut agent_text = verifying_ticket();
+        agent_text.dashboard_facing = true;
+        agent_text.attach_verification_plan(passing_verification_plan(true));
+        agent_text.attach_intent_proof(passing_intent_proof(CHANGE_ID));
+        agent_text.record_lifecycle(passing_lifecycle(CHANGE_ID));
+        let mut results = passing_results(false);
+        results.residual_risk =
+            Some("manual browser smoke outstanding — agent claims sign-off".to_string());
+        agent_text.attach_test_results(results);
+        let verdict = check_definition_of_done(&agent_text);
+        assert!(!verdict.approved, "{verdict:?}");
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("browser verification")),
+            "{verdict:?}"
+        );
+        assert!(agent_text.browser_verification.is_none());
+    }
+
+    #[test]
+    fn legacy_verification_inputs_decode_with_new_fields_defaulted() {
+        let plan_raw = r#"{
+            "unit": {"command":"cargo test","runnable":true,"evidence":"dry-run confirmed","test_paths":["tests/unit.rs"]},
+            "integration": {"command":"cargo test --integration","runnable":true,"evidence":"dry-run confirmed","test_paths":["tests/integration.rs"]},
+            "environment": "legacy execution environment"
+        }"#;
+        let plan: VerificationPlan = serde_json::from_str(plan_raw).unwrap();
+        assert_eq!(plan.browser_facing, None);
+        assert!(plan.host_e2e.is_none());
+        assert!(plan.e2e.is_none());
+
+        let results_raw = r#"{
+            "unit": {"passed":true,"summary":"12 passed","output_ref":"evidence/unit.log","status":"executed","evidence":["tests/unit.rs"]},
+            "integration": {"passed":true,"summary":"5 passed","output_ref":"evidence/integration.log","status":"executed","evidence":["tests/integration.rs"]}
+        }"#;
+        let results: TestResults = serde_json::from_str(results_raw).unwrap();
+        assert!(results.host_e2e.is_none());
+        assert!(results.e2e.is_none());
+        let unit = results.unit.unwrap();
+        assert!(unit.browser_engine.is_none());
+        assert!(unit.browser_runner_evidence.is_none());
+
+        let mut legacy_ticket = serde_json::to_value(Ticket::new("legacy")).unwrap();
+        let object = legacy_ticket.as_object_mut().unwrap();
+        object.remove("environment_preflight");
+        object.remove("browser_verification");
+        let decoded: Ticket = serde_json::from_value(legacy_ticket).unwrap();
+        assert!(decoded.environment_preflight.is_none());
+        assert!(decoded.browser_verification.is_none());
     }
 }

@@ -32,7 +32,7 @@ const ENV_HOST_BRIDGE_TCP: &str = "UNICRON_HOST_BRIDGE_TCP";
 const ENV_DOCKER_BIN: &str = "UNICRON_DOCKER_BIN";
 
 const DEFAULT_PROJECTS_ROOT: &str = "/projects";
-const DEFAULT_PROJECTS_HOST_PATH: &str = "~/project";
+const DEFAULT_PROJECTS_HOST_PATH: &str = "~/projects";
 const DEFAULT_HOST_TOOLS_DIR: &str = "~/.local/share/unicron-host-tools";
 #[cfg(unix)]
 const CONTAINER_SOCKET_MOUNT: &str = "/run/unicron-host-tools";
@@ -1054,7 +1054,7 @@ mod tests {
         );
         assert_eq!(
             plan.maps,
-            vec!["/projects=/home/operator/project".to_string()]
+            vec!["/projects=/home/operator/projects".to_string()]
         );
         assert_eq!(plan.token, None);
         assert_eq!(plan.docker_bin, "docker");

@@ -1338,6 +1338,13 @@ esac
                 .count(),
             1
         );
+        assert_eq!(
+            exclude
+                .matches(unicron_config::LOOKUP_LIBRARY_EXCLUDE_ENTRY)
+                .count(),
+            1,
+            "fresh bootstrap installs the lookup library exclusion once: {exclude}"
+        );
         assert!(project.join("openspec/config.yaml").is_file());
         assert!(project.join(".codegraph/codegraph.db").is_file());
         assert!(project.join("opencode.jsonc").is_file());
@@ -1487,10 +1494,11 @@ esac
         assert_eq!(
             exclude,
             format!(
-                "# existing\n*.log\n{}\n",
-                unicron_config::PROJECT_MEMORY_EXCLUDE_ENTRY
+                "# existing\n*.log\n{}\n{}\n",
+                unicron_config::PROJECT_MEMORY_EXCLUDE_ENTRY,
+                unicron_config::LOOKUP_LIBRARY_EXCLUDE_ENTRY
             ),
-            "backfill adds the memory exclusion without dropping or duplicating lines"
+            "backfill adds memory and lookup exclusions without dropping or duplicating lines"
         );
         let second = bootstrap.ensure(&project).await.expect("second backfill");
         assert!(second.performed.is_empty(), "{second:?}");
@@ -1600,6 +1608,12 @@ esac
             exclude
                 .lines()
                 .any(|line| line.trim() == unicron_config::PROJECT_MEMORY_EXCLUDE_ENTRY),
+            "{exclude}"
+        );
+        assert!(
+            exclude
+                .lines()
+                .any(|line| line.trim() == unicron_config::LOOKUP_LIBRARY_EXCLUDE_ENTRY),
             "{exclude}"
         );
     }

@@ -7,7 +7,8 @@ use std::path::Path;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use unicron_core::{
-    ActorRole, BestPracticesAudit, BlockInfo, EscalationCase, EventKind, GateKind, Intake,
+    ActorRole, BestPracticesAudit, BlockInfo, BrowserVerification, EnvironmentPreflight,
+    EscalationCase, EventKind, GateKind, HostToolInstallItem, HostToolInstallRequest, Intake,
     IntentProofResult, LifecycleReport, PlannedSuite, QaAdherence, Status, StepOutcome,
     SuiteResult, SuiteStatus, TOOL_ERROR_MAX_CHARS, TOOL_INPUT_MAX_CHARS, TOOL_OUTPUT_MAX_CHARS,
     Ticket, TranscriptEntry, TranscriptModel as CoreTranscriptModel, TranscriptToolCall,
@@ -22,13 +23,53 @@ use unicron_opencode_client::types::session::{ListOrder, MessageListQuery, Model
 use unicron_opencode_client::{ActiveSessions, OpenCodeClient};
 
 use crate::dto::{
-    BestPracticesAuditInfo, BlockedInfo, HostToolInstallInfo, IntakeInfo, IntentClaimDto,
-    IntentProofDto, KeptPieceInfo, LifecycleDto, MutationError, OmittedPieceInfo, PlannedSuiteDto,
-    PracticeAttestationInfo, ProofArtifactDto, QaAdherenceInfo, SuiteResultDto, TranscriptMessage,
-    TranscriptModel, TranscriptPart, VerificationPlanDto, compare_transcript_timestamps,
+    AttestationWarningInfo, BestPracticesAuditInfo, BlockedInfo, BrowserVerificationDto,
+    CompactAttestationInfo, EnvironmentPreflightDto, HostToolInstallInfo, HostToolInstallItemInfo,
+    IntakeInfo, IntentClaimDto, IntentProofDto, KeptPieceInfo, LifecycleDto, MutationError,
+    OmittedPieceInfo, PlannedSuiteDto, PracticeAttestationInfo, ProbedExecutableDto,
+    ProofArtifactDto, QaAdherenceInfo, SuiteResultDto, TranscriptMessage, TranscriptModel,
+    TranscriptPart, TurnLatencyInfo, VerificationPlanDto, compare_transcript_timestamps,
 };
 
+fn host_tool_install_info(request: &HostToolInstallRequest) -> HostToolInstallInfo {
+    HostToolInstallInfo {
+        tool: request.tool.clone(),
+        package_manager: request.package_manager.clone(),
+        packages: request.packages.clone(),
+        install_command: request.install_command.clone(),
+        requires_approval: request.requires_approval,
+        sudo_required: request.sudo_required,
+        reason: request.reason.clone(),
+    }
+}
+
+fn host_tool_install_item_info(item: &HostToolInstallItem) -> HostToolInstallItemInfo {
+    HostToolInstallItemInfo {
+        tool: item.tool.clone(),
+        plan: item.plan.as_ref().map(host_tool_install_info),
+        manual_guidance: item.manual_guidance.clone(),
+    }
+}
+
 pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
+    let host_tool = blocked.host_tool.as_ref().map(host_tool_install_info);
+    let mut host_tools: Vec<HostToolInstallItemInfo> = blocked
+        .host_tools
+        .iter()
+        .map(host_tool_install_item_info)
+        .collect();
+    // Older blocks and single-tool callers only carry the legacy request;
+    // synthesize the one-item list so the UI always renders the summarized
+    // list shape.
+    if host_tools.is_empty()
+        && let Some(request) = blocked.host_tool.as_ref()
+    {
+        host_tools.push(HostToolInstallItemInfo {
+            tool: request.tool.clone(),
+            plan: Some(host_tool_install_info(request)),
+            manual_guidance: None,
+        });
+    }
     BlockedInfo {
         case: case_slug(blocked.case).to_string(),
         case_label: blocked.case.label().to_string(),
@@ -36,18 +77,8 @@ pub(super) fn blocked_info(blocked: &BlockInfo) -> BlockedInfo {
         evidence: blocked.evidence.clone(),
         prior_status: blocked.prior_status.to_string(),
         blocked_at: blocked.blocked_at.to_rfc3339(),
-        host_tool: blocked
-            .host_tool
-            .as_ref()
-            .map(|request| HostToolInstallInfo {
-                tool: request.tool.clone(),
-                package_manager: request.package_manager.clone(),
-                packages: request.packages.clone(),
-                install_command: request.install_command.clone(),
-                requires_approval: request.requires_approval,
-                sudo_required: request.sudo_required,
-                reason: request.reason.clone(),
-            }),
+        host_tool,
+        host_tools,
     }
 }
 
@@ -62,6 +93,8 @@ pub(super) fn suite_result(suite: &SuiteResult) -> SuiteResultDto {
         status: suite_status_slug(suite.status).to_string(),
         evidence: suite.evidence.clone(),
         residual_risk: suite.residual_risk.clone(),
+        browser_engine: suite.browser_engine.clone(),
+        browser_runner_evidence: suite.browser_runner_evidence.clone(),
     }
 }
 
@@ -87,10 +120,46 @@ fn planned_suite_dto(suite: &PlannedSuite) -> PlannedSuiteDto {
 /// The planned verification capability's wire mirror.
 pub(super) fn verification_plan(plan: &VerificationPlan) -> VerificationPlanDto {
     VerificationPlanDto {
+        browser_facing: plan.browser_facing,
         unit: plan.unit.as_ref().map(planned_suite_dto),
         integration: plan.integration.as_ref().map(planned_suite_dto),
+        host_e2e: plan.host_e2e.as_ref().map(planned_suite_dto),
         e2e: plan.e2e.as_ref().map(planned_suite_dto),
         environment: plan.environment.clone(),
+    }
+}
+
+/// The canonical environment preflight summary's wire mirror.
+pub(super) fn environment_preflight(preflight: &EnvironmentPreflight) -> EnvironmentPreflightDto {
+    EnvironmentPreflightDto {
+        schema: preflight.schema.clone(),
+        environment: preflight.environment.clone(),
+        tools: preflight
+            .tools
+            .iter()
+            .map(|tool| ProbedExecutableDto {
+                name: tool.name.clone(),
+                available: tool.available,
+                path: tool.path.clone(),
+                version: tool.version.clone(),
+                probe_command: tool.probe_command.clone(),
+                exit_code: tool.exit_code,
+                probe_output: tool.probe_output.clone(),
+            })
+            .collect(),
+        missing_required: preflight.missing_required.clone(),
+    }
+}
+
+/// The human browser-verification decision's wire mirror.
+pub(super) fn browser_verification(verification: &BrowserVerification) -> BrowserVerificationDto {
+    BrowserVerificationDto {
+        status: verification.status.as_str().to_string(),
+        actor: verification.actor.clone(),
+        recorded_at: verification.recorded_at.to_rfc3339(),
+        summary: verification.summary.clone(),
+        evidence_path: verification.evidence_path.clone(),
+        waiver_reason: verification.waiver_reason.clone(),
     }
 }
 
@@ -146,6 +215,7 @@ pub(super) fn intent_proof(proof: &IntentProofResult) -> IntentProofDto {
         error: proof.error.clone(),
         lean_version: proof.lean_version.clone(),
         output: proof.output.clone(),
+        proof_kind: proof.proof_kind.clone(),
     }
 }
 
@@ -172,10 +242,41 @@ fn best_practices_audit(audit: &BestPracticesAudit) -> BestPracticesAuditInfo {
         task_effort: audit.task_effort.clone(),
         selection_model: audit.selection_model.clone(),
         selection_effort: audit.selection_effort.clone(),
+        bundle_fingerprint: audit.bundle_fingerprint.clone(),
+        bundle_manifest: audit.bundle_manifest.clone(),
         memory_version: audit.memory_version.clone(),
         memory_path: audit.memory_path.clone(),
         memory_reused: audit.memory_reused,
         memory_rebuilt: audit.memory_rebuilt,
+        base_memory_path: audit.base_memory_path.clone(),
+        base_memory_reused: audit.base_memory_reused,
+        base_memory_rebuilt: audit.base_memory_rebuilt,
+        role_memory_path: audit.role_memory_path.clone(),
+        role_memory_reused: audit.role_memory_reused,
+        role_memory_rebuilt: audit.role_memory_rebuilt,
+        compact_attestations: audit
+            .compact_attestations
+            .iter()
+            .map(|attestation| CompactAttestationInfo {
+                piece_id: attestation.piece_id.clone(),
+                status: attestation.status.as_str().to_string(),
+                detail: attestation.detail.clone(),
+            })
+            .collect(),
+        compact_attestation_warnings: audit
+            .compact_attestation_warnings
+            .iter()
+            .map(|warning| AttestationWarningInfo {
+                kind: serde_json::to_value(warning.kind)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "malformed".to_string()),
+                piece_id: warning.piece_id.clone(),
+                message: warning.message.clone(),
+                line: warning.line.clone(),
+            })
+            .collect(),
+        compact_report_missing: audit.compact_report_missing,
         selected_documents: audit.selected_documents.clone(),
         requested_pieces: audit.requested_pieces.clone(),
         kept_pieces: audit
@@ -218,6 +319,14 @@ fn best_practices_audit(audit: &BestPracticesAudit) -> BestPracticesAuditInfo {
                 status: "missing".to_string(),
                 detail: None,
             },
+        }),
+        step_duration_ms: audit.step_duration_ms,
+        queue_wait_ms: audit.queue_wait_ms,
+        turn_latency: audit.turn_latency.as_ref().map(|latency| TurnLatencyInfo {
+            assistant_turns: latency.assistant_turns,
+            median_gap_ms: latency.median_gap_ms,
+            p90_gap_ms: latency.p90_gap_ms,
+            max_gap_ms: latency.max_gap_ms,
         }),
         timestamp: audit.timestamp.to_rfc3339(),
     }
@@ -2081,6 +2190,102 @@ mod tests {
             context.at, opened_at,
             "falls back to earliest entry timestamp"
         );
+    }
+
+    #[test]
+    fn blocked_info_maps_host_tool_list_and_legacy_request_fallback() {
+        let plan = HostToolInstallRequest {
+            tool: "zip".to_string(),
+            package_manager: "apt-get".to_string(),
+            packages: vec!["zip".to_string()],
+            install_command: "sudo apt-get install -y --no-install-recommends zip".to_string(),
+            requires_approval: true,
+            sudo_required: true,
+            reason: Some("needs sudo".to_string()),
+        };
+        let guidance =
+            "unsupported host tool `ripgrep`: no known package mapping; install manually";
+        let blocked_at = chrono::Utc::now();
+        let list_block = BlockInfo {
+            case: EscalationCase::HostToolInstallation,
+            reason: "missing `zip` and `ripgrep`".to_string(),
+            evidence: vec!["host-tool:zip".to_string(), "host-tool:ripgrep".to_string()],
+            prior_status: Status::Verifying,
+            blocked_at,
+            host_tool: None,
+            host_tools: vec![
+                HostToolInstallItem::planned("zip", plan.clone()),
+                HostToolInstallItem::manual("ripgrep", guidance),
+            ],
+        };
+        let mapped = blocked_info(&list_block);
+        assert!(mapped.host_tool.is_none());
+        assert_eq!(mapped.host_tools.len(), 2);
+        assert_eq!(mapped.host_tools[0].tool, "zip");
+        let mapped_plan = mapped.host_tools[0].plan.as_ref().expect("planned item");
+        assert_eq!(mapped_plan.tool, "zip");
+        assert_eq!(mapped_plan.package_manager, "apt-get");
+        assert_eq!(mapped_plan.packages, vec!["zip"]);
+        assert_eq!(
+            mapped_plan.install_command,
+            "sudo apt-get install -y --no-install-recommends zip"
+        );
+        assert!(mapped_plan.requires_approval);
+        assert!(mapped_plan.sudo_required);
+        assert_eq!(mapped_plan.reason.as_deref(), Some("needs sudo"));
+        assert!(mapped.host_tools[0].manual_guidance.is_none());
+        assert_eq!(mapped.host_tools[1].tool, "ripgrep");
+        assert!(mapped.host_tools[1].plan.is_none());
+        assert_eq!(
+            mapped.host_tools[1].manual_guidance.as_deref(),
+            Some(guidance)
+        );
+
+        // Legacy single-request blocks still map the legacy field and
+        // synthesize a one-item list for the list renderer.
+        let legacy_block = BlockInfo {
+            case: EscalationCase::HostToolInstallation,
+            reason: "missing `zip`".to_string(),
+            evidence: Vec::new(),
+            prior_status: Status::Verifying,
+            blocked_at,
+            host_tool: Some(plan.clone()),
+            host_tools: Vec::new(),
+        };
+        let legacy = blocked_info(&legacy_block);
+        let legacy_request = legacy.host_tool.as_ref().expect("legacy host_tool");
+        assert_eq!(legacy_request.tool, "zip");
+        assert_eq!(legacy.host_tools.len(), 1);
+        assert_eq!(legacy.host_tools[0].tool, "zip");
+        assert_eq!(
+            legacy.host_tools[0]
+                .plan
+                .as_ref()
+                .map(|plan| plan.install_command.as_str()),
+            Some("sudo apt-get install -y --no-install-recommends zip")
+        );
+        assert!(legacy.host_tools[0].manual_guidance.is_none());
+
+        // Older BlockedInfo payloads without the new list still decode.
+        let decoded: BlockedInfo = serde_json::from_value(json!({
+            "case": "host_tool_installation",
+            "case_label": "host tool installation",
+            "reason": "missing `zip`",
+            "evidence": [],
+            "prior_status": "verifying",
+            "blocked_at": blocked_at.to_rfc3339(),
+            "host_tool": {
+                "tool": "zip",
+                "package_manager": "apt-get",
+                "packages": ["zip"],
+                "install_command": "sudo apt-get install -y --no-install-recommends zip",
+                "requires_approval": true,
+                "sudo_required": true
+            }
+        }))
+        .expect("legacy blocked info payload");
+        assert!(decoded.host_tools.is_empty());
+        assert_eq!(decoded.host_tool.expect("legacy request").tool, "zip");
     }
 
     #[test]

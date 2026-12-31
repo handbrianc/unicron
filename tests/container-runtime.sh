@@ -67,7 +67,7 @@ UNICRON_PROJECTS_HOST_PATH=projects UNICRON_UID=23457 UNICRON_GID=34568 \
         --entrypoint /bin/sh projects-init -ec 'chown -R "$PROJECTS_UID:$PROJECTS_GID" /volume'
 docker run --rm -v "$volume:/volume" alpine:3.22 sh -ec \
     'test "$(stat -c %u:%g /volume/project/file)" = 23457:34568'
-UNICRON_PROJECTS_HOST_PATH=./project UNICRON_UID=23458 UNICRON_GID=34569 \
+UNICRON_PROJECTS_HOST_PATH=./projects UNICRON_UID=23458 UNICRON_GID=34569 \
     docker compose -p "$project" run --rm --no-deps projects-init
 docker run --rm -v "$volume:/volume" alpine:3.22 sh -ec \
     'test "$(stat -c %u:%g /volume)" = 23457:34568'

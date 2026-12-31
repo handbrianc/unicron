@@ -95,6 +95,43 @@ pub struct HostToolInstallRequest {
     pub reason: Option<String>,
 }
 
+/// One identified missing host executable in a blocked ticket's summarized
+/// installation request. When the host has a curated package mapping the item
+/// carries the typed install plan; otherwise it names the manual guidance the
+/// operator needs to install the executable on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostToolInstallItem {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<HostToolInstallRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_guidance: Option<String>,
+}
+
+impl HostToolInstallItem {
+    pub fn planned(tool: impl Into<String>, plan: HostToolInstallRequest) -> Self {
+        Self {
+            tool: tool.into(),
+            plan: Some(plan),
+            manual_guidance: None,
+        }
+    }
+
+    pub fn manual(tool: impl Into<String>, guidance: impl Into<String>) -> Self {
+        Self {
+            tool: tool.into(),
+            plan: None,
+            manual_guidance: Some(guidance.into()),
+        }
+    }
+
+    /// True when no automatic install plan exists and the operator must install
+    /// the executable manually on the host.
+    pub fn is_manual(&self) -> bool {
+        self.manual_guidance.is_some() || self.plan.is_none()
+    }
+}
+
 /// An escalation to be applied: the case, the human-readable reason, and any
 /// evidence (links, session ids, contradictory change ids) to attach.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,8 +139,14 @@ pub struct Escalation {
     pub case: EscalationCase,
     pub reason: String,
     pub evidence: Vec<String>,
+    /// Legacy single-tool install request; kept for older stored rows and
+    /// single-plan escalations. New callers populate `host_tools` instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_tool: Option<HostToolInstallRequest>,
+    /// Summarized list of identified missing host executables and their install
+    /// plans or manual guidance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_tools: Vec<HostToolInstallItem>,
 }
 
 impl Escalation {
@@ -113,6 +156,7 @@ impl Escalation {
             reason: reason.into(),
             evidence: Vec::new(),
             host_tool: None,
+            host_tools: Vec::new(),
         }
     }
 
@@ -122,7 +166,22 @@ impl Escalation {
     }
 
     pub fn with_host_tool(mut self, host_tool: HostToolInstallRequest) -> Self {
+        self.host_tools = vec![HostToolInstallItem::planned(
+            host_tool.tool.clone(),
+            host_tool.clone(),
+        )];
         self.host_tool = Some(host_tool);
+        self
+    }
+
+    pub fn with_host_tools(mut self, host_tools: Vec<HostToolInstallItem>) -> Self {
+        if host_tools.len() == 1
+            && host_tools[0].plan.is_some()
+            && host_tools[0].manual_guidance.is_none()
+        {
+            self.host_tool = host_tools[0].plan.clone();
+        }
+        self.host_tools = host_tools;
         self
     }
 }
@@ -153,6 +212,7 @@ pub fn escalate(
         reason: escalation.reason.clone(),
         evidence: escalation.evidence.clone(),
         host_tool: escalation.host_tool.clone(),
+        host_tools: escalation.host_tools.clone(),
         prior_status: from,
         blocked_at: time::now(),
     });
@@ -455,6 +515,7 @@ mod tests {
         ticket.attach_test_results(TestResults {
             unit: Some(passing_suite("12 passed")),
             integration: Some(failing_suite("2 failed", Some("run://42".to_string()))),
+            host_e2e: None,
             e2e: None,
             residual_risk: None,
         });
@@ -576,6 +637,56 @@ mod tests {
         assert_eq!(decoded.blocked, ticket.blocked);
     }
 
+    #[test]
+    fn host_tool_list_round_trips_and_legacy_block_decodes() {
+        let mut ticket = verifying_ticket();
+        let zip_plan = HostToolInstallRequest {
+            tool: "zip".to_string(),
+            package_manager: "apt-get".to_string(),
+            packages: vec!["zip".to_string()],
+            install_command: "sudo apt-get install -y --no-install-recommends zip".to_string(),
+            requires_approval: true,
+            sudo_required: true,
+            reason: None,
+        };
+        let planned = HostToolInstallItem::planned("zip", zip_plan);
+        let manual = HostToolInstallItem::manual(
+            "wasm-bindgen",
+            "unsupported host tool `wasm-bindgen`: install it manually on the host PATH",
+        );
+        assert!(!planned.is_manual());
+        assert!(manual.is_manual());
+        let escalation = Escalation::new(
+            EscalationCase::HostToolInstallation,
+            "missing host tools require permission to install on the host",
+        )
+        .with_host_tools(vec![planned.clone(), manual.clone()]);
+        escalate(&mut ticket, escalation, Actor::system()).unwrap();
+        let blocked = ticket.blocked.as_ref().expect("block info");
+        assert_eq!(blocked.host_tools, vec![planned, manual]);
+        assert!(
+            blocked.host_tool.is_none(),
+            "a multi-item list does not masquerade as one legacy request"
+        );
+        let json = serde_json::to_string(&ticket).unwrap();
+        let decoded: Ticket = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.blocked, ticket.blocked);
+
+        // Older stored blocks carry only the single legacy request field.
+        let single_plan = blocked.host_tools[0].plan.clone().expect("zip plan");
+        let mut legacy_value = serde_json::to_value(blocked).unwrap();
+        let object = legacy_value.as_object_mut().expect("block object");
+        object.remove("host_tools");
+        object.insert(
+            "host_tool".to_string(),
+            serde_json::to_value(single_plan).unwrap(),
+        );
+        let decoded_block: BlockInfo =
+            serde_json::from_value(legacy_value).expect("legacy block decodes");
+        assert!(decoded_block.host_tool.is_some());
+        assert!(decoded_block.host_tools.is_empty());
+    }
+
     fn assert_blocked(
         ticket: &Ticket,
         case: EscalationCase,
@@ -668,6 +779,7 @@ mod tests {
         ticket.attach_test_results(TestResults {
             unit: Some(failing_suite("1 failed", None)),
             integration: Some(failing_suite("2 failed", Some("run://7".to_string()))),
+            host_e2e: None,
             e2e: None,
             residual_risk: None,
         });
@@ -696,6 +808,7 @@ mod tests {
         implementing.attach_test_results(TestResults {
             unit: Some(failing_suite("1 failed", None)),
             integration: None,
+            host_e2e: None,
             e2e: None,
             residual_risk: None,
         });

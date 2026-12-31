@@ -132,6 +132,39 @@ pub async fn approve_ticket(id: String) -> Result<TicketSummary, MutationError> 
     services()?.approve(id, DASHBOARD_ACTOR).await
 }
 
+/// Record a human browser-verification decision (manual smoke sign-off or
+/// waiver) for a browser-facing ticket.
+#[server(prefix = "/fn", endpoint = "record_browser_verification")]
+pub async fn record_browser_verification(
+    id: String,
+    status: String,
+    summary: String,
+    evidence_path: Option<String>,
+    waiver_reason: Option<String>,
+) -> Result<TicketSummary, MutationError> {
+    let id = parse_ticket_id(&id)?;
+    let status = match status.as_str() {
+        "manual_smoke_passed" => unicron_core::BrowserVerificationStatus::ManualSmokePassed,
+        "waived" => unicron_core::BrowserVerificationStatus::Waived,
+        _ => {
+            return Err(MutationError::new(
+                "invalid_input",
+                "unknown browser verification status",
+            ));
+        }
+    };
+    services()?
+        .record_browser_verification(
+            id,
+            DASHBOARD_ACTOR,
+            status,
+            &summary,
+            evidence_path.as_deref(),
+            waiver_reason.as_deref(),
+        )
+        .await
+}
+
 /// Approve a blocked ticket's pending host tool installation. The optional
 /// sudo password is sent only for this request and is never stored or echoed.
 #[server(prefix = "/fn", endpoint = "approve_host_tool_install")]

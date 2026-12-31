@@ -8,6 +8,7 @@
 //! See `openspec/changes/establish-factory-baseline/specs/factory-configuration/`.
 
 pub mod agents;
+pub mod bundle;
 pub mod config;
 pub mod error;
 pub mod library;
@@ -18,23 +19,26 @@ pub mod role;
 pub mod sidecar;
 
 pub use agents::{AGENT_DIR, InstalledAgents, install_agent_definitions};
+pub use bundle::{BUNDLE_SCHEMA, BundleManifest, BundlePiece, ResolvedBundles, ResolvedRoleBundle};
 pub use config::{
     CONFIG_FILE_NAME, Config, ConfigSources, DEFAULT_BIND, DEFAULT_MODEL, DEFAULT_NATS_URL,
     DEFAULT_OPENCODE_BASE_URL, DEFAULT_PG_MAX_CONNECTIONS, DEFAULT_POSTGRES_URL, DefaultsConfig,
     ENV_BIND, ENV_DATABASE_URL, ENV_DEFAULT_MODEL, ENV_NATS_URL, ENV_OPENCODE_BASE_URL,
     ENV_PG_MAX_CONNECTIONS, ENV_PROJECT_PATH, ENV_PROJECTS_ROOT, ENV_RUNNER_POLL_MS, ENV_TERMINAL,
-    ENV_TERMINAL_ALLOWED_HOSTS, EndpointsConfig, EnvSource, ModelSource, OrchestrationConfig,
-    ProcessEnv, ProjectConfig, ProjectsConfig, RoleConfig, RolesConfig, SelectionModelSource,
-    ServerConfig, SidecarConfig, StaticEnv, ValueSource, pg_max_connections, runner_poll_ms,
-    terminal_allowed_hosts, terminal_enabled,
+    ENV_TERMINAL_ALLOWED_HOSTS, EndpointsConfig, EnvSource, IgnoredSelectionModel, ModelSource,
+    OrchestrationConfig, ProcessEnv, ProjectConfig, ProjectsConfig, RoleConfig, RolesConfig,
+    SelectionModelSource, ServerConfig, SidecarConfig, StaticEnv, ValueSource, pg_max_connections,
+    runner_poll_ms, terminal_allowed_hosts, terminal_enabled,
 };
 pub use error::ConfigError;
 pub use library::{SidecarDocument, SidecarLibrary, SidecarPiece, SidecarSection};
 pub use memory::{
-    BestPracticesProvider, MemoryPiece, PROJECT_MEMORY_DIR, PROJECT_MEMORY_EXCLUDE_ENTRY,
+    BestPracticesProvider, LOOKUP_LIBRARY_DIR, LOOKUP_LIBRARY_EXCLUDE_ENTRY, LOOKUP_LIBRARY_PATH,
+    LookupLibrary, MemoryPiece, PROJECT_MEMORY_DIR, PROJECT_MEMORY_EXCLUDE_ENTRY,
     PROJECT_MEMORY_SCHEMA, ProjectMemory, ProjectMemoryMetadata, SidecarSourceProvider,
-    body_sha256, ensure_project_memory_git_exclude, memory_path, read_project_memory,
-    render_memory_body, write_project_memory,
+    base_memory_path, body_sha256, ensure_project_memory_git_exclude, lookup_library_path,
+    materialize_lookup_library, memory_path, read_base_project_memory, read_lookup_library,
+    read_project_memory, render_memory_body, write_project_memory,
 };
 pub use opencode::{
     DEFAULT_OPENCODE_BIN, DEFAULT_OPENCODE_USERNAME, DEFAULT_OPENCODE_WAIT, ENV_OPENCODE_AUTOSTART,

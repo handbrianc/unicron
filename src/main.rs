@@ -618,27 +618,22 @@ fn print_config_summary(config: &Config) -> Vec<String> {
         config.sources.bind.describe()
     );
 
+    for ignored in config.ignored_selection_models() {
+        println!(
+            "warning:      `{}` = `{}` ({}) is ignored; guardrails are built deterministically from the sidecar bundle manifest",
+            ignored.key, ignored.value, ignored.provenance
+        );
+    }
+
     println!("models:");
     println!("{}", format_default_model(config));
     for role in ROLES {
-        let (selection_model, selection_source) = config.selection_model_with_source(role);
         match config.effective_model_with_source(role) {
             Ok((model, source)) => {
                 println!("  {role:<28} {model} ({})", source.describe());
-                let effective_selection = selection_model.unwrap_or(model);
-                println!(
-                    "  {role:<28} selection: {effective_selection} ({})",
-                    selection_source.describe()
-                );
             }
             Err(error) => {
                 println!("  {role:<28} NOT CONFIGURED");
-                if let Some(selection) = selection_model {
-                    println!(
-                        "  {role:<28} selection: {selection} ({})",
-                        selection_source.describe()
-                    );
-                }
                 failures.push(error.to_string());
             }
         }
@@ -818,5 +813,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn runtime_image_contents_include_tee_and_diff() {
+        let dockerfile = include_str!("../Dockerfile");
+        let runtime_copy_list = dockerfile
+            .lines()
+            .find(|line| line.contains("for tool in awk base64"))
+            .expect("runtime utility copy loop exists");
+        let tools: Vec<&str> = runtime_copy_list
+            .split("for tool in ")
+            .nth(1)
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        assert!(tools.contains(&"tee"), "tee missing: {tools:?}");
+        assert!(tools.contains(&"diff"), "diff missing: {tools:?}");
+        assert!(
+            dockerfile.contains("/usr/bin/diff") && dockerfile.contains("/usr/bin/tee"),
+            "ELF dependency copy list must include diff and tee"
+        );
+        let shim_line = dockerfile
+            .lines()
+            .find(|line| line.contains("for tool in tar zip unzip"))
+            .expect("host-tool shim loop exists");
+        assert!(
+            !shim_line.contains("tee") && !shim_line.contains("diff"),
+            "tee/diff must be real utilities, not host-tool shims: {shim_line}"
+        );
     }
 }

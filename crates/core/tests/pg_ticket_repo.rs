@@ -14,7 +14,9 @@ use unicron_core::ports::TicketRepository;
 use unicron_core::test_support::{
     CHANGE_ID, PROPOSAL_TEXT, failing_intent_proof, passing_intent_proof, walk_to,
 };
-use unicron_core::ticket::{Intake, SuiteResult, TestResults};
+use unicron_core::ticket::{
+    BrowserVerification, BrowserVerificationStatus, Intake, SuiteResult, TestResults,
+};
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, DomainEvent, Escalation, EscalationCase, GateKind, Status,
     Ticket, TicketId, advance, escalate, record_failure, resume,
@@ -30,6 +32,9 @@ fn microsecond_precision(ticket: &mut Ticket) {
     }
     if let Some(verdict) = ticket.atomicity.as_mut() {
         verdict.decided_at = verdict.decided_at.trunc_subsecs(6);
+    }
+    if let Some(verification) = ticket.browser_verification.as_mut() {
+        verification.recorded_at = verification.recorded_at.trunc_subsecs(6);
     }
     if let Some(blocked) = ticket.blocked.as_mut() {
         blocked.blocked_at = blocked.blocked_at.trunc_subsecs(6);
@@ -63,6 +68,7 @@ fn dor_ready_ticket(title: &str) -> Ticket {
     );
     ticket.write_current_state_doc("current state: auth is hand-rolled per page");
     ticket.attach_verification_plan(unicron_core::test_support::passing_verification_plan(false));
+    ticket.attach_environment_preflight(unicron_core::test_support::passing_preflight());
     ticket
 }
 
@@ -80,10 +86,13 @@ fn passing_results(dashboard_facing: bool) -> TestResults {
         status: unicron_core::SuiteStatus::Executed,
         evidence: vec!["tests/verification.rs".to_string()],
         residual_risk: None,
+        browser_engine: None,
+        browser_runner_evidence: None,
     };
     TestResults {
         unit: Some(suite("12 passed")),
         integration: Some(suite("5 passed")),
+        host_e2e: None,
         e2e: dashboard_facing.then(|| suite("3 scenarios passed")),
         residual_risk: None,
     }
@@ -126,9 +135,22 @@ async fn saved_ticket_round_trips_every_field() {
             status: unicron_core::SuiteStatus::Executed,
             evidence: vec!["tests/integration.rs".to_string()],
             residual_risk: None,
+            browser_engine: None,
+            browser_runner_evidence: None,
         }),
         ..passing_results(true)
     });
+    ticket.record_browser_verification(
+        "alice",
+        BrowserVerification {
+            status: BrowserVerificationStatus::ManualSmokePassed,
+            actor: "alice".to_string(),
+            recorded_at: chrono::Utc::now(),
+            summary: "checked login flow in Chromium".to_string(),
+            evidence_path: Some("openspec/changes/add-login/evidence/manual-smoke.md".to_string()),
+            waiver_reason: None,
+        },
+    );
     ticket.record_lifecycle(unicron_core::test_support::passing_lifecycle(CHANGE_ID));
     ticket.attach_intent_proof(failing_intent_proof(CHANGE_ID, "unit suite failed"));
     ticket.record_agent_action(
@@ -217,6 +239,8 @@ async fn intake_round_trips_with_and_without_a_value() {
     repo.save(&mut bare).await.unwrap();
     let loaded = repo.get(bare.id).await.unwrap().expect("ticket found");
     assert!(loaded.intake.is_none(), "no intake in, no intake out");
+    assert_eq!(loaded.environment_preflight, None);
+    assert_eq!(loaded.browser_verification, None);
     assert_eq!(loaded, bare);
 
     db.dispose(pool).await;
@@ -298,6 +322,7 @@ async fn ticket_lifecycle_persists_through_the_pipeline() {
     );
     ticket.write_current_state_doc("current state: auth is hand-rolled per page");
     ticket.attach_verification_plan(unicron_core::test_support::passing_verification_plan(false));
+    ticket.attach_environment_preflight(unicron_core::test_support::passing_preflight());
     ticket.record_agent_action(
         Actor::agent(ActorRole::Gatekeeper, "gatekeeper-session"),
         "prepare definition of ready",

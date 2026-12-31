@@ -531,7 +531,7 @@ CodeGraph MCP server while the initial index is still building.
 
 The Compose deployment SHALL source the app and Lean verifier projects mounts
 from the host directory named by `UNICRON_PROJECTS_HOST_PATH` when set and
-non-empty, and SHALL default to `~/project` (the `project` directory under the
+non-empty, and SHALL default to `~/projects` (the `projects` directory under the
 home directory of the host running Compose) when the variable is unset or
 empty, bind-mounting that host directory into both services. The
 Docker-managed named volume `projects` SHALL remain available when
@@ -554,7 +554,7 @@ root for the app and the mount target and allowlisted root
 #### Scenario: Host path is unset or empty
 
 - **WHEN** `UNICRON_PROJECTS_HOST_PATH` is unset or empty
-- **THEN** the app and Lean verifier bind-mount the host's `~/project` directory (expanded to its absolute path) instead of using the named volume
+- **THEN** the app and Lean verifier bind-mount the host's `~/projects` directory (expanded to its absolute path) instead of using the named volume
 
 #### Scenario: Named volume is selected explicitly
 
@@ -972,3 +972,21 @@ document SHALL be injected as a fixed baseline for every role.
 - **WHEN** both a parent piece and one of its descendant pieces are selected
 - **THEN** the resolved selection includes the parent once and omits the
   duplicated descendant text
+
+### Requirement: Reconcile cadence is environment-configurable with a bounded default
+
+The reconcile loop cadence SHALL default to 5 seconds and SHALL remain
+overridable through the deployment-only `UNICRON_RECONCILE_MS` environment
+variable, matching the existing runtime tuning idiom. The shipped Compose
+configuration SHALL set `UNICRON_RECONCILE_MS` to 5000 so the default
+deployment does not reconcile every second.
+
+#### Scenario: Default reconcile cadence
+
+- **WHEN** `UNICRON_RECONCILE_MS` is unset and the server starts
+- **THEN** the reconcile loop runs at a 5-second cadence
+
+#### Scenario: Reconcile override
+
+- **WHEN** `UNICRON_RECONCILE_MS=500` is set and the server starts
+- **THEN** the reconcile loop runs at a 500-millisecond cadence

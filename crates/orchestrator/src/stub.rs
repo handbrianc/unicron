@@ -9,20 +9,19 @@
 //!
 //! `transcript()` synthesizes entries from the prompts recorded for the
 //! session so slice-after-prompt parsing works: every recorded prompt becomes
-//! a user entry. Tool-free prompts are classified strictly by fixed prompt
-//! openings (needfulness: `You are acting as the `; document/piece selection:
-//! their fixed selection openings, including the retained old openings), never
-//! by marker strings appearing anywhere in the prompt; they get a synthesized
-//! marker-line assistant reply (configurable via the setters) plus an idle
-//! `run succeeded` marker. A task prompt's user entry is followed by the
-//! scripted `set_transcript(...)` entries.
+//! a user entry. Tool-free prompts are classified strictly by the needfulness
+//! prompt opening (`You are acting as the `), never by marker strings
+//! appearing anywhere in the prompt; they get a synthesized needfulness
+//! reply (configurable via the setters) plus an idle `run succeeded` marker.
+//! A task prompt's user entry is followed by the scripted `set_transcript(...)`
+//! entries.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use unicron_core::{GatewayError, SessionGateway, SessionHandle, SessionRequest, TranscriptEntry};
 
-use crate::runner::{DOCUMENTS_PREFIX, NEEDFULNESS_PREFIX, PIECES_PREFIX, VERDICT_PREFIX};
+use crate::runner::{NEEDFULNESS_PREFIX, VERDICT_PREFIX};
 
 #[derive(Debug, Default)]
 struct Inner {
@@ -33,8 +32,6 @@ struct Inner {
     tool_free_prompts: Vec<String>,
     transcript: Vec<TranscriptEntry>,
     needfulness_reply: Option<String>,
-    documents_reply: Option<String>,
-    pieces_reply: Option<String>,
     open_error: Option<GatewayError>,
     tool_free_error: Option<GatewayError>,
     model_switches: Vec<(String, String)>,
@@ -108,18 +105,6 @@ impl StubSessionGateway {
     /// prompt (default `unicron-needfulness: needed`).
     pub fn set_needfulness_reply(&self, reply: impl Into<String>) {
         lock(&self.inner).needfulness_reply = Some(reply.into());
-    }
-
-    /// Overrides the synthesized assistant reply to the tool-free
-    /// document-selection prompt (default `unicron-documents: none`).
-    pub fn set_documents_reply(&self, reply: impl Into<String>) {
-        lock(&self.inner).documents_reply = Some(reply.into());
-    }
-
-    /// Overrides the synthesized assistant reply to the tool-free
-    /// piece-selection prompt (default `unicron-pieces: none`).
-    pub fn set_pieces_reply(&self, reply: impl Into<String>) {
-        lock(&self.inner).pieces_reply = Some(reply.into());
     }
 
     /// Makes every `open` fail with the given error (the OpenCode server is
@@ -268,28 +253,6 @@ impl SessionGateway for StubSessionGateway {
                             .clone()
                             .unwrap_or_else(|| format!("{NEEDFULNESS_PREFIX} needed")),
                     )
-                } else if prompt.starts_with(
-                    "You are selecting best practices documents for the durable project memory of the ",
-                ) || prompt
-                    .starts_with("You are selecting best practices documents before acting as the ")
-                {
-                    Some(
-                        inner
-                            .documents_reply
-                            .clone()
-                            .unwrap_or_else(|| format!("{DOCUMENTS_PREFIX} none")),
-                    )
-                } else if prompt
-                    .starts_with("You are selecting best practices pieces for the durable project memory of the ")
-                    || prompt
-                        .starts_with("You are pruning selected best practices documents for the ")
-                {
-                    Some(
-                        inner
-                            .pieces_reply
-                            .clone()
-                            .unwrap_or_else(|| format!("{PIECES_PREFIX} none")),
-                    )
                 } else {
                     None
                 };
@@ -421,8 +384,9 @@ mod tests {
             "{transcript:?}"
         );
 
-        // A document-selection opening whose project context carries the
-        // needfulness marker is still classified as document selection.
+        // A retired document-selection opening is not classified as a
+        // needfulness turn even when its project context carries the
+        // needfulness marker, and no selection reply is synthesized.
         let docs = gateway.open(request(None)).await.unwrap();
         gateway
             .send_prompt_without_tools(
@@ -436,7 +400,7 @@ mod tests {
             .unwrap();
         let transcript = gateway.transcript(&docs.session_id).await.unwrap();
         assert!(
-            transcript.iter().any(|entry| {
+            !transcript.iter().any(|entry| {
                 entry.speaker == "assistant" && entry.content == "unicron-documents: none"
             }),
             "{transcript:?}"

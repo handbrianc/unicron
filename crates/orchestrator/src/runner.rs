@@ -12,36 +12,37 @@
 //! needfulness turn asking the agent whether working its role's goal to
 //! conclusion adds valuable outcomes worth the time and tokens for the ticket.
 //! A `unicron-needfulness: needed` answer proceeds; `not-needed: <reason>`
-//! yields a skipped outcome without any memory, selection, model-switch, or
-//! task prompt. An errored run or missing/malformed marker fails the step with
-//! a `needfulness_*` stage.
+//! yields a skipped outcome without any memory or task prompt. An errored run
+//! or missing/malformed marker fails the step with a `needfulness_*` stage.
 //!
-//! After a needed decision, a non-empty bestpractices library is resolved for
-//! the run (via [`RunnerOptions::bestpractices_provider`] when configured, else
-//! the static [`RunnerOptions::library`] fallback). The role's project memory
-//! file `<project>/.unicron/memory/<role>.md` is reused when its stored
-//! fingerprint matches the current library and the file is valid; otherwise it
-//! is rebuilt by two tool-free role/project-focused selection turns (documents,
-//! then pieces) with no character budget, written atomically before the task
-//! prompt, and applied verbatim as the task prompt's project-memory guardrails.
-//! When an explicit selection model is configured for the role (see
-//! [`RoleModels::selection_model_for`]), rebuild selection runs under it and
-//! the role task model is restored before the task prompt; a switch or restore
-//! failure fails the step without later prompts. Memory reuse skips selection
-//! turns and model switches.
+//! After a needed decision, a non-empty bestpractices library and validated
+//! sidecar `bundles.json` manifest are resolved for the run (via
+//! [`RunnerOptions::bestpractices_provider`] when configured, else the static
+//! [`RunnerOptions::library`] and [`RunnerOptions::bundles`] fallback). The
+//! shared schema 2 base memory `.unicron/memory/base.md` and role overlay
+//! `.unicron/memory/<role>.md` are reused when their fingerprint, scope,
+//! metadata, markers, body digests, and base digest match; otherwise they are
+//! built deterministically from the manifest's universal and role bundles and
+//! written atomically before the task prompt. No LLM document/piece selection
+//! turns or selection-model switches run: the whole step uses the configured
+//! task model. Memory application is skipped with a recorded reason when no
+//! library is configured or it is empty.
 //!
 //! # Prompt economy
 //!
-//! Selection prompts require only the marker line (no prose, explanations, or
-//! extra lines) and carry project context rather than ticket details. The task
-//! prompt always carries the full ticket context once (deduplicated artifacts)
-//! plus the applied project-memory guardrails and per-piece attestation lines.
-//! Task prompts carry concise operating rules (pinned versions, single-default
-//! decisions, no re-deriving context, bounded environment probes, batching
-//! shell/build/test actions, avoiding redundant workflow-guide reads and
-//! duplicate build/test runs, CodeGraph scope with direct-read fallback,
-//! byte-check tools, repository-only evidence), with planner prompts pinning
-//! exact versions in `design.md` for downstream roles.
+//! The task prompt always carries the full ticket context once (deduplicated
+//! artifacts) plus the applied base + role project-memory guardrails, kept
+//! piece ids, optional bounded lookup-library path, and compact compliance
+//! report request. Task prompts carry concise stable operating rules (pinned
+//! versions, single-default decisions, no re-deriving context, bounded
+//! environment probes, batching shell/build/test actions, avoiding redundant
+//! workflow-guide reads and duplicate build/test runs, CodeGraph scope with
+//! direct-read fallback, byte-check tools, repository-only evidence), with
+//! planner prompts pinning exact versions in `design.md` for downstream roles.
+//! Role-invariant verdict protocol and operating rules form a stable leading
+//! prefix before dynamic guardrails, preflight summary, ticket context, and
+//! step asks. Planner/role asks state non-overlapping ownership boundaries and
+//! single-owner task annotations.
 //!
 //! # Step outcomes and the verdict protocol
 //!
@@ -72,19 +73,23 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use unicron_config::{
-    BestPracticesProvider, MemoryPiece, PROJECT_MEMORY_SCHEMA, ProjectMemoryMetadata, Role,
-    SidecarLibrary, SidecarSection, body_sha256, memory_path, read_project_memory,
+    BestPracticesProvider, BundleManifest, MemoryPiece, PROJECT_MEMORY_SCHEMA,
+    ProjectMemoryMetadata, Role, SidecarContext, SidecarLibrary, base_memory_path, body_sha256,
+    materialize_lookup_library, memory_path, read_base_project_memory, read_project_memory,
     render_memory_body, write_project_memory,
 };
 use unicron_core::{
-    ActionOutcome, Actor, ActorRole, BestPracticesAudit, DEFAULT_FAILURE_THRESHOLD, DomainEvent,
-    EventKind, GateKind, Intake, IntentProofResult, KeptPieceAudit, LifecycleReport,
-    OmittedPieceAudit, PracticeAttestation, PracticeAttestationStatus, QaAdherence,
-    RuleBasedGateDecider, SessionGateway, SessionHandle, SessionRequest, Status, StepOutcome,
-    StorageError, Ticket, TicketId, TicketRepository, TranscriptEntry, TransitionError, WorkQueue,
-    WorkTrigger, apply_change_artifacts, change_ids_on_disk,
-    check_definition_of_done_without_lifecycle, escalate, machine, proposal_awaiting_approval,
-    read_change_artifacts, read_test_results, read_verification_plan, valid_change_id,
+    ActionOutcome, Actor, ActorRole, AttestationWarning, AttestationWarningKind,
+    BestPracticesAudit, CompactAttestation, DEFAULT_FAILURE_THRESHOLD, DomainEvent,
+    EnvironmentPreflight, EventKind, GateKind, HostToolInstallItem, Intake, IntentProofResult,
+    KeptPieceAudit, LifecycleReport, OmittedPieceAudit, PracticeAttestation,
+    PracticeAttestationStatus, QaAdherence, RuleBasedGateDecider, SessionGateway, SessionHandle,
+    SessionRequest, Status, StepOutcome, StorageError, Ticket, TicketId, TicketRepository,
+    TranscriptEntry, TransitionError, TurnLatencySummary, WorkQueue, WorkTrigger,
+    apply_change_artifacts, change_ids_on_disk, check_definition_of_done_without_lifecycle,
+    escalate, machine, proposal_awaiting_approval, read_change_artifacts,
+    read_environment_preflight, read_project_preflight, read_test_results,
+    read_verification_plan, valid_change_id, validate_host_tool_name, write_project_preflight,
 };
 
 use crate::engine::{EscalationEngine, OutcomeKind, RoleOutcome};
@@ -100,14 +105,6 @@ pub const VERDICT_PREFIX: &str = "unicron-verdict:";
 /// Prefix of the machine-readable needfulness answer line the role agent
 /// answers the tool-free needfulness turn with.
 pub const NEEDFULNESS_PREFIX: &str = "unicron-needfulness:";
-
-/// Prefix of the machine-readable bestpractices document selection line the
-/// role agent answers the document-selection turn with.
-pub const DOCUMENTS_PREFIX: &str = "unicron-documents:";
-
-/// Prefix of the machine-readable bestpractices piece selection line the role
-/// agent answers the piece-pruning turn with.
-pub const PIECES_PREFIX: &str = "unicron-pieces:";
 
 /// Prefix of the per-piece bestpractices attestation lines required in a
 /// role's final assistant message (audit-factory-runs design D4).
@@ -363,126 +360,16 @@ fn parse_verdict_line(line: &str) -> Option<Verdict> {
             reason: detail.unwrap_or_else(|| "agent reported contradictory requirements".into()),
         }),
         head if head.eq_ignore_ascii_case("host-tool-missing") => {
+            // The token is validated against the executable-name and preflight
+            // rules by the runner, which records a named validation failure
+            // for non-executable names instead of escalating an install.
             let tool = detail.as_deref()?.split_whitespace().next()?;
-            valid_host_tool_name(tool).then(|| Verdict::HostToolMissing {
+            Some(Verdict::HostToolMissing {
                 tool: tool.to_string(),
             })
         }
         _ => None,
     }
-}
-
-/// A host tool name is a single plain token: starts with an ASCII letter or
-/// digit and continues with ASCII letters, digits, `.`, `_`, `+`, or `-`. No
-/// path separators or whitespace.
-fn valid_host_tool_name(tool: &str) -> bool {
-    let mut chars = tool.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_alphanumeric()
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
-}
-
-/// Parses the bestpractices document selection out of the document-selection
-/// turn's transcript: the terminal idle marker decides a failed run first (as
-/// for verdicts), then the last assistant message's `unicron-documents:` line.
-/// `Err` carries the protocol violation summary; `unicron-documents: none` or
-/// an empty marker yields an empty selection.
-pub fn parse_document_selection(transcript: &[TranscriptEntry]) -> Result<Vec<String>, String> {
-    parse_selection_marker(
-        transcript,
-        DOCUMENTS_PREFIX,
-        "bestpractices document selection",
-    )
-}
-
-/// Parses the bestpractices piece selection out of the piece-pruning turn's
-/// transcript: the terminal idle marker decides a failed run first (as for
-/// verdicts), then the last assistant message's `unicron-pieces:` line.
-/// `Err` carries the protocol violation summary; `unicron-pieces: none` or an
-/// empty marker yields an empty selection.
-pub fn parse_piece_selection(transcript: &[TranscriptEntry]) -> Result<Vec<String>, String> {
-    parse_selection_marker(transcript, PIECES_PREFIX, "bestpractices piece selection")
-}
-
-fn parse_selection_marker(
-    transcript: &[TranscriptEntry],
-    prefix: &str,
-    label: &str,
-) -> Result<Vec<String>, String> {
-    if let Some(failure) = transcript
-        .iter()
-        .rev()
-        .find(|entry| entry.speaker == SPEAKER_IDLE)
-        .and_then(|entry| run_marker_failure(&entry.content))
-    {
-        return Err(format!("run errored: {failure}"));
-    }
-    let Some(entry) = transcript
-        .iter()
-        .rev()
-        .find(|entry| entry.speaker == "assistant")
-    else {
-        return Err("the transcript has no assistant message".to_string());
-    };
-    let Some(line) = entry
-        .content
-        .lines()
-        .rev()
-        .find(|line| line.trim().starts_with(prefix))
-    else {
-        return Err(format!("the assistant message has no {label} line"));
-    };
-    let rest = line.trim().strip_prefix(prefix).unwrap_or_default().trim();
-    parse_selection_ids(rest, prefix == PIECES_PREFIX)
-}
-
-fn parse_selection_ids(rest: &str, pieces: bool) -> Result<Vec<String>, String> {
-    let trimmed = rest
-        .trim()
-        .trim_matches(|ch| matches!(ch, '`' | '"' | '\''));
-    let bracket_stripped = trimmed
-        .strip_prefix('[')
-        .and_then(|inner| inner.strip_suffix(']'))
-        .unwrap_or(trimmed)
-        .trim();
-    if bracket_stripped.is_empty()
-        || bracket_stripped.eq_ignore_ascii_case("none")
-        || bracket_stripped.eq_ignore_ascii_case("none.")
-    {
-        return Ok(Vec::new());
-    }
-    let mut ids = Vec::new();
-    for raw in bracket_stripped.split(',') {
-        let id = raw
-            .trim()
-            .trim_matches(|ch| matches!(ch, '`' | '"' | '\'' | '[' | ']' | '.'))
-            .trim();
-        let valid_document = |document: &str| {
-            !document.is_empty()
-                && !document.chars().any(|ch| ch.is_whitespace() || ch == '#')
-                && !document.eq_ignore_ascii_case("none")
-        };
-        let valid = if pieces {
-            id.split_once('#').is_some_and(|(document, heading)| {
-                valid_document(document)
-                    && !heading.is_empty()
-                    && heading
-                        .chars()
-                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
-            })
-        } else {
-            valid_document(id)
-        };
-        if !valid {
-            return Err(format!("invalid bestpractices selection id: {id}"));
-        }
-        if !ids.iter().any(|existing| existing == id) {
-            ids.push(id.to_string());
-        }
-    }
-    Ok(ids)
 }
 
 /// Returns the transcript slice after the last user entry exactly matching
@@ -505,23 +392,34 @@ fn transcript_slice_after_prompt<'a>(
     Some(transcript)
 }
 
-/// Parsed per-piece attestations and verifier QA adherence from a role's
-/// final assistant message (audit-factory-runs design D4).
+/// Parsed compact best-practices attestations and verifier QA adherence from
+/// a role's final assistant message.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ParsedPracticeAttestations {
-    /// Attestations keyed by kept piece id; unknown piece ids are excluded.
+    /// Accepted compact attestations keyed by kept piece id (first occurrence
+    /// wins); retained map view for callers that expect per-piece access.
     pub attestations: HashMap<String, PracticeAttestation>,
+    /// Accepted compact attestations in encounter order.
+    pub compact_attestations: Vec<CompactAttestation>,
+    /// Unknown, duplicate, malformed, or over-limit warnings.
+    pub warnings: Vec<AttestationWarning>,
     /// Attestation lines naming piece ids not kept for the step, in encounter
-    /// order; the caller logs them as warnings.
+    /// order.
     pub unknown_piece_ids: Vec<String>,
     /// The verifier's QA adherence line when one was present.
     pub qa: Option<QaAdherence>,
+    /// True when kept pieces were present but no compact report line was
+    /// produced.
+    pub report_missing: bool,
 }
+
+/// Maximum compact `unicron-practice:` lines accepted per role step.
+pub const MAX_PRACTICE_ATTESTATION_LINES: usize = 8;
 
 /// Parses an attestation line:
 /// `unicron-practice: <piece-id> applied — <evidence>` or
-/// `unicron-practice: <piece-id> n/a — <reason>`. Spacing and common dash/colon
-/// separators are tolerated.
+/// `unicron-practice: <piece-id> waived — <reason>`. Spacing and common
+/// dash/colon separators are tolerated.
 pub fn parse_practice_attestation_line(line: &str) -> Option<(String, PracticeAttestation)> {
     let normalized = normalize_verdict_line(line);
     let rest = normalized.strip_prefix(PRACTICE_PREFIX)?.trim();
@@ -536,18 +434,22 @@ pub fn parse_practice_attestation_line(line: &str) -> Option<(String, PracticeAt
     let (status, remainder) = if let Some(remainder) = strip_status_keyword(after_id, "applied") {
         (PracticeAttestationStatus::Applied, remainder)
     } else {
-        let remainder = strip_status_keyword(after_id, "n/a")
-            .or_else(|| strip_status_keyword(after_id, "not applicable"))
-            .or_else(|| strip_status_keyword(after_id, "not-applicable"))?;
-        (PracticeAttestationStatus::NotApplicable, remainder)
+        let remainder = strip_status_keyword(after_id, "waived")?;
+        (PracticeAttestationStatus::Waived, remainder)
     };
     let detail = strip_status_separator(remainder);
-    let evidence = if detail.is_empty() {
+    if detail.is_empty() {
         return None;
-    } else {
-        Some(detail.to_string())
+    }
+    let attestation = match status {
+        PracticeAttestationStatus::Applied => PracticeAttestation::applied(detail),
+        PracticeAttestationStatus::Waived => PracticeAttestation::waived(detail),
+        other => PracticeAttestation {
+            status: other,
+            evidence: Some(detail.to_string()),
+        },
     };
-    Some((id.to_string(), PracticeAttestation { status, evidence }))
+    Some((id.to_string(), attestation))
 }
 
 /// Parses a verifier QA adherence line:
@@ -595,35 +497,114 @@ fn strip_status_separator(input: &str) -> &str {
     trimmed
 }
 
-/// Parses attestation and QA lines from the final assistant message of
-/// `transcript`, matching attestations against `kept_ids`. Kept ids without a
-/// valid line are absent from `attestations` (the caller marks them missing);
-/// unknown ids are reported separately and never added to the attestations.
+/// Parses compact attestation and QA lines from the final assistant message
+/// of `transcript`, matching attestations against `kept_ids`. Unknown ids,
+/// duplicates, malformed lines, and lines beyond the eight-line cap become
+/// audit warnings and are never accepted as attestations.
 pub fn parse_practice_attestations(
     transcript: &[TranscriptEntry],
     kept_ids: &[String],
 ) -> ParsedPracticeAttestations {
     let kept: HashSet<&str> = kept_ids.iter().map(String::as_str).collect();
     let mut parsed = ParsedPracticeAttestations::default();
-    let mut unknown_seen: HashSet<String> = HashSet::new();
     let Some(entry) = transcript
         .iter()
         .rev()
         .find(|entry| entry.speaker == "assistant")
     else {
+        parsed.report_missing = !kept_ids.is_empty();
         return parsed;
     };
+    let mut seen_lines = 0usize;
+    let mut accepted_ids: HashSet<String> = HashSet::new();
+    let mut unknown_seen: HashSet<String> = HashSet::new();
+    let mut saw_practice_line = false;
     for line in entry.content.lines() {
-        if let Some((id, attestation)) = parse_practice_attestation_line(line) {
-            if kept.contains(id.as_str()) {
-                parsed.attestations.insert(id, attestation);
-            } else if unknown_seen.insert(id.clone()) {
-                parsed.unknown_piece_ids.push(id);
-            }
-        }
+        let normalized = normalize_verdict_line(line);
         if let Some(qa) = parse_qa_line(line) {
             parsed.qa = Some(qa);
         }
+        if !normalized.starts_with(PRACTICE_PREFIX) {
+            continue;
+        }
+        saw_practice_line = true;
+        seen_lines += 1;
+        let raw = line.trim().to_string();
+        if seen_lines > MAX_PRACTICE_ATTESTATION_LINES {
+            let piece_id = normalized
+                .strip_prefix(PRACTICE_PREFIX)
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(|id| {
+                    id.trim_matches(|ch| matches!(ch, '`' | '"' | '\'' | ','))
+                        .to_string()
+                })
+                .filter(|id| !id.is_empty());
+            parsed.warnings.push(AttestationWarning {
+                kind: AttestationWarningKind::OverLimit,
+                piece_id,
+                message: format!(
+                    "compact compliance report exceeds {MAX_PRACTICE_ATTESTATION_LINES} lines; this line was ignored"
+                ),
+                line: Some(raw),
+            });
+            continue;
+        }
+        match parse_practice_attestation_line(line) {
+            None => {
+                let piece_id = normalized
+                    .strip_prefix(PRACTICE_PREFIX)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .map(|id| {
+                        id.trim_matches(|ch| matches!(ch, '`' | '"' | '\'' | ','))
+                            .to_string()
+                    })
+                    .filter(|id| !id.is_empty());
+                parsed.warnings.push(AttestationWarning {
+                    kind: AttestationWarningKind::Malformed,
+                    piece_id,
+                    message: "malformed compact attestation line; expected `unicron-practice: <piece-id> applied|waived — <detail>`".to_string(),
+                    line: Some(raw),
+                });
+            }
+            Some((id, attestation)) => {
+                if !kept.contains(id.as_str()) {
+                    parsed.warnings.push(AttestationWarning {
+                        kind: AttestationWarningKind::UnknownId,
+                        piece_id: Some(id.clone()),
+                        message: format!(
+                            "attestation names piece id `{id}` that was not kept for this step"
+                        ),
+                        line: Some(raw),
+                    });
+                    if unknown_seen.insert(id.clone()) {
+                        parsed.unknown_piece_ids.push(id);
+                    }
+                    continue;
+                }
+                if !accepted_ids.insert(id.clone()) {
+                    parsed.warnings.push(AttestationWarning {
+                        kind: AttestationWarningKind::DuplicateId,
+                        piece_id: Some(id.clone()),
+                        message: format!("duplicate compact attestation for piece id `{id}`"),
+                        line: Some(raw),
+                    });
+                    continue;
+                }
+                let detail = attestation.evidence.clone();
+                parsed.attestations.insert(id.clone(), attestation.clone());
+                parsed.compact_attestations.push(CompactAttestation {
+                    piece_id: id,
+                    status: attestation.status,
+                    detail,
+                });
+            }
+        }
+    }
+    if !kept_ids.is_empty()
+        && (!saw_practice_line
+            || parsed.compact_attestations.is_empty() && parsed.warnings.is_empty())
+    {
+        parsed.report_missing = true;
     }
     parsed
 }
@@ -946,9 +927,9 @@ struct LifecycleCheckpoint {
 /// environment summary. Agents otherwise guess camelCase keys and an object
 /// environment, which fail-closed parsing turns into a stuck Definition of
 /// Ready refusal.
-const VERIFICATION_PLAN_SHAPE: &str = r#"Write verification-plan.json in exactly this snake_case shape (all suite evidence values are strings, test_paths contain repository-relative paths, and environment is a plain string summary):
-{"unit":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"integration":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"e2e":{"command":"<exact command>","runnable":true,"evidence":"<how runnability was confirmed>","test_paths":["<repo-relative test path>"]},"environment":"<plain-string execution environment summary>"}
-Include the e2e suite when the ticket is dashboard-facing; for a non-dashboard ticket omit e2e or record it with runnable:false and evidence explaining why it is not applicable, and keep any listed test_paths repository-relative. Use snake_case keys (test_paths, evidence, e2e, environment), never camelCase aliases such as testPaths/capabilityEvidence/browser_e2e, and never an object environment."#;
+const VERIFICATION_PLAN_SHAPE: &str = r#"Write verification-plan.json in exactly this snake_case shape (all suite evidence values are strings citing the canonical environment-preflight.json, test_paths contain repository-relative paths, and environment is a plain string summary):
+{"browser_facing":true,"unit":{"command":"<exact command>","runnable":true,"evidence":"confirmed runnable via environment-preflight.json","test_paths":["<repo-relative test path>"]},"integration":{"command":"<exact command>","runnable":true,"evidence":"confirmed runnable via environment-preflight.json","test_paths":["<repo-relative test path>"]},"host_e2e":{"command":"<exact host harness command>","runnable":true,"evidence":"confirmed runnable via environment-preflight.json","test_paths":["<repo-relative test path>"]},"e2e":{"command":"<exact browser E2E command>","runnable":true,"evidence":"confirmed runnable via environment-preflight.json","test_paths":["<repo-relative test path>"]},"environment":"<plain-string execution environment summary>"}
+Set browser_facing explicitly to true only for browser-delivered behavior and false otherwise. Browser deliverables require a runnable browser `e2e` suite citing the preflight, or a recorded human browser-verification waiver approving manual browser smoke with a manual smoke plan and repository-relative evidence paths. For a non-browser ticket omit e2e or record it with runnable:false and evidence explaining it is not applicable, while any listed test_paths stay repository-relative. Host/fake-DOM harnesses belong under `host_e2e` (optional) or integration, never browser `e2e`. Use snake_case keys (test_paths, evidence, host_e2e, e2e, environment), never camelCase aliases such as testPaths/capabilityEvidence/browser_e2e, and never an object environment."#;
 
 const SPECIALIST_PROPORTIONALITY_GUIDANCE: &str = " Scale the deliverable to the ticket's actual risk and blast radius: keep it concise, avoid duplicating proposal, design, or evidence artifacts, cite existing artifacts instead of hardcoding paths that will move on archive, and when no role-specific obligation or surface applies, make no file changes.";
 
@@ -995,49 +976,90 @@ fn step_ask(status: Status, role: ActorRole, change_id: Option<&str>) -> String 
                  atomically so the Definition of Ready can be met. Write the proposal to \
                  openspec/changes/{change_id}/proposal.md and the current-state documentation \
                  to design.md, keeping the atomic task breakdown (tasks.md) and any supplemental \
-                 documentation alongside them in that change directory. Also create \
+                 documentation alongside them in that change directory. In tasks.md annotate \
+                 every implementation task with exactly one owning role (for example \
+                 `Owner: implementer`) and never assign the same file or surface to two roles. \
+                 If a shared project environment preflight summary is present in the prompt, \
+                 copy or adapt it into \
+                 openspec/changes/{change_id}/environment-preflight.json and run only targeted \
+                 read-only probes for missing or stale tool entries; otherwise run read-only \
+                 probes in the execution environment (never install packages or \
+                 modify the project) and write openspec/changes/{change_id}/environment-preflight.json \
+                 recording schema, environment summary, each probed executable's name, \
+                 availability, path, version or bounded output, exact probe command, and exit \
+                 code, plus missing required executables. Then create \
                  openspec/changes/{change_id}/verification-plan.json naming runnable unit and \
-                 integration commands (plus browser E2E when dashboard-facing), confirmed \
-                 runnable in this environment with capability evidence and repository-relative \
-                 test paths; if a required capability is missing, record runnable:false with \
-                 the reason honestly instead of claiming it. {VERIFICATION_PLAN_SHAPE}"
+                 integration commands (plus browser E2E when browser_facing is true, and an \
+                 optional distinct host_e2e suite for host/fake-DOM harnesses), confirmed \
+                 runnable in this environment with capability evidence citing \
+                 environment-preflight.json and repository-relative test paths; if a required \
+                 capability is missing, record runnable:false with the recorded blocker honestly \
+                 instead of claiming it. {VERIFICATION_PLAN_SHAPE}"
             ),
             None => format!(
                 "Draft the OpenSpec proposal for this idea in INVEST format and break it down \
-                 atomically so the Definition of Ready can be met. Also plan repeatable \
-                 verification in verification-plan.json: runnable test commands, capability \
-                 evidence, and repository-relative test paths. {VERIFICATION_PLAN_SHAPE}"
+                 atomically so the Definition of Ready can be met. Annotate every implementation \
+                 task in tasks.md with exactly one owning role and never assign the same surface \
+                 to two roles. Reuse any shared project environment preflight summary in the \
+                 prompt (targeted probes only for missing or stale entries), otherwise run \
+                 read-only probes, and write environment-preflight.json (schema, \
+                 environment summary, probed executables with probe commands/exit codes and \
+                 missing required executables), then plan repeatable verification in \
+                 verification-plan.json: runnable test commands, capability evidence citing the \
+                 preflight, explicit browser_facing, and repository-relative test paths. \
+                 {VERIFICATION_PLAN_SHAPE}"
             ),
         },
         (Status::Proposed, ActorRole::Gatekeeper) => {
             format!(
                 "Review the proposal: assess atomicity, prepare the Definition of Ready inputs, \
-                 confirm or correct the change's verification-plan.json so every required suite \
-                 is runnable in this environment with evidence and repository-relative test \
-                 paths, and flag any contradiction with current or past requirements. If a \
-                 required capability cannot be established, end with failed naming the blocker \
-                 instead of passing silently. {VERIFICATION_PLAN_SHAPE}"
+                 and confirm or correct the change's verification-plan.json against the canonical \
+                 environment-preflight.json summary so every required suite is runnable in this \
+                 environment with preflight-cited evidence and repository-relative test paths. \
+                 Consume the preflight instead of repeating broad environment discovery; run only \
+                 targeted read-only revalidation when the plan changed, the preflight is \
+                 missing/stale, or a recorded probe does not match a planned command, and record \
+                 refreshed evidence. Never request host installation for a preflight-available \
+                 tool or for a non-executable capability/target name such as \
+                 `wasm32-unknown-unknown`. Flag any contradiction with current or past \
+                 requirements; if a required capability cannot be established, end with failed \
+                 naming the blocker instead of passing silently. {VERIFICATION_PLAN_SHAPE}"
             )
         }
         (Status::Ready, ActorRole::Implementer) => {
             "Confirm the Definition of Ready is met — including the runnable verification \
-             plan — and begin implementing the proposal, writing repeatable smoke and E2E \
-             tests into the planned repository paths."
+             plan and canonical environment preflight — and begin implementing the proposal, \
+             writing repeatable unit, integration, and host harness tests into the planned \
+             repository paths. You own core/backend/domain logic, integration glue, and \
+             repeatable unit/integration/host tests; do not create or rewrite browser UI files \
+             or README/runbook documentation owned by another role (record minimal boundary stubs \
+             needed by core tests). Leave browser-delivered UI, accessibility, component and \
+             browser E2E tests to the frontend engineer, and documentation to the technical \
+             writer. Use the canonical environment preflight summary instead of broad \
+             environment re-discovery."
                 .to_string()
         }
         (Status::Implementing, ActorRole::Implementer) => {
             "Implement the proposal and prove the change with repeatable unit and integration \
-             tests in the repository (and browser E2E when dashboard-facing) at the planned \
-             paths, saving evidence under the change's evidence directory; never use /tmp for \
-             harnesses or evidence."
+             tests in the repository at the planned paths, saving evidence under the change's \
+             evidence directory; never use /tmp for harnesses or evidence. You own \
+             core/backend/domain logic, integration glue, and unit/integration/host tests; do not \
+             take over browser UI, accessibility, component/browser E2E tests, or documentation \
+             owned by another role (minimal boundary stubs needed by core tests are allowed and \
+             recorded as stubs). Consume the canonical environment preflight summary rather than \
+             re-discovering the environment, and keep host/fake-DOM harnesses separate from \
+             browser E2E (which belongs to the frontend engineer on browser_facing tickets)."
                 .to_string()
         }
         (Status::Verifying, ActorRole::Verifier) => {
             "Run the test suites required by the verification plan, save repeatable evidence \
-             inside the repository, record honest suite statuses and results in the linked \
-             OpenSpec change directory's `test-results.json`, and report pass/fail with \
-             evidence. Unicron handles the post-Done project lifecycle (archive, guidance, \
-             commit); do not archive or commit yourself."
+             inside the repository (never `/tmp`), record honest suite statuses, separated \
+             host/browser E2E results, and browser engine/runner evidence in the linked OpenSpec \
+             change directory's `test-results.json`, and report pass/fail with evidence. For a \
+             browser_facing ticket, browser E2E must actually run or the ticket needs a recorded \
+             human manual-smoke sign-off/waiver; never relabel a host/fake-DOM harness as \
+             browser E2E or mark browser E2E inapplicable. Unicron handles the post-Done project \
+             lifecycle (archive, guidance, commit); do not archive or commit yourself."
                 .to_string()
         }
         (Status::UxResearcher, ActorRole::UxResearcher) => specialist_ask(
@@ -1054,8 +1076,12 @@ fn step_ask(status: Status, role: ActorRole, change_id: Option<&str>) -> String 
         ),
         (Status::FrontendEngineer, ActorRole::FrontendEngineer) => specialist_ask(
             change_id,
-            "Implement the frontend user interface for this ticket, add component and E2E \
-             tests in the repository, and save UI evidence logs.",
+            "Own browser-delivered UI for this ticket: implement browser UI, accessibility, \
+             component tests, browser E2E tests, and UI evidence in the repository. Record only \
+             minimal boundary stubs needed by UI tests or browser E2E tests; do not rewrite \
+             backend/core code or README/API/runbook documentation owned by another role, and \
+             if a surface is already complete use the needfulness skip path rather than \
+             rewriting another role's work.",
             "evidence/frontend.md",
         ),
         (Status::DataEngineer, ActorRole::DataEngineer) => specialist_ask(
@@ -1088,12 +1114,15 @@ fn step_ask(status: Status, role: ActorRole, change_id: Option<&str>) -> String 
         ),
         (Status::TechnicalWriter, ActorRole::TechnicalWriter) => specialist_ask(
             change_id,
-            "Write and update the technical documentation for this ticket — README, API \
-             docs, and runbooks — in repository docs, recording documentation evidence \
-             with the change. Link capability contracts to stable \
-             `openspec/specs/<capability>/spec.md` paths instead of active change-delta \
-             paths, remove TBD placeholders and volatile git metadata from docs, and keep \
-             the project's `openspec/config.yaml` context current.",
+            "Own documentation for this ticket as documentation-only changes: write and update \
+             README, API docs, runbooks, and `manual-smoke.md` in repository docs, recording \
+             documentation evidence with the change. Record only minimal boundary stubs needed \
+             by documentation examples or docs checks; do not rewrite application code or tests \
+             owned by another role, and if a surface is already complete use the needfulness \
+             skip path instead of rewriting another role's work. Link capability contracts to \
+             stable `openspec/specs/<capability>/spec.md` paths instead of active change-delta \
+             paths, remove TBD placeholders and volatile git metadata from docs, and keep the \
+             project's `openspec/config.yaml` context current.",
             "docs.md",
         ),
         (Status::DevopsReleaseEngineer, ActorRole::DevopsReleaseEngineer) => post_verification_ask(
@@ -1158,6 +1187,16 @@ fn details_and_context(intake: &Intake) -> Option<String> {
             lines.push(format!("  - {criterion}"));
         }
     }
+    if let Some(excerpt) = intake
+        .source_excerpt
+        .as_deref()
+        .filter(|excerpt| !excerpt.trim().is_empty())
+    {
+        lines.push("- PRD source excerpt:".to_string());
+        for line in excerpt.lines() {
+            lines.push(format!("  {line}"));
+        }
+    }
     (!lines.is_empty()).then(|| format!("\n## Details and context\n{}\n", lines.join("\n")))
 }
 
@@ -1168,7 +1207,7 @@ fn push_ticket_intro(prompt: &mut String, ticket: &Ticket, role: ActorRole) {
     ));
 }
 
-/// The ticket-specific context shared by the selection and task prompts:
+/// The ticket-specific context shared by the needfulness and task prompts:
 /// guided intake, linked OpenSpec change documents, and current-state
 /// documentation. Exact duplicate supplemental documents (by trimmed content)
 /// collapse to one, and a current-state document that matches one of the
@@ -1207,8 +1246,8 @@ fn push_ticket_details(prompt: &mut String, ticket: &Ticket) {
 }
 
 /// The tool-free needfulness determination prompt delivered immediately after
-/// the session opens, before any memory evaluation, model switch, selection,
-/// or task work: full deduplicated ticket context plus the role step ask.
+/// the session opens, before any memory evaluation or task work: full
+/// deduplicated ticket context plus the role step ask.
 fn build_needfulness_prompt(ticket: &Ticket, role: ActorRole) -> String {
     let mut prompt = String::new();
     prompt.push_str(&format!(
@@ -1238,92 +1277,6 @@ fn build_needfulness_prompt(ticket: &Ticket, role: ActorRole) -> String {
     prompt
 }
 
-/// Appends the active project's `AGENTS.md` and `openspec/config.yaml` context
-/// (when present and non-empty) to a role/project-focused selection prompt.
-fn push_project_selection_context(prompt: &mut String, root: &Path) {
-    let agents = std::fs::read_to_string(root.join("AGENTS.md")).ok();
-    let config = std::fs::read_to_string(root.join("openspec/config.yaml")).ok();
-    let agents = agents
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty());
-    let config = config
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty());
-    if agents.is_none() && config.is_none() {
-        return;
-    }
-    prompt.push_str("\n## Project context\n");
-    if let Some(agents) = agents {
-        prompt.push_str("\n### AGENTS.md\n");
-        prompt.push_str(agents);
-        prompt.push('\n');
-    }
-    if let Some(config) = config {
-        prompt.push_str("\n### openspec/config.yaml\n");
-        prompt.push_str(config);
-        prompt.push('\n');
-    }
-}
-
-/// The durable role/project-focused document-selection prompt delivered before
-/// a role's piece-pruning and task prompts: project context, role, and the
-/// full sidecar document catalog, asking the role agent to select all
-/// documents containing guidance for its ongoing responsibilities.
-fn build_document_selection_prompt(role: ActorRole, root: &Path, catalog: &str) -> String {
-    let mut prompt = String::new();
-    prompt.push_str(&format!(
-        "You are selecting best practices documents for the durable project memory of the {role}.\n"
-    ));
-    push_project_selection_context(&mut prompt, root);
-    prompt.push_str(&format!(
-        "\n## Best practices document selection\n\
-         Evaluate each bestpractices document in the catalog below for guidance applicable to the \
-         {role}'s ongoing responsibilities in this project, stack, and domain. This memory is \
-         durable per-agent project memory for the role, not limited to a current ticket. Select \
-         every document that contains guidance applicable to this role's ongoing \
-         responsibilities; prefer completeness over omission.\n\n\
-         ## Best practices document catalog\n{}\n\n\
-         Reply with ONLY the marker line in exactly this format — no prose, no explanations, \
-         no extra lines:\n\
-         `{DOCUMENTS_PREFIX} <document-id>, <document-id>, ...`\n\
-         Use `{DOCUMENTS_PREFIX} none` if no document is necessary. Do not perform the step yet \
-         and do not write or edit files yet.\n",
-        catalog.trim()
-    ));
-    prompt
-}
-
-/// The role/project-focused piece-selection prompt delivered after document
-/// selection: project context, role, and the piece catalog restricted to the
-/// selected documents, asking the role agent to select every piece stating a
-/// requirement, guardrail, or best practice for the role or project
-/// stack/domain, without dropping role-wide guardrails for a single ticket.
-fn build_piece_selection_prompt(role: ActorRole, root: &Path, catalog: &str) -> String {
-    let mut prompt = String::new();
-    prompt.push_str(&format!(
-        "You are selecting best practices pieces for the durable project memory of the {role}.\n"
-    ));
-    push_project_selection_context(&mut prompt, root);
-    prompt.push_str(&format!(
-        "\n## Best practices piece selection\n\
-         Evaluate each piece in the selected documents below for the {role} and this project's \
-         stack/domain. Select every piece that states a requirement, guardrail, or best practice \
-         for the role or project stack/domain. Do not drop role-wide guardrails because a single \
-         ticket does not exercise them; prefer completeness over omission. The full text of the \
-         pieces you select will be provided in the next message.\n\n\
-         ## Selected documents and pieces\n{}\n\n\
-         Reply with ONLY the marker line in exactly this format — no prose, no explanations, \
-         no extra lines:\n\
-         `{PIECES_PREFIX} <piece-id>, <piece-id>, ...`\n\
-         Use `{PIECES_PREFIX} none` if no piece is necessary. Do not perform the step yet \
-         and do not write or edit files yet.\n",
-        catalog.trim()
-    ));
-    prompt
-}
-
 /// Effective effort level of a configured model string:
 /// `<provider>/<model>#<variant>` yields `<variant>`, otherwise `default`.
 fn model_effort(model: &str) -> String {
@@ -1349,10 +1302,107 @@ fn audit_step_outcome(kind: &OutcomeKind) -> StepOutcome {
     }
 }
 
+/// Classifies a bestpractices provider failure: bundle manifest loading,
+/// validation, and bundle resolution failures are `bestpractices_bundle`;
+/// library/refresh failures stay `bestpractices_refresh`.
+fn bestpractices_failure_stage(error: &str) -> &'static str {
+    let lowered = error.to_ascii_lowercase();
+    if [
+        "bestpractices bundle",
+        "bundle manifest",
+        "universal bundle",
+        "role bundle",
+    ]
+    .iter()
+    .any(|needle| lowered.contains(needle))
+    {
+        "bestpractices_bundle"
+    } else {
+        "bestpractices_refresh"
+    }
+}
+
+/// Records the library fingerprint, manifest identity, and any pieces that
+/// resolve against the library before a bundle failure aborts the step.
+fn record_bundle_failure_context(
+    audit: &mut BestPracticesAudit,
+    library: &SidecarLibrary,
+    manifest: Option<&BundleManifest>,
+    role: ActorRole,
+) {
+    audit.memory_version = Some(library.fingerprint());
+    if let Some(manifest) = manifest {
+        audit.bundle_manifest = Some("bundles.json".to_string());
+        let mut ids = manifest.universal.clone();
+        if let Some(role_ids) = manifest.roles.get(role.as_str()) {
+            ids.extend(role_ids.iter().cloned());
+        }
+        let known: Vec<String> = ids
+            .into_iter()
+            .filter(|id| library.sections().iter().any(|piece| piece.id == *id))
+            .collect();
+        let resolved = library.resolve(&known);
+        audit.kept_pieces = resolved
+            .iter()
+            .map(|piece| {
+                KeptPieceAudit::new(
+                    piece.id.clone(),
+                    piece.document_id.clone(),
+                    piece.char_count(),
+                )
+            })
+            .collect();
+        audit.total_chars = resolved.iter().map(|piece| piece.char_count()).sum();
+    }
+}
+
 /// Finalizes an audit record against the constructed outcome and attaches it
 /// to the outcome. Verifier steps in `verifying` always carry QA adherence:
 /// when no QA line was parsed (including early failures/transcript-fetch
 /// failures), the record flags it missing.
+/// Summarizes turn gaps from a step's task transcript. Gaps are positive
+/// differences between consecutive timestamped entries; the p50/p90 use the
+/// nearest-rank method over the sorted gaps. Pure and deterministic for tests.
+fn turn_latency_summary(entries: &[TranscriptEntry]) -> TurnLatencySummary {
+    let assistant_turns = entries
+        .iter()
+        .filter(|entry| entry.speaker == "assistant")
+        .count();
+    let mut gaps: Vec<u64> = entries
+        .windows(2)
+        .filter_map(|window| {
+            let ms = window[1]
+                .at
+                .signed_duration_since(window[0].at)
+                .num_milliseconds();
+            (ms > 0).then_some(ms as u64)
+        })
+        .collect();
+    gaps.sort_unstable();
+    let percentile = |p: usize, len: usize| -> Option<u64> {
+        if len == 0 {
+            return None;
+        }
+        let rank = (len * p).div_ceil(100).max(1);
+        gaps.get(rank.saturating_sub(1).min(len - 1)).copied()
+    };
+    TurnLatencySummary {
+        assistant_turns,
+        median_gap_ms: percentile(50, gaps.len()),
+        p90_gap_ms: percentile(90, gaps.len()),
+        max_gap_ms: gaps.last().copied(),
+    }
+}
+
+/// Attaches wall-clock step/queue timings to an outcome's audit record when
+/// one is present, leaving legacy/early outcomes untouched.
+fn attach_step_timing(outcome: &mut RoleOutcome, step_duration_ms: u64, queue_wait_ms: u64) {
+    if let Some(audit) = outcome.audit.as_mut() {
+        audit.step_duration_ms = Some(step_duration_ms);
+        audit.queue_wait_ms = Some(queue_wait_ms);
+    }
+}
+
 fn attach_step_audit(
     mut audit: BestPracticesAudit,
     role: ActorRole,
@@ -1384,22 +1434,22 @@ fn failed_step(
 
 /// The prompt delivered to a role's session: the ticket's proposal and
 /// documentation, the step's ask, and the verdict protocol. Bestpractices
-/// content reaches a task prompt only through pieces the agent selected as
-/// relevant to its role and ticket.
+/// content reaches a task prompt only through the deterministic sidecar role
+/// bundle memory.
 #[cfg(test)]
 fn build_prompt(ticket: &Ticket, role: ActorRole) -> String {
     build_prompt_with_sections(ticket, role, &[])
 }
 
-/// The task prompt with project-memory guardrails rendered from selected
-/// pieces ahead of the ticket context and step ask. No fixed baseline sidecar
-/// text is prepended. Callers/tests without prior selection turns get the full
+/// The task prompt with project-memory guardrails rendered from the given
+/// kept pieces ahead of the ticket context and step ask. No fixed baseline
+/// sidecar text is prepended. Callers/tests without guardrails get the full
 /// ticket context without guardrails.
 #[cfg(test)]
 fn build_prompt_with_sections(
     ticket: &Ticket,
     role: ActorRole,
-    sections: &[&SidecarSection],
+    sections: &[&unicron_config::SidecarSection],
 ) -> String {
     let body = render_memory_body(sections.iter().map(|section| {
         (
@@ -1409,7 +1459,18 @@ fn build_prompt_with_sections(
         )
     }));
     let kept_ids: Vec<String> = sections.iter().map(|section| section.id.clone()).collect();
-    build_task_prompt(ticket, role, &body, &kept_ids)
+    let preflight_summary = ticket
+        .environment_preflight
+        .as_ref()
+        .map(EnvironmentPreflight::prompt_summary);
+    build_task_prompt(
+        ticket,
+        role,
+        &body,
+        &kept_ids,
+        preflight_summary.as_deref(),
+        None,
+    )
 }
 
 /// Role-invariant verdict protocol block: the stable leading prefix of every
@@ -1436,40 +1497,50 @@ fn operating_rules_block() -> &'static str {
      researching latest versions.\n\
      - When requirements already determine the choice, choose one sensible default rather \
      than enumerating alternatives.\n\
-     - Do not re-derive facts already present in the ticket context.\n\
+     - Do not re-derive facts already present in the ticket context or environment preflight.\n\
      - Run host toolchain and Unix utilities on the host through the host bridge: common \
      commands (`tar`, `zip`, `unzip`, `jar`, `java`, `javac`, `mvn`) are PATH shims \
      executing on the host, and any other host tool can be run as \
      `unicron host-exec <tool> [args...]`; do not install tools in the container. If a host \
-     command reports `UNICRON_HOST_TOOL_MISSING: <tool>` or a required host tool is \
-     unavailable, end with `unicron-verdict: host-tool-missing: <tool>` instead of falling \
-     back or reporting a generic failure, because Unicron requests the host install it.\n\
-     - Avoid redundant reading: rely on the ticket context and change artifacts already in \
-     this session; do not open OpenSpec workflow-guide skills or CLI help unless a required \
-     step is otherwise unclear, prefer `openspec instructions` when CLI guidance is needed, \
-     and bound long file or shell output.\n\
+     command reports `UNICRON_HOST_TOOL_MISSING: <tool>` or a preflight-confirmed required \
+     host tool is unavailable, end with `unicron-verdict: host-tool-missing: <tool>` naming \
+     the exact executable basename instead of falling back or reporting a generic failure. \
+     Never request installation for a language name, target triple (for example \
+     `wasm32-unknown-unknown`), version string, or preflight-available tool.\n\
+     - Avoid redundant reading: rely on the ticket context, change artifacts, and guardrails \
+     already in this prompt; do not re-read guardrails already in the prompt, do not open \
+     OpenSpec workflow-guide skills or CLI help unless required, prefer \
+     `openspec instructions` when CLI guidance is needed, and bound long file or shell \
+     output. Do not dump large multi-file output into the transcript.\n\
+     - Do not scan sibling tickets' proposals, designs, tasks, preflights, or verification \
+     plans for style or templates, and never dump the full PRD manifest or source document; \
+     use the shapes and source excerpt in this prompt, and read only a bounded relevant slice \
+     when a specific fact is missing.\n\
+     - When a specific guardrail piece beyond the compact role bundle is needed, consult \
+     the project lookup library path named in the prompt only with bounded reads on demand; \
+     never read the whole lookup library into the conversation.\n\
      - Avoid duplicate work: do not re-run the same build or test suite within a role \
      unless inputs changed.\n\
      - Use CodeGraph for symbol lookup in non-trivial indexed codebases; read known paths \
      directly for tiny or new workspaces, or when CodeGraph output omits the source.\n\
-     - Prefer `cmp`/`sha256sum`-style byte checks over shell-capture tricks.\n\
+     - Prefer `cmp`/`sha256sum`/`tee`/`diff`-style byte checks over shell-capture tricks.\n\
      - Batch related shell, build, and test actions into fewer tool calls instead of one \
      command per turn.\n\
-     - Never use `/tmp` or paths outside the repository for harnesses, scripts, or evidence; \
-     keep repeatable tests and evidence inside the repository and save logs under the \
-     change's `evidence/` directory.\n"
+     - Never leave harnesses, scripts, or evidence only in `/tmp` or paths outside the \
+     repository; keep repeatable tests and evidence inside the repository and save logs \
+     under the change's `evidence/` directory.\n"
 }
 
 fn attestation_block(kept_ids: &[&str]) -> String {
     format!(
-        "\n## Best practices attestation\n\
-         In your final assistant message, attest every kept best practices piece id ({}) \
-         on its own plain line using exactly one of these formats:\n\
+        "\n## Best practices compliance report\n\
+         In your final assistant message, report at most {MAX_PRACTICE_ATTESTATION_LINES} \
+         decisive guardrails on plain `{PRACTICE_PREFIX}` lines naming kept piece ids from \
+         this step (kept ids: {}), using exactly:\n\
          `{PRACTICE_PREFIX} <piece-id> applied — <concrete evidence from this work>`\n\
-         `{PRACTICE_PREFIX} <piece-id> n/a — <reason>`\n\
-         Use `applied` with concrete evidence from the work you did, or `n/a` with a reason \
-         when the piece does not apply to this task. List one attestation line per kept piece \
-         id above; do not attest piece ids that were not kept for this step.\n",
+         `{PRACTICE_PREFIX} <piece-id> waived — <reason>`\n\
+         Do not write one line per kept piece; pick the most decisive applied guardrails and \
+         any waivers. Never attest piece ids that were not kept for this step.\n",
         kept_ids.join(", ")
     )
 }
@@ -1557,20 +1628,28 @@ fn push_verifier_instructions(prompt: &mut String, ticket: &Ticket) {
          `{{\"unit\": {{\"passed\": true, \"summary\": \"…\", \"status\": \"executed\", \
          \"evidence\": [\"tests/…\", \"{evidence_dir}unit.log\"], \
          \"output_ref\": \"{evidence_dir}unit.log\"}}, \"integration\": {{…}}, \
-         \"residual_risk\": null}}`, plus `\"e2e\"` when the ticket is dashboard-facing{}. \
+         \"host_e2e\": null, \"residual_risk\": null}}`, plus browser `\"e2e\"` when \
+         the ticket is browser-facing; executed browser E2E results declare \
+         `\"browser_engine\"` and repository-relative `\"browser_runner_evidence\"` \
+         (host/fake-DOM harnesses belong under `host_e2e` or integration, never browser \
+         `e2e`){}; `host_e2e` is a distinct optional suite{}. \
          Every required suite declares an explicit `\"status\"`: `executed` only when the \
          suite actually ran (non-empty summary, at least one repository-relative `evidence` \
          path, repository-relative `output_ref`); `inapplicable` only for a non-browser \
          required suite whose summary explains why it does not apply, with a non-empty \
-         top-level `residual_risk` (a dashboard-facing browser E2E suite can never be \
-         inapplicable); `manual` and `not_run` never satisfy Done. Run every applicable \
+         top-level `residual_risk` (a browser-facing browser E2E suite can never be \
+         inapplicable or satisfied by a host/fake-DOM harness); `manual` and `not_run` never \
+         satisfy Done. A browser-facing ticket needs executed browser E2E or a recorded human \
+         manual-smoke sign-off/waiver; agents cannot self-record that human decision. Run every applicable \
          suite; when an applicable suite cannot run, record `not_run` and report \
          `{VERDICT_PREFIX} failed: <summary>` naming the blocker. Keep repeatable tests and \
          evidence logs inside the repository (for example under `{evidence_dir}`); never \
          use `/tmp`, absolute, URL-like, or `tmp/` paths. Report \
          `{VERDICT_PREFIX} failing-tests: <summary>` when suites fail. Unicron runs the \
          post-Done project lifecycle itself; do not archive, commit, or clean up the project. \
-         Also formalize the proposal's outcomes for Lean intent proof verification: write \
+         Also formalize the proposal's outcomes for evidence-binding Lean intent proof \
+         verification (binding claim metadata, artifact digests, and recorded suite outcomes \
+         only, never proving runtime behavior or correctness): write \
          {manifest_target} declaring `change_id` and a non-empty `claims` list, where each \
          claim has a unique `id`, non-empty `outcome_id`, `statement`, `artifacts` entries \
          with relative `path` and `kind` of `proposal`, `built_code`, or `test_code` (at \
@@ -1601,8 +1680,13 @@ fn push_verifier_instructions(prompt: &mut String, ticket: &Ticket) {
          toolchain — they are not project dependencies. Do not search the project or host \
          toolchain for `lean`, `lake`, `Unicron.Intent`, or `UnicronGenerated`, and do not \
          try to run Lean yourself; Unicron runs Lean after your step.\n",
-        if ticket.dashboard_facing {
-            " (this ticket is dashboard-facing)"
+        if ticket.is_browser_facing() {
+            " (this ticket is browser-facing)"
+        } else {
+            ""
+        },
+        if ticket.is_browser_facing() {
+            "; browser verification must be an executed browser E2E pass or a recorded human manual-smoke sign-off/waiver, and agents cannot self-record that human decision"
         } else {
             ""
         }
@@ -1616,17 +1700,99 @@ fn push_verifier_instructions(prompt: &mut String, ticket: &Ticket) {
     ));
 }
 
+fn preflight_for_ticket(ticket: &Ticket, root: Option<&Path>) -> Option<EnvironmentPreflight> {
+    ticket.environment_preflight.clone().or_else(|| {
+        let root = root?;
+        let change_id = ticket.openspec.as_ref()?.change_id.as_str();
+        read_environment_preflight(root, change_id)
+    })
+}
+
+fn preflight_summary_for_prompt(ticket: &Ticket, root: Option<&Path>) -> Option<String> {
+    Some(preflight_for_ticket(ticket, root)?.prompt_summary())
+}
+
+/// Best-effort refresh of the shared project preflight cache from the change's
+/// canonical `environment-preflight.json`, so later planner tickets reuse it.
+fn cache_project_preflight_from_change(root: &Path, change_id: &str) {
+    let Some(preflight) = read_environment_preflight(root, change_id) else {
+        return;
+    };
+    if let Err(error) = write_project_preflight(root, &preflight) {
+        warn!(
+            project = %root.display(),
+            change = %change_id,
+            "failed to refresh shared project environment preflight cache: {error}"
+        );
+    }
+}
+
+fn role_consumes_preflight(role: ActorRole) -> bool {
+    !matches!(
+        role,
+        ActorRole::Planner | ActorRole::Human | ActorRole::System
+    )
+}
+
+fn project_preflight_summary_for_prompt(root: Option<&Path>) -> Option<String> {
+    Some(read_project_preflight(root?)?.prompt_summary())
+}
+
 /// Shared task-prompt builder. Role-invariant verdict protocol and operating
 /// rules form a stable leading prefix before dynamic content: project-memory
-/// guardrails, full ticket context, retry failure context, the step ask, and
-/// role-specific blocks (harden-factory-run-quality D4/D5). The ticket context
-/// is always rendered once here, deduplicated, because memory selection turns
-/// no longer carry ticket details.
+/// guardrails, canonical preflight summary, ticket context, retry failure
+/// context, the step ask, and role-specific blocks. `build_task_prompt` keeps
+/// the full ticket context for standalone/direct callers; a live role step
+/// already delivered the ticket context and step ask in its tool-free
+/// needfulness prompt, so it uses the follow-up form that references that
+/// earlier turn instead of sending the same large sections twice.
+#[cfg(test)]
 fn build_task_prompt(
     ticket: &Ticket,
     role: ActorRole,
     guardrail_body: &str,
     kept_ids: &[String],
+    preflight_summary: Option<&str>,
+    lookup_path: Option<&str>,
+) -> String {
+    build_task_prompt_inner(
+        ticket,
+        role,
+        guardrail_body,
+        kept_ids,
+        preflight_summary,
+        lookup_path,
+        true,
+    )
+}
+
+fn build_task_prompt_after_needfulness(
+    ticket: &Ticket,
+    role: ActorRole,
+    guardrail_body: &str,
+    kept_ids: &[String],
+    preflight_summary: Option<&str>,
+    lookup_path: Option<&str>,
+) -> String {
+    build_task_prompt_inner(
+        ticket,
+        role,
+        guardrail_body,
+        kept_ids,
+        preflight_summary,
+        lookup_path,
+        false,
+    )
+}
+
+fn build_task_prompt_inner(
+    ticket: &Ticket,
+    role: ActorRole,
+    guardrail_body: &str,
+    kept_ids: &[String],
+    preflight_summary: Option<&str>,
+    lookup_path: Option<&str>,
+    include_ticket_context: bool,
 ) -> String {
     let mut prompt = String::new();
     prompt.push_str(verdict_protocol_block());
@@ -1635,27 +1801,59 @@ fn build_task_prompt(
     if !guardrail_body.is_empty() {
         prompt.push_str(
             "\n## Project memory guardrails\n\
-             These guardrails come from this agent's project memory for this role.\n\n",
+             These guardrails come from this role's deterministic project memory bundle.\n\n",
         );
         prompt.push_str(guardrail_body);
+        if let Some(lookup) = lookup_path {
+            prompt.push_str(&format!(
+                "\nOptional on-demand lookup library: `{lookup}` — consult it with bounded reads only when a specific piece beyond this compact role bundle is needed; never inject or dump the full lookup library.\n"
+            ));
+        }
         if !kept_ids.is_empty() {
             let ids: Vec<&str> = kept_ids.iter().map(String::as_str).collect();
             prompt.push_str(&attestation_block(&ids));
         }
         prompt.push('\n');
     }
-    prompt.push('\n');
-    push_ticket_intro(&mut prompt, ticket, role);
-    push_ticket_details(&mut prompt, ticket);
-    push_failure_context(&mut prompt, ticket, role);
-    prompt.push_str(&format!(
-        "\n## Your step\n{}\n",
-        step_ask(
-            ticket.status,
-            role,
-            ticket.openspec.as_ref().map(|link| link.change_id.as_str())
-        )
-    ));
+    if role == ActorRole::Planner {
+        if let Some(summary) = preflight_summary {
+            prompt.push_str(&format!(
+                "\n## Shared project environment preflight\n\
+                 This cached preflight was recorded for the project by an earlier planner step. Copy or adapt it into this change's `environment-preflight.json` and run only targeted read-only probes for missing or stale entries; do not repeat broad toolchain discovery.\n\n{summary}\n"
+            ));
+        }
+    } else if role_consumes_preflight(role) {
+        if let Some(summary) = preflight_summary {
+            prompt.push_str(&format!(
+                "\n## Canonical environment preflight\n\
+                 Consume this recorded environment evidence instead of repeating broad environment discovery; run only targeted read-only revalidation when the plan changed, the preflight is missing/stale, or a probe does not match a planned command.\n\n{summary}\n"
+            ));
+        } else {
+            prompt.push_str(
+                "\n## Canonical environment preflight\nNo canonical environment-preflight.json summary is attached yet; rely on the linked change's preflight artifact when present and record only targeted read-only probes when evidence is missing or stale.\n",
+            );
+        }
+    }
+    if include_ticket_context {
+        prompt.push('\n');
+        push_ticket_intro(&mut prompt, ticket, role);
+        push_ticket_details(&mut prompt, ticket);
+        push_failure_context(&mut prompt, ticket, role);
+        prompt.push_str(&format!(
+            "\n## Your step\n{}\n",
+            step_ask(
+                ticket.status,
+                role,
+                ticket.openspec.as_ref().map(|link| link.change_id.as_str())
+            )
+        ));
+    } else {
+        prompt.push_str(&format!(
+            "\nThe ticket context and your step ask were delivered in the earlier needfulness turn of this session; reuse the ticket context already in this session above and carry out the {role} step for ticket {} (\"{}\") in status {}.\n",
+            ticket.id, ticket.title, ticket.status
+        ));
+        push_failure_context(&mut prompt, ticket, role);
+    }
     if role == ActorRole::Planner {
         prompt.push_str(&format!(
             "\nAs the planner, end with `{VERDICT_PREFIX} ok: <change-id>` instead of a \
@@ -1715,13 +1913,34 @@ impl std::fmt::Debug for dyn WorkAdmission {
 #[derive(Clone)]
 pub struct SharedWorkGate(Arc<dyn WorkGate>);
 
-/// Per-project step locks shared by every role runner in one process so only
-/// one mutating role step (and its post-step apply/lifecycle/commit work) can
-/// touch a project at a time. Concurrent tickets in the same project therefore
-/// never invalidate another ticket's pre-step snapshot or lifecycle state.
+/// Project work is split into two lock classes: artifact-only roles that write
+/// only their ticket's linked OpenSpec change artifacts hold a shared project
+/// read lock, while roles that mutate project code, tests, shared docs, or
+/// verification/lifecycle state hold an exclusive write lock for the whole
+/// step (apply/lifecycle/commit included). Tokio's fair `RwLock` queue keeps a
+/// waiting writer from starving behind an endless stream of artifact steps.
+/// Trigger processing waits for its turn instead of acknowledging-and-dropping
+/// on a busy project.
 #[derive(Default)]
 pub struct ProjectStepLocks {
-    locks: std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    locks: std::sync::Mutex<HashMap<PathBuf, Arc<ProjectLock>>>,
+}
+
+#[derive(Default)]
+struct ProjectLock {
+    steps: Arc<tokio::sync::RwLock<()>>,
+    /// Serializes `.unicron` memory/lookup materialization writes across
+    /// concurrent artifact readers; the filesystem writes remain atomic.
+    memory: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// The project-step guard held for a role step: shared for artifact-only roles,
+/// exclusive for mutating roles. The guard fields are RAII-held; only the enum
+/// itself is read.
+#[allow(dead_code)]
+enum ProjectStepGuard {
+    Shared(tokio::sync::OwnedRwLockReadGuard<()>),
+    Exclusive(tokio::sync::OwnedRwLockWriteGuard<()>),
 }
 
 impl std::fmt::Debug for ProjectStepLocks {
@@ -1730,31 +1949,88 @@ impl std::fmt::Debug for ProjectStepLocks {
     }
 }
 
+fn project_lock_key(project_root: &Path) -> PathBuf {
+    std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf())
+}
+
 impl ProjectStepLocks {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Try to take the lock for `project_root` without waiting. Returns
-    /// `None` when another step already holds the project.
+    fn lock_entry(&self, project_root: &Path) -> Arc<ProjectLock> {
+        let key = project_lock_key(project_root);
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        locks
+            .entry(key)
+            .or_insert_with(|| Arc::new(ProjectLock::default()))
+            .clone()
+    }
+
+    /// Try to take the exclusive lock for `project_root` without waiting.
+    /// Returns `None` when any step or lifecycle currently holds or waits for
+    /// the project.
     pub fn try_lock_project(
         &self,
         project_root: &Path,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let key =
-            std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-        let lock = {
-            let mut locks = self
-                .locks
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            locks
-                .entry(key)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        lock.try_lock_owned().ok()
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.lock_entry(project_root)
+            .steps
+            .clone()
+            .try_write_owned()
+            .ok()
     }
+
+    /// Acquire the exclusive project lock, waiting fairly behind any active
+    /// artifact readers or mutating step.
+    pub async fn lock_project_exclusive(
+        &self,
+        project_root: &Path,
+    ) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.lock_entry(project_root)
+            .steps
+            .clone()
+            .write_owned()
+            .await
+    }
+
+    /// Acquire the shared project lock for an artifact-only role step.
+    pub async fn lock_project_shared(
+        &self,
+        project_root: &Path,
+    ) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.lock_entry(project_root)
+            .steps
+            .clone()
+            .read_owned()
+            .await
+    }
+
+    /// Serialize `.unicron` memory/lookup materialization writes for one
+    /// project across concurrent artifact steps.
+    pub async fn lock_memory(&self, project_root: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock_entry(project_root)
+            .memory
+            .clone()
+            .lock_owned()
+            .await
+    }
+}
+
+/// Artifact-only roles write only their ticket's linked change artifacts and
+/// therefore share the project step lock; every other role mutates project
+/// code/tests/docs/verification state and takes the exclusive lock.
+fn role_uses_shared_project_lock(role: ActorRole) -> bool {
+    matches!(
+        role,
+        ActorRole::Planner
+            | ActorRole::UxResearcher
+            | ActorRole::ProductDesigner
+            | ActorRole::Gatekeeper
+    )
 }
 
 impl SharedWorkGate {
@@ -1819,6 +2095,9 @@ pub enum HostToolInstallOutcome {
     Installed,
     /// Installing the tool requires human approval or sudo credentials.
     ApprovalRequired(unicron_core::HostToolInstallRequest),
+    /// The host has no curated package mapping for the tool; the operator must
+    /// install it manually and the blocked status lists the guidance.
+    ManualRequired { tool: String, guidance: String },
     /// Installing the tool failed.
     Failed(String),
 }
@@ -1842,6 +2121,10 @@ pub struct RunnerOptions {
     /// Static parsed bestpractices sidecar library: the fallback when no
     /// provider is configured. An empty library behaves like no library.
     pub library: Option<Arc<SidecarLibrary>>,
+    /// Static sidecar bundle manifest paired with [`Self::library`]. Required
+    /// when the static library is non-empty; a missing manifest fails the
+    /// step with `bestpractices_bundle`.
+    pub bundles: Option<Arc<BundleManifest>>,
     /// Maximum time allowed for the pre-save transcript snapshot. A 30-second
     /// default leaves room for a paginated message-list read while bounding
     /// persistence behind the runner. Tests may shorten it to keep deadlines
@@ -1906,6 +2189,7 @@ impl std::fmt::Debug for RunnerOptions {
                     .map(|_| "BestPracticesProvider"),
             )
             .field("library", &self.library)
+            .field("bundles", &self.bundles)
             .field("pre_save_snapshot_timeout", &self.pre_save_snapshot_timeout)
             .field("poll_interval", &self.poll_interval)
             .field("failure_threshold", &self.failure_threshold)
@@ -1936,6 +2220,7 @@ impl Default for RunnerOptions {
         Self {
             bestpractices_provider: None,
             library: None,
+            bundles: None,
             pre_save_snapshot_timeout: PRE_SAVE_SNAPSHOT_TIMEOUT,
             work_gate: None,
             poll_interval: DEFAULT_RUNNER_POLL_MS,
@@ -1950,83 +2235,6 @@ impl Default for RunnerOptions {
             step_locks: Arc::new(ProjectStepLocks::new()),
         }
     }
-}
-
-/// Resolves selected piece ids against the immutable library with no budget
-/// cap and fills the audit record's selection fields: every resolved piece is
-/// kept in selection order, unknown/out-of-scope and duplicate/subsumed ids are
-/// omitted with their reasons, and the kept character total is recorded.
-fn apply_selected_pieces<'a>(
-    library: &'a SidecarLibrary,
-    audit: &mut BestPracticesAudit,
-    selected_document_ids: &[String],
-    piece_ids: &[String],
-    ticket_id: &TicketId,
-    role: ActorRole,
-) -> Vec<&'a SidecarSection> {
-    audit.selected_documents = selected_document_ids.to_vec();
-    audit.requested_pieces = piece_ids.to_vec();
-    let allowed_documents: HashSet<&str> =
-        selected_document_ids.iter().map(String::as_str).collect();
-    let known_by_id: HashMap<&str, &SidecarSection> = library
-        .sections()
-        .iter()
-        .filter(|piece| allowed_documents.contains(piece.document_id.as_str()))
-        .map(|piece| (piece.id.as_str(), piece))
-        .collect();
-    let unknown: Vec<&str> = piece_ids
-        .iter()
-        .map(String::as_str)
-        .filter(|id| !known_by_id.contains_key(*id))
-        .collect();
-    if !unknown.is_empty() {
-        warn!(
-            ticket = %ticket_id,
-            role = %role,
-            ?unknown,
-            "ignoring unknown or out-of-scope bestpractices piece ids"
-        );
-    }
-    let resolved = library.resolve_pieces(selected_document_ids, piece_ids);
-    let resolved_ids: HashSet<&str> = resolved.iter().map(|piece| piece.id.as_str()).collect();
-    let kept_chars: usize = resolved.iter().map(|piece| piece.char_count()).sum();
-    info!(
-        ticket = %ticket_id,
-        role = %role,
-        kept_pieces = resolved.len(),
-        kept_chars,
-        "bestpractices piece selection applied"
-    );
-    audit.kept_pieces = resolved
-        .iter()
-        .map(|piece| {
-            KeptPieceAudit::new(
-                piece.id.clone(),
-                piece.document_id.clone(),
-                piece.char_count(),
-            )
-        })
-        .collect();
-    audit.total_chars = kept_chars;
-    let mut seen: HashSet<&str> = HashSet::new();
-    for id in piece_ids {
-        let Some(piece) = known_by_id.get(id.as_str()) else {
-            audit
-                .omitted_pieces
-                .push(OmittedPieceAudit::unknown(id.clone()));
-            continue;
-        };
-        if !seen.insert(id.as_str()) || !resolved_ids.contains(id.as_str()) {
-            audit
-                .omitted_pieces
-                .push(OmittedPieceAudit::duplicate_or_subsumed(
-                    id.clone(),
-                    piece.document_id.clone(),
-                    piece.char_count(),
-                ));
-        }
-    }
-    resolved
 }
 
 /// Drives one role's share of the factory: consumes work triggers, runs the
@@ -2045,6 +2253,7 @@ pub struct RoleRunner<Q, G, R, F> {
     engine: EscalationEngine,
     bestpractices_provider: Option<Arc<dyn BestPracticesProvider>>,
     library: Option<Arc<SidecarLibrary>>,
+    bundles: Option<Arc<BundleManifest>>,
     pre_save_snapshot_timeout: Duration,
     work_gate: Option<SharedWorkGate>,
     poll_interval: Duration,
@@ -2083,6 +2292,7 @@ where
             engine,
             bestpractices_provider: options.bestpractices_provider,
             library: options.library,
+            bundles: options.bundles,
             pre_save_snapshot_timeout: options.pre_save_snapshot_timeout,
             work_gate: options.work_gate,
             poll_interval: options.poll_interval,
@@ -2198,26 +2408,45 @@ where
             );
             return Ok(());
         }
-        // Serialize mutating project work across roles and tickets: the lock
-        // is held through the step, its apply/lifecycle/commit work, and any
-        // bootstrap admission. A busy project defers this trigger to the
-        // reconcile loop rather than opening a session or piling onto the
-        // project mid-step.
-        let _step_lock = match self.root_for(&ticket) {
-            Some(root) => match self.step_locks.try_lock_project(&root) {
-                Some(guard) => Some(guard),
-                None => {
-                    debug!(
-                        ticket = %ticket.id,
-                        project = %root.display(),
-                        %role,
-                        "project step lock busy; deferring trigger to reconcile"
-                    );
-                    return Ok(());
-                }
-            },
+        // Coordinate project work across roles and tickets: artifact-only
+        // roles take a shared lock, mutating roles take an exclusive lock held
+        // through the step, its apply/lifecycle/commit work, and bootstrap
+        // admission. Waiting in the fair lock queue keeps the trigger instead
+        // of acknowledging-and-dropping it on a busy project.
+        let locked_root = self.root_for(&ticket);
+        let _step_lock = match locked_root.as_deref() {
+            Some(root) => Some(if role_uses_shared_project_lock(role) {
+                ProjectStepGuard::Shared(self.step_locks.lock_project_shared(root).await)
+            } else {
+                ProjectStepGuard::Exclusive(self.step_locks.lock_project_exclusive(root).await)
+            }),
             None => None,
         };
+        // Re-check after waiting: the ticket may have advanced, been blocked,
+        // or changed project while this trigger queued for its lock turn.
+        let Some(fresh) = self.repo.get(trigger.ticket_id).await? else {
+            warn!(ticket = %trigger.ticket_id, "ticket vanished while waiting for the project lock; dropping the trigger");
+            return Ok(());
+        };
+        if fresh.status != trigger.status {
+            debug!(
+                ticket = %fresh.id,
+                trigger_status = %trigger.status,
+                ticket_status = %fresh.status,
+                "stale trigger after project-lock wait; skipping"
+            );
+            return Ok(());
+        }
+        if locked_root.as_deref().is_some()
+            && self.root_for(&fresh).as_deref() != locked_root.as_deref()
+        {
+            debug!(
+                ticket = %fresh.id,
+                "ticket project changed while waiting for the project lock; skipping"
+            );
+            return Ok(());
+        }
+        ticket = fresh;
         // The gate's admission token stays alive through the pre-dispatch
         // rechecks and the session open below; it drops only once the session
         // has started (or the trigger aborts before dispatch).
@@ -2359,15 +2588,40 @@ where
             None
         };
 
+        let step_started = std::time::Instant::now();
+        let step_queue_wait_ms = chrono::Utc::now()
+            .signed_duration_since(trigger.at)
+            .num_milliseconds()
+            .max(0) as u64;
         let outcome = self
             .run_step_admitted(&ticket, role, config_role, change_snapshot, admission)
             .await;
-        let outcome = match &post_verification_snapshot {
+        let step_duration_ms = step_started.elapsed().as_millis() as u64;
+        let mut outcome = match &post_verification_snapshot {
             Some((root, before)) => {
                 enforce_post_verification_guard(&ticket, role, outcome, root, before)
             }
             None => outcome,
         };
+        attach_step_timing(&mut outcome, step_duration_ms, step_queue_wait_ms);
+        if let Some(audit) = outcome.audit.as_ref() {
+            info!(
+                ticket = %ticket.id,
+                %role,
+                outcome = ?audit.outcome,
+                step_duration_ms,
+                queue_wait_ms = step_queue_wait_ms,
+                turn_latency_ms = audit
+                    .turn_latency
+                    .as_ref()
+                    .and_then(|latency| latency.max_gap_ms),
+                assistant_turns = audit
+                    .turn_latency
+                    .as_ref()
+                    .map(|latency| latency.assistant_turns),
+                "role step timing"
+            );
+        }
 
         // Snapshot the session transcript after the step, before applying the
         // step outcome (audit-factory-runs design D3). Best-effort: a snapshot
@@ -2823,16 +3077,28 @@ where
             );
         }
 
-        // The gatekeeper may update the linked change's verification plan
-        // during review. Reload it before the Definition-of-Ready advance so
-        // the gate sees the reviewed plan, not the planner's stale snapshot.
-        // A missing or malformed file (or unavailable link/root) clears the
-        // old input rather than allowing stale evidence through the gate.
+        // The gatekeeper may update the linked change's verification plan and
+        // canonical preflight during review. Reload both before the
+        // Definition-of-Ready advance so the gate sees the reviewed inputs,
+        // not the planner's stale snapshot. A missing or malformed file (or
+        // unavailable link/root) clears the old input rather than allowing
+        // stale evidence through the gate.
         if role == ActorRole::Gatekeeper {
-            ticket.verification_plan = ticket.openspec.as_ref().and_then(|link| {
-                self.root_for(ticket)
-                    .and_then(|root| read_verification_plan(&root, &link.change_id))
-            });
+            let root = self.root_for(ticket);
+            let change_id = ticket.openspec.as_ref().map(|link| link.change_id.clone());
+            match (root.as_deref(), change_id.as_deref()) {
+                (Some(root), Some(change_id)) => {
+                    ticket.verification_plan = read_verification_plan(root, change_id);
+                    ticket.environment_preflight = read_environment_preflight(root, change_id);
+                    if ticket.environment_preflight.is_some() {
+                        cache_project_preflight_from_change(root, change_id);
+                    }
+                }
+                _ => {
+                    ticket.verification_plan = None;
+                    ticket.environment_preflight = None;
+                }
+            }
         }
 
         // The planner's draft attach (design D5): link the resolved change
@@ -2845,6 +3111,9 @@ where
         if let (Some(change_id), Some(root)) = (&outcome.change_id, self.root_for(ticket)) {
             let artifacts = read_change_artifacts(&root, change_id);
             apply_change_artifacts(ticket, change_id, &artifacts);
+            if role == ActorRole::Planner {
+                cache_project_preflight_from_change(&root, change_id);
+            }
         }
 
         // Post-Done project lifecycle (harden-factory-run-quality D3,
@@ -3063,7 +3332,7 @@ where
         &self,
         ticket: &Ticket,
         role: ActorRole,
-        config_role: Role,
+        _config_role: Role,
         change_snapshot: Option<HashSet<String>>,
         admission: Option<Box<dyn WorkAdmission>>,
     ) -> RoleOutcome {
@@ -3165,8 +3434,8 @@ where
         };
 
         // Needfulness-first turn: immediately after session open, before any
-        // memory read/rebuild, selection, model switch, or task work. The
-        // prompt is sent tool-free and answered by only a marker line.
+        // memory read/rebuild or task work. The prompt is sent tool-free and
+        // answered by only a marker line.
         let needfulness_prompt = build_needfulness_prompt(ticket, role);
         if let Err(error) = self
             .gateway
@@ -3254,35 +3523,100 @@ where
             }
         }
 
-        // Resolve the current bestpractices library per run after the needed
-        // decision. Provider errors fail the step; empty/None means no library.
-        let resolved_library: Option<Arc<SidecarLibrary>> =
-            match self.bestpractices_provider.as_ref() {
-                Some(provider) => {
-                    let provider = provider.clone();
-                    match tokio::task::spawn_blocking(move || provider.current()).await {
-                        Ok(Ok(Some(library))) if !library.is_empty() => Some(Arc::new(library)),
-                        Ok(Ok(_)) => None,
-                        Ok(Err(error)) => {
-                            let summary =
-                                format!("failed to refresh the bestpractices library: {error}");
-                            let outcome = RoleOutcome::failed(
-                                Some(handle.session_id.clone()),
-                                summary.clone(),
-                                Vec::new(),
-                            );
-                            return failed_step(
-                                audit,
-                                role,
-                                ticket.status,
-                                "bestpractices_refresh",
-                                Some(handle.session_id),
-                                summary,
-                                outcome,
-                            );
-                        }
+        // Resolve the current bestpractices library and validated bundle
+        // manifest per run after the needed decision. Provider errors fail the
+        // step; an empty/missing library skips memory application.
+        let resolved_context: Option<SidecarContext> = match self.bestpractices_provider.as_ref() {
+            Some(provider) => {
+                let provider = provider.clone();
+                match tokio::task::spawn_blocking(move || provider.current()).await {
+                    Ok(Ok(Some(context))) if !context.library.is_empty() => Some(context),
+                    Ok(Ok(_)) => None,
+                    Ok(Err(error)) => {
+                        let stage = bestpractices_failure_stage(&error);
+                        let summary = if stage == "bestpractices_bundle" {
+                            if let Some(library) = self.library.as_deref() {
+                                record_bundle_failure_context(
+                                    &mut audit,
+                                    library,
+                                    self.bundles.as_deref(),
+                                    role,
+                                );
+                            }
+                            format!("bestpractices bundle manifest validation failed: {error}")
+                        } else {
+                            format!("failed to refresh the bestpractices library: {error}")
+                        };
+                        let outcome = RoleOutcome::failed(
+                            Some(handle.session_id.clone()),
+                            summary.clone(),
+                            Vec::new(),
+                        );
+                        return failed_step(
+                            audit,
+                            role,
+                            ticket.status,
+                            stage,
+                            Some(handle.session_id),
+                            summary,
+                            outcome,
+                        );
+                    }
+                    Err(error) => {
+                        let summary = format!("bestpractices refresh task failed: {error}");
+                        let outcome = RoleOutcome::failed(
+                            Some(handle.session_id.clone()),
+                            summary.clone(),
+                            Vec::new(),
+                        );
+                        return failed_step(
+                            audit,
+                            role,
+                            ticket.status,
+                            "bestpractices_refresh",
+                            Some(handle.session_id),
+                            summary,
+                            outcome,
+                        );
+                    }
+                }
+            }
+            None => match self.library.as_ref() {
+                Some(library) if !library.is_empty() => {
+                    let Some(manifest) = self.bundles.as_deref() else {
+                        record_bundle_failure_context(&mut audit, library.as_ref(), None, role);
+                        let summary = format!(
+                            "the {role} step has no sidecar bundle manifest (bundles.json) for its bestpractices library"
+                        );
+                        let outcome = RoleOutcome::failed(
+                            Some(handle.session_id.clone()),
+                            summary.clone(),
+                            Vec::new(),
+                        );
+                        return failed_step(
+                            audit,
+                            role,
+                            ticket.status,
+                            "bestpractices_bundle",
+                            Some(handle.session_id),
+                            summary,
+                            outcome,
+                        );
+                    };
+                    match manifest.resolve(library) {
+                        Ok(bundles) => Some(SidecarContext {
+                            library: library.as_ref().clone(),
+                            bundles,
+                        }),
                         Err(error) => {
-                            let summary = format!("bestpractices refresh task failed: {error}");
+                            record_bundle_failure_context(
+                                &mut audit,
+                                library.as_ref(),
+                                Some(manifest),
+                                role,
+                            );
+                            let summary =
+                                format!("bestpractices bundle manifest validation failed: {error}");
                             let outcome = RoleOutcome::failed(
                                 Some(handle.session_id.clone()),
                                 summary.clone(),
@@ -3292,7 +3626,7 @@ where
                                 audit,
                                 role,
                                 ticket.status,
-                                "bestpractices_refresh",
+                                "bestpractices_bundle",
                                 Some(handle.session_id),
                                 summary,
                                 outcome,
@@ -3300,11 +3634,13 @@ where
                         }
                     }
                 }
-                None => self.library.clone().filter(|library| !library.is_empty()),
-            };
+                _ => None,
+            },
+        };
 
         let guardrail_body: Option<String>;
-        if let Some(library) = resolved_library.as_deref() {
+        let mut lookup_path: Option<String> = None;
+        if let Some(context) = resolved_context.as_ref() {
             let Some(root) = self.root_for(ticket) else {
                 let summary = format!("the {role} step has no project root for project memory");
                 let outcome = RoleOutcome::failed(
@@ -3323,78 +3659,74 @@ where
                 );
             };
             let root = root.as_path();
-            let fingerprint = library.fingerprint();
-            let path = memory_path(root, role.as_str());
-            let path_display = path.display().to_string();
-            let existing = match read_project_memory(root, role.as_str()) {
-                Ok(memory) => memory,
+            let _memory_guard = self.step_locks.lock_memory(root).await;
+            let fingerprint = context.fingerprint().to_string();
+            let bundle_fingerprint = context.bundles.fingerprint.clone();
+            let universal = context.bundles.universal.clone();
+            let role_bundle = context
+                .bundles
+                .role(role.as_str())
+                .cloned()
+                .unwrap_or_default();
+            let base_path = base_memory_path(root);
+            let role_path = memory_path(root, role.as_str());
+            let base_path_display = base_path.display().to_string();
+            let role_path_display = role_path.display().to_string();
+
+            // Shared universal base memory: reuse when schema 2, fingerprint,
+            // pieces, markers, and digest all match; otherwise rebuild
+            // deterministically from the manifest.
+            let base_body = render_memory_body(universal.iter().map(|piece| {
+                (
+                    piece.id.as_str(),
+                    piece.document_id.as_str(),
+                    piece.text.as_str(),
+                )
+            }));
+            let base_pieces: Vec<MemoryPiece> = universal
+                .iter()
+                .map(|piece| MemoryPiece {
+                    id: piece.id.clone(),
+                    document_id: piece.document_id.clone(),
+                    chars: piece.chars,
+                })
+                .collect();
+            let base_reusable = match read_base_project_memory(root) {
+                Ok(Some(memory)) => {
+                    memory.metadata.scope == "base"
+                        && memory.metadata.bestpractices_version == fingerprint
+                        && memory.metadata.pieces == base_pieces
+                        && memory.body == base_body
+                }
+                Ok(None) => false,
                 Err(error) => {
                     warn!(
                         ticket = %ticket.id,
                         role = %role,
-                        path = %path_display,
-                        "ignoring invalid project memory and rebuilding: {error}"
+                        path = %base_path_display,
+                        "ignoring invalid base project memory and rebuilding: {error}"
                     );
-                    None
+                    false
                 }
             };
-            let reusable =
-                existing.filter(|memory| memory.metadata.bestpractices_version == fingerprint);
-            if let Some(memory) = reusable {
-                audit.memory_version = Some(fingerprint);
-                audit.memory_path = Some(path_display);
-                audit.memory_reused = true;
-                audit.memory_rebuilt = false;
-                audit.selected_documents = memory.metadata.documents.clone();
-                audit.requested_pieces = memory
-                    .metadata
-                    .pieces
-                    .iter()
-                    .map(|piece| piece.id.clone())
-                    .collect();
-                audit.kept_pieces = memory
-                    .metadata
-                    .pieces
-                    .iter()
-                    .map(|piece| {
-                        KeptPieceAudit::new(
-                            piece.id.clone(),
-                            piece.document_id.clone(),
-                            piece.chars,
-                        )
-                    })
-                    .collect();
-                audit.total_chars = memory.metadata.pieces.iter().map(|piece| piece.chars).sum();
-                audit.selection_ran = false;
-                audit.selection_skipped_reason = Some("project memory reused".to_string());
-                audit.selection_model = None;
-                audit.selection_effort = None;
-                guardrail_body = Some(memory.body);
+            let base_digest = if base_reusable {
+                audit.base_memory_reused = true;
+                audit.base_memory_rebuilt = false;
+                body_sha256(&base_body)
             } else {
-                audit.memory_version = Some(fingerprint.clone());
-                audit.memory_path = Some(path_display);
-                audit.memory_rebuilt = true;
-                audit.memory_reused = false;
-                let configured_selection_model = self
-                    .models
-                    .selection_model_for(config_role)
-                    .map(str::to_string);
-                let effective_selection_model = configured_selection_model
-                    .as_deref()
-                    .unwrap_or(model.as_str())
-                    .to_string();
-                audit.selection_model = Some(effective_selection_model.clone());
-                audit.selection_effort = Some(model_effort(&effective_selection_model));
-                let mut switched_to_selection_model = false;
-                if let Some(selection_model) = configured_selection_model.as_deref()
-                    && let Err(error) = self
-                        .gateway
-                        .switch_model(&handle.session_id, selection_model)
-                        .await
-                {
-                    let summary = format!(
-                        "failed to switch the {role} session to the selection model: {error}"
-                    );
+                let metadata = ProjectMemoryMetadata {
+                    schema: PROJECT_MEMORY_SCHEMA,
+                    scope: "base".to_string(),
+                    role: "base".to_string(),
+                    bestpractices_version: fingerprint.clone(),
+                    documents: Vec::new(),
+                    pieces: base_pieces,
+                    body_sha256: body_sha256(&base_body),
+                    base_body_sha256: None,
+                };
+                if let Err(error) = write_project_memory(root, &metadata, &base_body) {
+                    let summary =
+                        format!("failed to write base project memory for the {role}: {error}");
                     let outcome = RoleOutcome::failed(
                         Some(handle.session_id.clone()),
                         summary.clone(),
@@ -3404,287 +3736,71 @@ where
                         audit,
                         role,
                         ticket.status,
-                        "selection_model_switch",
+                        "project_memory_write",
                         Some(handle.session_id),
                         summary,
                         outcome,
                     );
-                } else if configured_selection_model.is_some() {
-                    switched_to_selection_model = true;
                 }
+                audit.base_memory_rebuilt = true;
+                audit.base_memory_reused = false;
+                body_sha256(&base_body)
+            };
+            audit.base_memory_path = Some(base_path_display);
 
-                // Durable role/project-focused document-selection turn.
-                let document_prompt =
-                    build_document_selection_prompt(role, root, &library.document_catalog());
-                if let Err(error) = self
-                    .gateway
-                    .send_prompt_without_tools(&handle.session_id, document_prompt.clone())
-                    .await
-                {
-                    let summary =
-                        format!("failed to deliver the {role} document-selection prompt: {error}");
-                    let outcome = RoleOutcome::failed(
-                        Some(handle.session_id.clone()),
-                        summary.clone(),
-                        Vec::new(),
-                    );
-                    return failed_step(
-                        audit,
-                        role,
-                        ticket.status,
-                        "document_selection_prompt",
-                        Some(handle.session_id),
-                        summary,
-                        outcome,
-                    );
+            // Role overlay: excludes base-owned pieces, applies ancestor
+            // subsumption, and records the shared base body digest.
+            let role_body = render_memory_body(role_bundle.pieces.iter().map(|piece| {
+                (
+                    piece.id.as_str(),
+                    piece.document_id.as_str(),
+                    piece.text.as_str(),
+                )
+            }));
+            let role_pieces_meta: Vec<MemoryPiece> = role_bundle
+                .pieces
+                .iter()
+                .map(|piece| MemoryPiece {
+                    id: piece.id.clone(),
+                    document_id: piece.document_id.clone(),
+                    chars: piece.chars,
+                })
+                .collect();
+            let role_reusable = match read_project_memory(root, role.as_str()) {
+                Ok(Some(memory)) => {
+                    memory.metadata.scope == "role"
+                        && memory.metadata.role == role.as_str()
+                        && memory.metadata.bestpractices_version == fingerprint
+                        && memory.metadata.pieces == role_pieces_meta
+                        && memory.metadata.base_body_sha256.as_deref() == Some(base_digest.as_str())
+                        && memory.body == role_body
                 }
-                audit.selection_ran = true;
-                let transcript = match self.gateway.transcript(&handle.session_id).await {
-                    Ok(transcript) => transcript,
-                    Err(error) => {
-                        let summary = format!(
-                            "failed to read the {role} document-selection transcript: {error}"
-                        );
-                        let outcome = RoleOutcome::failed(
-                            Some(handle.session_id.clone()),
-                            summary.clone(),
-                            Vec::new(),
-                        );
-                        return failed_step(
-                            audit,
-                            role,
-                            ticket.status,
-                            "document_selection_transcript",
-                            Some(handle.session_id),
-                            summary,
-                            outcome,
-                        );
-                    }
-                };
-                let Some(document_transcript) =
-                    transcript_slice_after_prompt(&transcript, &document_prompt)
-                else {
-                    let summary =
-                        format!("the {role} transcript has no document-selection prompt message");
-                    let outcome = RoleOutcome::failed(
-                        Some(handle.session_id.clone()),
-                        summary.clone(),
-                        Vec::new(),
-                    );
-                    return failed_step(
-                        audit,
-                        role,
-                        ticket.status,
-                        "document_selection_prompt_missing",
-                        Some(handle.session_id),
-                        summary,
-                        outcome,
-                    );
-                };
-                let document_ids = match parse_document_selection(document_transcript) {
-                    Ok(ids) => ids,
-                    Err(error) => {
-                        let summary = format!("bestpractices document selection failed: {error}");
-                        let outcome = RoleOutcome::failed(
-                            Some(handle.session_id.clone()),
-                            summary.clone(),
-                            Vec::new(),
-                        );
-                        return failed_step(
-                            audit,
-                            role,
-                            ticket.status,
-                            "document_selection_protocol",
-                            Some(handle.session_id),
-                            summary,
-                            outcome,
-                        );
-                    }
-                };
-                let unknown_documents: Vec<&str> = document_ids
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|id| library.resolve_documents(&[(*id).to_string()]).is_empty())
-                    .collect();
-                if !unknown_documents.is_empty() {
+                Ok(None) => false,
+                Err(error) => {
                     warn!(
                         ticket = %ticket.id,
                         role = %role,
-                        ?unknown_documents,
-                        "ignoring unknown bestpractices document ids"
+                        path = %role_path_display,
+                        "ignoring invalid role project memory and rebuilding: {error}"
                     );
+                    false
                 }
-                let selected_documents = library.resolve_documents(&document_ids);
-                let selected_document_ids: Vec<String> = selected_documents
-                    .iter()
-                    .map(|document| document.id.clone())
-                    .collect();
-                audit.selected_documents = selected_document_ids.clone();
-
-                let pending_write: (ProjectMemoryMetadata, String) = if selected_document_ids
-                    .is_empty()
-                {
-                    audit.selection_skipped_reason = Some("no documents selected".to_string());
-                    let body = String::new();
-                    let metadata = ProjectMemoryMetadata {
-                        schema: PROJECT_MEMORY_SCHEMA,
-                        role: role.as_str().to_string(),
-                        bestpractices_version: fingerprint.clone(),
-                        documents: Vec::new(),
-                        pieces: Vec::new(),
-                        body_sha256: body_sha256(&body),
-                    };
-                    (metadata, body)
-                } else {
-                    let piece_catalog = library.catalog_for_documents(&selected_document_ids);
-                    let piece_prompt = build_piece_selection_prompt(role, root, &piece_catalog);
-                    if let Err(error) = self
-                        .gateway
-                        .send_prompt_without_tools(&handle.session_id, piece_prompt.clone())
-                        .await
-                    {
-                        let summary =
-                            format!("failed to deliver the {role} piece-selection prompt: {error}");
-                        let outcome = RoleOutcome::failed(
-                            Some(handle.session_id.clone()),
-                            summary.clone(),
-                            Vec::new(),
-                        );
-                        return failed_step(
-                            audit,
-                            role,
-                            ticket.status,
-                            "piece_selection_prompt",
-                            Some(handle.session_id),
-                            summary,
-                            outcome,
-                        );
-                    }
-                    let transcript = match self.gateway.transcript(&handle.session_id).await {
-                        Ok(transcript) => transcript,
-                        Err(error) => {
-                            let summary = format!(
-                                "failed to read the {role} piece-selection transcript: {error}"
-                            );
-                            let outcome = RoleOutcome::failed(
-                                Some(handle.session_id.clone()),
-                                summary.clone(),
-                                Vec::new(),
-                            );
-                            return failed_step(
-                                audit,
-                                role,
-                                ticket.status,
-                                "piece_selection_transcript",
-                                Some(handle.session_id),
-                                summary,
-                                outcome,
-                            );
-                        }
-                    };
-                    let Some(piece_transcript) =
-                        transcript_slice_after_prompt(&transcript, &piece_prompt)
-                    else {
-                        let summary =
-                            format!("the {role} transcript has no piece-selection prompt message");
-                        let outcome = RoleOutcome::failed(
-                            Some(handle.session_id.clone()),
-                            summary.clone(),
-                            Vec::new(),
-                        );
-                        return failed_step(
-                            audit,
-                            role,
-                            ticket.status,
-                            "piece_selection_prompt_missing",
-                            Some(handle.session_id),
-                            summary,
-                            outcome,
-                        );
-                    };
-                    let piece_ids = match parse_piece_selection(piece_transcript) {
-                        Ok(ids) => ids,
-                        Err(error) => {
-                            let summary = format!("bestpractices piece selection failed: {error}");
-                            let outcome = RoleOutcome::failed(
-                                Some(handle.session_id.clone()),
-                                summary.clone(),
-                                Vec::new(),
-                            );
-                            return failed_step(
-                                audit,
-                                role,
-                                ticket.status,
-                                "piece_selection_protocol",
-                                Some(handle.session_id),
-                                summary,
-                                outcome,
-                            );
-                        }
-                    };
-                    let resolved = apply_selected_pieces(
-                        library,
-                        &mut audit,
-                        &selected_document_ids,
-                        &piece_ids,
-                        &ticket.id,
-                        role,
-                    );
-                    let body = render_memory_body(resolved.iter().map(|piece| {
-                        (
-                            piece.id.as_str(),
-                            piece.document_id.as_str(),
-                            piece.text.as_str(),
-                        )
-                    }));
-                    let pieces = resolved
-                        .iter()
-                        .map(|piece| MemoryPiece {
-                            id: piece.id.clone(),
-                            document_id: piece.document_id.clone(),
-                            chars: piece.char_count(),
-                        })
-                        .collect();
-                    let metadata = ProjectMemoryMetadata {
-                        schema: PROJECT_MEMORY_SCHEMA,
-                        role: role.as_str().to_string(),
-                        bestpractices_version: fingerprint.clone(),
-                        documents: selected_document_ids.clone(),
-                        pieces,
-                        body_sha256: body_sha256(&body),
-                    };
-                    (metadata, body)
+            };
+            if role_reusable {
+                audit.memory_reused = true;
+                audit.memory_rebuilt = false;
+            } else {
+                let metadata = ProjectMemoryMetadata {
+                    schema: PROJECT_MEMORY_SCHEMA,
+                    scope: "role".to_string(),
+                    role: role.as_str().to_string(),
+                    bestpractices_version: fingerprint.clone(),
+                    documents: Vec::new(),
+                    pieces: role_pieces_meta,
+                    body_sha256: body_sha256(&role_body),
+                    base_body_sha256: Some(base_digest),
                 };
-
-                // Restore the role task model before writing memory or sending
-                // the task prompt whenever selection ran under a configured
-                // selection model (including doc-none and piece-none paths).
-                // A restore failure is a model-switch failure and must not
-                // overwrite existing memory.
-                if switched_to_selection_model
-                    && let Err(error) = self.gateway.switch_model(&handle.session_id, &model).await
-                {
-                    let summary = format!(
-                        "failed to restore the {role} task model before the task prompt: {error}"
-                    );
-                    let outcome = RoleOutcome::failed(
-                        Some(handle.session_id.clone()),
-                        summary.clone(),
-                        Vec::new(),
-                    );
-                    return failed_step(
-                        audit,
-                        role,
-                        ticket.status,
-                        "task_model_restore",
-                        Some(handle.session_id),
-                        summary,
-                        outcome,
-                    );
-                }
-
-                let (metadata, body) = pending_write;
-                if let Err(error) = write_project_memory(root, &metadata, &body) {
+                if let Err(error) = write_project_memory(root, &metadata, &role_body) {
                     let summary = format!("failed to write project memory for the {role}: {error}");
                     let outcome = RoleOutcome::failed(
                         Some(handle.session_id.clone()),
@@ -3701,7 +3817,73 @@ where
                         outcome,
                     );
                 }
-                guardrail_body = Some(body);
+                audit.memory_rebuilt = true;
+                audit.memory_reused = false;
+            }
+            audit.role_memory_path = Some(role_path_display.clone());
+            audit.role_memory_reused = audit.memory_reused;
+            audit.role_memory_rebuilt = audit.memory_rebuilt;
+            audit.memory_path = Some(role_path_display);
+            audit.memory_version = Some(fingerprint.clone());
+            audit.bundle_fingerprint = Some(bundle_fingerprint);
+            audit.bundle_manifest = Some("bundles.json".to_string());
+            audit.kept_pieces = universal
+                .iter()
+                .chain(role_bundle.pieces.iter())
+                .map(|piece| {
+                    KeptPieceAudit::new(piece.id.clone(), piece.document_id.clone(), piece.chars)
+                })
+                .collect();
+            audit.omitted_pieces = role_bundle
+                .omitted
+                .iter()
+                .map(|piece| {
+                    OmittedPieceAudit::duplicate_or_subsumed(
+                        piece.id.clone(),
+                        piece.document_id.clone(),
+                        piece.chars,
+                    )
+                })
+                .collect();
+            audit.total_chars = universal.iter().map(|piece| piece.chars).sum::<usize>()
+                + role_bundle
+                    .pieces
+                    .iter()
+                    .map(|piece| piece.chars)
+                    .sum::<usize>();
+            audit.selection_ran = false;
+            audit.selection_skipped_reason = if role_reusable {
+                Some("project memory reused".to_string())
+            } else {
+                None
+            };
+            audit.selection_model = None;
+            audit.selection_effort = None;
+
+            let mut combined_body = base_body;
+            if !role_body.is_empty() {
+                if !combined_body.is_empty() {
+                    combined_body.push('\n');
+                }
+                combined_body.push_str(&role_body);
+            }
+            guardrail_body = Some(combined_body);
+
+            match materialize_lookup_library(root, &context.library, &fingerprint) {
+                Ok(_) => {
+                    lookup_path = Some(
+                        root.join(unicron_config::LOOKUP_LIBRARY_PATH)
+                            .display()
+                            .to_string(),
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        ticket = %ticket.id,
+                        role = %role,
+                        "failed to materialize local bestpractices lookup library: {error}"
+                    );
+                }
             }
         } else {
             audit.selection_skipped_reason = Some("no library configured".to_string());
@@ -3710,12 +3892,21 @@ where
             guardrail_body = None;
         }
 
+        let root_for_step = self.root_for(ticket);
+        let preflight_summary = if role == ActorRole::Planner {
+            project_preflight_summary_for_prompt(root_for_step.as_deref())
+                .or_else(|| preflight_summary_for_prompt(ticket, root_for_step.as_deref()))
+        } else {
+            preflight_summary_for_prompt(ticket, root_for_step.as_deref())
+        };
         let kept_ids = audit.kept_piece_ids();
-        let prompt = build_task_prompt(
+        let prompt = build_task_prompt_after_needfulness(
             ticket,
             role,
             guardrail_body.as_deref().unwrap_or(""),
             &kept_ids,
+            preflight_summary.as_deref(),
+            lookup_path.as_deref(),
         );
         if let Err(error) = self
             .gateway
@@ -3775,26 +3966,28 @@ where
             );
         };
 
-        // Parse per-piece attestations and (for verifier steps) QA adherence
-        // from the task's final assistant message. Missing lines are flagged
-        // in the audit record and never change the verdict outcome.
+        audit.turn_latency = Some(turn_latency_summary(task_transcript));
+
+        // Parse the bounded compact compliance report and (for verifier
+        // steps) QA adherence from the task's final assistant message.
+        // Unknown, duplicate, malformed, and over-limit lines become audit
+        // warnings; a missing report is flagged once and never fails a valid
+        // verdict. Legacy per-piece attestation flags are not populated for
+        // new records.
         let kept_ids = audit.kept_piece_ids();
         let parsed = parse_practice_attestations(task_transcript, &kept_ids);
-        for unknown in &parsed.unknown_piece_ids {
+        for warning in &parsed.warnings {
             warn!(
                 ticket = %ticket.id,
                 role = %role,
-                piece_id = %unknown,
-                "ignoring attestation for a bestpractices piece id that was not kept for the step"
+                piece_id = ?warning.piece_id,
+                warning = %warning.message,
+                "compact bestpractices attestation warning"
             );
         }
-        for piece in &mut audit.kept_pieces {
-            piece.attestation = parsed
-                .attestations
-                .get(&piece.id)
-                .cloned()
-                .unwrap_or_else(PracticeAttestation::missing);
-        }
+        audit.compact_attestations = parsed.compact_attestations;
+        audit.compact_attestation_warnings = parsed.warnings;
+        audit.compact_report_missing = parsed.report_missing;
         if role == ActorRole::Verifier && ticket.status == Status::Verifying {
             audit.qa_adherence = Some(parsed.qa.unwrap_or(QaAdherence::Missing));
         }
@@ -3836,33 +4029,123 @@ where
             }
             Verdict::HostToolMissing { tool } => {
                 audit.needed = Some(true);
-                match self.host_tools.as_ref() {
-                    None => RoleOutcome::failed(
+                if let Err(reason) = validate_host_tool_name(&tool) {
+                    let summary =
+                        format!("host tool request rejected by the executable-name rule: {reason}");
+                    return failed_step(
+                        audit,
+                        role,
+                        ticket.status,
+                        "host_tool_validation",
                         Some(handle.session_id),
-                        format!(
-                            "host tool `{tool}` is missing and no host tool provisioner is configured"
+                        summary.clone(),
+                        RoleOutcome::failed(Some(tool.clone()), summary, Vec::new()),
+                    );
+                }
+                let preflight = preflight_for_ticket(ticket, self.root_for(ticket).as_deref());
+                let available = preflight
+                    .as_ref()
+                    .is_some_and(|preflight| preflight.is_available(&tool));
+                if available {
+                    // Preflight records the executable available: never
+                    // escalate an installation; resolve as already available.
+                    RoleOutcome::host_tool_ready(handle.session_id, tool)
+                } else {
+                    // A missing-required entry is sufficient evidence even when
+                    // the preflight carries no probed entry for the executable.
+                    let missing_evidence = preflight
+                        .as_ref()
+                        .is_some_and(|preflight| preflight.is_missing(&tool));
+                    if !missing_evidence {
+                        let summary = format!(
+                            "host tool request `{tool}` rejected by the executable-name and                              preflight rule: the canonical environment preflight does not                              record `{tool}` unavailable and no targeted host probe confirms                              its absence"
+                        );
+                        return failed_step(
+                            audit,
+                            role,
+                            ticket.status,
+                            "host_tool_validation",
+                            Some(handle.session_id),
+                            summary.clone(),
+                            RoleOutcome::failed(Some(tool.clone()), summary, Vec::new()),
+                        );
+                    }
+                    // The preflight names every executable it identified as
+                    // unavailable; add the reported tool when the preflight
+                    // only confirms it missing through its tool entry. Each
+                    // identified tool is offered to the provisioner so the
+                    // block summarizes all missing tools in one list instead
+                    // of only the verdict's single tool.
+                    let mut missing_tools = preflight
+                        .as_ref()
+                        .map(EnvironmentPreflight::missing_executable_names)
+                        .unwrap_or_default();
+                    if !missing_tools.iter().any(|name| name == &tool) {
+                        missing_tools.push(tool.clone());
+                    }
+                    match self.host_tools.as_ref() {
+                        None => RoleOutcome::failed(
+                            Some(handle.session_id),
+                            format!(
+                                "host tool `{tool}` is missing and no host tool provisioner is configured"
+                            ),
+                            vec![format!("host-tool:{tool}")],
                         ),
-                        vec![format!("host-tool:{tool}")],
-                    ),
-                    Some(provisioner) => match provisioner.request_tool_install(&tool).await {
-                        Ok(
-                            HostToolInstallOutcome::AlreadyAvailable
-                            | HostToolInstallOutcome::Installed,
-                        ) => RoleOutcome::host_tool_ready(handle.session_id, tool),
-                        Ok(HostToolInstallOutcome::ApprovalRequired(request)) => {
-                            RoleOutcome::host_tool_missing(handle.session_id, tool, request)
+                        Some(provisioner) => {
+                            let mut items = Vec::new();
+                            let mut failure: Option<(String, Vec<String>)> = None;
+                            for missing in &missing_tools {
+                                match provisioner.request_tool_install(missing).await {
+                                    Ok(
+                                        HostToolInstallOutcome::AlreadyAvailable
+                                        | HostToolInstallOutcome::Installed,
+                                    ) => {}
+                                    Ok(HostToolInstallOutcome::ApprovalRequired(request)) => {
+                                        let item_tool = request.tool.clone();
+                                        items
+                                            .push(HostToolInstallItem::planned(item_tool, request));
+                                    }
+                                    Ok(HostToolInstallOutcome::ManualRequired {
+                                        tool: manual_tool,
+                                        guidance,
+                                    }) => {
+                                        items.push(HostToolInstallItem::manual(
+                                            manual_tool,
+                                            guidance,
+                                        ));
+                                    }
+                                    Ok(HostToolInstallOutcome::Failed(message)) => {
+                                        failure = Some((
+                                            format!(
+                                                "could not install host tool `{missing}`: {message}"
+                                            ),
+                                            vec![format!("host-tool:{missing}")],
+                                        ));
+                                        break;
+                                    }
+                                    Err(error) => {
+                                        failure = Some((
+                                            format!(
+                                                "host tool install request for `{missing}` failed: \
+                                                 {error}"
+                                            ),
+                                            vec![format!("host-tool:{missing}")],
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                            match failure {
+                                Some((summary, evidence)) => {
+                                    RoleOutcome::failed(Some(handle.session_id), summary, evidence)
+                                }
+                                None if items.is_empty() => {
+                                    RoleOutcome::host_tool_ready(handle.session_id, tool)
+                                }
+                                None => RoleOutcome::host_tools_missing(handle.session_id, items),
+                            }
                         }
-                        Ok(HostToolInstallOutcome::Failed(message)) => RoleOutcome::failed(
-                            Some(handle.session_id),
-                            format!("could not install host tool `{tool}`: {message}"),
-                            vec![format!("host-tool:{tool}")],
-                        ),
-                        Err(error) => RoleOutcome::failed(
-                            Some(handle.session_id),
-                            format!("host tool install request for `{tool}` failed: {error}"),
-                            vec![format!("host-tool:{tool}")],
-                        ),
-                    },
+                    }
                 }
             }
         };
@@ -3899,7 +4182,7 @@ mod tests {
     use crate::stub::StubSessionGateway;
     use std::path::Path;
     use std::sync::Mutex;
-    use unicron_config::{DefaultsConfig, ProjectConfig, RoleConfig, RolesConfig};
+    use unicron_config::{DefaultsConfig, ProjectConfig, RoleConfig, RolesConfig, SidecarSection};
     use unicron_core::{
         Escalation, EscalationCase, EventKind, GateKind, GatewayError, OmissionReason,
         OpenSpecLink, SessionHandle, SuiteResult, TestResults, TicketId, advance,
@@ -3962,12 +4245,6 @@ mod tests {
         }
     }
 
-    fn config_with_selection_model(selection_model: Option<&str>) -> unicron_config::Config {
-        let mut config = config();
-        config.defaults.selection_model = selection_model.map(str::to_string);
-        config
-    }
-
     type TestRunner = RoleRunner<
         InMemoryWorkQueue,
         StubSessionGateway,
@@ -4008,6 +4285,14 @@ mod tests {
     }
 
     fn test_runner_with_library_at(library: SidecarLibrary, root: PathBuf) -> TestRunner {
+        runner_with_library_and_bundles_at(library, Some(section_bundles()), Some(root))
+    }
+
+    fn runner_with_library_and_bundles_at(
+        library: SidecarLibrary,
+        bundles: Option<Arc<BundleManifest>>,
+        root: Option<PathBuf>,
+    ) -> TestRunner {
         RoleRunner::new(
             InMemoryWorkQueue::new(),
             InMemoryTicketRepository::new(),
@@ -4015,13 +4300,84 @@ mod tests {
             CollectorFanout::new(),
             RoleModels::from_config(&config()).expect("models resolve"),
             RunnerOptions {
-                factory_root: Some(root),
+                factory_root: root,
                 library: Some(Arc::new(library)),
+                bundles,
                 proof_verifier: Some(fake_verified_proof),
                 lifecycle: passing_lifecycle_option(),
                 ..RunnerOptions::default()
             },
         )
+    }
+
+    fn bundle_with_roles(roles: &[(&str, &[&str])]) -> Arc<BundleManifest> {
+        let roles = roles
+            .iter()
+            .map(|(role, ids)| {
+                (
+                    (*role).to_string(),
+                    ids.iter().map(|id| (*id).to_string()).collect(),
+                )
+            })
+            .collect();
+        Arc::new(BundleManifest {
+            schema: unicron_config::BUNDLE_SCHEMA,
+            universal: Vec::new(),
+            roles,
+        })
+    }
+
+    fn section_bundles() -> Arc<BundleManifest> {
+        bundle_with_roles(&[
+            ("verifier", &["vol-01-code#1-1-clarity"]),
+            ("implementer", &["vol-01-code#1-1-clarity"]),
+            ("gatekeeper", &["vol-01-code#1-1-clarity"]),
+            ("technical_writer", &["vol-01-code#1-1-clarity"]),
+            ("frontend_engineer", &["vol-01-code#1-1-clarity"]),
+        ])
+    }
+
+    fn two_document_bundles() -> Arc<BundleManifest> {
+        bundle_with_roles(&[(
+            "verifier",
+            &[
+                "vol-01-code#1-scope",
+                "vol-01-code#1-1-clarity",
+                "vol-02-deps#1-scope",
+            ],
+        )])
+    }
+
+    fn three_document_bundles() -> Arc<BundleManifest> {
+        bundle_with_roles(&[("verifier", &["a#document", "b#document", "c#document"])])
+    }
+
+    fn context_for(library: SidecarLibrary, bundles: Arc<BundleManifest>) -> SidecarContext {
+        let bundles = bundles.resolve(&library).expect("test bundle resolves");
+        SidecarContext { library, bundles }
+    }
+
+    fn preflight_with_tool(name: &str, available: bool) -> EnvironmentPreflight {
+        preflight_with_tools(&[(name, available)])
+    }
+
+    fn preflight_with_tools(tools: &[(&str, bool)]) -> EnvironmentPreflight {
+        let mut preflight = unicron_core::test_support::passing_preflight();
+        for (name, available) in tools {
+            preflight.tools.push(unicron_core::ProbedExecutable {
+                name: (*name).to_string(),
+                available: *available,
+                path: available.then(|| format!("/usr/bin/{name}")),
+                version: available.then(|| format!("{name} 1.0")),
+                probe_command: format!("{name} --version"),
+                exit_code: Some(if *available { 0 } else { 127 }),
+                probe_output: (!available).then(|| "command not found".to_string()),
+            });
+            if !available {
+                preflight.missing_required.push((*name).to_string());
+            }
+        }
+        preflight
     }
 
     fn section_library() -> SidecarLibrary {
@@ -4047,7 +4403,7 @@ mod tests {
 
     /// Three headingless documents whose pieces have distinctive verbatim
     /// text and character lengths 4, 10, and 2 (`a#document`, `b#document`,
-    /// `c#document`) for deterministic unbudgeted selection tests.
+    /// `c#document`) for deterministic bundle memory tests.
     fn three_document_library() -> SidecarLibrary {
         SidecarLibrary::from_documents([
             ("a.md".to_string(), "AAAA".to_string()),
@@ -4119,6 +4475,64 @@ mod tests {
             },
         );
         (runner, requested)
+    }
+
+    struct PerToolHostToolProvisioner {
+        replies: HashMap<String, Result<HostToolInstallOutcome, String>>,
+        requested: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HostToolProvisioner for PerToolHostToolProvisioner {
+        fn request_tool_install<'a>(
+            &'a self,
+            tool: &'a str,
+        ) -> BoxFuture<'a, Result<HostToolInstallOutcome, String>> {
+            Box::pin(async move {
+                self.requested.lock().unwrap().push(tool.to_string());
+                match self.replies.get(tool) {
+                    Some(reply) => reply.clone(),
+                    None => Err(format!("unexpected host tool install request `{tool}`")),
+                }
+            })
+        }
+    }
+
+    fn per_tool_host_tool_runner(
+        replies: impl IntoIterator<Item = (&'static str, Result<HostToolInstallOutcome, String>)>,
+    ) -> (TestRunner, Arc<Mutex<Vec<String>>>) {
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                proof_verifier: Some(fake_verified_proof),
+                lifecycle: passing_lifecycle_option(),
+                host_tools: Some(Arc::new(PerToolHostToolProvisioner {
+                    replies: replies
+                        .into_iter()
+                        .map(|(tool, reply)| (tool.to_string(), reply))
+                        .collect(),
+                    requested: requested.clone(),
+                })),
+                ..RunnerOptions::default()
+            },
+        );
+        (runner, requested)
+    }
+
+    fn host_tool_plan(tool: &str, install_command: &str) -> unicron_core::HostToolInstallRequest {
+        unicron_core::HostToolInstallRequest {
+            tool: tool.to_string(),
+            package_manager: "apt".to_string(),
+            packages: vec![tool.to_string()],
+            install_command: install_command.to_string(),
+            requires_approval: true,
+            sudo_required: true,
+            reason: Some(format!("role needs {tool}")),
+        }
     }
 
     enum LifecycleOutcome {
@@ -4251,6 +4665,7 @@ mod tests {
         ticket.write_current_state_doc("current state: auth is ad hoc");
         ticket
             .attach_verification_plan(unicron_core::test_support::passing_verification_plan(false));
+        ticket.attach_environment_preflight(unicron_core::test_support::passing_preflight());
         while ticket.status != status {
             let next = ticket
                 .status
@@ -4570,13 +4985,19 @@ mod tests {
             "the needfulness turn asks only for its marker line: {needfulness}"
         );
         let prompt = &prompts[1].1;
-        assert!(prompt.contains("acting as the verifier"), "{prompt}");
         assert!(
-            prompt.contains("INVEST: add cookie-based login"),
+            prompt.contains("carry out the verifier step for ticket"),
             "{prompt}"
         );
-        assert!(prompt.contains("current state: auth is ad hoc"), "{prompt}");
-        assert!(prompt.contains("Run the test suites"), "{prompt}");
+        assert!(
+            prompt.contains("reuse the ticket context already in this session above"),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("INVEST: add cookie-based login"),
+            "follow-up omits duplicated context: {prompt}"
+        );
+        assert!(prompt.contains("record what actually ran"), "{prompt}");
         assert!(prompt.contains("test-results.json"), "{prompt}");
         assert!(prompt.contains("failing-tests"), "{prompt}");
         assert!(prompt.contains(VERDICT_PREFIX), "{prompt}");
@@ -4586,6 +5007,22 @@ mod tests {
         // status (devops_release_engineer) and is auditable and fanned out.
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         assert_eq!(saved.status, Status::DevopsReleaseEngineer);
+        let audit = latest_step_audit(&saved);
+        assert!(
+            audit.step_duration_ms.is_some(),
+            "trigger path records step duration"
+        );
+        assert!(
+            audit.queue_wait_ms.is_some(),
+            "trigger path records queue wait"
+        );
+        assert!(
+            audit
+                .turn_latency
+                .as_ref()
+                .is_some_and(|latency| latency.assistant_turns >= 1),
+            "trigger path records turn latency"
+        );
         let activity: Vec<_> = saved.agent_activity().collect();
         assert_eq!(activity.len(), 1);
         assert_eq!(activity[0].actor.role, ActorRole::Verifier);
@@ -5344,6 +5781,7 @@ mod tests {
         ticket.write_current_state_doc("current state: auth is ad hoc");
         ticket
             .attach_verification_plan(unicron_core::test_support::passing_verification_plan(false));
+        ticket.attach_environment_preflight(unicron_core::test_support::passing_preflight());
         advance(
             &mut ticket,
             Status::Ready,
@@ -5552,6 +5990,8 @@ mod tests {
                 status: unicron_core::SuiteStatus::Executed,
                 evidence: vec!["tests/unit.rs".into()],
                 residual_risk: None,
+                browser_engine: None,
+                browser_runner_evidence: None,
             }),
             integration: Some(SuiteResult {
                 passed: true,
@@ -5560,8 +6000,11 @@ mod tests {
                 status: unicron_core::SuiteStatus::Executed,
                 evidence: vec!["tests/integration.rs".into()],
                 residual_risk: None,
+                browser_engine: None,
+                browser_runner_evidence: None,
             }),
             e2e: None,
+            host_e2e: None,
             residual_risk: None,
         });
         runner.repo().save(&mut ticket).await.unwrap();
@@ -5580,9 +6023,12 @@ mod tests {
                 status: unicron_core::SuiteStatus::Executed,
                 evidence: vec!["tests/unit.rs".into()],
                 residual_risk: None,
+                browser_engine: None,
+                browser_runner_evidence: None,
             }),
             integration: None,
             e2e: None,
+            host_e2e: None,
             residual_risk: None,
         });
         runner.repo().save(&mut fresh).await.unwrap();
@@ -5711,6 +6157,7 @@ mod tests {
             request.clone(),
         )));
         let mut ticket = ticket_in(Status::Implementing);
+        ticket.attach_environment_preflight(preflight_with_tool("zip", false));
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
         runner.gateway().set_transcript(vec![assistant_entry(
@@ -5729,8 +6176,17 @@ mod tests {
         assert_eq!(saved.consecutive_failures, 0);
         let blocked = saved.blocked.as_ref().expect("blocked");
         assert_eq!(blocked.case, EscalationCase::HostToolInstallation);
-        assert_eq!(blocked.host_tool, Some(request));
+        assert_eq!(blocked.host_tool, Some(request.clone()));
+        assert_eq!(
+            blocked.host_tools,
+            vec![HostToolInstallItem::planned("zip".to_string(), request)]
+        );
         assert_eq!(blocked.prior_status, Status::Implementing);
+        assert!(
+            blocked
+                .reason
+                .contains("missing host tools require permission to install on the host")
+        );
         assert!(
             blocked.reason.contains("`zip`")
                 && blocked.reason.contains("sudo apt-get install -y zip")
@@ -5750,6 +6206,7 @@ mod tests {
         ] {
             let (runner, requested) = host_tool_runner(Ok(outcome));
             let mut ticket = ticket_in(Status::Implementing);
+            ticket.attach_environment_preflight(preflight_with_tool("zip", false));
             let ticket_id = ticket.id;
             runner.repo().save(&mut ticket).await.unwrap();
             runner.gateway().set_transcript(vec![assistant_entry(
@@ -5790,6 +6247,7 @@ mod tests {
     async fn host_tool_missing_without_a_provisioner_records_a_failed_step() {
         let runner = test_runner();
         let mut ticket = ticket_in(Status::Implementing);
+        ticket.attach_environment_preflight(preflight_with_tool("zip", false));
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
         runner.gateway().set_transcript(vec![assistant_entry(
@@ -5821,6 +6279,365 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_tool_missing_aggregates_all_preflight_missing_tools_into_one_block() {
+        let zip_plan = host_tool_plan("zip", "sudo apt-get install -y zip");
+        let tar_plan = host_tool_plan("tar", "sudo apt-get install -y tar");
+        let (runner, requested) = per_tool_host_tool_runner([
+            (
+                "zip",
+                Ok(HostToolInstallOutcome::ApprovalRequired(zip_plan.clone())),
+            ),
+            (
+                "tar",
+                Ok(HostToolInstallOutcome::ApprovalRequired(tar_plan.clone())),
+            ),
+        ]);
+        let mut ticket = ticket_in(Status::Implementing);
+        ticket.attach_environment_preflight(preflight_with_tools(&[
+            ("zip", false),
+            ("tar", false),
+            ("rust", false),
+            ("browser", false),
+        ]));
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "packaging failed\nunicron-verdict: host-tool-missing: zip",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Blocked);
+        assert_eq!(saved.consecutive_failures, 0);
+        let blocked = saved.blocked.as_ref().expect("blocked");
+        assert_eq!(blocked.case, EscalationCase::HostToolInstallation);
+        assert_eq!(blocked.prior_status, Status::Implementing);
+        assert_eq!(
+            blocked.host_tool, None,
+            "multiple tools never populate legacy host_tool"
+        );
+        assert_eq!(
+            blocked.host_tools,
+            vec![
+                HostToolInstallItem::planned("zip".to_string(), zip_plan),
+                HostToolInstallItem::planned("tar".to_string(), tar_plan),
+            ]
+        );
+        assert!(
+            blocked
+                .reason
+                .contains("missing host tools require permission to install on the host"),
+            "{}",
+            blocked.reason
+        );
+        for expected in [
+            "`zip` (install: sudo apt-get install -y zip)",
+            "`tar` (install: sudo apt-get install -y tar)",
+        ] {
+            assert!(blocked.reason.contains(expected), "{}", blocked.reason);
+        }
+        for expected in [
+            "host-tool:zip",
+            "install-command:sudo apt-get install -y zip",
+            "host-tool:tar",
+            "install-command:sudo apt-get install -y tar",
+        ] {
+            assert!(
+                blocked.evidence.contains(&expected.to_string()),
+                "missing evidence {expected:?}: {:?}",
+                blocked.evidence
+            );
+        }
+        assert!(
+            blocked
+                .evidence
+                .iter()
+                .any(|evidence| evidence.starts_with("session:")),
+            "{:?}",
+            blocked.evidence
+        );
+        assert_eq!(*requested.lock().unwrap(), vec!["zip", "tar"]);
+        assert!(
+            runner.queue().receive().await.unwrap().is_none(),
+            "a blocked ticket delegates nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_tool_missing_manual_required_blocks_with_manual_guidance() {
+        let guidance = "install `mytool` manually on the host PATH";
+        let (runner, requested) = per_tool_host_tool_runner([(
+            "mytool",
+            Ok(HostToolInstallOutcome::ManualRequired {
+                tool: "mytool".to_string(),
+                guidance: guidance.to_string(),
+            }),
+        )]);
+        let mut ticket = ticket_in(Status::Implementing);
+        ticket.attach_environment_preflight(preflight_with_tool("mytool", false));
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "custom packaging failed\nunicron-verdict: host-tool-missing: mytool",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Blocked);
+        assert_eq!(saved.consecutive_failures, 0);
+        let blocked = saved.blocked.as_ref().expect("blocked");
+        assert_eq!(blocked.case, EscalationCase::HostToolInstallation);
+        assert_eq!(blocked.host_tool, None);
+        assert_eq!(
+            blocked.host_tools,
+            vec![HostToolInstallItem::manual("mytool", guidance)]
+        );
+        let item = &blocked.host_tools[0];
+        assert_eq!(item.tool, "mytool");
+        assert!(item.plan.is_none());
+        assert_eq!(item.manual_guidance.as_deref(), Some(guidance));
+        assert!(item.is_manual());
+        assert!(
+            blocked.reason.contains("`mytool`")
+                && blocked
+                    .reason
+                    .contains(&format!("manual install: {guidance}")),
+            "{}",
+            blocked.reason
+        );
+        for expected in [
+            "host-tool:mytool".to_string(),
+            format!("manual-install:mytool: {guidance}"),
+        ] {
+            assert!(
+                blocked.evidence.contains(&expected),
+                "missing evidence {expected:?}: {:?}",
+                blocked.evidence
+            );
+        }
+        assert!(
+            blocked
+                .evidence
+                .iter()
+                .any(|evidence| evidence.starts_with("session:")),
+            "{:?}",
+            blocked.evidence
+        );
+        assert_eq!(*requested.lock().unwrap(), vec!["mytool"]);
+    }
+
+    #[tokio::test]
+    async fn host_tool_missing_lists_only_unresolved_tools_when_some_are_ready() {
+        let zip_plan = host_tool_plan("zip", "sudo apt-get install -y zip");
+        let guidance = "use the host package manager for unzip";
+        let (runner, requested) = per_tool_host_tool_runner([
+            (
+                "zip",
+                Ok(HostToolInstallOutcome::ApprovalRequired(zip_plan.clone())),
+            ),
+            ("tar", Ok(HostToolInstallOutcome::Installed)),
+            (
+                "unzip",
+                Ok(HostToolInstallOutcome::ManualRequired {
+                    tool: "unzip".to_string(),
+                    guidance: guidance.to_string(),
+                }),
+            ),
+            ("gzip", Ok(HostToolInstallOutcome::AlreadyAvailable)),
+        ]);
+        let mut ticket = ticket_in(Status::Implementing);
+        ticket.attach_environment_preflight(preflight_with_tools(&[
+            ("zip", false),
+            ("tar", false),
+            ("unzip", false),
+            ("gzip", false),
+        ]));
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "packaging failed\nunicron-verdict: host-tool-missing: zip",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Blocked);
+        let blocked = saved.blocked.as_ref().expect("blocked");
+        assert_eq!(
+            blocked.host_tools,
+            vec![
+                HostToolInstallItem::planned("zip".to_string(), zip_plan),
+                HostToolInstallItem::manual("unzip", guidance),
+            ]
+        );
+        assert!(
+            blocked.reason.contains("`zip`")
+                && blocked.reason.contains("sudo apt-get install -y zip")
+                && blocked.reason.contains("`unzip`")
+                && blocked.reason.contains(guidance),
+            "{}",
+            blocked.reason
+        );
+        assert!(!blocked.reason.contains("`tar`"), "{}", blocked.reason);
+        assert!(!blocked.reason.contains("`gzip`"), "{}", blocked.reason);
+        assert!(!blocked.evidence.contains(&"host-tool:tar".to_string()));
+        assert!(!blocked.evidence.contains(&"host-tool:gzip".to_string()));
+        assert!(
+            blocked
+                .evidence
+                .contains(&format!("manual-install:unzip: {guidance}"))
+        );
+        assert_eq!(
+            *requested.lock().unwrap(),
+            vec!["zip", "tar", "unzip", "gzip"]
+        );
+    }
+
+    #[tokio::test]
+    async fn host_tool_missing_all_ready_retries_same_status_without_failure() {
+        let (runner, requested) = per_tool_host_tool_runner([
+            ("zip", Ok(HostToolInstallOutcome::AlreadyAvailable)),
+            ("tar", Ok(HostToolInstallOutcome::Installed)),
+        ]);
+        let mut ticket = ticket_in(Status::Implementing);
+        ticket
+            .attach_environment_preflight(preflight_with_tools(&[("zip", false), ("tar", false)]));
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "packaging failed\nunicron-verdict: host-tool-missing: zip",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Implementing);
+        assert_eq!(saved.consecutive_failures, 0);
+        assert!(saved.failure_history.is_empty());
+        assert!(saved.blocked.is_none());
+        assert_eq!(*requested.lock().unwrap(), vec!["zip", "tar"]);
+        let audit = latest_step_audit(&saved);
+        assert_eq!(audit.outcome, StepOutcome::HostTool);
+        assert_eq!(audit.failure_stage, None);
+        let retried = runner
+            .queue()
+            .receive()
+            .await
+            .unwrap()
+            .expect("same-status retry trigger");
+        assert_eq!(retried.ticket_id, ticket_id);
+        assert_eq!(retried.status, Status::Implementing);
+        assert_eq!(retried.role, Some(ActorRole::Implementer));
+        assert!(runner.queue().receive().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn host_tool_provisioner_failed_and_error_record_failed_steps() {
+        for (reply, expected_summary) in [
+            (
+                Ok(HostToolInstallOutcome::Failed(
+                    "no supported package manager".to_string(),
+                )),
+                "could not install host tool `zip`: no supported package manager",
+            ),
+            (
+                Err("host bridge unavailable".to_string()),
+                "host tool install request for `zip` failed: host bridge unavailable",
+            ),
+        ] {
+            let (runner, requested) = host_tool_runner(reply);
+            let mut ticket = ticket_in(Status::Implementing);
+            ticket.attach_environment_preflight(preflight_with_tools(&[
+                ("zip", false),
+                ("tar", false),
+            ]));
+            let ticket_id = ticket.id;
+            runner.repo().save(&mut ticket).await.unwrap();
+            runner.gateway().set_transcript(vec![assistant_entry(
+                "packaging failed\nunicron-verdict: host-tool-missing: zip",
+            )]);
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+                .await
+                .unwrap();
+
+            runner.run_once().await.unwrap();
+
+            let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+            assert_eq!(saved.status, Status::Implementing);
+            assert_eq!(saved.consecutive_failures, 1);
+            assert!(saved.blocked.is_none());
+            assert_eq!(saved.failure_history.len(), 1);
+            let failure = &saved.failure_history[0];
+            assert!(
+                failure.summary.contains(expected_summary),
+                "{}",
+                failure.summary
+            );
+            assert!(failure.evidence.contains(&"host-tool:zip".to_string()));
+            assert_eq!(*requested.lock().unwrap(), vec!["zip"]);
+            let audit = latest_step_audit(&saved);
+            assert_eq!(audit.outcome, StepOutcome::Failed);
+            assert_eq!(audit.failure_stage, None);
+            assert!(runner.queue().receive().await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn host_tool_missing_required_entry_without_probe_still_grounds_request() {
+        let request = host_tool_plan("zip", "sudo apt-get install -y zip");
+        let (runner, requested) = host_tool_runner(Ok(HostToolInstallOutcome::ApprovalRequired(
+            request.clone(),
+        )));
+        let mut ticket = ticket_in(Status::Implementing);
+        let mut preflight = unicron_core::test_support::passing_preflight();
+        preflight.missing_required.push("zip".to_string());
+        ticket.attach_environment_preflight(preflight);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "packaging failed\nunicron-verdict: host-tool-missing: zip",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Blocked);
+        let blocked = saved.blocked.as_ref().expect("blocked");
+        assert_eq!(blocked.case, EscalationCase::HostToolInstallation);
+        assert_eq!(blocked.host_tool, Some(request));
+        assert_eq!(*requested.lock().unwrap(), vec!["zip"]);
+    }
+
+    #[tokio::test]
     async fn gatekeeper_reload_uses_the_reviewed_verification_plan_before_ready_gate() {
         let root = std::env::current_dir()
             .expect("project directory")
@@ -5839,6 +6656,13 @@ mod tests {
             serde_json::to_vec(&reviewed_plan).expect("serialize reviewed plan"),
         )
         .expect("write reviewed plan");
+        let mut reviewed_preflight = unicron_core::test_support::passing_preflight();
+        reviewed_preflight.environment = "reviewed environment preflight".to_string();
+        std::fs::write(
+            change_dir.join("environment-preflight.json"),
+            serde_json::to_vec(&reviewed_preflight).expect("serialize reviewed preflight"),
+        )
+        .expect("write reviewed preflight");
 
         let delegated = runner
             .apply_step_outcome(
@@ -5854,13 +6678,20 @@ mod tests {
         );
         assert_eq!(ticket.status, Status::Ready);
         assert_eq!(ticket.verification_plan.as_ref(), Some(&reviewed_plan));
+        assert_eq!(
+            ticket
+                .environment_preflight
+                .as_ref()
+                .map(|preflight| preflight.environment.as_str()),
+            Some("reviewed environment preflight")
+        );
         machine::advance(
             &mut ticket,
             Status::Implementing,
             Actor::system(),
             &RuleBasedGateDecider,
         )
-        .expect("the next step's readiness gate sees the reviewed plan");
+        .expect("the next step's readiness gate sees the reviewed plan and preflight");
         std::fs::remove_dir_all(root).expect("remove gatekeeper test root");
     }
 
@@ -5885,6 +6716,10 @@ mod tests {
                 ticket.verification_plan.is_some(),
                 "fixture starts with a plan"
             );
+            assert!(
+                ticket.environment_preflight.is_some(),
+                "fixture starts with a preflight"
+            );
 
             let delegated = runner
                 .apply_step_outcome(
@@ -5900,6 +6735,10 @@ mod tests {
             );
             assert_eq!(ticket.status, Status::Ready);
             assert!(ticket.verification_plan.is_none());
+            assert!(
+                ticket.environment_preflight.is_none(),
+                "missing or malformed preflight clears the stale input"
+            );
             assert!(matches!(
                 machine::advance(
                     &mut ticket,
@@ -5922,8 +6761,72 @@ mod tests {
                     .iter()
                     .any(|criterion| criterion.contains("verification plan"))
             );
+            assert!(
+                refusal
+                    .unmet_criteria
+                    .iter()
+                    .any(|criterion| criterion.contains("environment preflight"))
+            );
             std::fs::remove_dir_all(root).expect("remove gatekeeper test root");
         }
+    }
+
+    #[tokio::test]
+    async fn gatekeeper_reload_clears_a_malformed_preflight_while_keeping_the_reviewed_plan() {
+        let root = std::env::current_dir()
+            .expect("project directory")
+            .join("target")
+            .join("gatekeeper-verification-plan-tests")
+            .join(Ticket::new("gatekeeper test").id.to_string());
+        let change_dir = root.join("openspec/changes/add-login");
+        std::fs::create_dir_all(&change_dir).expect("change directory");
+        let reviewed_plan = unicron_core::test_support::passing_verification_plan(false);
+        std::fs::write(
+            change_dir.join("verification-plan.json"),
+            serde_json::to_vec(&reviewed_plan).expect("serialize reviewed plan"),
+        )
+        .expect("write reviewed plan");
+        std::fs::write(change_dir.join("environment-preflight.json"), "{not json")
+            .expect("write malformed preflight");
+
+        let runner = test_runner_with_factory_root(Some(root.clone()));
+        let mut ticket = ticket_in(Status::Proposed);
+        assert!(ticket.environment_preflight.is_some());
+
+        let delegated = runner
+            .apply_step_outcome(
+                &mut ticket,
+                ActorRole::Gatekeeper,
+                &RoleOutcome::completed("gatekeeper-session"),
+            )
+            .await;
+        assert!(delegated);
+        assert_eq!(ticket.status, Status::Ready);
+        assert_eq!(ticket.verification_plan.as_ref(), Some(&reviewed_plan));
+        assert!(ticket.environment_preflight.is_none());
+
+        assert!(matches!(
+            machine::advance(
+                &mut ticket,
+                Status::Implementing,
+                Actor::system(),
+                &RuleBasedGateDecider
+            ),
+            Err(TransitionError::GateRefused {
+                gate: GateKind::DefinitionOfReady,
+                ..
+            })
+        ));
+        let refusal = ticket
+            .latest_gate_result(GateKind::DefinitionOfReady)
+            .expect("readiness gate evaluated");
+        assert!(
+            refusal
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("environment preflight"))
+        );
+        std::fs::remove_dir_all(root).expect("remove gatekeeper test root");
     }
 
     #[tokio::test]
@@ -7009,6 +7912,8 @@ mod tests {
                 status: unicron_core::SuiteStatus::Executed,
                 evidence: vec!["tests/unit.rs".into()],
                 residual_risk: None,
+                browser_engine: None,
+                browser_runner_evidence: None,
             }),
             integration: Some(SuiteResult {
                 passed: false,
@@ -7017,8 +7922,11 @@ mod tests {
                 status: unicron_core::SuiteStatus::Executed,
                 evidence: vec!["tests/integration.rs".into()],
                 residual_risk: None,
+                browser_engine: None,
+                browser_runner_evidence: None,
             }),
             e2e: None,
+            host_e2e: None,
             residual_risk: None,
         });
         let ticket_id = ticket.id;
@@ -7737,10 +8645,20 @@ mod tests {
                 tool: "unzip".to_string()
             }
         );
+        // Path-like tokens parse here; the runner rejects them with the
+        // executable-name validation rule instead of escalating.
+        for token in ["../zip", "tools/zip", "zip/tool"] {
+            assert_eq!(
+                parse_verdict(&[assistant_entry(&format!(
+                    "unicron-verdict: host-tool-missing: {token}"
+                ))]),
+                Verdict::HostToolMissing {
+                    tool: token.to_string()
+                },
+                "{token}"
+            );
+        }
         for bad in [
-            "unicron-verdict: host-tool-missing: ../zip",
-            "unicron-verdict: host-tool-missing: tools/zip",
-            "unicron-verdict: host-tool-missing: zip/tool",
             "unicron-verdict: host-tool-missing",
             "unicron-verdict: host-tool-missing:   ",
         ] {
@@ -7837,9 +8755,12 @@ mod tests {
 
     #[test]
     fn verifier_prompt_distinguishes_inapplicable_and_unrunnable_suites() {
-        for dashboard_facing in [false, true] {
+        for browser_facing in [false, true] {
             let mut ticket = ticket_in(Status::Verifying);
-            ticket.dashboard_facing = dashboard_facing;
+            ticket.dashboard_facing = browser_facing;
+            ticket.verification_plan = Some(unicron_core::test_support::passing_verification_plan(
+                browser_facing,
+            ));
             let prompt = build_prompt(&ticket, ActorRole::Verifier);
             assert!(
                 prompt.contains("Every required suite declares an explicit `\"status\"`"),
@@ -7897,8 +8818,12 @@ mod tests {
             assert!(prompt.contains("propext"), "{prompt}");
             assert!(prompt.contains("Classical.choice"), "{prompt}");
             assert_eq!(
-                prompt.contains("(this ticket is dashboard-facing)"),
-                dashboard_facing
+                prompt.contains("(this ticket is browser-facing)"),
+                browser_facing
+            );
+            assert_eq!(
+                prompt.contains("browser verification must be an executed browser E2E pass"),
+                browser_facing
             );
         }
     }
@@ -8123,6 +9048,7 @@ mod tests {
             goal: None,
             constraints: Vec::new(),
             acceptance: Vec::new(),
+            source_excerpt: None,
         });
         let prompt = build_prompt(&ticket, ActorRole::Planner);
         assert!(!prompt.contains("Details and context"), "{prompt}");
@@ -8157,282 +9083,6 @@ mod tests {
     }
 
     #[test]
-    fn document_and_piece_selection_parsers_read_markers_and_handle_none() {
-        assert_eq!(
-            parse_document_selection(&[assistant_entry(
-                "unicron-documents: vol-01-code, vol-02-deps"
-            )]),
-            Ok(vec!["vol-01-code".to_string(), "vol-02-deps".to_string(),])
-        );
-        assert_eq!(
-            parse_document_selection(&[assistant_entry("unicron-documents: none")]),
-            Ok(Vec::new())
-        );
-        assert_eq!(
-            parse_document_selection(&[assistant_entry("unicron-documents:")]),
-            Ok(Vec::new())
-        );
-        assert_eq!(
-            parse_document_selection(&[assistant_entry(
-                "Reasoning follows.\nunicron-documents: `vol-01-code`, vol-01-code."
-            )]),
-            Ok(vec!["vol-01-code".to_string()])
-        );
-
-        assert_eq!(
-            parse_piece_selection(&[assistant_entry(
-                "unicron-pieces: vol-01-code#1-1-clarity, vol-02-deps#1-1-selection"
-            )]),
-            Ok(vec![
-                "vol-01-code#1-1-clarity".to_string(),
-                "vol-02-deps#1-1-selection".to_string(),
-            ])
-        );
-        assert_eq!(
-            parse_piece_selection(&[assistant_entry(
-                "Reasoning follows.\nunicron-pieces: `vol-01-code#1-1-clarity`, vol-01-code#1-1-clarity."
-            )]),
-            Ok(vec!["vol-01-code#1-1-clarity".to_string()])
-        );
-        assert_eq!(
-            parse_piece_selection(&[assistant_entry("unicron-pieces: none")]),
-            Ok(Vec::new())
-        );
-        assert_eq!(
-            parse_piece_selection(&[assistant_entry("unicron-pieces:")]),
-            Ok(Vec::new())
-        );
-        for invalid in [
-            "some prose",
-            ",",
-            "vol-01-code#1-scope,",
-            "none, vol-01-code#1-scope",
-            "vol-01-code#",
-            "vol-01-code#1-scope#extra",
-        ] {
-            assert!(
-                parse_piece_selection(&[assistant_entry(&format!("unicron-pieces: {invalid}"))])
-                    .is_err(),
-                "{invalid}"
-            );
-        }
-        assert_eq!(
-            parse_piece_selection(&[assistant_entry("unicron-pieces: unknown#valid")]),
-            Ok(vec!["unknown#valid".to_string()])
-        );
-        for invalid in [
-            "some prose",
-            ",",
-            "vol-01-code,",
-            "none, vol-01-code",
-            "doc#piece",
-        ] {
-            assert!(
-                parse_document_selection(&[assistant_entry(&format!(
-                    "unicron-documents: {invalid}"
-                ))])
-                .is_err(),
-                "{invalid}"
-            );
-        }
-
-        let missing_doc = parse_document_selection(&[assistant_entry("unicron-verdict: ok")])
-            .expect_err("missing document selection line");
-        assert!(
-            missing_doc.contains("no bestpractices document selection line"),
-            "{missing_doc}"
-        );
-        let missing_piece =
-            parse_piece_selection(&[assistant_entry("unicron-documents: vol-01-code")])
-                .expect_err("missing piece selection line");
-        assert!(
-            missing_piece.contains("no bestpractices piece selection line"),
-            "{missing_piece}"
-        );
-
-        let no_assistant = parse_document_selection(&[]).expect_err("empty transcript");
-        assert!(
-            no_assistant.contains("no assistant message"),
-            "{no_assistant}"
-        );
-
-        let errored_doc = parse_document_selection(&[
-            assistant_entry("unicron-documents: none"),
-            idle_entry("run failed: provider refused"),
-        ])
-        .expect_err("failed document run");
-        assert!(
-            errored_doc.contains("run errored: provider refused"),
-            "{errored_doc}"
-        );
-        let errored_piece = parse_piece_selection(&[
-            assistant_entry("unicron-pieces: none"),
-            idle_entry("run failed: provider refused"),
-        ])
-        .expect_err("failed piece run");
-        assert!(
-            errored_piece.contains("run errored: provider refused"),
-            "{errored_piece}"
-        );
-    }
-
-    fn project_selection_root() -> tempfile::TempDir {
-        let root = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            root.path().join("AGENTS.md"),
-            "Project agent rules: Rust workspace with OpenSpec.\n",
-        )
-        .expect("write AGENTS.md");
-        std::fs::create_dir_all(root.path().join("openspec")).expect("openspec dir");
-        std::fs::write(
-            root.path().join("openspec/config.yaml"),
-            "context:\n  stack: Rust\n",
-        )
-        .expect("write config");
-        root
-    }
-
-    #[test]
-    fn document_selection_prompt_is_role_project_focused_with_project_context() {
-        let root = project_selection_root();
-        let library = two_document_library();
-        let prompt = build_document_selection_prompt(
-            ActorRole::Verifier,
-            root.path(),
-            &library.document_catalog(),
-        );
-
-        assert!(
-            prompt.starts_with(
-                "You are selecting best practices documents for the durable project memory of the \
-                 verifier"
-            ),
-            "{prompt}"
-        );
-        assert!(prompt.contains("## Project context"), "{prompt}");
-        assert!(
-            prompt.contains("Project agent rules: Rust workspace with OpenSpec."),
-            "{prompt}"
-        );
-        assert!(prompt.contains("stack: Rust"), "{prompt}");
-        assert!(prompt.contains("[vol-01-code]"), "{prompt}");
-        assert!(prompt.contains("src/vol-02-deps.md"), "{prompt}");
-        assert!(prompt.contains("Dependency body."), "{prompt}");
-        assert!(
-            !prompt.contains("vol-01-code#1-1-clarity"),
-            "the document turn does not list piece ids: {prompt}"
-        );
-        assert!(prompt.contains("unicron-documents:"), "{prompt}");
-        assert!(prompt.contains("ONLY the marker line"), "{prompt}");
-        assert!(prompt.contains("no prose"), "{prompt}");
-        assert!(prompt.contains("no explanations"), "{prompt}");
-        assert!(prompt.contains("no extra lines"), "{prompt}");
-        assert!(prompt.contains("Do not perform the step yet"), "{prompt}");
-        assert!(
-            prompt.contains("prefer completeness over omission"),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains("ongoing responsibilities in this project, stack, and domain"),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains("not limited to a current ticket"),
-            "{prompt}"
-        );
-        assert!(!prompt.contains("unicron-pieces:"), "{prompt}");
-        assert!(!prompt.contains("unicron-verdict:"), "{prompt}");
-        // No ticket-shaped details and no budget/length/total framing.
-        for forbidden in [
-            "Ship login",
-            "INVEST",
-            "current state: auth is ad hoc",
-            "## Proposal",
-            "## Details and context",
-            "Prove the timer",
-            "budget",
-            "character",
-            "length",
-            "total",
-            "token",
-        ] {
-            assert!(
-                !prompt.to_lowercase().contains(&forbidden.to_lowercase()),
-                "document selection prompt must not contain {forbidden:?}: {prompt}"
-            );
-        }
-    }
-
-    #[test]
-    fn piece_selection_prompt_lists_only_selected_document_pieces_without_budget_language() {
-        let root = project_selection_root();
-        let library = two_document_library();
-        let catalog = library.catalog_for_documents(&["vol-01-code".to_string()]);
-        let prompt = build_piece_selection_prompt(ActorRole::Verifier, root.path(), &catalog);
-
-        assert!(
-            prompt.starts_with(
-                "You are selecting best practices pieces for the durable project memory of the \
-                 verifier"
-            ),
-            "{prompt}"
-        );
-        assert!(prompt.contains("## Project context"), "{prompt}");
-        assert!(
-            prompt.contains("Project agent rules: Rust workspace with OpenSpec."),
-            "{prompt}"
-        );
-        assert!(prompt.contains("stack: Rust"), "{prompt}");
-        assert!(prompt.contains("vol-01-code#1-1-clarity"), "{prompt}");
-        assert!(prompt.contains("src/vol-01-code.md"), "{prompt}");
-        assert!(
-            !prompt.contains("vol-02-deps"),
-            "unselected documents are not offered for pruning: {prompt}"
-        );
-        assert!(prompt.contains("unicron-pieces:"), "{prompt}");
-        assert!(prompt.contains("ONLY the marker line"), "{prompt}");
-        assert!(prompt.contains("no prose"), "{prompt}");
-        assert!(prompt.contains("no explanations"), "{prompt}");
-        assert!(prompt.contains("no extra lines"), "{prompt}");
-        assert!(
-            prompt.contains(
-                "Select every piece that states a requirement, guardrail, or best practice"
-            ),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains(
-                "Do not drop role-wide guardrails because a single ticket does not exercise them"
-            ),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains("prefer completeness over omission"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("Do not perform the step yet"), "{prompt}");
-        assert!(!prompt.contains("unicron-verdict:"), "{prompt}");
-        // No ticket-shaped details and no budget/length/total framing.
-        for forbidden in [
-            "Ship login",
-            "INVEST",
-            "current state: auth is ad hoc",
-            "## Proposal",
-            "## Details and context",
-            "budget",
-            "character",
-            "length",
-            "total",
-            "token",
-        ] {
-            assert!(
-                !prompt.to_lowercase().contains(&forbidden.to_lowercase()),
-                "piece selection prompt must not contain {forbidden:?}: {prompt}"
-            );
-        }
-    }
-
-    #[test]
     fn task_prompt_injects_only_project_memory_guardrails_before_the_ticket_context() {
         let ticket = ticket_in(Status::Verifying);
         let library = section_library();
@@ -8450,18 +9100,31 @@ mod tests {
             prompt.starts_with("## Verdict protocol"),
             "the stable role-invariant prefix leads the task prompt: {prompt}"
         );
-        assert!(prompt.contains("## Project memory guardrails"), "{prompt}");
         assert!(
-            prompt.contains("These guardrails come from this agent's project memory"),
+            prompt.contains(
+                "These guardrails come from this role's deterministic project memory bundle."
+            ),
             "{prompt}"
         );
-        let prefix = prompt.find("## Operating rules").expect("rules block");
+        let protocol = prompt.find("## Verdict protocol").expect("protocol block");
+        let rules = prompt.find("## Operating rules").expect("rules block");
         let guardrails = prompt
             .find("## Project memory guardrails")
             .expect("guardrails block");
+        let preflight = prompt
+            .find("## Canonical environment preflight")
+            .expect("preflight block");
+        let ticket_intro = prompt
+            .find("You are acting as the verifier")
+            .expect("ticket intro");
+        let step = prompt.find("## Your step").expect("step ask");
         assert!(
-            prefix < guardrails,
-            "static protocol and rules precede the dynamic guardrails"
+            protocol < rules && rules < guardrails && guardrails < preflight,
+            "static protocol/rules precede guardrails and preflight"
+        );
+        assert!(
+            preflight < ticket_intro && ticket_intro < step,
+            "preflight precedes ticket context and step ask"
         );
         assert!(
             prompt.contains("<!-- piece vol-01-code#1-1-clarity | vol-01-code -->"),
@@ -8472,7 +9135,14 @@ mod tests {
             !prompt.contains("Chapter body."),
             "unselected parent text must not be loaded: {prompt}"
         );
-        assert!(prompt.contains("## Best practices attestation"), "{prompt}");
+        assert!(
+            prompt.contains("## Best practices compliance report"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("at most 8 decisive guardrails"),
+            "the prompt bounds the report instead of requesting one line per piece: {prompt}"
+        );
         assert!(
             prompt.contains(
                 "`unicron-practice: <piece-id> applied — <concrete evidence from this work>`"
@@ -8480,21 +9150,18 @@ mod tests {
             "{prompt}"
         );
         assert!(
-            prompt.contains("`unicron-practice: <piece-id> n/a — <reason>`"),
+            prompt.contains("`unicron-practice: <piece-id> waived — <reason>`"),
             "{prompt}"
         );
         assert!(
-            prompt.contains("(vol-01-code#1-1-clarity)"),
-            "attestation protocol lists every kept piece id: {prompt}"
+            prompt.contains("kept ids: vol-01-code#1-1-clarity"),
+            "compliance report block names the kept piece ids: {prompt}"
         );
-        let ticket_intro = prompt
-            .find("You are acting as the verifier")
-            .expect("ticket intro");
         assert!(
-            guardrails < ticket_intro,
-            "guardrails precede ticket context"
+            prompt.contains("Do not write one line per kept piece"),
+            "{prompt}"
         );
-        assert!(prompt.contains("## Your step"), "{prompt}");
+        assert!(!prompt.contains("n/a —"), "{prompt}");
         assert!(!prompt.contains("## Needfulness evaluation"), "{prompt}");
         assert!(!prompt.contains("unicron-verdict: not-needed"), "{prompt}");
     }
@@ -8582,7 +9249,7 @@ mod tests {
     }
 
     #[test]
-    fn ticket_details_include_each_distinct_artifact_once_and_selection_prompts_omit_them() {
+    fn ticket_details_include_each_distinct_artifact_once() {
         let mut ticket = ticket_in(Status::Verifying);
         let current = ticket
             .current_state_doc
@@ -8613,16 +9280,6 @@ mod tests {
             !full.contains("## Current-state documentation"),
             "the duplicate current-state section is not repeated: {full}"
         );
-
-        let root = project_selection_root();
-        let selection = build_document_selection_prompt(
-            ActorRole::Verifier,
-            root.path(),
-            &two_document_library().document_catalog(),
-        );
-        assert!(!selection.contains("auth is ad hoc"), "{selection}");
-        assert!(!selection.contains("notes: cookies only"), "{selection}");
-        assert!(!selection.contains("Ship login"), "{selection}");
     }
 
     #[test]
@@ -8639,7 +9296,7 @@ mod tests {
                 "researching latest versions",
                 "choose one sensible default",
                 "enumerating alternatives",
-                "Do not re-derive facts already present in the ticket context",
+                "Do not re-derive facts already present in the ticket context or environment preflight",
                 "Run host toolchain and Unix utilities on the host through the host bridge",
                 "PATH shims executing on the host",
                 "`unicron host-exec <tool> [args...]`",
@@ -8647,23 +9304,30 @@ mod tests {
                 "`UNICRON_HOST_TOOL_MISSING: <tool>`",
                 "end with `unicron-verdict: host-tool-missing: <tool>`",
                 "instead of falling back or reporting a generic failure",
-                "because Unicron requests the host install it",
+                "Never request installation for a language name",
+                "wasm32-unknown-unknown",
+                "preflight-available tool",
                 "Avoid redundant reading",
-                "rely on the ticket context and change artifacts already in this session",
-                "do not open OpenSpec workflow-guide skills or CLI help",
-                "unless a required step is otherwise unclear",
+                "rely on the ticket context, change artifacts, and guardrails already in this prompt",
+                "do not re-read guardrails already in the prompt",
+                "do not open OpenSpec workflow-guide skills or CLI help unless required",
                 "prefer `openspec instructions` when CLI guidance is needed",
                 "bound long file or shell output",
+                "Do not dump large multi-file output into the transcript",
+                "When a specific guardrail piece beyond the compact role bundle is needed",
+                "consult the project lookup library path named in the prompt only with bounded reads on demand",
+                "never read the whole lookup library into the conversation",
                 "Avoid duplicate work",
                 "do not re-run the same build or test suite within a role",
                 "unless inputs changed",
                 "Use CodeGraph for symbol lookup in non-trivial indexed codebases",
                 "read known paths directly for tiny or new workspaces",
                 "when CodeGraph output omits the source",
-                "`cmp`/`sha256sum`-style byte checks over shell-capture tricks",
-                "Batch related shell, build, and test actions into fewer tool calls",
-                "Never use `/tmp` or paths outside the repository for harnesses",
+                "Prefer `cmp`/`sha256sum`/`tee`/`diff`-style byte checks over shell-capture tricks",
+                "Batch related shell, build, and test actions into fewer tool calls instead of one command per turn",
+                "Never leave harnesses, scripts, or evidence only in `/tmp` or paths outside the repository",
                 "keep repeatable tests and evidence inside the repository",
+                "save logs under the change's `evidence/` directory",
             ] {
                 assert!(
                     prompt.contains(rule),
@@ -8798,22 +9462,16 @@ mod tests {
 
     struct TurnScriptedGateway {
         inner: StubSessionGateway,
-        fail_switch_to: Option<String>,
     }
 
     impl TurnScriptedGateway {
-        fn new(selection_reply: &str, task_reply: Option<&str>) -> Self {
+        fn new(task_reply: Option<&str>) -> Self {
             let inner = StubSessionGateway::new();
-            inner.set_documents_reply(selection_reply);
-            inner.set_pieces_reply(selection_reply);
             inner.set_transcript(match task_reply {
                 Some(reply) => vec![assistant_entry(reply), idle_entry("run succeeded")],
                 None => Vec::new(),
             });
-            Self {
-                inner,
-                fail_switch_to: None,
-            }
+            Self { inner }
         }
 
         fn prompts(&self) -> Vec<(String, String)> {
@@ -8845,11 +9503,6 @@ mod tests {
         }
 
         async fn switch_model(&self, session_id: &str, model: &str) -> Result<(), GatewayError> {
-            if self.fail_switch_to.as_deref() == Some(model) {
-                return Err(GatewayError::Backend(format!(
-                    "injected switch failure for {model}"
-                )));
-            }
             self.inner.switch_model(session_id, model).await
         }
 
@@ -8871,38 +9524,16 @@ mod tests {
 
     fn turn_scripted_runner(
         library: SidecarLibrary,
-        selection_reply: &str,
+        bundles: Arc<BundleManifest>,
         task_reply: Option<&str>,
     ) -> TurnScriptedRunner {
         let root = tempfile::tempdir().expect("tempdir").keep();
-        turn_scripted_runner_with_config_root(
-            library,
-            selection_reply,
-            task_reply,
-            config(),
-            Some(root),
-        )
-    }
-
-    fn turn_scripted_runner_with_config(
-        library: SidecarLibrary,
-        selection_reply: &str,
-        task_reply: Option<&str>,
-        config: unicron_config::Config,
-    ) -> TurnScriptedRunner {
-        let root = tempfile::tempdir().expect("tempdir").keep();
-        turn_scripted_runner_with_config_root(
-            library,
-            selection_reply,
-            task_reply,
-            config,
-            Some(root),
-        )
+        turn_scripted_runner_with_config_root(library, bundles, task_reply, config(), Some(root))
     }
 
     fn turn_scripted_runner_with_config_root(
         library: SidecarLibrary,
-        selection_reply: &str,
+        bundles: Arc<BundleManifest>,
         task_reply: Option<&str>,
         config: unicron_config::Config,
         factory_root: Option<PathBuf>,
@@ -8910,12 +9541,13 @@ mod tests {
         RoleRunner::new(
             InMemoryWorkQueue::new(),
             InMemoryTicketRepository::new(),
-            TurnScriptedGateway::new(selection_reply, task_reply),
+            TurnScriptedGateway::new(task_reply),
             CollectorFanout::new(),
             RoleModels::from_config(&config).expect("models resolve"),
             RunnerOptions {
                 factory_root,
                 library: Some(Arc::new(library)),
+                bundles: Some(bundles),
                 proof_verifier: Some(fake_verified_proof),
                 lifecycle: passing_lifecycle_option(),
                 ..RunnerOptions::default()
@@ -8925,10 +9557,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_role_step_runs_needfulness_checks_then_rebuilds_memory_and_asks_the_task() {
-        let runner = turn_scripted_runner(
+        let root = tempfile::tempdir().expect("tempdir").keep();
+        let runner = turn_scripted_runner_with_config_root(
             section_library(),
-            "unicron-documents: vol-01-code\nunicron-pieces: vol-01-code#1-1-clarity\nunicron-verdict: ok",
-            Some("task work complete\nunicron-verdict: ok"),
+            section_bundles(),
+            Some(
+                "task work complete\n\
+                 unicron-practice: vol-01-code#1-1-clarity applied — followed compact guardrails\n\
+                 unicron-verdict: ok",
+            ),
+            config(),
+            Some(root.clone()),
         );
         let ticket = ticket_in(Status::Verifying);
 
@@ -8938,22 +9577,12 @@ mod tests {
         assert_eq!(outcome.kind, OutcomeKind::Completed);
 
         let prompts = runner.gateway().prompts();
-        assert_eq!(
-            prompts.len(),
-            4,
-            "needfulness prompt, document prompt, piece prompt, then task prompt"
-        );
-        for index in 1..prompts.len() {
-            assert_eq!(prompts[0].0, prompts[index].0, "turns share one session");
-        }
+        assert_eq!(prompts.len(), 2, "needfulness prompt then task prompt");
+        assert_eq!(prompts[0].0, prompts[1].0, "turns share one session");
         assert_eq!(
             runner.gateway().tool_free_prompts(),
-            vec![
-                prompts[0].0.clone(),
-                prompts[1].0.clone(),
-                prompts[2].0.clone(),
-            ],
-            "needfulness and both selection prompts use tool-free permissions"
+            vec![prompts[0].0.clone()],
+            "only the needfulness turn is tool-free; no selection turns exist"
         );
         assert!(
             prompts[0].1.contains("unicron-needfulness:"),
@@ -8966,105 +9595,170 @@ mod tests {
             prompts[0].1
         );
         assert!(
-            prompts[1].1.starts_with(
-                "You are selecting best practices documents for the durable project memory of the \
-                 verifier"
-            ),
+            !prompts[1].1.starts_with("You are selecting best practices"),
+            "no document/piece selection prompt is delivered: {}",
+            prompts[1].1
+        );
+        assert!(
+            prompts[1].1.starts_with("## Verdict protocol"),
+            "the static protocol leads the task prompt: {}",
+            prompts[1].1
+        );
+        assert!(
+            prompts[1].1.contains("## Operating rules"),
             "{}",
             prompts[1].1
         );
-        assert!(prompts[1].1.contains("[vol-01-code]"), "{}", prompts[1].1);
         assert!(
-            prompts[2].1.starts_with(
-                "You are selecting best practices pieces for the durable project memory of the \
-                 verifier"
-            ),
+            prompts[1].1.contains("## Project memory guardrails"),
             "{}",
-            prompts[2].1
+            prompts[1].1
+        );
+        assert!(prompts[1].1.contains("Child body."), "{}", prompts[1].1);
+        assert!(
+            !prompts[1].1.contains("Chapter body."),
+            "only the deterministic role bundle is read into the task prompt: {}",
+            prompts[1].1
         );
         assert!(
-            prompts[2].1.contains("vol-01-code#1-1-clarity"),
-            "{}",
-            prompts[2].1
+            prompts[1].1.contains(".unicron/bestpractices/library.md"),
+            "the optional lookup library path reaches the prompt: {}",
+            prompts[1].1
         );
         assert!(
-            prompts[3].1.contains("## Project memory guardrails"),
-            "{}",
-            prompts[3].1
-        );
-        assert!(prompts[3].1.contains("Child body."), "{}", prompts[3].1);
-        assert!(
-            !prompts[3].1.contains("Chapter body."),
-            "only the selected piece is read into the task prompt: {}",
-            prompts[3].1
-        );
-        assert!(
-            prompts[3]
+            prompts[0]
                 .1
                 .contains("You are acting as the verifier for ticket"),
+            "the needfulness prompt carries the ticket context: {}",
+            prompts[0].1
+        );
+        assert!(prompts[0].1.contains("## Proposal"), "{}", prompts[0].1);
+        assert!(
+            prompts[0].1.contains("## Current-state documentation"),
             "{}",
-            prompts[3].1
-        );
-        assert!(
-            prompts[3].1.contains("## Proposal"),
-            "task prompt always includes full ticket context: {}",
-            prompts[3].1
-        );
-        assert!(
-            prompts[3].1.contains("## Current-state documentation"),
-            "task prompt always includes current-state context: {}",
-            prompts[3].1
-        );
-        assert!(
-            !prompts[3]
-                .1
-                .contains("reuse the ticket context already in this session above"),
-            "{}",
-            prompts[3].1
+            prompts[0].1
         );
         assert!(
             !prompts[1].1.contains("## Proposal"),
-            "selection prompt is role/project focused, not ticket shaped: {}",
+            "the follow-up task prompt does not duplicate full ticket context: {}",
             prompts[1].1
         );
         assert!(
-            !prompts[1].1.contains("## Current-state documentation"),
+            prompts[1]
+                .1
+                .contains("reuse the ticket context already in this session above"),
             "{}",
             prompts[1].1
         );
+        assert!(
+            prompts[1].1.contains("## Canonical environment preflight"),
+            "{}",
+            prompts[1].1
+        );
+        assert!(
+            prompts[1].1.contains("cargo: available"),
+            "the preflight summary is consumed: {}",
+            prompts[1].1
+        );
+
+        let context = context_for(section_library(), section_bundles());
+        let fingerprint = context.fingerprint().to_string();
         let audit = outcome.audit.as_ref().expect("audit attached");
         assert_eq!(audit.needed, Some(true));
+        assert!(
+            audit
+                .turn_latency
+                .as_ref()
+                .is_some_and(|latency| latency.assistant_turns >= 1),
+            "task turn latency summary is recorded"
+        );
         assert!(audit.memory_rebuilt);
         assert!(!audit.memory_reused);
-        assert!(audit.selection_ran);
+        assert!(audit.base_memory_rebuilt);
+        assert!(!audit.base_memory_reused);
+        assert!(audit.role_memory_rebuilt);
+        assert!(!audit.role_memory_reused);
+        assert!(!audit.selection_ran);
         assert_eq!(audit.selection_skipped_reason, None);
+        assert_eq!(audit.selection_model, None);
+        assert_eq!(audit.selection_effort, None);
+        assert_eq!(audit.memory_version.as_deref(), Some(fingerprint.as_str()));
         assert_eq!(
-            audit.memory_version.as_deref(),
-            Some(section_library().fingerprint().as_str())
+            audit.bundle_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
         );
-        assert_eq!(audit.selected_documents, vec!["vol-01-code".to_string()]);
-        assert_eq!(
-            audit.requested_pieces,
-            vec!["vol-01-code#1-1-clarity".to_string()]
-        );
+        assert_eq!(audit.bundle_manifest.as_deref(), Some("bundles.json"));
+        assert!(audit.selected_documents.is_empty());
+        assert!(audit.requested_pieces.is_empty());
         assert_eq!(audit.kept_pieces.len(), 1);
         assert_eq!(audit.kept_pieces[0].id, "vol-01-code#1-1-clarity");
+        assert_eq!(audit.kept_pieces[0].document_id, "vol-01-code");
+        assert!(audit.kept_pieces[0].attestation.is_missing());
+        let expected_chars =
+            section_library().resolve(&["vol-01-code#1-1-clarity".to_string()])[0].char_count();
+        assert_eq!(audit.kept_pieces[0].chars, expected_chars);
+        assert_eq!(audit.total_chars, expected_chars);
+        assert_eq!(audit.compact_attestations.len(), 1);
         assert_eq!(
-            audit.total_chars,
-            section_library().resolve_pieces(
-                &["vol-01-code".to_string()],
-                &["vol-01-code#1-1-clarity".to_string()]
-            )[0]
-            .char_count()
+            audit.compact_attestations[0].piece_id,
+            "vol-01-code#1-1-clarity"
         );
+        assert_eq!(
+            audit.compact_attestations[0].status,
+            PracticeAttestationStatus::Applied
+        );
+        assert_eq!(
+            audit.compact_attestations[0].detail.as_deref(),
+            Some("followed compact guardrails")
+        );
+        assert!(!audit.compact_report_missing);
+        assert_eq!(
+            audit.base_memory_path.as_deref(),
+            Some(
+                root.join(".unicron/memory/base.md")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            audit.role_memory_path.as_deref(),
+            Some(
+                root.join(".unicron/memory/verifier.md")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert_eq!(audit.memory_path, audit.role_memory_path);
+        assert!(runner.gateway().inner.model_switches().is_empty());
+
+        let base = read_base_project_memory(&root)
+            .unwrap()
+            .expect("base memory");
+        assert_eq!(base.metadata.scope, "base");
+        assert_eq!(base.metadata.pieces, Vec::<MemoryPiece>::new());
+        assert_eq!(base.body, "");
+        let memory = read_project_memory(&root, "verifier")
+            .unwrap()
+            .expect("role memory");
+        assert_eq!(memory.metadata.scope, "role");
+        assert_eq!(memory.metadata.role, "verifier");
+        assert_eq!(memory.metadata.pieces.len(), 1);
+        assert_eq!(memory.metadata.pieces[0].id, "vol-01-code#1-1-clarity");
+        assert!(memory.metadata.base_body_sha256.is_some());
+        assert_eq!(memory.metadata.bestpractices_version, fingerprint);
+        assert!(memory.body.contains("Child body."));
+        assert!(root.join(".unicron/bestpractices/library.md").is_file());
     }
 
     #[tokio::test]
-    async fn document_none_writes_empty_memory_and_proceeds_without_pieces() {
+    async fn role_bundle_with_no_pieces_writes_empty_memory_and_requests_no_attestation() {
         let root = tempfile::tempdir().expect("tempdir").keep();
+        let bundles = bundle_with_roles(&[("verifier", &[])]);
         let runner = turn_scripted_runner_with_config_root(
             section_library(),
-            "unicron-documents: none\nunicron-verdict: ok",
+            bundles,
             Some("unicron-verdict: ok"),
             config(),
             Some(root.clone()),
@@ -9076,48 +9770,45 @@ mod tests {
             .await;
         assert_eq!(outcome.kind, OutcomeKind::Completed);
         let prompts = runner.gateway().prompts();
-        assert_eq!(
-            prompts.len(),
-            3,
-            "needfulness prompt, document selection then task prompt"
+        assert_eq!(prompts.len(), 2, "needfulness then task prompt");
+        let task = &prompts[1].1;
+        assert!(!task.contains("## Project memory guardrails"), "{task}");
+        assert!(
+            task.contains("reuse the ticket context already in this session above"),
+            "{task}"
         );
         assert!(
-            prompts[1].1.starts_with(
-                "You are selecting best practices documents for the durable project memory of the \
-                 verifier"
-            ),
-            "{}",
-            prompts[1].1
+            !task.contains("## Best practices compliance report"),
+            "{task}"
         );
-        let task = &prompts[2].1;
-        assert!(!task.contains("## Project memory guardrails"), "{task}");
-        assert!(!task.contains("## Best practices attestation"), "{task}");
-        assert!(task.contains("## Current-state documentation"), "{}", task);
 
         let audit = outcome.audit.as_ref().expect("audit attached");
-        assert!(audit.selection_ran);
+        assert!(!audit.selection_ran);
+        assert_eq!(audit.selection_skipped_reason, None);
         assert!(audit.memory_rebuilt);
-        assert_eq!(
-            audit.selection_skipped_reason.as_deref(),
-            Some("no documents selected")
-        );
-        assert!(audit.selected_documents.is_empty());
-        assert!(audit.requested_pieces.is_empty());
-        assert!(audit.kept_pieces.is_empty());
+        assert!(audit.base_memory_rebuilt);
+        assert_eq!(audit.kept_pieces, Vec::new());
         assert_eq!(audit.total_chars, 0);
+        assert!(audit.compact_attestations.is_empty());
+        assert!(audit.compact_attestation_warnings.is_empty());
+        assert!(
+            !audit.compact_report_missing,
+            "no kept pieces needs no attestation"
+        );
+        let base = read_base_project_memory(&root)
+            .unwrap()
+            .expect("base memory");
+        assert_eq!(base.metadata.scope, "base");
+        assert!(base.metadata.pieces.is_empty());
+        assert_eq!(base.body, "");
         let memory = read_project_memory(&root, "verifier")
-            .expect("read memory")
-            .expect("memory written for empty selection");
-        assert_eq!(memory.metadata.documents, Vec::<String>::new());
+            .unwrap()
+            .expect("role memory");
+        assert_eq!(memory.metadata.scope, "role");
+        assert_eq!(memory.metadata.role, "verifier");
         assert!(memory.metadata.pieces.is_empty());
         assert_eq!(memory.body, "");
-        assert_eq!(
-            memory.metadata.bestpractices_version,
-            section_library().fingerprint()
-        );
-        assert_eq!(memory.metadata.role, "verifier");
 
-        // A second run reuses the empty memory file without selection turns.
         let second = runner
             .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
             .await;
@@ -9125,74 +9816,19 @@ mod tests {
         let second_audit = second.audit.as_ref().expect("second audit");
         assert!(second_audit.memory_reused);
         assert!(!second_audit.memory_rebuilt);
+        assert!(second_audit.base_memory_reused);
+        assert!(!second_audit.base_memory_rebuilt);
         assert!(!second_audit.selection_ran);
         assert_eq!(
             second_audit.selection_skipped_reason.as_deref(),
             Some("project memory reused")
         );
-        let prompts = runner.gateway().prompts();
-        assert_eq!(
-            prompts.len(),
-            5,
-            "second run delivers needfulness and task prompts only"
-        );
-        assert!(
-            prompts[3].1.contains("unicron-needfulness:"),
-            "{}",
-            prompts[3].1
-        );
-        assert!(
-            !prompts[4].1.contains("## Project memory guardrails"),
-            "{}",
-            prompts[4].1
-        );
+        assert_eq!(runner.gateway().prompts().len(), 4);
     }
 
     #[tokio::test]
-    async fn piece_none_writes_empty_piece_memory_and_proceeds_without_extra_pieces() {
-        let root = tempfile::tempdir().expect("tempdir").keep();
-        let runner = turn_scripted_runner_with_config_root(
-            section_library(),
-            "unicron-documents: vol-01-code\nunicron-pieces: none\nunicron-verdict: ok",
-            Some("task work complete\nunicron-verdict: ok"),
-            config(),
-            Some(root.clone()),
-        );
-        let ticket = ticket_in(Status::Verifying);
-
-        let outcome = runner
-            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
-            .await;
-        assert_eq!(outcome.kind, OutcomeKind::Completed);
-        let prompts = runner.gateway().prompts();
-        assert_eq!(prompts.len(), 4);
-        assert!(
-            !prompts[3].1.contains("## Project memory guardrails"),
-            "{}",
-            prompts[3].1
-        );
-        let audit = outcome.audit.as_ref().expect("audit attached");
-        assert!(audit.selection_ran);
-        assert!(audit.memory_rebuilt);
-        assert_eq!(audit.selection_skipped_reason, None);
-        assert_eq!(audit.selected_documents, vec!["vol-01-code".to_string()]);
-        assert!(audit.requested_pieces.is_empty());
-        assert!(audit.kept_pieces.is_empty());
-        let memory = read_project_memory(&root, "verifier")
-            .expect("read memory")
-            .expect("memory written");
-        assert_eq!(memory.metadata.documents, vec!["vol-01-code".to_string()]);
-        assert!(memory.metadata.pieces.is_empty());
-        assert_eq!(memory.body, "");
-    }
-
-    #[tokio::test]
-    async fn a_silent_task_fails_even_when_selection_returned_a_verdict() {
-        let runner = turn_scripted_runner(
-            section_library(),
-            "unicron-documents: none\nunicron-verdict: ok",
-            None,
-        );
+    async fn a_silent_task_fails_even_when_needfulness_was_answered() {
+        let runner = turn_scripted_runner(section_library(), section_bundles(), None);
         let ticket = ticket_in(Status::Verifying);
 
         let outcome = runner
@@ -9206,157 +9842,15 @@ mod tests {
                     "{summary}"
                 );
             }
-            other => panic!("a selection verdict cannot complete a silent task: {other:?}"),
+            other => panic!("a silent task cannot complete: {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn a_missing_document_selection_line_fails_the_step_without_a_task_prompt() {
-        let runner = test_runner_with_library(section_library());
-        runner
-            .gateway()
-            .set_documents_reply("some prose without a marker");
-        let ticket = ticket_in(Status::Verifying);
-
-        let outcome = runner
-            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
-            .await;
-        match outcome.kind {
-            OutcomeKind::Failed { summary, .. } => {
-                assert!(
-                    summary.contains("bestpractices document selection failed"),
-                    "{summary}"
-                );
-                assert!(
-                    summary.contains("no bestpractices document selection line"),
-                    "{summary}"
-                );
-            }
-            other => panic!("expected a failed step, got {other:?}"),
-        }
-        let audit = outcome.audit.as_ref().expect("selection failure audit");
-        assert_eq!(
-            audit.failure_stage.as_deref(),
-            Some("document_selection_protocol")
-        );
-        assert!(audit.selection_ran);
-        assert_eq!(audit.outcome, StepOutcome::Failed);
-        let prompts = runner.gateway().prompts();
-        assert_eq!(
-            prompts.len(),
-            2,
-            "needfulness then document selection; no task prompt after a selection failure"
-        );
-        assert!(
-            prompts[0].1.contains("unicron-needfulness:"),
-            "{}",
-            prompts[0].1
-        );
-        assert!(
-            prompts[1].1.starts_with(
-                "You are selecting best practices documents for the durable project memory of the \
-                 verifier"
-            ),
-            "{}",
-            prompts[1].1
-        );
-    }
-
-    #[tokio::test]
-    async fn a_missing_piece_selection_line_fails_the_step_without_a_task_prompt() {
-        let runner = turn_scripted_runner(
-            section_library(),
-            "unicron-documents: vol-01-code\nunicron-verdict: ok",
-            Some("unicron-verdict: ok"),
-        );
-        let ticket = ticket_in(Status::Verifying);
-
-        let outcome = runner
-            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
-            .await;
-        match outcome.kind {
-            OutcomeKind::Failed { summary, .. } => {
-                assert!(
-                    summary.contains("bestpractices piece selection failed"),
-                    "{summary}"
-                );
-                assert!(
-                    summary.contains("no bestpractices piece selection line"),
-                    "{summary}"
-                );
-            }
-            other => panic!("expected a failed step, got {other:?}"),
-        }
-        let prompts = runner.gateway().prompts();
-        assert_eq!(
-            prompts.len(),
-            3,
-            "needfulness, document selection, failed piece selection; no task prompt"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_piece_turn_without_marker_cannot_reuse_the_document_turn_reply() {
-        let runner = turn_scripted_runner(
-            section_library(),
-            "unicron-documents: vol-01-code\nunicron-pieces: vol-01-code#1-1-clarity",
-            Some("unicron-verdict: ok"),
-        );
-        runner
-            .gateway
-            .inner
-            .set_pieces_reply("no marker in this reply");
-        let outcome = runner
-            .run_step(
-                &ticket_in(Status::Verifying),
-                ActorRole::Verifier,
-                Role::Verifier,
-                None,
-            )
-            .await;
-        match outcome.kind {
-            OutcomeKind::Failed { summary, .. } => {
-                assert!(
-                    summary.contains("no bestpractices piece selection line"),
-                    "{summary}"
-                );
-            }
-            other => panic!("a piece turn without a marker must fail: {other:?}"),
-        }
-        assert_eq!(runner.gateway().prompts().len(), 3);
-    }
-
-    #[tokio::test]
-    async fn unknown_and_out_of_scope_ids_are_ignored_while_selected_pieces_load() {
-        let runner = turn_scripted_runner(
-            two_document_library(),
-            "unicron-documents: missing-doc, vol-01-code\nunicron-pieces: vol-02-deps#1-scope, bogus#id, vol-01-code#1-1-clarity\nunicron-verdict: ok",
-            Some("unicron-verdict: ok"),
-        );
-        let ticket = ticket_in(Status::Verifying);
-
-        let outcome = runner
-            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
-            .await;
-        assert_eq!(outcome.kind, OutcomeKind::Completed);
-        let prompts = runner.gateway().prompts();
-        assert_eq!(prompts.len(), 4);
-        assert!(prompts[3].1.contains("Child body."), "{}", prompts[3].1);
-        assert!(
-            !prompts[3].1.contains("Dependency child."),
-            "piece from an unselected document must not load: {}",
-            prompts[3].1
-        );
         let audit = outcome.audit.as_ref().expect("audit attached");
-        assert_eq!(audit.selected_documents, vec!["vol-01-code".to_string()]);
-        assert!(audit.omitted_pieces.iter().any(|piece| {
-            piece.id == "vol-02-deps#1-scope" && piece.reason == OmissionReason::Unknown
-        }));
-        assert!(
-            audit
-                .omitted_pieces
-                .iter()
-                .any(|piece| piece.id == "bogus#id" && piece.reason == OmissionReason::Unknown)
+        assert_eq!(audit.needed, Some(true));
+        assert_eq!(audit.failure_stage, None);
+        assert_eq!(
+            runner.gateway().prompts().len(),
+            2,
+            "needfulness then task prompt"
         );
     }
 
@@ -9422,10 +9916,19 @@ mod tests {
             "the static protocol leads the task prompt: {}",
             prompts[1].1
         );
-        assert!(prompts[1].1.contains("## Proposal"), "{}", prompts[1].1);
         assert!(
-            prompts[1].1.contains("## Current-state documentation"),
+            prompts[0].1.contains("## Proposal"),
+            "needfulness prompt carries full ticket context: {}",
+            prompts[0].1
+        );
+        assert!(
+            prompts[0].1.contains("## Current-state documentation"),
             "{}",
+            prompts[0].1
+        );
+        assert!(
+            !prompts[1].1.contains("## Proposal"),
+            "task prompt omits duplicate context: {}",
             prompts[1].1
         );
         assert!(
@@ -9434,10 +9937,10 @@ mod tests {
             prompts[1].1
         );
         assert!(
-            !prompts[1]
+            prompts[1]
                 .1
                 .contains("reuse the ticket context already in this session above"),
-            "task prompt keeps full context rather than a reuse line: {}",
+            "task prompt references the earlier needfulness turn: {}",
             prompts[1].1
         );
         assert!(
@@ -9448,199 +9951,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_budget_applies_every_selected_piece_to_the_task_prompt() {
+    async fn empty_library_makes_no_model_switches_or_selection_turns() {
         let root = tempfile::tempdir().expect("tempdir").keep();
-        let runner = turn_scripted_runner_with_config_root(
-            three_document_library(),
-            "unicron-documents: a, b, c\n\
-             unicron-pieces: a#document, b#document, c#document\n\
-             unicron-verdict: ok",
-            Some("task work complete\nunicron-verdict: ok"),
-            config(),
+        let runner = runner_with_library_and_bundles_at(
+            SidecarLibrary::default(),
+            Some(section_bundles()),
             Some(root.clone()),
         );
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("unicron-verdict: ok")]);
         let ticket = ticket_in(Status::Verifying);
 
         let outcome = runner
             .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
             .await;
         assert_eq!(outcome.kind, OutcomeKind::Completed);
-
-        let prompts = runner.gateway().prompts();
+        assert!(runner.gateway().model_switches().is_empty());
         assert_eq!(
-            prompts.len(),
-            4,
-            "needfulness, selection turns, then task prompt"
-        );
-        for index in [1, 2] {
-            let selection_prompt = prompts[index].1.to_lowercase();
-            for forbidden in ["budget", "character", "length", "total", "token"] {
-                assert!(
-                    !selection_prompt.contains(forbidden),
-                    "selection prompt must not impose {forbidden:?}: {}",
-                    prompts[index].1
-                );
-            }
-        }
-        let task = &prompts[3].1;
-        assert!(task.contains("AAAA"), "all kept piece text loaded: {task}");
-        assert!(
-            task.contains("BBBBBBBBBB"),
-            "large piece loaded without a budget: {task}"
-        );
-        assert!(task.contains("QQ"), "later piece also loaded: {task}");
-        assert!(task.contains("<!-- piece a#document | a -->"), "{task}");
-        assert!(task.contains("<!-- piece b#document | b -->"), "{task}");
-        assert!(task.contains("<!-- piece c#document | c -->"), "{task}");
-        let audit = outcome.audit.as_ref().expect("audit attached");
-        assert_eq!(audit.kept_pieces.len(), 3);
-        assert_eq!(audit.total_chars, 16);
-        assert!(audit.omitted_pieces.is_empty());
-        assert!(audit.selection_ran);
-        assert_eq!(audit.selection_skipped_reason, None);
-        assert!(audit.memory_rebuilt);
-        for piece in &audit.kept_pieces {
-            assert_eq!(piece.attestation.status, PracticeAttestationStatus::Missing);
-        }
-    }
-
-    #[tokio::test]
-    async fn selection_model_switches_before_selection_and_restores_task_model_before_task() {
-        let runner = turn_scripted_runner_with_config(
-            section_library(),
-            "unicron-documents: vol-01-code\n\
-             unicron-pieces: vol-01-code#1-1-clarity\n\
-             unicron-verdict: ok",
-            Some("task work complete\nunicron-verdict: ok"),
-            config_with_selection_model(Some("opencode/selection-model")),
-        );
-        let ticket = ticket_in(Status::Verifying);
-
-        let outcome = runner
-            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
-            .await;
-        assert_eq!(outcome.kind, OutcomeKind::Completed);
-
-        let prompts = runner.gateway().prompts();
-        assert_eq!(prompts.len(), 4);
-        let session_id = prompts[0].0.clone();
-        assert_eq!(
-            runner.gateway().inner.model_switches(),
-            vec![
-                (session_id.clone(), "opencode/selection-model".to_string()),
-                (session_id.clone(), "other/verifier-model".to_string()),
-            ],
-            "switch to selection model before selection, restore task model before task"
-        );
-        assert_eq!(
-            runner.gateway().inner.active_model(&session_id).as_deref(),
-            Some("other/verifier-model"),
-            "the session ends on the role task model"
-        );
-        let audit = outcome.audit.as_ref().expect("audit attached");
-        assert!(audit.memory_rebuilt);
-        assert_eq!(
-            audit.memory_version.as_deref(),
-            Some(section_library().fingerprint().as_str())
-        );
-        assert_eq!(
-            audit.selection_model.as_deref(),
-            Some("opencode/selection-model")
-        );
-        assert_eq!(audit.selection_effort.as_deref(), Some("default"));
-    }
-
-    #[tokio::test]
-    async fn no_selection_model_or_empty_library_makes_no_model_switches() {
-        // No selection model configured: selection runs under the task model.
-        let runner = turn_scripted_runner(
-            section_library(),
-            "unicron-documents: vol-01-code\n\
-             unicron-pieces: vol-01-code#1-1-clarity\n\
-             unicron-verdict: ok",
-            Some("unicron-verdict: ok"),
-        );
-        let ticket = ticket_in(Status::Verifying);
-        let outcome = runner
-            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
-            .await;
-        assert_eq!(outcome.kind, OutcomeKind::Completed);
-        assert!(runner.gateway().inner.model_switches().is_empty());
-        let audit = outcome.audit.as_ref().expect("selection audit");
-        assert_eq!(
-            audit.selection_model.as_deref(),
-            Some("other/verifier-model"),
-            "selection falls back to the role task model"
-        );
-        assert_eq!(audit.selection_effort.as_deref(), Some("default"));
-        assert!(audit.memory_rebuilt);
-        let session_id = runner.gateway().prompts()[0].0.clone();
-        assert_eq!(
-            runner.gateway().inner.active_model(&session_id).as_deref(),
-            Some("other/verifier-model")
-        );
-
-        // Selection model configured but no library loaded: no selection turns
-        // and no switch calls.
-        let no_library_runner = RoleRunner::new(
-            InMemoryWorkQueue::new(),
-            InMemoryTicketRepository::new(),
-            StubSessionGateway::new(),
-            CollectorFanout::new(),
-            RoleModels::from_config(&config_with_selection_model(Some(
-                "opencode/selection-model",
-            )))
-            .expect("models resolve"),
-            RunnerOptions {
-                library: None,
-                proof_verifier: Some(fake_verified_proof),
-                ..RunnerOptions::default()
-            },
-        );
-        let outcome = no_library_runner
-            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
-            .await;
-        assert_eq!(outcome.kind, OutcomeKind::Completed);
-        assert!(no_library_runner.gateway().model_switches().is_empty());
-        assert_eq!(
-            no_library_runner.gateway().prompts().len(),
+            runner.gateway().prompts().len(),
             2,
             "needfulness then task prompt"
         );
-        let audit = outcome.audit.as_ref().expect("no-library audit");
-        assert_eq!(
-            audit.selection_skipped_reason.as_deref(),
-            Some("no library configured")
-        );
+        assert_eq!(runner.gateway().tool_free_prompts().len(), 1);
+        let audit = outcome.audit.as_ref().expect("empty-library audit");
+        assert_eq!(audit.task_model.as_deref(), Some("other/verifier-model"));
         assert_eq!(audit.selection_model, None);
         assert_eq!(audit.selection_effort, None);
-
-        // Selection model configured but the library is empty: same.
-        let empty_library_runner = turn_scripted_runner_with_config(
-            SidecarLibrary::default(),
-            "unicron-verdict: ok",
-            Some("unicron-verdict: ok"),
-            config_with_selection_model(Some("opencode/selection-model")),
-        );
-        let outcome = empty_library_runner
-            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
-            .await;
-        assert_eq!(outcome.kind, OutcomeKind::Completed);
-        assert!(
-            empty_library_runner
-                .gateway()
-                .inner
-                .model_switches()
-                .is_empty()
-        );
-        assert_eq!(empty_library_runner.gateway().prompts().len(), 2);
-        let audit = outcome.audit.as_ref().expect("empty-library audit");
+        assert!(!audit.selection_ran);
         assert_eq!(
             audit.selection_skipped_reason.as_deref(),
             Some("no library configured")
         );
         assert!(!audit.memory_reused);
         assert!(!audit.memory_rebuilt);
+        assert!(!audit.base_memory_reused);
+        assert!(!audit.base_memory_rebuilt);
+        assert!(!root.join(".unicron/memory").exists());
     }
 
     #[tokio::test]
@@ -9648,61 +9995,59 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir").keep();
         let runner = turn_scripted_runner_with_config_root(
             section_library(),
-            "unicron-documents: vol-01-code\n\
-             unicron-pieces: vol-01-code#1-1-clarity\n\
-             unicron-verdict: ok",
+            section_bundles(),
             Some(
                 "unicron-practice: vol-01-code#1-1-clarity applied — followed it\n\
                  unicron-verdict: ok",
             ),
-            config_with_selection_model(Some("opencode/selection-model")),
+            config(),
             Some(root.clone()),
         );
         let ticket = ticket_in(Status::Verifying);
+        let context = context_for(section_library(), section_bundles());
+        let expected_fingerprint = context.fingerprint().to_string();
 
         let first = runner
             .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
             .await;
         assert_eq!(first.kind, OutcomeKind::Completed);
         let first_audit = first.audit.as_ref().expect("first audit");
-        assert!(first_audit.selection_ran);
+        assert!(!first_audit.selection_ran);
+        assert_eq!(first_audit.selection_skipped_reason, None);
         assert!(first_audit.memory_rebuilt);
         assert!(!first_audit.memory_reused);
+        assert!(first_audit.base_memory_rebuilt);
+        assert!(!first_audit.base_memory_reused);
+        assert!(first_audit.role_memory_rebuilt);
         assert_eq!(
             first_audit.memory_version.as_deref(),
-            Some(section_library().fingerprint().as_str())
+            Some(expected_fingerprint.as_str())
         );
-        let expected_path = root.join(".unicron/memory/verifier.md");
+        let expected_role_path = root.join(".unicron/memory/verifier.md");
+        let expected_base_path = root.join(".unicron/memory/base.md");
         assert_eq!(
             first_audit.memory_path.as_deref(),
-            Some(expected_path.display().to_string().as_str())
-        );
-        let expected_fingerprint = section_library().fingerprint();
-        assert_eq!(
-            first_audit.selected_documents,
-            vec!["vol-01-code".to_string()]
+            Some(expected_role_path.display().to_string().as_str())
         );
         assert_eq!(
-            first_audit.requested_pieces,
-            vec!["vol-01-code#1-1-clarity".to_string()]
+            first_audit.base_memory_path.as_deref(),
+            Some(expected_base_path.display().to_string().as_str())
         );
-        assert_eq!(
-            first_audit.selection_model.as_deref(),
-            Some("opencode/selection-model")
-        );
-        assert_eq!(first_audit.selection_effort.as_deref(), Some("default"));
-        let kept_before = first_audit.kept_pieces.clone();
-        let total_before = first_audit.total_chars;
-        assert_eq!(runner.gateway().prompts().len(), 4);
-        let switches_before = runner.gateway().inner.model_switches();
-        assert_eq!(switches_before.len(), 2, "selection switch and restore");
+        assert!(first_audit.selected_documents.is_empty());
+        assert!(first_audit.requested_pieces.is_empty());
+        assert_eq!(first_audit.kept_pieces.len(), 1);
+        assert_eq!(first_audit.kept_pieces[0].id, "vol-01-code#1-1-clarity");
+        assert_eq!(first_audit.compact_attestations.len(), 1);
+        assert_eq!(runner.gateway().prompts().len(), 2);
+        assert!(runner.gateway().inner.model_switches().is_empty());
 
         let memory = read_project_memory(&root, "verifier")
-            .expect("read memory")
+            .unwrap()
             .expect("memory exists");
         assert_eq!(memory.metadata.bestpractices_version, expected_fingerprint);
         assert_eq!(memory.metadata.role, "verifier");
-        assert_eq!(memory.metadata.documents, vec!["vol-01-code".to_string()]);
+        assert_eq!(memory.metadata.scope, "role");
+        assert!(memory.metadata.documents.is_empty());
         assert_eq!(memory.metadata.pieces.len(), 1);
         assert_eq!(memory.metadata.pieces[0].id, "vol-01-code#1-1-clarity");
         assert!(
@@ -9711,9 +10056,11 @@ mod tests {
                 .contains("<!-- piece vol-01-code#1-1-clarity | vol-01-code -->")
         );
         assert!(memory.body.contains("Child body."));
-        let raw = std::fs::read_to_string(&expected_path).expect("memory file");
+        let raw = std::fs::read_to_string(&expected_role_path).expect("memory file");
         assert!(raw.starts_with("<!-- unicron:project-memory "), "{raw}");
-        assert!(raw.contains("\"schema\":1"), "{raw}");
+        assert!(raw.contains("\"schema\":2"), "{raw}");
+        assert!(raw.contains("\"scope\":\"role\""), "{raw}");
+        assert!(raw.contains("\"base_body_sha256\""), "{raw}");
 
         let second = runner
             .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
@@ -9723,6 +10070,10 @@ mod tests {
         assert!(!audit.selection_ran);
         assert!(audit.memory_reused);
         assert!(!audit.memory_rebuilt);
+        assert!(audit.base_memory_reused);
+        assert!(!audit.base_memory_rebuilt);
+        assert!(audit.role_memory_reused);
+        assert!(!audit.role_memory_rebuilt);
         assert_eq!(
             audit.selection_skipped_reason.as_deref(),
             Some("project memory reused")
@@ -9733,41 +10084,41 @@ mod tests {
         );
         assert_eq!(
             audit.memory_path.as_deref(),
-            Some(expected_path.display().to_string().as_str())
+            Some(expected_role_path.display().to_string().as_str())
         );
-        assert_eq!(audit.selected_documents, vec!["vol-01-code".to_string()]);
         assert_eq!(
-            audit.requested_pieces,
-            vec!["vol-01-code#1-1-clarity".to_string()]
+            audit.base_memory_path.as_deref(),
+            Some(expected_base_path.display().to_string().as_str())
         );
-        assert_eq!(audit.kept_pieces, kept_before);
-        assert_eq!(audit.total_chars, total_before);
+        assert!(audit.selected_documents.is_empty());
+        assert!(audit.requested_pieces.is_empty());
+        assert_eq!(audit.kept_pieces, first_audit.kept_pieces);
+        assert_eq!(audit.total_chars, first_audit.total_chars);
         assert_eq!(audit.selection_model, None);
         assert_eq!(audit.selection_effort, None);
         assert_eq!(audit.needed, Some(true));
-        assert_eq!(audit.kept_pieces.len(), 1);
+        assert_eq!(audit.compact_attestations.len(), 1);
         assert_eq!(
-            audit.kept_pieces[0].attestation.status,
-            PracticeAttestationStatus::Applied,
-            "reused memory pieces are attested from the task transcript"
+            audit.compact_attestations[0].piece_id,
+            "vol-01-code#1-1-clarity"
         );
         assert_eq!(
-            audit.kept_pieces[0].attestation.evidence.as_deref(),
+            audit.compact_attestations[0].detail.as_deref(),
             Some("followed it")
         );
 
         let prompts = runner.gateway().prompts();
         assert_eq!(
             prompts.len(),
-            6,
+            4,
             "second run delivers needfulness and task prompts only: {prompts:?}"
         );
         assert!(
-            prompts[4].1.contains("unicron-needfulness:"),
+            prompts[2].1.contains("unicron-needfulness:"),
             "{}",
-            prompts[4].1
+            prompts[2].1
         );
-        let task_prompt = &prompts[5].1;
+        let task_prompt = &prompts[3].1;
         assert!(
             task_prompt.contains("## Project memory guardrails"),
             "{task_prompt}"
@@ -9778,21 +10129,34 @@ mod tests {
         );
         assert!(
             task_prompt.contains("vol-01-code#1-1-clarity"),
-            "attestation ids come from memory metadata: {task_prompt}"
+            "kept piece ids come from the deterministic bundle: {task_prompt}"
         );
         assert!(
-            task_prompt.contains("You are acting as the verifier for ticket"),
-            "reuse still delivers full ticket context: {task_prompt}"
-        );
-        assert!(
-            !task_prompt.contains("reuse the ticket context already in this session above"),
+            task_prompt.contains(".unicron/bestpractices/library.md"),
             "{task_prompt}"
         );
-        assert_eq!(
-            runner.gateway().inner.model_switches(),
-            switches_before,
-            "memory reuse skips selection model switches and restores"
+        assert!(
+            prompts[2]
+                .1
+                .contains("You are acting as the verifier for ticket"),
+            "reused memory still delivers full ticket context in the needfulness turn: {}",
+            prompts[2].1
         );
+        assert!(
+            task_prompt.contains("reuse the ticket context already in this session above"),
+            "the task prompt references the earlier needfulness context instead of repeating it: {task_prompt}"
+        );
+        assert!(
+            !task_prompt.contains("You are acting as the verifier for ticket"),
+            "the follow-up task prompt omits duplicate context: {task_prompt}"
+        );
+        for (_, prompt) in &prompts {
+            assert!(
+                !prompt.starts_with("You are selecting best practices"),
+                "no selection prompt is delivered: {prompt}"
+            );
+        }
+        assert!(runner.gateway().inner.model_switches().is_empty());
     }
 
     fn seed_memory_for_role(root: &Path, role: &str, metadata: &ProjectMemoryMetadata, body: &str) {
@@ -9804,37 +10168,43 @@ mod tests {
     fn basic_memory_metadata(role: &str, version: &str) -> ProjectMemoryMetadata {
         ProjectMemoryMetadata {
             schema: PROJECT_MEMORY_SCHEMA,
+            scope: "role".to_string(),
             role: role.to_string(),
             bestpractices_version: version.to_string(),
-            documents: vec!["vol-01-code".to_string()],
+            documents: Vec::new(),
             pieces: vec![MemoryPiece {
                 id: "vol-01-code#1-1-clarity".to_string(),
                 document_id: "vol-01-code".to_string(),
                 chars: 10,
             }],
             body_sha256: String::new(),
+            base_body_sha256: Some("test-base-digest".to_string()),
         }
     }
 
     fn old_memory_metadata() -> ProjectMemoryMetadata {
         ProjectMemoryMetadata {
             schema: PROJECT_MEMORY_SCHEMA,
+            scope: "role".to_string(),
             role: "verifier".to_string(),
             bestpractices_version: "stale-version".to_string(),
-            documents: vec!["old".to_string()],
+            documents: Vec::new(),
             pieces: vec![MemoryPiece {
                 id: "old".to_string(),
                 document_id: "old".to_string(),
                 chars: 17,
             }],
             body_sha256: String::new(),
+            base_body_sha256: Some("old-base-digest".to_string()),
         }
     }
 
     #[tokio::test]
     async fn stale_corrupt_mismatched_or_incomplete_memory_is_rebuilt() {
         type MemorySeedCase<'a> = (&'a str, Box<dyn Fn(&Path) + 'a>);
-        let fingerprint = section_library().fingerprint();
+        let fingerprint = context_for(section_library(), section_bundles())
+            .fingerprint()
+            .to_string();
         let body = "---\n<!-- piece vol-01-code#1-1-clarity | vol-01-code -->\nChild body.\n";
         let cases: Vec<MemorySeedCase<'_>> = vec![
             (
@@ -9915,7 +10285,7 @@ mod tests {
             seed(&root);
             let runner = turn_scripted_runner_with_config_root(
                 section_library(),
-                "unicron-documents: vol-01-code\nunicron-pieces: vol-01-code#1-1-clarity\nunicron-verdict: ok",
+                section_bundles(),
                 Some("unicron-verdict: ok"),
                 config(),
                 Some(root.clone()),
@@ -9932,9 +10302,18 @@ mod tests {
             let audit = outcome.audit.as_ref().expect("audit");
             assert!(audit.memory_rebuilt, "{label}");
             assert!(!audit.memory_reused, "{label}");
-            assert!(audit.selection_ran, "{label}");
+            assert!(audit.base_memory_rebuilt, "{label}");
+            assert!(!audit.selection_ran, "{label}");
             let prompts = runner.gateway().prompts();
-            assert_eq!(prompts.len(), 4, "{label}: selection rebuild ran");
+            assert_eq!(
+                prompts.len(),
+                2,
+                "{label}: deterministic rebuild runs needfulness then task only"
+            );
+            assert!(
+                !prompts[1].1.starts_with("You are selecting best practices"),
+                "{label}: no selection prompt"
+            );
             let memory = read_project_memory(&root, "verifier")
                 .expect("rebuilt memory valid")
                 .expect("memory exists");
@@ -9943,6 +10322,8 @@ mod tests {
                 "{label}"
             );
             assert_eq!(memory.metadata.role, "verifier", "{label}");
+            assert_eq!(memory.metadata.scope, "role", "{label}");
+            assert!(memory.metadata.base_body_sha256.is_some(), "{label}");
             assert_eq!(
                 memory.metadata.pieces[0].id, "vol-01-code#1-1-clarity",
                 "{label}"
@@ -9956,7 +10337,7 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir").keep();
         let runner = turn_scripted_runner_with_config_root(
             section_library(),
-            "unicron-documents: vol-01-code\n unicron-pieces: vol-01-code#1-1-clarity\n unicron-verdict: ok",
+            section_bundles(),
             Some("unicron-verdict: ok"),
             config(),
             Some(root.clone()),
@@ -9970,33 +10351,33 @@ mod tests {
             )
             .await;
         assert_eq!(outcome.kind, OutcomeKind::Completed);
-        let path = root.join(".unicron/memory/verifier.md");
-        assert!(path.is_file());
-        let metadata = basic_memory_metadata("verifier", &section_library().fingerprint());
+        assert!(root.join(".unicron/memory/base.md").is_file());
+        assert!(root.join(".unicron/memory/verifier.md").is_file());
         let memory = read_project_memory(&root, "verifier").unwrap().unwrap();
-        assert_eq!(memory.metadata.documents, metadata.documents);
         assert_eq!(memory.metadata.role, "verifier");
+        assert_eq!(memory.metadata.scope, "role");
+        assert_eq!(memory.metadata.pieces[0].id, "vol-01-code#1-1-clarity");
+        assert!(memory.metadata.base_body_sha256.is_some());
+        let base = read_base_project_memory(&root).unwrap().unwrap();
+        assert_eq!(base.metadata.scope, "base");
+        assert!(base.metadata.pieces.is_empty());
         let entries: Vec<_> = std::fs::read_dir(root.join(".unicron/memory"))
             .unwrap()
             .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries.len(), 1, "no temporary files left behind");
+        assert_eq!(
+            entries.len(),
+            2,
+            "only base and role memory files, no temporary files left behind: {entries:?}"
+        );
+        assert!(entries.iter().all(|name| !name.starts_with(".tmp-")));
     }
 
     #[tokio::test]
     async fn project_memory_rootless_fails_without_writing() {
-        let runner = RoleRunner::new(
-            InMemoryWorkQueue::new(),
-            InMemoryTicketRepository::new(),
-            StubSessionGateway::new(),
-            CollectorFanout::new(),
-            RoleModels::from_config(&config()).expect("models resolve"),
-            RunnerOptions {
-                library: Some(Arc::new(section_library())),
-                proof_verifier: Some(fake_verified_proof),
-                ..RunnerOptions::default()
-            },
-        );
+        let runner =
+            runner_with_library_and_bundles_at(section_library(), Some(section_bundles()), None);
         let outcome = runner
             .run_step(
                 &ticket_in(Status::Verifying),
@@ -10014,6 +10395,7 @@ mod tests {
         let audit = outcome.audit.as_ref().expect("audit attached");
         assert_eq!(audit.failure_stage.as_deref(), Some("project_memory_root"));
         assert_eq!(audit.needed, Some(true));
+        assert!(!audit.selection_ran);
         let prompts = runner.gateway().prompts();
         assert_eq!(
             prompts.len(),
@@ -10032,7 +10414,6 @@ mod tests {
     async fn project_memory_write_failure_fails_without_task_prompt_and_preserves_previous_memory()
     {
         let root = tempfile::tempdir().expect("tempdir").keep();
-        let fingerprint = section_library().fingerprint();
         let old_metadata = old_memory_metadata();
         let old_body = "---\n<!-- piece old | old -->\nold memory body.\n";
         seed_memory_for_role(&root, "verifier", &old_metadata, old_body);
@@ -10049,11 +10430,9 @@ mod tests {
             .status()
             .expect("git add");
         assert!(tracked_status.success());
-        let runner = turn_scripted_runner_with_config_root(
+        let runner = runner_with_library_and_bundles_at(
             section_library(),
-            "unicron-documents: vol-01-code\nunicron-pieces: vol-01-code#1-1-clarity\nunicron-verdict: ok",
-            Some("unicron-verdict: ok"),
-            config(),
+            Some(section_bundles()),
             Some(root.clone()),
         );
         let outcome = runner
@@ -10066,281 +10445,34 @@ mod tests {
             .await;
         match outcome.kind {
             OutcomeKind::Failed { summary, .. } => {
-                assert!(
-                    summary.contains("failed to write project memory"),
-                    "{summary}"
-                );
+                assert!(summary.contains("failed to write"), "{summary}");
             }
             other => panic!("expected project_memory_write failure, got {other:?}"),
         }
         let audit = outcome.audit.as_ref().expect("audit attached");
         assert_eq!(audit.failure_stage.as_deref(), Some("project_memory_write"));
-        assert_eq!(audit.memory_version.as_deref(), Some(fingerprint.as_str()));
-        assert!(audit.memory_rebuilt);
-        assert!(audit.selection_ran);
-        let prompts = runner.gateway().prompts();
-        assert_eq!(
-            prompts.len(),
-            3,
-            "needfulness, document and piece selection; no task prompt: {prompts:?}"
-        );
-        let raw = std::fs::read_to_string(root.join(".unicron/memory/verifier.md"))
-            .expect("previous memory still readable");
-        assert!(raw.contains("old memory body."), "{raw}");
-        assert!(raw.contains("stale-version"), "{raw}");
-    }
-
-    #[tokio::test]
-    async fn selection_failure_and_model_restore_failure_do_not_overwrite_existing_memory() {
-        let fingerprint = section_library().fingerprint();
-        let old_metadata = old_memory_metadata();
-        let old_body = "---\n<!-- piece old | old -->\nold memory body.\n";
-
-        // Selection protocol failure leaves previous memory untouched.
-        let root = tempfile::tempdir().expect("tempdir").keep();
-        seed_memory_for_role(&root, "verifier", &old_metadata, old_body);
-        let runner = turn_scripted_runner_with_config_root(
-            section_library(),
-            "unicron-documents: vol-01-code\nunicron-pieces: bogus reply without marker\nunicron-verdict: ok",
-            Some("unicron-verdict: ok"),
-            config(),
-            Some(root.clone()),
-        );
-        let outcome = runner
-            .run_step(
-                &ticket_in(Status::Verifying),
-                ActorRole::Verifier,
-                Role::Verifier,
-                None,
-            )
-            .await;
-        assert!(matches!(outcome.kind, OutcomeKind::Failed { .. }));
-        let audit = outcome.audit.as_ref().expect("audit");
-        assert_eq!(
-            audit.failure_stage.as_deref(),
-            Some("piece_selection_protocol")
-        );
-        assert_eq!(audit.memory_version.as_deref(), Some(fingerprint.as_str()));
-        assert!(audit.memory_rebuilt);
-        let raw = std::fs::read_to_string(root.join(".unicron/memory/verifier.md")).unwrap();
-        assert!(raw.contains("old memory body."), "{raw}");
-        assert!(raw.contains("stale-version"), "{raw}");
-        assert!(
-            !runner
-                .gateway()
-                .prompts()
-                .iter()
-                .any(|(_, prompt)| { prompt.starts_with("## Verdict protocol") })
-        );
-
-        // Model restore failure after selection also leaves memory untouched.
-        let root = tempfile::tempdir().expect("tempdir").keep();
-        seed_memory_for_role(&root, "verifier", &old_metadata, old_body);
-        let mut runner = turn_scripted_runner_with_config_root(
-            section_library(),
-            "unicron-documents: vol-01-code\nunicron-pieces: vol-01-code#1-1-clarity\nunicron-verdict: ok",
-            Some("unicron-verdict: ok"),
-            config_with_selection_model(Some("opencode/selection-model")),
-            Some(root.clone()),
-        );
-        runner.gateway.fail_switch_to = Some("other/verifier-model".to_string());
-        let outcome = runner
-            .run_step(
-                &ticket_in(Status::Verifying),
-                ActorRole::Verifier,
-                Role::Verifier,
-                None,
-            )
-            .await;
-        assert!(matches!(outcome.kind, OutcomeKind::Failed { .. }));
-        let audit = outcome.audit.as_ref().expect("audit");
-        assert_eq!(audit.failure_stage.as_deref(), Some("task_model_restore"));
-        let raw = std::fs::read_to_string(root.join(".unicron/memory/verifier.md")).unwrap();
-        assert!(raw.contains("old memory body."), "{raw}");
-        assert!(raw.contains("stale-version"), "{raw}");
-    }
-
-    #[tokio::test]
-    async fn explicitly_configured_selection_model_equal_to_task_model_keeps_switches() {
-        let runner = turn_scripted_runner_with_config(
-            section_library(),
-            "unicron-documents: vol-01-code\n\
-             unicron-pieces: vol-01-code#1-1-clarity\n\
-             unicron-verdict: ok",
-            Some("unicron-verdict: ok"),
-            config_with_selection_model(Some("other/verifier-model")),
-        );
-        let ticket = ticket_in(Status::Verifying);
-
-        let outcome = runner
-            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
-            .await;
-        assert_eq!(outcome.kind, OutcomeKind::Completed);
-        let session_id = runner.gateway().prompts()[0].0.clone();
-        assert_eq!(
-            runner.gateway().inner.model_switches(),
-            vec![
-                (session_id.clone(), "other/verifier-model".to_string()),
-                (session_id.clone(), "other/verifier-model".to_string()),
-            ],
-            "an explicit selection model remains explicit even when equal to the task model"
-        );
-        assert_eq!(
-            runner.gateway().inner.active_model(&session_id).as_deref(),
-            Some("other/verifier-model")
-        );
-    }
-
-    #[tokio::test]
-    async fn document_none_with_selection_model_still_restores_the_task_model() {
-        let runner = turn_scripted_runner_with_config(
-            section_library(),
-            "unicron-documents: none\nunicron-verdict: ok",
-            Some("unicron-verdict: ok"),
-            config_with_selection_model(Some("opencode/selection-model")),
-        );
-        let ticket = ticket_in(Status::Verifying);
-
-        let outcome = runner
-            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
-            .await;
-        assert_eq!(outcome.kind, OutcomeKind::Completed);
-        let prompts = runner.gateway().prompts();
-        assert_eq!(
-            prompts.len(),
-            3,
-            "needfulness, document selection then task prompt"
-        );
-        let session_id = prompts[0].0.clone();
-        assert_eq!(
-            runner.gateway().inner.model_switches(),
-            vec![
-                (session_id.clone(), "opencode/selection-model".to_string()),
-                (session_id.clone(), "other/verifier-model".to_string()),
-            ],
-            "the document-none path still restores before the task prompt"
-        );
-        assert_eq!(
-            runner.gateway().inner.active_model(&session_id).as_deref(),
-            Some("other/verifier-model")
-        );
-    }
-
-    #[tokio::test]
-    async fn selection_model_switch_failure_fails_the_step_without_later_prompts() {
-        let runner = turn_scripted_runner_with_config(
-            section_library(),
-            "unicron-documents: vol-01-code\nunicron-verdict: ok",
-            Some("unicron-verdict: ok"),
-            config_with_selection_model(Some("opencode/selection-model")),
-        );
-        runner
-            .gateway()
-            .inner
-            .fail_switch_model(GatewayError::Backend("selection switch denied".into()));
-        let ticket = ticket_in(Status::Verifying);
-
-        let outcome = runner
-            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
-            .await;
-        match outcome.kind {
-            OutcomeKind::Failed { summary, .. } => {
-                assert!(
-                    summary
-                        .contains("failed to switch the verifier session to the selection model"),
-                    "{summary}"
-                );
-                assert!(summary.contains("selection switch denied"), "{summary}");
-            }
-            other => panic!("expected a failed step, got {other:?}"),
-        }
-        let audit = outcome.audit.as_ref().expect("switch failure audit");
-        assert_eq!(
-            audit.failure_stage.as_deref(),
-            Some("selection_model_switch")
-        );
-        assert_eq!(
-            audit.selection_model.as_deref(),
-            Some("opencode/selection-model")
-        );
-        assert_eq!(audit.task_model.as_deref(), Some("other/verifier-model"));
+        assert_eq!(audit.needed, Some(true));
+        assert!(audit.memory_version.is_none());
+        assert!(!audit.memory_rebuilt);
+        assert!(!audit.base_memory_rebuilt);
         assert!(!audit.selection_ran);
+        assert_eq!(audit.selection_model, None);
+        assert!(!root.join(".unicron/memory/base.md").exists());
         let prompts = runner.gateway().prompts();
         assert_eq!(
             prompts.len(),
             1,
-            "needfulness prompt was already delivered; no selection or task prompt follows a switch failure"
+            "only the needfulness prompt precedes the write failure: {prompts:?}"
         );
         assert!(
             prompts[0].1.contains("unicron-needfulness:"),
             "{}",
             prompts[0].1
         );
-        assert!(runner.gateway().inner.model_switches().is_empty());
-    }
-
-    #[tokio::test]
-    async fn task_model_restore_failure_fails_the_step_without_a_task_prompt() {
-        let mut runner = turn_scripted_runner_with_config(
-            section_library(),
-            "unicron-documents: vol-01-code\n\
-             unicron-pieces: vol-01-code#1-1-clarity\n\
-             unicron-verdict: ok",
-            Some("unicron-verdict: ok"),
-            config_with_selection_model(Some("opencode/selection-model")),
-        );
-        runner.gateway.fail_switch_to = Some("other/verifier-model".to_string());
-        let ticket = ticket_in(Status::Verifying);
-
-        let outcome = runner
-            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
-            .await;
-        match outcome.kind {
-            OutcomeKind::Failed { summary, .. } => {
-                assert!(
-                    summary.contains(
-                        "failed to restore the verifier task model before the task prompt"
-                    ),
-                    "{summary}"
-                );
-                assert!(
-                    summary.contains("injected switch failure for other/verifier-model"),
-                    "{summary}"
-                );
-            }
-            other => panic!("expected a failed step, got {other:?}"),
-        }
-        let prompts = runner.gateway().prompts();
-        assert_eq!(
-            prompts.len(),
-            3,
-            "needfulness and two selection prompts were sent, but no task prompt was delivered"
-        );
-        assert_eq!(
-            runner.gateway().tool_free_prompts().len(),
-            3,
-            "all sent prompts are tool-free needfulness/selection turns"
-        );
-        assert!(
-            prompts[2]
-                .1
-                .starts_with("You are selecting best practices pieces"),
-            "{}",
-            prompts[2].1
-        );
-        assert_eq!(
-            runner.gateway().inner.model_switches(),
-            vec![(prompts[0].0.clone(), "opencode/selection-model".to_string())],
-            "the failed restore was not recorded as a switch"
-        );
-        let audit = outcome.audit.as_ref().expect("restore failure audit");
-        assert_eq!(audit.failure_stage.as_deref(), Some("task_model_restore"));
-        assert_eq!(audit.selected_documents, vec!["vol-01-code".to_string()]);
-        assert_eq!(
-            audit.requested_pieces,
-            vec!["vol-01-code#1-1-clarity".to_string()]
-        );
-        assert_eq!(audit.kept_pieces.len(), 1);
+        let raw = std::fs::read_to_string(root.join(".unicron/memory/verifier.md"))
+            .expect("previous memory still readable");
+        assert!(raw.contains("old memory body."), "{raw}");
+        assert!(raw.contains("stale-version"), "{raw}");
     }
 
     #[tokio::test]
@@ -10362,41 +10494,49 @@ mod tests {
     }
 
     #[test]
-    fn practice_attestations_and_qa_lines_parse_from_the_final_assistant_message() {
-        let kept = vec![
-            "vol-01-code#1-1-clarity".to_string(),
-            "vol-02-deps#1-scope".to_string(),
-        ];
+    fn compact_practice_attestations_and_qa_lines_parse_from_the_final_message() {
+        let kept = vec!["a#document".to_string(), "b#document".to_string()];
         let transcript = vec![
-            assistant_entry("unicron-practice: vol-01-code#1-1-clarity applied — old"),
+            assistant_entry("unicron-practice: a#document applied — earlier message ignored"),
             assistant_entry(
-                "unicron-practice: vol-01-code#1-1-clarity applied — added tests for login\n\
-                 unicron-practice: vol-02-deps#1-scope n/a - already covered elsewhere\n\
-                 unicron-practice: bogus#id applied — should be ignored\n\
+                "unicron-practice: a#document applied — followed it\n\
+                 unicron-practice: b#document waived — docs-only surface\n\
+                 unicron-practice: a#document applied — duplicate\n\
+                 unicron-practice: bogus#id applied — unknown\n\
+                 unicron-practice: broken line\n\
                  unicron-qa: pass — guardrails satisfied\n\
                  unicron-verdict: ok",
             ),
         ];
         let parsed = parse_practice_attestations(&transcript, &kept);
-        let applied = parsed
-            .attestations
-            .get("vol-01-code#1-1-clarity")
-            .expect("applied attestation");
-        assert_eq!(applied.status, PracticeAttestationStatus::Applied);
-        assert_eq!(applied.evidence.as_deref(), Some("added tests for login"));
-        let not_applicable = parsed
-            .attestations
-            .get("vol-02-deps#1-scope")
-            .expect("n/a attestation");
         assert_eq!(
-            not_applicable.status,
-            PracticeAttestationStatus::NotApplicable
+            parsed.compact_attestations,
+            vec![
+                CompactAttestation {
+                    piece_id: "a#document".to_string(),
+                    status: PracticeAttestationStatus::Applied,
+                    detail: Some("followed it".to_string()),
+                },
+                CompactAttestation {
+                    piece_id: "b#document".to_string(),
+                    status: PracticeAttestationStatus::Waived,
+                    detail: Some("docs-only surface".to_string()),
+                },
+            ]
         );
         assert_eq!(
-            not_applicable.evidence.as_deref(),
-            Some("already covered elsewhere")
+            parsed
+                .attestations
+                .get("a#document")
+                .and_then(|attestation| attestation.evidence.as_deref()),
+            Some("followed it")
         );
         assert_eq!(parsed.unknown_piece_ids, vec!["bogus#id".to_string()]);
+        assert_eq!(parsed.warnings.len(), 3);
+        assert_eq!(parsed.warnings[0].kind, AttestationWarningKind::DuplicateId);
+        assert_eq!(parsed.warnings[1].kind, AttestationWarningKind::UnknownId);
+        assert_eq!(parsed.warnings[2].kind, AttestationWarningKind::Malformed);
+        assert!(!parsed.report_missing);
         assert_eq!(
             parsed.qa,
             Some(QaAdherence::passed(Some(
@@ -10410,33 +10550,62 @@ mod tests {
             )))
         );
 
-        // Kept ids with no line stay absent (the caller marks them missing);
-        // a failing QA line records the reason; malformed lines are ignored.
+        // Lines beyond the eight-line cap are rejected as warnings and never
+        // accepted as attestations.
+        let kept_nine: Vec<String> = (0..9).map(|index| format!("p{index}")).collect();
+        let lines: Vec<String> = (0..9)
+            .map(|index| format!("unicron-practice: p{index} applied — evidence {index}"))
+            .collect();
+        let over_limit =
+            parse_practice_attestations(&[assistant_entry(&lines.join("\n"))], &kept_nine);
+        assert_eq!(over_limit.compact_attestations.len(), 8);
+        assert_eq!(over_limit.warnings.len(), 1);
+        assert_eq!(
+            over_limit.warnings[0].kind,
+            AttestationWarningKind::OverLimit
+        );
+        assert_eq!(over_limit.warnings[0].piece_id.as_deref(), Some("p8"));
+        assert!(!over_limit.report_missing);
+
+        // Kept pieces with no compact report are flagged once; no kept pieces
+        // never flag a missing report or emit warnings.
+        let missing = parse_practice_attestations(&[assistant_entry("unicron-verdict: ok")], &kept);
+        assert!(missing.report_missing);
+        assert!(missing.compact_attestations.is_empty());
+        assert!(missing.warnings.is_empty());
+        let no_pieces = parse_practice_attestations(&[assistant_entry("unicron-verdict: ok")], &[]);
+        assert!(!no_pieces.report_missing);
+        assert!(no_pieces.warnings.is_empty());
+
+        // A failing QA line records the reason; malformed or retired n/a
+        // attestation syntax is not accepted.
         let parsed = parse_practice_attestations(
             &[assistant_entry(
                 "unicron-qa: fail — violated guardrail 2\nunicron-verdict: ok",
             )],
             &kept,
         );
-        assert!(parsed.attestations.is_empty());
+        assert!(parsed.compact_attestations.is_empty());
         assert_eq!(parsed.qa, Some(QaAdherence::failed("violated guardrail 2")));
         assert!(parse_practice_attestation_line("unicron-practice: id").is_none());
         assert!(parse_practice_attestation_line("unicron-practice: id rejected — no").is_none());
         assert!(
-            parse_practice_attestation_line("unicron-practice: vol-01-code#1-1-clarity applied")
-                .is_none(),
+            parse_practice_attestation_line("unicron-practice: a#document applied").is_none(),
             "applied attestations require evidence"
         );
         assert!(
-            parse_practice_attestation_line("unicron-practice: vol-01-code#1-1-clarity n/a —")
-                .is_none(),
-            "not-applicable attestations require a reason"
+            parse_practice_attestation_line("unicron-practice: a#document n/a — reason").is_none(),
+            "retired n/a syntax is malformed"
+        );
+        assert!(
+            parse_practice_attestation_line("unicron-practice: a#document waived —").is_none(),
+            "waived attestations require a reason"
         );
         assert!(parse_qa_adherence(&[assistant_entry("unicron-verdict: ok")]).is_none());
     }
 
     #[test]
-    fn verifier_prompt_requires_piece_attestation_and_qa_without_other_roles() {
+    fn verifier_prompt_requires_compact_attestation_and_qa_without_other_roles() {
         let ticket = ticket_in(Status::Verifying);
         let library = two_document_library();
         let sections: Vec<&SidecarSection> = library
@@ -10448,13 +10617,25 @@ mod tests {
         assert!(prompt.contains("vol-01-code#1-scope"), "{prompt}");
         assert!(prompt.contains("vol-02-deps#1-scope"), "{prompt}");
         assert!(
-            prompt.contains("unicron-practice: <piece-id> applied — <concrete evidence"),
+            prompt.contains("## Best practices compliance report"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("at most 8 decisive guardrails"), "{prompt}");
+        assert!(
+            prompt.contains(
+                "`unicron-practice: <piece-id> applied — <concrete evidence from this work>`"
+            ),
             "{prompt}"
         );
         assert!(
-            prompt.contains("unicron-practice: <piece-id> n/a — <reason>"),
+            prompt.contains("`unicron-practice: <piece-id> waived — <reason>`"),
             "{prompt}"
         );
+        assert!(
+            prompt.contains("Do not write one line per kept piece"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("n/a —"), "{prompt}");
         assert!(prompt.contains("unicron-qa: pass — <summary>"), "{prompt}");
         assert!(prompt.contains("unicron-qa: fail — <reason>"), "{prompt}");
 
@@ -10465,8 +10646,12 @@ mod tests {
         ] {
             let other = build_prompt_with_sections(&ticket, role, &sections);
             assert!(
+                other.contains("## Best practices compliance report"),
+                "{role} prompt requires compact attestation: {other}"
+            );
+            assert!(
                 other.contains("unicron-practice: <piece-id> applied"),
-                "{role} prompt still requires per-piece attestation: {other}"
+                "{role} prompt names the compact attestation format: {other}"
             );
             assert!(
                 !other.contains("unicron-qa:"),
@@ -10477,21 +10662,25 @@ mod tests {
         // No kept pieces means no attestation section; non-verifiers never
         // receive the QA instruction.
         let empty = build_prompt(&ticket, ActorRole::Planner);
-        assert!(!empty.contains("## Best practices attestation"), "{empty}");
+        assert!(
+            !empty.contains("## Best practices compliance report"),
+            "{empty}"
+        );
         assert!(!empty.contains("unicron-qa:"), "{empty}");
     }
 
     #[tokio::test]
-    async fn step_audit_records_memory_selection_metadata_and_attestations() {
+    async fn step_audit_records_deterministic_memory_metadata_and_compact_attestations() {
         let root = tempfile::tempdir().expect("tempdir").keep();
         let runner = turn_scripted_runner_with_config_root(
             three_document_library(),
-            "unicron-documents: a, b, c\n\
-             unicron-pieces: a#document, b#document, c#document\n\
-             unicron-verdict: ok",
+            three_document_bundles(),
             Some(
                 "unicron-practice: a#document applied — applied the guidance\n\
+                 unicron-practice: b#document waived — docs-only surface\n\
                  unicron-practice: bogus#id applied — should be ignored\n\
+                 unicron-practice: a#document applied — duplicate\n\
+                 unicron-practice: broken line\n\
                  unicron-qa: pass — guardrails honored\n\
                  unicron-verdict: ok",
             ),
@@ -10503,6 +10692,9 @@ mod tests {
             .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
             .await;
         assert_eq!(outcome.kind, OutcomeKind::Completed);
+        let expected_fingerprint = context_for(three_document_library(), three_document_bundles())
+            .fingerprint()
+            .to_string();
         let audit = outcome.audit.as_ref().expect("audit attached");
         assert_eq!(audit.role, ActorRole::Verifier);
         assert_eq!(audit.outcome, StepOutcome::Completed);
@@ -10510,73 +10702,147 @@ mod tests {
         assert!(audit.needfulness_reason.is_none());
         assert_eq!(audit.task_model.as_deref(), Some("other/verifier-model"));
         assert_eq!(audit.task_effort.as_deref(), Some("default"));
-        assert_eq!(
-            audit.selection_model.as_deref(),
-            Some("other/verifier-model"),
-            "selection falls back to the role task model"
-        );
-        assert_eq!(audit.selection_effort.as_deref(), Some("default"));
-        assert!(audit.selection_ran);
+        assert_eq!(audit.selection_model, None);
+        assert_eq!(audit.selection_effort, None);
+        assert!(!audit.selection_ran);
         assert_eq!(audit.selection_skipped_reason, None);
         assert!(audit.memory_rebuilt);
         assert!(!audit.memory_reused);
+        assert!(audit.base_memory_rebuilt);
+        assert!(!audit.base_memory_reused);
+        assert!(audit.role_memory_rebuilt);
+        assert!(!audit.role_memory_reused);
         assert_eq!(
             audit.memory_version.as_deref(),
-            Some(three_document_library().fingerprint().as_str())
+            Some(expected_fingerprint.as_str())
         );
+        assert_eq!(
+            audit.bundle_fingerprint.as_deref(),
+            Some(expected_fingerprint.as_str())
+        );
+        assert_eq!(audit.bundle_manifest.as_deref(), Some("bundles.json"));
         let expected_path = root.join(".unicron/memory/verifier.md");
+        let expected_base_path = root.join(".unicron/memory/base.md");
         assert_eq!(
             audit.memory_path.as_deref(),
             Some(expected_path.display().to_string().as_str())
         );
-        assert_eq!(audit.selected_documents, vec!["a", "b", "c"]);
         assert_eq!(
-            audit.requested_pieces,
-            vec!["a#document", "b#document", "c#document"]
+            audit.role_memory_path.as_deref(),
+            Some(expected_path.display().to_string().as_str())
         );
+        assert_eq!(
+            audit.base_memory_path.as_deref(),
+            Some(expected_base_path.display().to_string().as_str())
+        );
+        assert!(audit.selected_documents.is_empty());
+        assert!(audit.requested_pieces.is_empty());
         assert_eq!(audit.total_chars, 16);
         assert_eq!(audit.kept_pieces.len(), 3);
         let kept = &audit.kept_pieces[0];
         assert_eq!(kept.id, "a#document");
         assert_eq!(kept.document_id, "a");
         assert_eq!(kept.chars, 4);
-        assert_eq!(kept.attestation.status, PracticeAttestationStatus::Applied);
-        assert_eq!(
-            kept.attestation.evidence.as_deref(),
-            Some("applied the guidance")
+        assert!(
+            audit
+                .kept_pieces
+                .iter()
+                .all(|piece| piece.attestation.is_missing()),
+            "new compact records do not populate legacy per-piece attestation flags"
         );
+        assert_eq!(
+            audit.compact_attestations,
+            vec![
+                CompactAttestation {
+                    piece_id: "a#document".to_string(),
+                    status: PracticeAttestationStatus::Applied,
+                    detail: Some("applied the guidance".to_string()),
+                },
+                CompactAttestation {
+                    piece_id: "b#document".to_string(),
+                    status: PracticeAttestationStatus::Waived,
+                    detail: Some("docs-only surface".to_string()),
+                },
+            ]
+        );
+        let warning_kinds: Vec<AttestationWarningKind> = audit
+            .compact_attestation_warnings
+            .iter()
+            .map(|warning| warning.kind)
+            .collect();
+        assert_eq!(
+            warning_kinds,
+            vec![
+                AttestationWarningKind::UnknownId,
+                AttestationWarningKind::DuplicateId,
+                AttestationWarningKind::Malformed,
+            ]
+        );
+        assert_eq!(
+            audit.compact_attestation_warnings[0].piece_id.as_deref(),
+            Some("bogus#id")
+        );
+        assert!(!audit.compact_report_missing);
+        assert!(!audit.has_missing_attestations());
         assert!(audit.omitted_pieces.is_empty());
         assert_eq!(
             audit.qa_adherence,
             Some(QaAdherence::passed(Some("guardrails honored".to_string())))
         );
         assert_eq!(audit.failure_stage, None);
-        assert!(audit.has_missing_attestations());
-        let memory = read_project_memory(&root, "verifier").unwrap().unwrap();
-        assert_eq!(memory.metadata.documents, vec!["a", "b", "c"]);
-        assert_eq!(memory.metadata.pieces.len(), 3);
+
+        let json = serde_json::to_string(audit).unwrap();
+        assert!(!json.contains("\"attestation\""), "{json}");
+        assert!(!json.contains("\"selection_model\""), "{json}");
+        assert!(json.contains("\"compact_attestations\""), "{json}");
+        assert!(json.contains("\"compact_attestation_warnings\""), "{json}");
+        assert!(json.contains("\"bundle_fingerprint\""), "{json}");
+        assert!(json.contains("\"base_memory_path\""), "{json}");
+        assert!(json.contains("\"role_memory_rebuilt\":true"), "{json}");
+
+        // Legacy audit records with selection/budget/per-piece fields still
+        // decode safely alongside the new compact fields.
+        let legacy: BestPracticesAudit = serde_json::from_str(
+            r#"{
+                "role": "verifier",
+                "outcome": "completed",
+                "selection_model": "provider/old-selection",
+                "selection_ran": true,
+                "budget_chars": 4000,
+                "kept_pieces": [{"id": "doc#piece", "document_id": "doc", "chars": 7}],
+                "omitted_pieces": [{"id": "doc#other", "reason": "over_budget"}],
+                "qa_adherence": "missing"
+            }"#,
+        )
+        .unwrap();
         assert_eq!(
-            memory.metadata.bestpractices_version,
-            three_document_library().fingerprint()
+            legacy.selection_model.as_deref(),
+            Some("provider/old-selection")
         );
+        assert_eq!(legacy.omitted_pieces[0].reason, OmissionReason::Unknown);
+        assert!(legacy.has_missing_attestations());
+        assert!(legacy.compact_attestations.is_empty());
+        assert!(!legacy.compact_report_missing);
+
+        let base = read_base_project_memory(&root).unwrap().unwrap();
+        assert_eq!(base.metadata.scope, "base");
+        assert!(base.metadata.pieces.is_empty());
+        let memory = read_project_memory(&root, "verifier").unwrap().unwrap();
+        assert_eq!(memory.metadata.scope, "role");
+        assert_eq!(memory.metadata.pieces.len(), 3);
+        assert_eq!(memory.metadata.bestpractices_version, expected_fingerprint);
         assert!(memory.body.contains("AAAA"));
         assert!(memory.body.contains("BBBBBBBBBB"));
         assert!(memory.body.contains("QQ"));
     }
 
     #[tokio::test]
-    async fn missing_attestations_and_unknown_subsumed_omissions_are_flagged_without_failing_the_step()
-     {
+    async fn missing_compact_report_and_duplicate_subsumed_omissions_are_recorded_without_failing()
+    {
         let runner = turn_scripted_runner(
             two_document_library(),
-            "unicron-documents: missing-doc, vol-01-code, vol-02-deps\n\
-             unicron-pieces: vol-01-code#1-scope, vol-01-code#1-1-clarity, \
-             vol-02-deps#1-scope, bogus#id\n\
-             unicron-verdict: ok",
-            Some(
-                "unicron-practice: vol-01-code#1-scope applied — kept the scope\n\
-                 unicron-verdict: ok",
-            ),
+            two_document_bundles(),
+            Some("unicron-verdict: ok"),
         );
         let ticket = ticket_in(Status::Verifying);
         let outcome = runner
@@ -10585,19 +10851,24 @@ mod tests {
         assert_eq!(
             outcome.kind,
             OutcomeKind::Completed,
-            "missing attestation/QA never changes the verdict"
+            "a missing compact report never changes a valid verdict"
         );
         let audit = outcome.audit.as_ref().expect("audit attached");
-        assert_eq!(audit.selected_documents, vec!["vol-01-code", "vol-02-deps"]);
+        assert!(audit.selected_documents.is_empty());
         assert_eq!(audit.kept_pieces.len(), 2);
         assert_eq!(audit.kept_pieces[0].id, "vol-01-code#1-scope");
-        assert_eq!(
-            audit.kept_pieces[0].attestation.status,
-            PracticeAttestationStatus::Applied
-        );
         assert_eq!(audit.kept_pieces[1].id, "vol-02-deps#1-scope");
-        assert!(audit.kept_pieces[1].attestation.is_missing());
-        assert!(audit.has_missing_attestations());
+        assert!(
+            audit
+                .kept_pieces
+                .iter()
+                .all(|piece| piece.attestation.is_missing()),
+            "new records omit per-piece missing attestation flags"
+        );
+        assert!(audit.compact_attestations.is_empty());
+        assert!(audit.compact_attestation_warnings.is_empty());
+        assert!(audit.compact_report_missing);
+        assert!(!audit.has_missing_attestations());
         let subsumed = audit
             .omitted_pieces
             .iter()
@@ -10605,24 +10876,25 @@ mod tests {
             .expect("subsumed descendant omitted");
         assert_eq!(subsumed.reason, OmissionReason::DuplicateSubsumed);
         assert_eq!(subsumed.document_id.as_deref(), Some("vol-01-code"));
-        let unknown = audit
-            .omitted_pieces
-            .iter()
-            .find(|piece| piece.id == "bogus#id")
-            .expect("unknown piece omitted");
-        assert_eq!(unknown.reason, OmissionReason::Unknown);
-        assert_eq!(unknown.document_id, None);
-        assert_eq!(unknown.chars, None);
         assert_eq!(audit.qa_adherence, Some(QaAdherence::Missing));
+
+        let json = serde_json::to_string(audit).unwrap();
+        assert!(!json.contains("\"attestation\""), "{json}");
+        assert!(json.contains("\"compact_report_missing\":true"), "{json}");
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            !prompts[1].1.starts_with("You are selecting best practices"),
+            "{}",
+            prompts[1].1
+        );
     }
 
     #[tokio::test]
     async fn verifier_qa_failure_is_recorded_without_changing_the_verdict() {
         let runner = turn_scripted_runner(
             section_library(),
-            "unicron-documents: vol-01-code\n\
-             unicron-pieces: vol-01-code#1-1-clarity\n\
-             unicron-verdict: ok",
+            section_bundles(),
             Some(
                 "unicron-practice: vol-01-code#1-1-clarity applied — followed it\n\
                  unicron-qa: fail — guardrails ignored\n\
@@ -10639,6 +10911,8 @@ mod tests {
             audit.qa_adherence,
             Some(QaAdherence::failed("guardrails ignored"))
         );
+        assert_eq!(audit.compact_attestations.len(), 1);
+        assert!(!audit.compact_report_missing);
     }
 
     #[tokio::test]
@@ -11388,7 +11662,12 @@ mod tests {
     fn step_asks_cover_verification_plan_statuses_and_lifecycle_ownership() {
         let proposed = step_ask(Status::Proposed, ActorRole::Gatekeeper, Some("add-login"));
         assert!(proposed.contains("verification-plan.json"), "{proposed}");
+        assert!(
+            proposed.contains("environment-preflight.json"),
+            "{proposed}"
+        );
         assert!(proposed.contains("failed naming the blocker"), "{proposed}");
+        assert!(proposed.contains("wasm32-unknown-unknown"), "{proposed}");
         assert!(
             proposed.contains("\"unit\""),
             "exact schema in gatekeeper ask: {proposed}"
@@ -11433,7 +11712,15 @@ mod tests {
 
         let ready = step_ask(Status::Ready, ActorRole::Implementer, Some("add-login"));
         assert!(ready.contains("verification plan"), "{ready}");
-        assert!(ready.contains("repeatable smoke and E2E tests"), "{ready}");
+        assert!(ready.contains("canonical environment preflight"), "{ready}");
+        assert!(
+            ready.contains("repeatable unit, integration, and host harness tests"),
+            "{ready}"
+        );
+        assert!(
+            ready.contains("You own core/backend/domain logic"),
+            "{ready}"
+        );
         let implementing = step_ask(
             Status::Implementing,
             ActorRole::Implementer,
@@ -11444,6 +11731,10 @@ mod tests {
             "{implementing}"
         );
         assert!(implementing.contains("never use /tmp"), "{implementing}");
+        assert!(
+            implementing.contains("minimal boundary stubs needed by core tests are allowed"),
+            "{implementing}"
+        );
         let verifying = step_ask(Status::Verifying, ActorRole::Verifier, Some("add-login"));
         assert!(verifying.contains("honest suite statuses"), "{verifying}");
         assert!(
@@ -11471,7 +11762,7 @@ mod tests {
                 Status::FrontendEngineer,
                 ActorRole::FrontendEngineer,
                 "evidence/frontend.md",
-                "component and E2E tests",
+                "browser E2E tests",
             ),
             (
                 Status::DataEngineer,
@@ -12100,7 +12391,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn busy_project_step_lock_defers_trigger_without_opening_a_session() {
+    async fn busy_project_step_lock_queues_trigger_until_lock_is_free() {
         let dir = tempfile::tempdir().expect("tempdir");
         let runner = test_runner_with_factory_root(Some(dir.path().to_path_buf()));
         let held = runner
@@ -12119,10 +12410,17 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(runner.run_once().await.unwrap());
+        let processing = runner.run_once();
+        tokio::pin!(processing);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut processing)
+                .await
+                .is_err(),
+            "busy project lock must make the trigger wait instead of dropping it"
+        );
         assert!(
             runner.gateway().requests().is_empty(),
-            "busy project lock must not open a session"
+            "waiting trigger must not open a session before the lock frees"
         );
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         assert_eq!(saved.status, Status::DevopsReleaseEngineer);
@@ -12132,13 +12430,66 @@ mod tests {
                 .events
                 .iter()
                 .any(|event| matches!(event.kind, EventKind::AgentAction { .. })),
-            "deferred trigger leaves the ticket untouched"
+            "queued trigger leaves the ticket untouched while waiting"
         );
 
         drop(held);
         runner.gateway().set_transcript(vec![assistant_entry(
             "release prepared\nunicron-verdict: ok",
         )]);
+        let processed = tokio::time::timeout(Duration::from_secs(3), &mut processing)
+            .await
+            .expect("queued trigger resumes after the lock is free")
+            .expect("run_once succeeds");
+        assert!(processed);
+        assert_eq!(
+            runner.gateway().requests().len(),
+            1,
+            "queued trigger opens one session after the lock is free"
+        );
+    }
+
+    #[tokio::test]
+    async fn artifact_roles_share_the_project_lock_while_mutating_roles_wait() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let locks = Arc::new(ProjectStepLocks::new());
+        let shared_a = locks.lock_project_shared(dir.path()).await;
+        let shared_b = tokio::time::timeout(
+            Duration::from_millis(200),
+            locks.lock_project_shared(dir.path()),
+        )
+        .await
+        .expect("second artifact reader acquires without waiting");
+        assert!(
+            locks.try_lock_project(dir.path()).is_none(),
+            "an exclusive write is not available while shared readers hold the project"
+        );
+        let write_locks = Arc::clone(&locks);
+        let root = dir.path().to_path_buf();
+        let waiting_writer =
+            tokio::spawn(async move { write_locks.lock_project_exclusive(&root).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !waiting_writer.is_finished(),
+            "mutating writer waits for shared readers"
+        );
+        drop(shared_a);
+        drop(shared_b);
+        let _exclusive = tokio::time::timeout(Duration::from_secs(2), waiting_writer)
+            .await
+            .expect("writer acquires after readers drain")
+            .expect("writer task");
+        assert!(locks.try_lock_project(dir.path()).is_none());
+    }
+
+    #[tokio::test]
+    async fn waiting_mutating_trigger_is_skipped_when_ticket_moved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = test_runner_with_factory_root(Some(dir.path().to_path_buf()));
+        let held = runner.step_locks.lock_project_shared(dir.path()).await;
+        let mut ticket = ticket_in(Status::DevopsReleaseEngineer);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
         runner
             .queue()
             .publish(WorkTrigger::for_status(
@@ -12147,11 +12498,25 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert!(runner.run_once().await.unwrap());
-        assert_eq!(
-            runner.gateway().requests().len(),
-            1,
-            "re-derived trigger runs once the project is free"
+
+        let processing = runner.run_once();
+        tokio::pin!(processing);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut processing)
+                .await
+                .is_err()
+        );
+        let mut moved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        moved.status = Status::SupportEngineer;
+        runner.repo().save(&mut moved).await.unwrap();
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), &mut processing)
+            .await
+            .expect("waiting trigger completes")
+            .expect("run_once");
+        assert!(
+            runner.gateway().requests().is_empty(),
+            "stale waiting trigger must not open a session"
         );
     }
 
@@ -12644,6 +13009,8 @@ mod tests {
                 status: unicron_core::SuiteStatus::Executed,
                 evidence: vec!["tests/unit.rs".into()],
                 residual_risk: None,
+                browser_engine: None,
+                browser_runner_evidence: None,
             }),
             integration: Some(SuiteResult {
                 passed: false,
@@ -12652,8 +13019,11 @@ mod tests {
                 status: unicron_core::SuiteStatus::Executed,
                 evidence: vec!["tests/integration.rs".into()],
                 residual_risk: None,
+                browser_engine: None,
+                browser_runner_evidence: None,
             }),
             e2e: None,
+            host_e2e: None,
             residual_risk: None,
         });
         let ticket_id = ticket.id;
@@ -12758,24 +13128,24 @@ mod tests {
     }
 
     struct MutableLibraryProvider {
-        library: Mutex<Result<Option<SidecarLibrary>, String>>,
+        context: Mutex<Result<Option<SidecarContext>, String>>,
     }
 
     impl MutableLibraryProvider {
-        fn new(library: Result<Option<SidecarLibrary>, String>) -> Self {
+        fn new(context: Result<Option<SidecarContext>, String>) -> Self {
             Self {
-                library: Mutex::new(library),
+                context: Mutex::new(context),
             }
         }
 
-        fn set(&self, library: Result<Option<SidecarLibrary>, String>) {
-            *self.library.lock().unwrap() = library;
+        fn set(&self, context: Result<Option<SidecarContext>, String>) {
+            *self.context.lock().unwrap() = context;
         }
     }
 
     impl BestPracticesProvider for MutableLibraryProvider {
-        fn current(&self) -> Result<Option<SidecarLibrary>, String> {
-            self.library.lock().unwrap().clone()
+        fn current(&self) -> Result<Option<SidecarContext>, String> {
+            self.context.lock().unwrap().clone()
         }
     }
 
@@ -12802,7 +13172,10 @@ mod tests {
 
     #[test]
     fn runner_options_debug_hides_provider_internals_with_placeholder() {
-        let provider = Arc::new(MutableLibraryProvider::new(Ok(Some(section_library()))));
+        let provider = Arc::new(MutableLibraryProvider::new(Ok(Some(context_for(
+            section_library(),
+            section_bundles(),
+        )))));
         let options = RunnerOptions {
             bestpractices_provider: Some(provider),
             ..RunnerOptions::default()
@@ -12818,14 +13191,11 @@ mod tests {
     #[tokio::test]
     async fn provider_library_rebuilds_memory_when_fingerprint_changes_and_reuses_unchanged() {
         let root = tempfile::tempdir().expect("tempdir").keep();
-        let provider = Arc::new(MutableLibraryProvider::new(Ok(Some(section_library()))));
+        let section_context = context_for(section_library(), section_bundles());
+        let provider = Arc::new(MutableLibraryProvider::new(Ok(Some(
+            section_context.clone(),
+        ))));
         let runner = provider_runner(provider.clone(), root.clone(), config());
-        runner
-            .gateway()
-            .set_documents_reply("unicron-documents: vol-01-code");
-        runner
-            .gateway()
-            .set_pieces_reply("unicron-pieces: vol-01-code#1-1-clarity");
         runner
             .gateway()
             .set_transcript(vec![assistant_entry("task done\nunicron-verdict: ok")]);
@@ -12838,19 +13208,23 @@ mod tests {
         let first_audit = first.audit.as_ref().expect("first audit");
         assert!(first_audit.memory_rebuilt, "first run rebuilds memory");
         assert!(!first_audit.memory_reused);
+        assert!(first_audit.base_memory_rebuilt);
+        assert!(!first_audit.selection_ran);
+        assert_eq!(first_audit.selection_model, None);
         assert_eq!(
             first_audit.memory_version.as_deref(),
-            Some(section_library().fingerprint().as_str())
+            Some(section_context.fingerprint())
         );
-        assert_eq!(runner.gateway().prompts().len(), 4);
+        assert_eq!(runner.gateway().prompts().len(), 2);
         let memory = read_project_memory(&root, "verifier").unwrap().unwrap();
         assert_eq!(
             memory.metadata.bestpractices_version,
-            section_library().fingerprint()
+            section_context.fingerprint()
         );
+        assert_eq!(memory.metadata.pieces[0].id, "vol-01-code#1-1-clarity");
 
-        // Same provider library/fingerprint: the memory file is reused and no
-        // selection turns are delivered.
+        // Same provider library/fingerprint: the memory files are reused and
+        // no selection turns are delivered.
         let second = runner
             .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
             .await;
@@ -12858,16 +13232,19 @@ mod tests {
         let second_audit = second.audit.as_ref().expect("second audit");
         assert!(second_audit.memory_reused);
         assert!(!second_audit.memory_rebuilt);
+        assert!(second_audit.base_memory_reused);
+        assert!(!second_audit.base_memory_rebuilt);
         assert!(!second_audit.selection_ran);
         assert_eq!(
             second_audit.selection_skipped_reason.as_deref(),
             Some("project memory reused")
         );
-        assert_eq!(runner.gateway().prompts().len(), 6);
+        assert_eq!(runner.gateway().prompts().len(), 4);
 
-        // Provider now resolves a different library with a different
-        // fingerprint: memory is rebuilt for the new version.
-        provider.set(Ok(Some(two_document_library())));
+        // Provider now resolves a different library and manifest with a
+        // different fingerprint: memory is rebuilt for the new version.
+        let two_context = context_for(two_document_library(), two_document_bundles());
+        provider.set(Ok(Some(two_context.clone())));
         let third = runner
             .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
             .await;
@@ -12875,18 +13252,46 @@ mod tests {
         let third_audit = third.audit.as_ref().expect("third audit");
         assert!(third_audit.memory_rebuilt);
         assert!(!third_audit.memory_reused);
-        assert!(third_audit.selection_ran);
+        assert!(third_audit.base_memory_rebuilt);
+        assert!(!third_audit.selection_ran);
         assert_eq!(
             third_audit.memory_version.as_deref(),
-            Some(two_document_library().fingerprint().as_str())
+            Some(two_context.fingerprint().to_string().as_str())
         );
-        assert_eq!(runner.gateway().prompts().len(), 10);
+        let subsumed = third_audit
+            .omitted_pieces
+            .iter()
+            .find(|piece| piece.id == "vol-01-code#1-1-clarity")
+            .expect("subsumed descendant omitted");
+        assert_eq!(subsumed.reason, OmissionReason::DuplicateSubsumed);
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 6);
+        for (_, prompt) in prompts {
+            assert!(
+                !prompt.starts_with("You are selecting best practices"),
+                "no selection prompt is delivered: {prompt}"
+            );
+        }
         let rebuilt = read_project_memory(&root, "verifier").unwrap().unwrap();
         assert_eq!(
             rebuilt.metadata.bestpractices_version,
-            two_document_library().fingerprint()
+            two_context.fingerprint()
         );
-        assert_eq!(rebuilt.metadata.documents, vec!["vol-01-code".to_string()]);
+        assert_eq!(
+            rebuilt.metadata.pieces,
+            vec![
+                MemoryPiece {
+                    id: "vol-01-code#1-scope".to_string(),
+                    document_id: "vol-01-code".to_string(),
+                    chars: rebuilt.metadata.pieces[0].chars,
+                },
+                MemoryPiece {
+                    id: "vol-02-deps#1-scope".to_string(),
+                    document_id: "vol-02-deps".to_string(),
+                    chars: rebuilt.metadata.pieces[1].chars,
+                },
+            ]
+        );
     }
 
     #[tokio::test]
@@ -12928,6 +13333,7 @@ mod tests {
         assert_eq!(audit.outcome, StepOutcome::Failed);
         assert!(!audit.memory_reused);
         assert!(!audit.memory_rebuilt);
+        assert!(!audit.base_memory_rebuilt);
         let prompts = runner.gateway().prompts();
         assert_eq!(
             prompts.len(),
@@ -12962,7 +13368,11 @@ mod tests {
         );
         assert_eq!(runner.gateway().prompts().len(), 3);
 
-        provider.set(Ok(Some(SidecarLibrary::default())));
+        let empty_context = context_for(
+            SidecarLibrary::default(),
+            bundle_with_roles(&[("verifier", &[])]),
+        );
+        provider.set(Ok(Some(empty_context)));
         let empty_outcome = runner
             .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
             .await;
@@ -12985,7 +13395,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn not_needed_skips_all_memory_selection_model_and_task_work() {
+    async fn not_needed_skips_all_memory_model_and_task_work() {
         let root = tempfile::tempdir().expect("tempdir").keep();
         std::fs::write(root.join("sentinel.txt"), "unchanged").unwrap();
         // A provider error proves the provider is never consulted for a
@@ -12993,11 +13403,7 @@ mod tests {
         let provider = Arc::new(MutableLibraryProvider::new(Err(
             "provider must not run".to_string()
         )));
-        let runner = provider_runner(
-            provider,
-            root.clone(),
-            config_with_selection_model(Some("opencode/selection-model")),
-        );
+        let runner = provider_runner(provider, root.clone(), config());
         runner
             .gateway()
             .set_needfulness_reply("unicron-needfulness: not-needed: docs already cover this role");
@@ -13028,6 +13434,8 @@ mod tests {
         assert!(audit.memory_version.is_none());
         assert!(audit.memory_path.is_none());
         assert!(!audit.selection_ran);
+        assert_eq!(audit.selection_model, None);
+        assert_eq!(audit.selection_effort, None);
         assert!(audit.kept_pieces.is_empty());
 
         let prompts = runner.gateway().prompts();
@@ -13226,5 +13634,803 @@ mod tests {
                 "{label}: the needfulness prompt is tool-free"
             );
         }
+    }
+
+    fn latest_step_audit(ticket: &Ticket) -> &BestPracticesAudit {
+        ticket
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::BestPracticesAudit { audit } => Some(audit),
+                _ => None,
+            })
+            .expect("bestpractices audit event recorded")
+    }
+
+    #[tokio::test]
+    async fn invalid_or_oversized_bundles_fail_with_bestpractices_bundle_and_preserve_memory() {
+        let old_metadata = old_memory_metadata();
+        let old_body = "---\n<!-- piece old | old -->\nold memory body.\n";
+
+        // Missing bundle manifest.
+        let root = tempfile::tempdir().expect("tempdir").keep();
+        seed_memory_for_role(&root, "verifier", &old_metadata, old_body);
+        let runner =
+            runner_with_library_and_bundles_at(section_library(), None, Some(root.clone()));
+        let outcome = runner
+            .run_step(
+                &ticket_in(Status::Verifying),
+                ActorRole::Verifier,
+                Role::Verifier,
+                None,
+            )
+            .await;
+        match outcome.kind {
+            OutcomeKind::Failed { summary, .. } => {
+                assert!(summary.contains("no sidecar bundle manifest"), "{summary}");
+            }
+            other => panic!("expected bestpractices_bundle failure, got {other:?}"),
+        }
+        let audit = outcome.audit.as_ref().expect("audit attached");
+        assert_eq!(audit.failure_stage.as_deref(), Some("bestpractices_bundle"));
+        assert_eq!(audit.needed, Some(true));
+        assert!(!audit.selection_ran);
+        assert_eq!(
+            audit.memory_version.as_deref(),
+            Some(section_library().fingerprint().as_str())
+        );
+        assert!(audit.kept_pieces.is_empty());
+        assert_eq!(runner.gateway().prompts().len(), 1);
+        let raw = std::fs::read_to_string(root.join(".unicron/memory/verifier.md")).unwrap();
+        assert!(raw.contains("old memory body."), "{raw}");
+        assert!(raw.contains("stale-version"), "{raw}");
+        assert!(!root.join(".unicron/memory/base.md").exists());
+
+        // Unknown piece id.
+        let root = tempfile::tempdir().expect("tempdir").keep();
+        seed_memory_for_role(&root, "verifier", &old_metadata, old_body);
+        let invalid_bundle = bundle_with_roles(&[("verifier", &["missing#piece"])]);
+        let runner = runner_with_library_and_bundles_at(
+            section_library(),
+            Some(invalid_bundle),
+            Some(root.clone()),
+        );
+        let outcome = runner
+            .run_step(
+                &ticket_in(Status::Verifying),
+                ActorRole::Verifier,
+                Role::Verifier,
+                None,
+            )
+            .await;
+        match outcome.kind {
+            OutcomeKind::Failed { summary, .. } => {
+                assert!(summary.contains("unknown piece id"), "{summary}");
+            }
+            other => panic!("expected bestpractices_bundle failure, got {other:?}"),
+        }
+        let audit = outcome.audit.as_ref().expect("audit attached");
+        assert_eq!(audit.failure_stage.as_deref(), Some("bestpractices_bundle"));
+        assert_eq!(
+            audit.memory_version.as_deref(),
+            Some(section_library().fingerprint().as_str())
+        );
+        assert_eq!(audit.bundle_manifest.as_deref(), Some("bundles.json"));
+        assert!(audit.kept_pieces.is_empty());
+        assert_eq!(runner.gateway().prompts().len(), 1);
+        let raw = std::fs::read_to_string(root.join(".unicron/memory/verifier.md")).unwrap();
+        assert!(raw.contains("old memory body."), "{raw}");
+
+        // Oversized role bundle (> 10,000 characters).
+        let huge_library = SidecarLibrary::from_documents([(
+            "src/huge.md".to_string(),
+            format!("# 1. Huge\n\n{}\n", "x".repeat(10_001)),
+        )]);
+        let huge_bundle = bundle_with_roles(&[("verifier", &["huge#1-huge"])]);
+        let huge_fingerprint = huge_library.fingerprint();
+        let root = tempfile::tempdir().expect("tempdir").keep();
+        let runner =
+            runner_with_library_and_bundles_at(huge_library, Some(huge_bundle), Some(root.clone()));
+        let outcome = runner
+            .run_step(
+                &ticket_in(Status::Verifying),
+                ActorRole::Verifier,
+                Role::Verifier,
+                None,
+            )
+            .await;
+        match outcome.kind {
+            OutcomeKind::Failed { summary, .. } => {
+                assert!(summary.contains("characters; maximum"), "{summary}");
+            }
+            other => panic!("expected bestpractices_bundle failure, got {other:?}"),
+        }
+        let audit = outcome.audit.as_ref().expect("audit attached");
+        assert_eq!(audit.failure_stage.as_deref(), Some("bestpractices_bundle"));
+        assert_eq!(
+            audit.memory_version.as_deref(),
+            Some(huge_fingerprint.as_str())
+        );
+        assert_eq!(audit.bundle_manifest.as_deref(), Some("bundles.json"));
+        assert_eq!(audit.kept_pieces.len(), 1);
+        assert_eq!(audit.kept_pieces[0].id, "huge#1-huge");
+        assert!(audit.total_chars > 10_000);
+        assert_eq!(runner.gateway().prompts().len(), 1);
+        assert!(!root.join(".unicron/memory").exists());
+    }
+
+    #[tokio::test]
+    async fn provider_bundle_manifest_error_records_bestpractices_bundle_stage() {
+        let root = tempfile::tempdir().expect("tempdir").keep();
+        let provider = Arc::new(MutableLibraryProvider::new(Err(
+            "bestpractices bundle manifest `bundles.json` is missing".to_string(),
+        )));
+        let runner = provider_runner(provider, root.clone(), config());
+        let ticket = ticket_in(Status::Verifying);
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        match outcome.kind {
+            OutcomeKind::Failed { summary, .. } => {
+                assert!(
+                    summary.contains("bestpractices bundle manifest validation failed"),
+                    "{summary}"
+                );
+                assert!(summary.contains("bundles.json"), "{summary}");
+            }
+            other => panic!("expected bestpractices_bundle failure, got {other:?}"),
+        }
+        let audit = outcome.audit.as_ref().expect("failure audit");
+        assert_eq!(audit.failure_stage.as_deref(), Some("bestpractices_bundle"));
+        assert_eq!(audit.needed, Some(true));
+        assert_eq!(audit.outcome, StepOutcome::Failed);
+        assert!(!audit.memory_reused);
+        assert!(!audit.memory_rebuilt);
+        assert!(!audit.base_memory_rebuilt);
+        let prompts = runner.gateway().prompts();
+        assert_eq!(
+            prompts.len(),
+            1,
+            "only the needfulness prompt precedes the bundle failure: {prompts:?}"
+        );
+        assert!(
+            prompts[0].1.contains(NEEDFULNESS_PREFIX),
+            "{}",
+            prompts[0].1
+        );
+        assert!(!root.join(".unicron/memory").exists());
+    }
+
+    #[tokio::test]
+    async fn host_tool_preflight_available_resolves_without_blocking_or_install() {
+        let request = unicron_core::HostToolInstallRequest {
+            tool: "zip".to_string(),
+            package_manager: "apt".to_string(),
+            packages: vec!["zip".to_string()],
+            install_command: "sudo apt-get install -y zip".to_string(),
+            requires_approval: true,
+            sudo_required: true,
+            reason: Some("packaging needs zip".to_string()),
+        };
+        let (runner, requested) =
+            host_tool_runner(Ok(HostToolInstallOutcome::ApprovalRequired(request)));
+        let mut ticket = ticket_in(Status::Implementing);
+        ticket.attach_environment_preflight(preflight_with_tool("zip", true));
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "packaging failed\nunicron-verdict: host-tool-missing: zip",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Implementing);
+        assert_eq!(saved.consecutive_failures, 0);
+        assert!(saved.failure_history.is_empty());
+        assert!(saved.blocked.is_none());
+        assert!(
+            requested.lock().unwrap().is_empty(),
+            "already-available tools are never sent to the install provisioner"
+        );
+        let audit = latest_step_audit(&saved);
+        assert_eq!(audit.failure_stage, None);
+        let retried = runner
+            .queue()
+            .receive()
+            .await
+            .unwrap()
+            .expect("same-status retry trigger");
+        assert_eq!(retried.ticket_id, ticket_id);
+        assert_eq!(retried.status, Status::Implementing);
+        assert_eq!(retried.role, Some(ActorRole::Implementer));
+        assert!(runner.queue().receive().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn host_tool_target_triple_request_fails_validation_without_escalation() {
+        let (runner, requested) = host_tool_runner(Err("must not be called".into()));
+        let mut ticket = ticket_in(Status::Implementing);
+        ticket.attach_environment_preflight(preflight_with_tool("zip", false));
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "target unavailable\nunicron-verdict: host-tool-missing: wasm32-unknown-unknown",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Implementing);
+        assert_eq!(saved.consecutive_failures, 1);
+        assert!(saved.blocked.is_none());
+        assert!(requested.lock().unwrap().is_empty());
+        let failure = &saved.failure_history[0];
+        assert!(
+            failure.summary.contains("executable-name rule"),
+            "{failure:?}"
+        );
+        assert!(failure.summary.contains("target"), "{failure:?}");
+        assert_eq!(
+            latest_step_audit(&saved).failure_stage.as_deref(),
+            Some("host_tool_validation")
+        );
+        assert!(runner.queue().receive().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn host_tool_request_without_preflight_missing_evidence_is_rejected_without_escalation() {
+        let (runner, requested) = host_tool_runner(Err("must not be called".into()));
+        let ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket.clone()).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "packaging failed\nunicron-verdict: host-tool-missing: zip",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Implementing);
+        assert_eq!(saved.consecutive_failures, 1);
+        assert!(saved.blocked.is_none());
+        assert!(
+            requested.lock().unwrap().is_empty(),
+            "groundless missing-tool claims never invoke the install provisioner"
+        );
+        let failure = &saved.failure_history[0];
+        assert!(failure.summary.contains("preflight rule"), "{failure:?}");
+        assert_eq!(
+            latest_step_audit(&saved).failure_stage.as_deref(),
+            Some("host_tool_validation")
+        );
+        assert!(runner.queue().receive().await.unwrap().is_none());
+    }
+
+    #[test]
+    fn environment_preflight_summary_is_consumed_and_missing_or_malformed_falls_back() {
+        let ticket = ticket_in(Status::Verifying);
+        let prompt = build_prompt(&ticket, ActorRole::Verifier);
+        assert!(
+            prompt.contains("## Canonical environment preflight"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Consume this recorded environment evidence"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("environment preflight schema 1"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("environment: execution environment probed: rust toolchain runnable"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("cargo: available path=/usr/bin/cargo"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("probe=`cargo --version`"), "{prompt}");
+        let planner_prompt = build_prompt(&ticket, ActorRole::Planner);
+        assert!(
+            !planner_prompt.contains("## Canonical environment preflight"),
+            "{planner_prompt}"
+        );
+
+        // Unavailable required executable summary and gatekeeper blocker
+        // agreement with the canonical preflight.
+        let mut blocked = ticket_in(Status::Proposed);
+        blocked.attach_environment_preflight(preflight_with_tool("zip", false));
+        let gatekeeper = build_prompt(&blocked, ActorRole::Gatekeeper);
+        assert!(gatekeeper.contains("zip: unavailable"), "{gatekeeper}");
+        assert!(
+            gatekeeper.contains("missing required executables: zip"),
+            "{gatekeeper}"
+        );
+        assert!(
+            gatekeeper.contains("end with failed naming the blocker instead of passing silently"),
+            "{gatekeeper}"
+        );
+        assert!(
+            gatekeeper
+                .contains("Consume the preflight instead of repeating broad environment discovery"),
+            "{gatekeeper}"
+        );
+
+        // Missing attached preflight falls back to explicit no-summary
+        // guidance; a valid disk artifact is consumed when the ticket carries
+        // none, and malformed/missing disk artifacts fall back again.
+        let mut no_preflight = ticket_in(Status::Verifying);
+        no_preflight.environment_preflight = None;
+        let fallback = build_prompt(&no_preflight, ActorRole::Verifier);
+        assert!(
+            fallback.contains("## Canonical environment preflight"),
+            "{fallback}"
+        );
+        assert!(
+            fallback.contains("No canonical environment-preflight.json summary is attached yet"),
+            "{fallback}"
+        );
+        assert!(!fallback.contains("cargo: available"), "{fallback}");
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let change_dir = root.path().join("openspec/changes/add-login");
+        std::fs::create_dir_all(&change_dir).unwrap();
+        assert!(preflight_for_ticket(&no_preflight, Some(root.path())).is_none());
+        let raw = r#"{"schema":1,"environment":"disk probed env","tools":[{"name":"cargo","available":true,"path":"/usr/bin/cargo","version":"1.97","probe_command":"cargo --version","exit_code":0}],"missing_required":[]}"#;
+        std::fs::write(change_dir.join("environment-preflight.json"), raw).unwrap();
+        assert!(preflight_for_ticket(&no_preflight, Some(root.path())).is_some());
+        let disk_summary =
+            preflight_summary_for_prompt(&no_preflight, Some(root.path())).expect("summary");
+        assert!(disk_summary.contains("disk probed env"), "{disk_summary}");
+        let disk_prompt = build_task_prompt(
+            &no_preflight,
+            ActorRole::Verifier,
+            "",
+            &[],
+            Some(disk_summary.as_str()),
+            None,
+        );
+        assert!(disk_prompt.contains("disk probed env"), "{disk_prompt}");
+        std::fs::write(change_dir.join("environment-preflight.json"), "not json").unwrap();
+        assert!(preflight_for_ticket(&no_preflight, Some(root.path())).is_none());
+        assert!(preflight_summary_for_prompt(&no_preflight, Some(root.path())).is_none());
+    }
+
+    #[test]
+    fn static_prefix_orders_protocol_rules_before_guardrails_preflight_context_and_ask() {
+        let ticket = ticket_in(Status::Verifying);
+        let library = section_library();
+        let child = &library.sections()[1];
+        assert_eq!(child.id, "vol-01-code#1-1-clarity");
+        let summary = ticket
+            .environment_preflight
+            .as_ref()
+            .expect("fixture preflight")
+            .prompt_summary();
+        let prompt = build_task_prompt(
+            &ticket,
+            ActorRole::Verifier,
+            &child.text,
+            std::slice::from_ref(&child.id),
+            Some(&summary),
+            Some(".unicron/bestpractices/library.md"),
+        );
+        assert!(prompt.starts_with("## Verdict protocol"), "{prompt}");
+        let protocol = prompt.find("## Verdict protocol").unwrap();
+        let rules = prompt.find("## Operating rules").unwrap();
+        let guardrails = prompt.find("## Project memory guardrails").unwrap();
+        let compliance = prompt.find("## Best practices compliance report").unwrap();
+        let preflight = prompt.find("## Canonical environment preflight").unwrap();
+        let ticket_intro = prompt.find("You are acting as the verifier").unwrap();
+        let proposal = prompt.find("## Proposal").unwrap();
+        let step = prompt.find("## Your step").unwrap();
+        assert!(
+            protocol < rules
+                && rules < guardrails
+                && guardrails < compliance
+                && compliance < preflight
+                && preflight < ticket_intro
+                && ticket_intro < proposal
+                && proposal < step,
+            "stable verdict/rules prefix must precede guardrails, preflight, ticket context, and step ask"
+        );
+        assert!(prompt.contains("cargo: available"), "{prompt}");
+        assert!(
+            prompt.contains(".unicron/bestpractices/library.md"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn role_asks_state_non_overlapping_ownership_and_planner_tags_tasks() {
+        let planner = step_ask(Status::Idea, ActorRole::Planner, Some("add-login"));
+        assert!(
+            planner.contains("annotate every implementation task with exactly one owning role"),
+            "{planner}"
+        );
+        assert!(planner.contains("`Owner: implementer`"), "{planner}");
+        assert!(
+            planner.contains("never assign the same file or surface to two roles"),
+            "{planner}"
+        );
+        assert!(planner.contains("environment-preflight.json"), "{planner}");
+        assert!(planner.contains("verification-plan.json"), "{planner}");
+
+        let ready = step_ask(Status::Ready, ActorRole::Implementer, Some("add-login"));
+        assert!(
+            ready.contains("You own core/backend/domain logic, integration glue, and repeatable unit/integration/host tests"),
+            "{ready}"
+        );
+        assert!(
+            ready.contains("do not create or rewrite browser UI files"),
+            "{ready}"
+        );
+
+        let implementer = step_ask(
+            Status::Implementing,
+            ActorRole::Implementer,
+            Some("add-login"),
+        );
+        assert!(
+            implementer.contains(
+                "You own core/backend/domain logic, integration glue, and unit/integration/host tests"
+            ),
+            "{implementer}"
+        );
+        assert!(
+            implementer.contains("do not take over browser UI"),
+            "{implementer}"
+        );
+        assert!(
+            implementer.contains("owned by another role"),
+            "{implementer}"
+        );
+        assert!(
+            implementer.contains("minimal boundary stubs needed by core tests are allowed"),
+            "{implementer}"
+        );
+        assert!(implementer.contains("frontend engineer"), "{implementer}");
+
+        let frontend = step_ask(
+            Status::FrontendEngineer,
+            ActorRole::FrontendEngineer,
+            Some("add-login"),
+        );
+        assert!(frontend.contains("Own browser-delivered UI"), "{frontend}");
+        assert!(
+            frontend.contains("component tests, browser E2E tests, and UI evidence"),
+            "{frontend}"
+        );
+        assert!(
+            frontend
+                .contains("do not rewrite backend/core code or README/API/runbook documentation"),
+            "{frontend}"
+        );
+        assert!(
+            frontend.contains("Record only minimal boundary stubs needed by"),
+            "{frontend}"
+        );
+        assert!(frontend.contains("needfulness skip path"), "{frontend}");
+
+        let writer = step_ask(
+            Status::TechnicalWriter,
+            ActorRole::TechnicalWriter,
+            Some("add-login"),
+        );
+        assert!(writer.contains("Own documentation"), "{writer}");
+        assert!(writer.contains("documentation-only changes"), "{writer}");
+        assert!(writer.contains("README"), "{writer}");
+        assert!(writer.contains("manual-smoke.md"), "{writer}");
+        assert!(writer.contains("openspec/config.yaml"), "{writer}");
+        assert!(
+            writer.contains("do not rewrite application code or tests"),
+            "{writer}"
+        );
+        assert!(
+            writer.contains("Record only minimal boundary stubs needed by"),
+            "{writer}"
+        );
+        assert!(writer.contains("needfulness skip path"), "{writer}");
+
+        // Each role ask leaves the other roles' owned surfaces out of its own
+        // ownership claims.
+        assert!(
+            !implementer.contains("Own browser-delivered UI"),
+            "{implementer}"
+        );
+        assert!(!frontend.contains("Own documentation"), "{frontend}");
+        assert!(
+            !writer.contains("You own core/backend/domain logic"),
+            "{writer}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_prompt_includes_latest_failure_compact_memory_and_preflight() {
+        let root = tempfile::tempdir().expect("tempdir").keep();
+        let runner = turn_scripted_runner_with_config_root(
+            section_library(),
+            section_bundles(),
+            Some(
+                "unicron-practice: vol-01-code#1-1-clarity applied — first run\nunicron-verdict: ok",
+            ),
+            config(),
+            Some(root.clone()),
+        );
+        let mut ticket = ticket_in(Status::Verifying);
+        let first = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        assert_eq!(first.kind, OutcomeKind::Completed);
+        assert!(first.audit.as_ref().expect("first audit").memory_rebuilt);
+
+        unicron_core::record_failure(
+            &mut ticket,
+            "latest blocker: plan missing executable from preflight",
+            Vec::new(),
+            Actor::agent(ActorRole::Verifier, "verifier-session"),
+        )
+        .expect("failure records on a verifying ticket");
+        runner.gateway().inner.set_transcript(vec![
+            assistant_entry(
+                "unicron-practice: vol-01-code#1-1-clarity applied — reused compact memory\n\
+                 unicron-verdict: failed: still blocked",
+            ),
+            idle_entry("run succeeded"),
+        ]);
+
+        let second = runner
+            .run_step(&ticket, ActorRole::Verifier, Role::Verifier, None)
+            .await;
+        match second.kind {
+            OutcomeKind::Failed { summary, .. } => {
+                assert!(summary.contains("still blocked"), "{summary}");
+            }
+            other => panic!("expected failed retry verdict, got {other:?}"),
+        }
+        let audit = second.audit.as_ref().expect("retry audit");
+        assert!(audit.memory_reused);
+        assert!(!audit.memory_rebuilt);
+        assert!(audit.base_memory_reused);
+        assert!(!audit.base_memory_rebuilt);
+        assert!(!audit.selection_ran);
+        assert_eq!(audit.compact_attestations.len(), 1);
+        assert_eq!(
+            audit.compact_attestations[0].detail.as_deref(),
+            Some("reused compact memory")
+        );
+
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 4, "two prompts per run");
+        let retry = &prompts[3].1;
+        assert!(
+            retry.contains("## Previous verification attempt failed"),
+            "{retry}"
+        );
+        assert!(
+            retry.contains("latest blocker: plan missing executable from preflight"),
+            "{retry}"
+        );
+        assert!(retry.contains("## Project memory guardrails"), "{retry}");
+        assert!(retry.contains("Child body."), "{retry}");
+        assert!(
+            retry.contains("## Canonical environment preflight"),
+            "{retry}"
+        );
+        assert!(retry.contains("cargo: available"), "{retry}");
+        assert!(retry.contains("at most 8 decisive guardrails"), "{retry}");
+        for (_, prompt) in &prompts {
+            assert!(
+                !prompt.starts_with("You are selecting best practices"),
+                "retries reuse compact memory without selection turns: {prompt}"
+            );
+        }
+        assert!(runner.gateway().inner.model_switches().is_empty());
+    }
+
+    #[test]
+    fn proof_kind_defaults_to_evidence_binding_and_prompt_scopes_claims() {
+        let legacy: IntentProofResult = serde_json::from_str(
+            r#"{"verified":false,"change_id":"demo","claims":[],"proposal_sha256":null,"error":"boom","lean_version":null,"output":null}"#,
+        )
+        .expect("legacy proof decodes");
+        assert_eq!(
+            legacy.proof_kind,
+            unicron_core::intent_proof::EVIDENCE_BINDING_PROOF_KIND
+        );
+        assert_eq!(legacy.proof_kind, "evidence_binding");
+        assert_eq!(
+            IntentProofResult::failed("demo", "x").proof_kind,
+            "evidence_binding"
+        );
+        assert_eq!(
+            fake_verified_proof(Path::new("."), "demo", Path::new("lean")).proof_kind,
+            "evidence_binding"
+        );
+
+        let prompt = build_prompt(&ticket_in(Status::Verifying), ActorRole::Verifier);
+        assert!(
+            prompt.contains("evidence-binding Lean intent proof verification"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "binding claim metadata, artifact digests, and recorded suite outcomes only, never proving runtime behavior or correctness"
+            ),
+            "{prompt}"
+        );
+        let implementer = build_prompt(&ticket_in(Status::Implementing), ActorRole::Implementer);
+        assert!(
+            !implementer.contains("evidence-binding Lean intent proof"),
+            "{implementer}"
+        );
+    }
+
+    #[test]
+    fn prd_source_excerpt_is_rendered_briefly_in_ticket_context() {
+        let mut ticket = ticket_in(Status::Implementing);
+        ticket.intake = Some(
+            unicron_core::Intake::from_parts(
+                Some("cookie sign-in".to_string()),
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("intake")
+            .with_source_excerpt(Some(
+                "- prd.md:section 1: Users SHALL sign in with cookies.\n- prd.md:section 2: Sessions SHALL expire.".to_string(),
+            )),
+        );
+        let prompt = build_prompt(&ticket, ActorRole::Implementer);
+        assert!(prompt.contains("## Details and context"), "{prompt}");
+        assert!(prompt.contains("- PRD source excerpt:"), "{prompt}");
+        assert!(
+            prompt.contains("Users SHALL sign in with cookies."),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("serialized_manifest"), "{prompt}");
+        let mut excerpt_only = ticket_in(Status::Implementing);
+        excerpt_only.intake = Some(unicron_core::Intake {
+            goal: None,
+            constraints: Vec::new(),
+            acceptance: Vec::new(),
+            source_excerpt: Some("- prd.md:1: Only excerpt".to_string()),
+        });
+        let prompt = build_prompt(&excerpt_only, ActorRole::Implementer);
+        assert!(prompt.contains("Only excerpt"), "{prompt}");
+    }
+
+    #[test]
+    fn turn_latency_summary_reports_turns_and_gap_percentiles() {
+        let at = |ms: i64| {
+            chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+                + chrono::Duration::milliseconds(ms)
+        };
+        let entries = vec![
+            TranscriptEntry {
+                speaker: "user".to_string(),
+                content: "prompt".to_string(),
+                at: at(0),
+                model: None,
+                previous_model: None,
+                tools: Vec::new(),
+            },
+            TranscriptEntry {
+                speaker: "assistant".to_string(),
+                content: "one".to_string(),
+                at: at(100),
+                model: None,
+                previous_model: None,
+                tools: Vec::new(),
+            },
+            TranscriptEntry {
+                speaker: "assistant".to_string(),
+                content: "two".to_string(),
+                at: at(400),
+                model: None,
+                previous_model: None,
+                tools: Vec::new(),
+            },
+            TranscriptEntry {
+                speaker: "user".to_string(),
+                content: "more".to_string(),
+                at: at(600),
+                model: None,
+                previous_model: None,
+                tools: Vec::new(),
+            },
+        ];
+        let summary = turn_latency_summary(&entries);
+        assert_eq!(summary.assistant_turns, 2);
+        assert_eq!(summary.median_gap_ms, Some(200));
+        assert_eq!(summary.p90_gap_ms, Some(300));
+        assert_eq!(summary.max_gap_ms, Some(300));
+        let empty = turn_latency_summary(&[]);
+        assert_eq!(empty.assistant_turns, 0);
+        assert_eq!(empty.median_gap_ms, None);
+        assert_eq!(empty.max_gap_ms, None);
+    }
+
+    #[test]
+    fn shared_project_preflight_cache_is_written_and_injected_for_planners() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        assert!(project_preflight_summary_for_prompt(Some(root)).is_none());
+        let change_dir = root.join("openspec/changes/add-login");
+        std::fs::create_dir_all(&change_dir).expect("change dir");
+        let preflight = preflight_with_tool("zip", true);
+        std::fs::write(
+            change_dir.join("environment-preflight.json"),
+            serde_json::to_string_pretty(&preflight).unwrap(),
+        )
+        .expect("write change preflight");
+        cache_project_preflight_from_change(root, "add-login");
+        assert_eq!(unicron_core::read_project_preflight(root), Some(preflight));
+        let summary = project_preflight_summary_for_prompt(Some(root)).expect("summary");
+        assert!(summary.contains("zip: available"), "{summary}");
+        let planner_prompt = build_task_prompt(
+            &ticket_in(Status::Proposed),
+            ActorRole::Planner,
+            "",
+            &[],
+            Some(&summary),
+            None,
+        );
+        assert!(
+            planner_prompt.contains("## Shared project environment preflight"),
+            "{planner_prompt}"
+        );
+        assert!(
+            planner_prompt.contains("zip: available"),
+            "{planner_prompt}"
+        );
+        assert!(
+            planner_prompt.contains("do not repeat broad toolchain discovery"),
+            "{planner_prompt}"
+        );
+        let verifier_prompt = build_task_prompt(
+            &ticket_in(Status::Verifying),
+            ActorRole::Verifier,
+            "",
+            &[],
+            Some(&summary),
+            None,
+        );
+        assert!(
+            verifier_prompt.contains("## Canonical environment preflight"),
+            "{verifier_prompt}"
+        );
+    }
+
+    #[test]
+    fn planner_prompt_forbids_sibling_scans_and_full_manifest_dumps() {
+        let prompt = build_prompt(&ticket_in(Status::Proposed), ActorRole::Planner);
+        assert!(
+            prompt.contains("Do not scan sibling tickets' proposals, designs, tasks, preflights"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("never dump the full PRD manifest or source document"),
+            "{prompt}"
+        );
     }
 }

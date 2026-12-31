@@ -131,6 +131,17 @@ pub struct IntentProofResult {
     pub lean_version: Option<String>,
     /// A concise tail of the checker output (kept for auditing failures).
     pub output: Option<String>,
+    /// Fixed proof kind: the Lean proof binds claim metadata, artifact
+    /// digests, and recorded suite outcomes together, never runtime behavior.
+    #[serde(default = "default_proof_kind")]
+    pub proof_kind: String,
+}
+
+/// Canonical proof kind label for evidence-binding verification.
+pub const EVIDENCE_BINDING_PROOF_KIND: &str = "evidence_binding";
+
+fn default_proof_kind() -> String {
+    EVIDENCE_BINDING_PROOF_KIND.to_string()
 }
 
 impl IntentProofResult {
@@ -144,6 +155,7 @@ impl IntentProofResult {
             error: Some(error.into()),
             lean_version: None,
             output: None,
+            proof_kind: default_proof_kind(),
         }
     }
 
@@ -163,6 +175,7 @@ impl IntentProofResult {
             error: None,
             lean_version,
             output,
+            proof_kind: default_proof_kind(),
         }
     }
 }
@@ -1417,6 +1430,7 @@ pub fn verify_intent_proof(
         error: None,
         lean_version: None,
         output: None,
+        proof_kind: default_proof_kind(),
     };
     if let Err(error) = validate_manifest(&manifest, change_id) {
         result.error = Some(error);
@@ -1563,10 +1577,13 @@ mod tests {
             status: crate::ticket::SuiteStatus::Executed,
             evidence: vec!["tests/verification.rs".to_string()],
             residual_risk: None,
+            browser_engine: None,
+            browser_runner_evidence: None,
         };
         TestResults {
             unit: Some(suite("42 passed")),
             integration: Some(suite("7 passed")),
+            host_e2e: None,
             e2e: None,
             residual_risk: None,
         }
@@ -2058,6 +2075,8 @@ namespace UnicronProofs"#,
             status: crate::ticket::SuiteStatus::Executed,
             evidence: Vec::new(),
             residual_risk: None,
+            browser_engine: None,
+            browser_runner_evidence: None,
         };
         let mut suites = vec![("unit".to_string(), incomplete.clone())];
         let evidence = generate_evidence_module(
@@ -2197,8 +2216,11 @@ namespace UnicronProofs"#,
                 status: crate::ticket::SuiteStatus::Executed,
                 evidence: Vec::new(),
                 residual_risk: None,
+                browser_engine: None,
+                browser_runner_evidence: None,
             }),
             integration: passing_results().integration,
+            host_e2e: None,
             e2e: None,
             residual_risk: None,
         };
@@ -2222,6 +2244,8 @@ namespace UnicronProofs"#,
             status: crate::ticket::SuiteStatus::Inapplicable,
             evidence: vec!["/tmp/unit-test.rs".to_string()],
             residual_risk: None,
+            browser_engine: None,
+            browser_runner_evidence: None,
         });
         inapplicable_results.residual_risk = Some("No runtime unit surface".to_string());
         fs::write(
@@ -2433,8 +2457,11 @@ end UnicronProofs
                     status: crate::ticket::SuiteStatus::Executed,
                     evidence: Vec::new(),
                     residual_risk: None,
+                    browser_engine: None,
+                    browser_runner_evidence: None,
                 }),
                 integration: passing_results().integration,
+                host_e2e: None,
                 e2e: None,
                 residual_risk: None,
             })
@@ -2443,5 +2470,28 @@ end UnicronProofs
         .unwrap();
         let result = verify_intent_proof(dir.path(), "demo-change", &lean);
         assert!(!result.verified);
+    }
+
+    #[test]
+    fn proof_kind_is_fixed_evidence_binding_and_defaults_legacy_results() {
+        let verified = IntentProofResult::verified(
+            "demo-change",
+            Vec::new(),
+            Some("0".repeat(64)),
+            Some("Lean (fixture)".to_string()),
+            None,
+        );
+        assert_eq!(verified.proof_kind, EVIDENCE_BINDING_PROOF_KIND);
+        let failed = IntentProofResult::failed("demo-change", "bad proof");
+        assert_eq!(failed.proof_kind, EVIDENCE_BINDING_PROOF_KIND);
+        let value = serde_json::to_value(&verified).unwrap();
+        assert_eq!(value["proof_kind"], "evidence_binding");
+
+        let legacy: IntentProofResult = serde_json::from_str(
+            r#"{"verified":true,"change_id":"demo-change","claims":[],"proposal_sha256":null,"error":null,"lean_version":null,"output":null}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.proof_kind, EVIDENCE_BINDING_PROOF_KIND);
+        assert!(legacy.verified);
     }
 }

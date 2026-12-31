@@ -5,6 +5,7 @@
 //! from `unicron-core` types into these (feature `ssr`).
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -42,10 +43,15 @@ pub struct BlockedInfo {
     /// Status the ticket returns to when resumed.
     pub prior_status: String,
     pub blocked_at: String,
-    /// Pending host tool installation request for `host_tool_installation`
-    /// blocks; serde-defaulted for older payloads.
+    /// Legacy single pending host tool installation request for
+    /// `host_tool_installation` blocks; serde-defaulted for older payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_tool: Option<HostToolInstallInfo>,
+    /// Summarized list of identified missing host executables with their
+    /// install plans or manual-install guidance; serde-defaulted for older
+    /// payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_tools: Vec<HostToolInstallItemInfo>,
 }
 
 /// A pending host tool installation shown in the blocked drill-down. Passwords
@@ -62,6 +68,18 @@ pub struct HostToolInstallInfo {
     pub sudo_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// One identified missing host executable in the blocked list: either a typed
+/// install plan or manual-install guidance. Passwords are never part of this
+/// wire object or persisted state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HostToolInstallItemInfo {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<HostToolInstallInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_guidance: Option<String>,
 }
 
 /// The latest refused gate evaluation shown in the ticket drill-down: the
@@ -273,7 +291,13 @@ mod tests {
         assert!(!audit.memory_reused);
         assert!(!audit.memory_rebuilt);
         assert!(audit.selected_documents.is_empty());
+        assert!(audit.step_duration_ms.is_none());
+        assert!(audit.queue_wait_ms.is_none());
+        assert!(audit.turn_latency.is_none());
         let encoded = serde_json::to_value(&audit).expect("serialize audit");
+        assert!(encoded.get("step_duration_ms").is_none(), "{encoded}");
+        assert!(encoded.get("queue_wait_ms").is_none(), "{encoded}");
+        assert!(encoded.get("turn_latency").is_none(), "{encoded}");
         assert!(encoded.get("budget_chars").is_none(), "{encoded}");
         assert!(encoded.get("selection_reused").is_none(), "{encoded}");
 
@@ -317,6 +341,12 @@ pub struct SuiteResultDto {
     /// What remains unverified when the suite is inapplicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual_risk: Option<String>,
+    /// Browser engine declared for executed browser E2E results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_engine: Option<String>,
+    /// Repository-relative browser-runner evidence for executed browser E2E.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_runner_evidence: Option<String>,
 }
 
 /// The recorded test results the Definition-of-done gate consumed — a wire
@@ -325,6 +355,8 @@ pub struct SuiteResultDto {
 pub struct TestResultsDto {
     pub unit: Option<SuiteResultDto>,
     pub integration: Option<SuiteResultDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_e2e: Option<SuiteResultDto>,
     pub e2e: Option<SuiteResultDto>,
     /// What remains unverified after the recorded results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -350,9 +382,13 @@ pub struct PlannedSuiteDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct VerificationPlanDto {
     #[serde(default)]
+    pub browser_facing: Option<bool>,
+    #[serde(default)]
     pub unit: Option<PlannedSuiteDto>,
     #[serde(default)]
     pub integration: Option<PlannedSuiteDto>,
+    #[serde(default)]
+    pub host_e2e: Option<PlannedSuiteDto>,
     #[serde(default)]
     pub e2e: Option<PlannedSuiteDto>,
     #[serde(default)]
@@ -424,6 +460,14 @@ pub struct IntentProofDto {
     pub error: Option<String>,
     pub lean_version: Option<String>,
     pub output: Option<String>,
+    /// Fixed proof kind label (`evidence_binding`), defaulting legacy results
+    /// to the same kind.
+    #[serde(default = "default_proof_kind")]
+    pub proof_kind: String,
+}
+
+fn default_proof_kind() -> String {
+    "evidence_binding".to_string()
 }
 
 /// One kept bestpractices piece's audit record: identity, owning document,
@@ -472,6 +516,64 @@ pub struct QaAdherenceInfo {
     pub detail: Option<String>,
 }
 
+/// One accepted compact best-practices attestation line in the drill-down.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CompactAttestationInfo {
+    pub piece_id: String,
+    /// `applied` or `waived`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One rejected compact best-practices attestation warning in the drill-down.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AttestationWarningInfo {
+    /// `unknown_id`, `duplicate_id`, `malformed`, or `over_limit`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piece_id: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+}
+
+/// One probed executable entry in the canonical environment preflight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProbedExecutableDto {
+    pub name: String,
+    pub available: bool,
+    pub path: Option<String>,
+    pub version: Option<String>,
+    pub probe_command: String,
+    pub exit_code: Option<i32>,
+    pub probe_output: Option<String>,
+}
+
+/// The canonical environment preflight summary and blockers in the drill-down.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EnvironmentPreflightDto {
+    pub schema: String,
+    pub environment: String,
+    #[serde(default)]
+    pub tools: Vec<ProbedExecutableDto>,
+    #[serde(default)]
+    pub missing_required: Vec<String>,
+}
+
+/// Human-recorded browser verification decision (drill-down).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BrowserVerificationDto {
+    pub status: String,
+    pub actor: String,
+    pub recorded_at: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiver_reason: Option<String>,
+}
+
 /// One recorded role step's structured bestpractices audit: what guidance the
 /// step received and how it attested applying it (audit-factory-runs design
 /// D4). The wire mirror of `unicron_core::audit::BestPracticesAudit`.
@@ -492,6 +594,12 @@ pub struct BestPracticesAuditInfo {
     pub task_effort: Option<String>,
     pub selection_model: Option<String>,
     pub selection_effort: Option<String>,
+    /// Deterministic fingerprint over the library and bundle manifest.
+    #[serde(default)]
+    pub bundle_fingerprint: Option<String>,
+    /// Sidecar bundle manifest identity.
+    #[serde(default)]
+    pub bundle_manifest: Option<String>,
     /// Bestpractices library fingerprint recorded in the reused/rewritten
     /// project memory file.
     #[serde(default)]
@@ -505,6 +613,29 @@ pub struct BestPracticesAuditInfo {
     /// True when the step rebuilt the project memory file.
     #[serde(default)]
     pub memory_rebuilt: bool,
+    /// Shared base project memory path.
+    #[serde(default)]
+    pub base_memory_path: Option<String>,
+    #[serde(default)]
+    pub base_memory_reused: bool,
+    #[serde(default)]
+    pub base_memory_rebuilt: bool,
+    /// Role overlay project memory path.
+    #[serde(default)]
+    pub role_memory_path: Option<String>,
+    #[serde(default)]
+    pub role_memory_reused: bool,
+    #[serde(default)]
+    pub role_memory_rebuilt: bool,
+    /// Accepted compact best-practices attestations.
+    #[serde(default)]
+    pub compact_attestations: Vec<CompactAttestationInfo>,
+    /// Unknown, duplicate, malformed, or over-limit attestation warnings.
+    #[serde(default)]
+    pub compact_attestation_warnings: Vec<AttestationWarningInfo>,
+    /// True when a step with kept pieces produced no compact report.
+    #[serde(default)]
+    pub compact_report_missing: bool,
     #[serde(default)]
     pub selected_documents: Vec<String>,
     #[serde(default)]
@@ -520,7 +651,29 @@ pub struct BestPracticesAuditInfo {
     pub selection_skipped_reason: Option<String>,
     pub failure_stage: Option<String>,
     pub qa_adherence: Option<QaAdherenceInfo>,
+    /// Wall-clock duration of the role step in milliseconds, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_duration_ms: Option<u64>,
+    /// How long the work trigger waited for its turn before the step began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_wait_ms: Option<u64>,
+    /// Transcript turn-latency distribution for the task turn, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_latency: Option<TurnLatencyInfo>,
     pub timestamp: String,
+}
+
+/// Wire mirror of `unicron_core::audit::TurnLatencySummary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TurnLatencyInfo {
+    #[serde(default)]
+    pub assistant_turns: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_gap_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p90_gap_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gap_ms: Option<u64>,
 }
 
 /// Full drill-down data for one ticket.
@@ -564,6 +717,12 @@ pub struct TicketDetail {
     /// The planned verification capability attached at Definition of Ready.
     #[serde(default)]
     pub verification_plan: Option<VerificationPlanDto>,
+    /// The canonical environment preflight attached at Definition of Ready.
+    #[serde(default)]
+    pub environment_preflight: Option<EnvironmentPreflightDto>,
+    /// The human-recorded browser verification decision, when one exists.
+    #[serde(default)]
+    pub browser_verification: Option<BrowserVerificationDto>,
     /// The recorded post-Done project lifecycle outcome.
     #[serde(default)]
     pub lifecycle: Option<LifecycleDto>,
@@ -796,6 +955,48 @@ pub struct BoardData {
 pub struct ProjectData {
     pub name: String,
     pub path: String,
+}
+
+/// JetStream stream counters reported by the runtime metrics endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StreamMetrics {
+    pub stream_name: String,
+    pub messages: u64,
+    pub bytes: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+}
+
+/// One role consumer's queue counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ConsumerMetrics {
+    pub role: String,
+    pub delivered: u64,
+    pub ack_pending: u64,
+    pub pending: u64,
+    pub waiting: u64,
+}
+
+/// Optional orchestrator queue state attached to the runtime metrics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct QueueMetrics {
+    pub stream_name: String,
+    pub messages: u64,
+    pub bytes: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub consumers: Vec<ConsumerMetrics>,
+}
+
+/// Runtime observability snapshot served by `GET /api/metrics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RuntimeMetricsDto {
+    pub active_project: Option<String>,
+    pub generated_at: String,
+    pub tickets_total: usize,
+    pub tickets_by_status: BTreeMap<String, usize>,
+    pub oldest_nonterminal_age_seconds_by_status: BTreeMap<String, u64>,
+    pub queue: Option<QueueMetrics>,
 }
 
 /// Events fanned out over `GET /api/events` (SSE) and fed by every source

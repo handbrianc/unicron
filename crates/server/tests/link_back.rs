@@ -192,18 +192,37 @@ fn runner_models() -> RoleModels {
 /// directory (the Definition of Ready's verification-plan artifact).
 fn write_verification_plan(change_dir: &Path) {
     std::fs::write(
+        change_dir.join("environment-preflight.json"),
+        r#"{
+            "schema": "1",
+            "environment": "execution environment probed: cargo and test harness available",
+            "tools": [{
+                "name": "cargo",
+                "available": true,
+                "path": "/usr/bin/cargo",
+                "version": "cargo 1.97.0",
+                "probe_command": "cargo --version",
+                "exit_code": 0,
+                "probe_output": "cargo 1.97.0"
+            }],
+            "missing_required": []
+        }"#,
+    )
+    .expect("environment preflight");
+    std::fs::write(
         change_dir.join("verification-plan.json"),
         r#"{
+            "browser_facing": false,
             "unit": {
                 "command": "cargo test --lib",
                 "runnable": true,
-                "evidence": "cargo test --lib dry-run succeeded in the execution environment",
+                "evidence": "cargo test --lib dry-run succeeded in the execution environment (environment-preflight.json)",
                 "test_paths": ["tests/unit.rs"]
             },
             "integration": {
                 "command": "cargo test --test integration",
                 "runnable": true,
-                "evidence": "integration harness runs in the execution environment",
+                "evidence": "integration harness runs in the execution environment (environment-preflight.json)",
                 "test_paths": ["tests/integration.rs"]
             },
             "environment": "execution environment probed: cargo and test harness available"
@@ -845,12 +864,31 @@ async fn reconcile_refreshes_ready_inputs_and_triggers_when_plan_is_corrected() 
     // The corrected plan uses the agent's camelCase aliases and nested
     // environment object, which the tolerant reader parses.
     std::fs::write(
+        change.join("environment-preflight.json"),
+        r#"{
+            "schema": "1",
+            "environment": "test-host probed: cargo available",
+            "tools": [{
+                "name": "cargo",
+                "available": true,
+                "path": "/usr/bin/cargo",
+                "version": "cargo 1.97.0",
+                "probe_command": "cargo --version",
+                "exit_code": 0,
+                "probe_output": "cargo 1.97.0"
+            }],
+            "missing_required": []
+        }"#,
+    )
+    .expect("write corrected preflight");
+    std::fs::write(
         change.join("verification-plan.json"),
         r#"{
+            "browser_facing": false,
             "unit": {"command": "cargo test --lib", "runnable": true,
-                     "capabilityEvidence": ["probe ok"], "testPaths": ["tests/unit.rs"]},
+                     "capabilityEvidence": ["probe ok (environment-preflight.json)"], "testPaths": ["tests/unit.rs"]},
             "integration": {"command": "cargo test --test integration", "runnable": true,
-                            "capabilityEvidence": "probe ok", "testPaths": ["tests/integration.rs"]},
+                            "capabilityEvidence": "probe ok (environment-preflight.json)", "testPaths": ["tests/integration.rs"]},
             "environment": {"platform": "test-host", "probed": true}
         }"#,
     )

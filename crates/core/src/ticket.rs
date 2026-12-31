@@ -69,6 +69,11 @@ pub struct Intake {
     pub goal: Option<String>,
     pub constraints: Vec<String>,
     pub acceptance: Vec<String>,
+    /// A bounded prompt-sized excerpt from the originating PRD/source
+    /// document, populated during verified discovery promotion. Optional and
+    /// serde-defaulted so existing intake payloads decode unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_excerpt: Option<String>,
 }
 
 impl Intake {
@@ -94,7 +99,18 @@ impl Intake {
             goal,
             constraints,
             acceptance,
+            source_excerpt: None,
         })
+    }
+
+    /// Attach a bounded source excerpt (trimmed; empty becomes `None`). Used
+    /// by PRD promotion so the planner receives the exact requirement context
+    /// without re-reading the whole manifest or source document.
+    pub fn with_source_excerpt(mut self, excerpt: Option<String>) -> Self {
+        self.source_excerpt = excerpt
+            .map(|excerpt| excerpt.trim().to_string())
+            .filter(|excerpt| !excerpt.is_empty());
+        self
     }
 
     fn normalize_lines(lines: Vec<String>) -> Vec<String> {
@@ -174,6 +190,14 @@ pub struct SuiteResult {
     pub evidence: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual_risk: Option<String>,
+    /// Browser engine declared for an executed browser E2E result (for
+    /// example `chromium` or `firefox`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_engine: Option<String>,
+    /// Repository-relative browser-runner evidence for an executed browser E2E
+    /// result (runner config log or trace artifact).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_runner_evidence: Option<String>,
 }
 
 impl SuiteResult {
@@ -199,6 +223,15 @@ impl SuiteResult {
                         .output_ref
                         .as_deref()
                         .is_some_and(is_repo_relative_path)
+                    && (!matches!(suite_kind, "e2e" | "browser E2E")
+                        || (self
+                            .browser_engine
+                            .as_deref()
+                            .is_some_and(|engine| !engine.trim().is_empty())
+                            && self
+                                .browser_runner_evidence
+                                .as_deref()
+                                .is_some_and(is_repo_relative_path)))
             }
             SuiteStatus::Inapplicable => {
                 !matches!(suite_kind, "e2e" | "browser E2E")
@@ -251,12 +284,33 @@ impl SuiteResult {
                             "{suite_kind} test results record a repository-relative output_ref"
                         ));
                     }
+                    if matches!(suite_kind, "e2e" | "browser E2E") {
+                        if self
+                            .browser_engine
+                            .as_deref()
+                            .is_none_or(|engine| engine.trim().is_empty())
+                        {
+                            unmet.push(
+                                "browser E2E test results declare their browser engine".to_string(),
+                            );
+                        }
+                        if self
+                            .browser_runner_evidence
+                            .as_deref()
+                            .is_none_or(|path| !is_repo_relative_path(path))
+                        {
+                            unmet.push(
+                                "browser E2E test results record repository-relative browser-runner evidence"
+                                    .to_string(),
+                            );
+                        }
+                    }
                 }
             }
             SuiteStatus::Inapplicable => {
                 if matches!(suite_kind, "e2e" | "browser E2E") {
                     unmet.push(
-                        "browser E2E tests run for dashboard-facing tickets (an inapplicable browser \
+                        "browser E2E tests run for browser-facing tickets (an inapplicable browser \
                          E2E suite cannot satisfy the definition of done)"
                             .to_string(),
                     );
@@ -311,8 +365,13 @@ impl SuiteResult {
 pub struct TestResults {
     pub unit: Option<SuiteResult>,
     pub integration: Option<SuiteResult>,
-    /// Required only when the ticket is dashboard-facing.
+    /// Browser E2E suite result (required only when the ticket is
+    /// browser-facing).
     pub e2e: Option<SuiteResult>,
+    /// Host-side E2E harness result (Node/fake-DOM and other host harnesses),
+    /// distinct from browser E2E.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_e2e: Option<SuiteResult>,
     /// What remains unverified after the recorded results (required when any
     /// required suite is recorded as inapplicable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,8 +475,16 @@ fn environment_summary(value: &serde_json::Value) -> String {
 /// environment summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct VerificationPlan {
+    /// Explicit declaration of whether the change has browser-delivered
+    /// behavior requiring browser E2E or human browser verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_facing: Option<bool>,
     pub unit: Option<PlannedSuite>,
     pub integration: Option<PlannedSuite>,
+    /// Optional distinct host-side E2E harness plan (Node/fake-DOM etc.),
+    /// never a substitute for browser E2E.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_e2e: Option<PlannedSuite>,
     #[serde(
         default,
         alias = "browser_e2e",
@@ -427,6 +494,66 @@ pub struct VerificationPlan {
     pub e2e: Option<PlannedSuite>,
     #[serde(default, deserialize_with = "deserialize_environment")]
     pub environment: String,
+}
+
+/// A human-recorded browser-verification decision for a browser-facing ticket:
+/// manual smoke sign-off or an explicit waiver. Agents may never write this
+/// field; only the server's human ticket action records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserVerificationStatus {
+    ManualSmokePassed,
+    Waived,
+}
+
+impl BrowserVerificationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BrowserVerificationStatus::ManualSmokePassed => "manual_smoke_passed",
+            BrowserVerificationStatus::Waived => "waived",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserVerification {
+    pub status: BrowserVerificationStatus,
+    pub actor: String,
+    pub recorded_at: DateTime<Utc>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiver_reason: Option<String>,
+}
+
+impl BrowserVerification {
+    /// Structural validity used by the Definition of Done and API.
+    pub fn is_valid(&self) -> bool {
+        if self.actor.trim().is_empty() || self.summary.trim().is_empty() {
+            return false;
+        }
+        match self.status {
+            BrowserVerificationStatus::ManualSmokePassed => {
+                self.evidence_path
+                    .as_deref()
+                    .is_some_and(is_repo_relative_path)
+                    && self
+                        .waiver_reason
+                        .as_deref()
+                        .is_none_or(|reason| reason.trim().is_empty())
+            }
+            BrowserVerificationStatus::Waived => {
+                self.waiver_reason
+                    .as_deref()
+                    .is_some_and(|reason| !reason.trim().is_empty())
+                    && self
+                        .evidence_path
+                        .as_deref()
+                        .is_none_or(|path| path.trim().is_empty())
+            }
+        }
+    }
 }
 
 /// The recorded post-Done project lifecycle outcome (DoD gate input): archive
@@ -517,6 +644,10 @@ pub struct BlockInfo {
     /// `HostToolInstallation`; serde-defaulted for older stored blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_tool: Option<crate::escalation::HostToolInstallRequest>,
+    /// Summarized list of identified missing host executables and their install
+    /// plans or manual guidance; serde-defaulted for older stored blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_tools: Vec<crate::escalation::HostToolInstallItem>,
 }
 
 /// One recorded step failure: what failed and links to the failing sessions
@@ -568,6 +699,14 @@ pub struct Ticket {
     /// payloads without the key read as no plan.
     #[serde(default)]
     pub verification_plan: Option<VerificationPlan>,
+    /// The canonical environment preflight attached from the linked change's
+    /// `environment-preflight.json` (Definition of Ready gate input).
+    #[serde(default)]
+    pub environment_preflight: Option<crate::preflight::EnvironmentPreflight>,
+    /// Human-recorded browser verification decision (Definition of Done gate
+    /// input for browser-facing tickets).
+    #[serde(default)]
+    pub browser_verification: Option<BrowserVerification>,
     /// The post-Done project lifecycle outcome (Definition of Done gate
     /// input). Legacy payloads without the key read as no report.
     #[serde(default)]
@@ -607,6 +746,8 @@ impl Ticket {
             test_results: None,
             intent_proof: None,
             verification_plan: None,
+            environment_preflight: None,
+            browser_verification: None,
             lifecycle: None,
             blocked: None,
             consecutive_failures: 0,
@@ -730,6 +871,38 @@ impl Ticket {
         self.updated_at = now();
     }
 
+    /// Attach the canonical environment preflight (DoR gate input).
+    pub fn attach_environment_preflight(
+        &mut self,
+        preflight: crate::preflight::EnvironmentPreflight,
+    ) {
+        self.environment_preflight = Some(preflight);
+        self.updated_at = now();
+    }
+
+    /// Record a human browser-verification decision and emit an audit event.
+    pub fn record_browser_verification(
+        &mut self,
+        actor_name: impl Into<String>,
+        verification: BrowserVerification,
+    ) -> DomainEvent {
+        let actor_name = actor_name.into();
+        let action = format!("browser verification {}", verification.status.as_str());
+        let event =
+            self.record_agent_action(Actor::human(actor_name), action, ActionOutcome::Succeeded);
+        self.browser_verification = Some(verification);
+        self.updated_at = now();
+        event
+    }
+
+    /// Whether this ticket is browser-facing according to its attached plan.
+    pub fn is_browser_facing(&self) -> bool {
+        self.verification_plan
+            .as_ref()
+            .and_then(|plan| plan.browser_facing)
+            .unwrap_or(self.dashboard_facing)
+    }
+
     /// Record the post-Done project lifecycle outcome (DoD gate input).
     pub fn record_lifecycle(&mut self, report: LifecycleReport) {
         self.lifecycle = Some(report);
@@ -816,6 +989,8 @@ impl Ticket {
         test_results: Option<TestResults>,
         intent_proof: Option<IntentProofResult>,
         verification_plan: Option<VerificationPlan>,
+        environment_preflight: Option<crate::preflight::EnvironmentPreflight>,
+        browser_verification: Option<BrowserVerification>,
         lifecycle: Option<LifecycleReport>,
         blocked: Option<BlockInfo>,
         consecutive_failures: u32,
@@ -848,6 +1023,8 @@ impl Ticket {
             test_results,
             intent_proof,
             verification_plan,
+            environment_preflight,
+            browser_verification,
             lifecycle,
             blocked,
             consecutive_failures,
@@ -914,6 +1091,8 @@ mod tests {
             status,
             evidence: vec!["crates/core/tests/unit.rs".to_string()],
             residual_risk: None,
+            browser_engine: None,
+            browser_runner_evidence: None,
         }
     }
 
@@ -1045,8 +1224,34 @@ mod tests {
                 goal: Some("ship the cookie login".to_string()),
                 constraints: vec!["keep the old URL working".to_string()],
                 acceptance: vec!["login survives a restart".to_string()],
+                source_excerpt: None,
             }
         );
+    }
+
+    #[test]
+    fn source_excerpt_round_trips_and_legacy_intake_decodes_without_it() {
+        let intake = Intake::from_parts(
+            Some("ship the cookie login".to_string()),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("intake")
+        .with_source_excerpt(Some("  PRD excerpt paragraph  ".to_string()));
+        assert_eq!(
+            intake.source_excerpt.as_deref(),
+            Some("PRD excerpt paragraph")
+        );
+        let encoded = serde_json::to_value(&intake).unwrap();
+        let decoded: Intake = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, intake);
+        let legacy = serde_json::json!({
+            "goal": "legacy intake",
+            "constraints": [],
+            "acceptance": []
+        });
+        let legacy: Intake = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.source_excerpt, None);
     }
 
     /// `reassemble` is the persistence path (the sqlx repository rebuilds
@@ -1078,6 +1283,8 @@ mod tests {
             ticket.test_results.clone(),
             ticket.intent_proof.clone(),
             ticket.verification_plan.clone(),
+            ticket.environment_preflight.clone(),
+            ticket.browser_verification.clone(),
             ticket.lifecycle.clone(),
             ticket.blocked.clone(),
             ticket.consecutive_failures,
@@ -1090,5 +1297,40 @@ mod tests {
             rebuilt, ticket,
             "every aggregate field, intake included, survives the rebuild"
         );
+    }
+
+    #[test]
+    fn browser_verification_records_a_human_audit_event_and_validates_inputs() {
+        let mut ticket = Ticket::new("browser-facing");
+        let verification = BrowserVerification {
+            status: BrowserVerificationStatus::ManualSmokePassed,
+            actor: "alice".to_string(),
+            recorded_at: crate::time::now(),
+            summary: "checked login flow".to_string(),
+            evidence_path: Some("openspec/changes/add-login/evidence/manual-smoke.md".to_string()),
+            waiver_reason: None,
+        };
+        assert!(verification.is_valid());
+        let event = ticket.record_browser_verification("alice", verification.clone());
+        assert_eq!(event.actor, Actor::human("alice"));
+        assert_eq!(ticket.browser_verification, Some(verification.clone()));
+        assert_eq!(event.kind.name(), "agent_action");
+
+        let mut invalid = ticket.clone();
+        let mut bad = BrowserVerification {
+            status: BrowserVerificationStatus::Waived,
+            actor: "alice".to_string(),
+            recorded_at: crate::time::now(),
+            summary: "waived".to_string(),
+            evidence_path: None,
+            waiver_reason: Some("  ".to_string()),
+        };
+        assert!(!bad.is_valid());
+        bad.waiver_reason = Some("browser runtime unavailable".to_string());
+        assert!(bad.is_valid());
+        bad.evidence_path = Some("evidence/smoke.md".to_string());
+        assert!(!bad.is_valid());
+        let _ = invalid.record_browser_verification("bob", verification);
+        assert_eq!(invalid.browser_verification.unwrap().actor, "alice");
     }
 }

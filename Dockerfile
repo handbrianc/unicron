@@ -169,7 +169,7 @@ RUN set -eux; \
     install -D -m 0755 /bin/bash "$root/bin/bash"; \
     install -D -m 0755 /bin/dash "$root/bin/dash"; \
     ln -s dash "$root/bin/sh"; \
-    for tool in awk base64 basename cat chmod chown cmp cp cut date dirname echo false find getent grep head id install ln ls mkdir mktemp mv od pwd readlink realpath rm rmdir sed sha256sum sleep sort stat tail test touch tr true uname uniq wc xargs; do \
+    for tool in awk base64 basename cat chmod chown cmp cp cut date diff dirname echo false find getent grep head id install ln ls mkdir mktemp mv od pwd readlink realpath rm rmdir sed sha256sum sleep sort stat tail tee test touch tr true uname uniq wc xargs; do \
         if [ -x "/usr/bin/$tool" ]; then install -D -m 0755 "/usr/bin/$tool" "$root/usr/bin/$tool"; fi; \
     done; \
     copy_elf_deps() { \
@@ -188,13 +188,14 @@ RUN set -eux; \
         /usr/lib/git-core/* \
         /usr/bin/awk /usr/bin/base64 /usr/bin/basename /usr/bin/cat /usr/bin/chmod \
         /usr/bin/chown /usr/bin/cmp /usr/bin/cp /usr/bin/cut /usr/bin/date \
-        /usr/bin/dirname /usr/bin/echo /usr/bin/false /usr/bin/find /usr/bin/getent \
-        /usr/bin/grep /usr/bin/head /usr/bin/id /usr/bin/install /usr/bin/ln \
-        /usr/bin/ls /usr/bin/mkdir /usr/bin/mktemp /usr/bin/mv /usr/bin/od \
-        /usr/bin/pwd /usr/bin/readlink /usr/bin/realpath /usr/bin/rm /usr/bin/rmdir \
-        /usr/bin/sed /usr/bin/sha256sum /usr/bin/sleep /usr/bin/sort /usr/bin/stat \
-        /usr/bin/tail /usr/bin/test /usr/bin/touch /usr/bin/tr /usr/bin/true \
-        /usr/bin/uname /usr/bin/uniq /usr/bin/wc /usr/bin/xargs; \
+        /usr/bin/diff /usr/bin/dirname /usr/bin/echo /usr/bin/false /usr/bin/find \
+        /usr/bin/getent /usr/bin/grep /usr/bin/head /usr/bin/id /usr/bin/install \
+        /usr/bin/ln /usr/bin/ls /usr/bin/mkdir /usr/bin/mktemp /usr/bin/mv \
+        /usr/bin/od /usr/bin/pwd /usr/bin/readlink /usr/bin/realpath /usr/bin/rm \
+        /usr/bin/rmdir /usr/bin/sed /usr/bin/sha256sum /usr/bin/sleep /usr/bin/sort \
+        /usr/bin/stat /usr/bin/tail /usr/bin/tee /usr/bin/test /usr/bin/touch \
+        /usr/bin/tr /usr/bin/true /usr/bin/uname /usr/bin/uniq /usr/bin/wc \
+        /usr/bin/xargs; \
     find /usr/local/lib/node_modules -name '*.node' -print0 \
         | xargs -0 -r ldd 2>/dev/null \
         | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^\//) print $i}' \
