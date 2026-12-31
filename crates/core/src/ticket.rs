@@ -106,6 +106,9 @@ impl Intake {
     }
 }
 
+/// The approval identity recorded by automatic proposal approval (design D2).
+pub const AUTO_APPROVAL_IDENTITY: &str = "unicron auto-approval";
+
 /// A human approval of the ticket's proposal (DoR criterion 1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HumanApproval {
@@ -675,6 +678,18 @@ impl Ticket {
         );
     }
 
+    /// Record an automatic approval of the proposal when the instance setting
+    /// is enabled (design D2): the approval identity names automatic approval
+    /// and the audit event carries the system actor, never a human one.
+    pub fn approve_proposal_automatically(&mut self) {
+        let approved_by = AUTO_APPROVAL_IDENTITY.to_string();
+        self.approval = Some(HumanApproval {
+            approved_by: approved_by.clone(),
+            approved_at: now(),
+        });
+        self.emit(Actor::system(), EventKind::ProposalApproved { approved_by });
+    }
+
     /// Record the atomicity review verdict (DoR criterion 2).
     pub fn record_atomicity(
         &mut self,
@@ -980,6 +995,30 @@ mod tests {
             back.events.last().expect("audit event").kind,
             EventKind::BestPracticesAudit { audit }
         );
+    }
+
+    #[test]
+    fn automatic_approval_records_the_system_identity_without_a_human_actor() {
+        use crate::event::ActorRole;
+        let mut ticket = Ticket::new("auto approved");
+        ticket.approve_proposal_automatically();
+        let approval = ticket.approval.expect("approval recorded");
+        assert_eq!(approval.approved_by, AUTO_APPROVAL_IDENTITY);
+        let event = ticket.events.last().expect("proposal approval event");
+        assert_eq!(event.actor, Actor::system());
+        assert_eq!(event.actor.role, ActorRole::System);
+        assert_eq!(
+            event.kind,
+            EventKind::ProposalApproved {
+                approved_by: AUTO_APPROVAL_IDENTITY.to_string(),
+            }
+        );
+
+        // Human approval keeps its human actor.
+        let mut human_ticket = Ticket::new("human approved");
+        human_ticket.approve_proposal("alice");
+        let event = human_ticket.events.last().expect("human approval event");
+        assert_eq!(event.actor, Actor::human("alice"));
     }
 
     #[test]

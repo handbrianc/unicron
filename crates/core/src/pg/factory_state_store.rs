@@ -2,7 +2,7 @@
 //! project binding lives in the one-row `factory_state` table (migration
 //! 0004), so a restart rebinds to the project the operator left active.
 
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 
 use crate::pg::storage_error;
 use crate::ports::{FactoryStateStore, StorageError};
@@ -42,6 +42,40 @@ impl FactoryStateStore for PgFactoryStateStore {
             "#,
             path,
         )
+        .execute(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(())
+    }
+
+    async fn get_auto_approve_proposals(&self) -> Result<bool, StorageError> {
+        // Runtime query (not the offline `query!` cache) so this setting works
+        // against any migrated database without regenerating `.sqlx` metadata.
+        let row = sqlx::query("SELECT auto_approve_proposals FROM factory_state WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage_error)?;
+        match row {
+            Some(row) => row
+                .try_get::<bool, _>("auto_approve_proposals")
+                .map_err(storage_error),
+            None => Ok(false),
+        }
+    }
+
+    async fn set_auto_approve_proposals(&self, enabled: bool) -> Result<(), StorageError> {
+        // Upsert only the setting column and timestamp: an existing row keeps
+        // its active_project binding.
+        sqlx::query(
+            r#"
+            INSERT INTO factory_state (id, auto_approve_proposals, updated_at)
+            VALUES (1, $1, now())
+            ON CONFLICT (id) DO UPDATE SET
+                auto_approve_proposals = EXCLUDED.auto_approve_proposals,
+                updated_at = now()
+            "#,
+        )
+        .bind(enabled)
         .execute(&self.pool)
         .await
         .map_err(storage_error)?;

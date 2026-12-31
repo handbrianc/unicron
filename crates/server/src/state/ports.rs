@@ -211,6 +211,23 @@ pub trait FactoryStateRecords: Send + Sync {
         &'a self,
         path: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>>;
+
+    /// Whether proposal auto-approval is enabled; defaulted off so direct
+    /// implementors (test doubles) keep compiling.
+    fn get_auto_approve_proposals(
+        &self,
+    ) -> BoxFuture<'_, Result<bool, unicron_core::StorageError>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Persist the proposal auto-approval setting; defaulted no-op so direct
+    /// implementors keep compiling.
+    fn set_auto_approve_proposals(
+        &self,
+        _enabled: bool,
+    ) -> BoxFuture<'_, Result<(), unicron_core::StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 impl<S: unicron_core::ports::FactoryStateStore> FactoryStateRecords for S {
@@ -225,6 +242,19 @@ impl<S: unicron_core::ports::FactoryStateStore> FactoryStateRecords for S {
         Box::pin(unicron_core::ports::FactoryStateStore::set_active(
             self, path,
         ))
+    }
+
+    fn get_auto_approve_proposals(
+        &self,
+    ) -> BoxFuture<'_, Result<bool, unicron_core::StorageError>> {
+        Box::pin(unicron_core::ports::FactoryStateStore::get_auto_approve_proposals(self))
+    }
+
+    fn set_auto_approve_proposals(
+        &self,
+        enabled: bool,
+    ) -> BoxFuture<'_, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::ports::FactoryStateStore::set_auto_approve_proposals(self, enabled))
     }
 }
 

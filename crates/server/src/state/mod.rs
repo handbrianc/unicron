@@ -51,8 +51,8 @@ use crate::bootstrap::{
 };
 use crate::dto::{
     BoardData, BoardEvent, Doc, GateRefusalDto, MutationError, ProjectCreationProgress,
-    ProjectData, SessionInfo, TestResultsDto, TicketDetail, TicketSummary, TranscriptData,
-    compare_transcript_timestamps,
+    ProjectData, SessionInfo, SettingsDto, TestResultsDto, TicketDetail, TicketSummary,
+    TranscriptData, compare_transcript_timestamps,
 };
 use crate::events::{EventFanout, InMemoryFanout};
 use mapping::{
@@ -520,6 +520,7 @@ impl AppServices {
             }
         });
         let projects = self.available_projects().await?;
+        let auto_approve_proposals = self.auto_approve_enabled().await?;
         Ok(BoardData {
             // The active binding's path; `None` while unbound — the board
             // renders the create-project form then (design D7).
@@ -528,7 +529,48 @@ impl AppServices {
             project_creation,
             projects,
             terminal_enabled: self.terminal_enabled,
+            auto_approve_proposals,
         })
+    }
+
+    /// Reads the persisted auto-approval setting (design D1).
+    pub async fn settings(&self) -> Result<SettingsDto, MutationError> {
+        Ok(SettingsDto {
+            auto_approve_proposals: self.auto_approve_enabled().await?,
+        })
+    }
+
+    /// Persists the auto-approval setting, publishes a board refresh, and
+    /// when turning it on sweeps the active project's tickets so pending
+    /// proposals are approved and proposal-approval blocks resume (design D2).
+    pub async fn set_auto_approve_proposals(
+        &self,
+        enabled: bool,
+    ) -> Result<SettingsDto, MutationError> {
+        self.factory_state
+            .set_auto_approve_proposals(enabled)
+            .await
+            .map_err(|e| MutationError::new("storage", e.to_string()))?;
+        self.fanout.publish(BoardEvent::Refresh);
+        if enabled {
+            let _guard = self.lock_binding().await;
+            self.sweep_auto_approve_locked().await?;
+        }
+        Ok(SettingsDto {
+            auto_approve_proposals: enabled,
+        })
+    }
+
+    /// Reads the auto-approval setting without mapping the storage error.
+    pub(crate) async fn auto_approve_enabled_raw(&self) -> Result<bool, StorageError> {
+        self.factory_state.get_auto_approve_proposals().await
+    }
+
+    /// Reads the auto-approval setting, mapping storage failures for actions.
+    pub async fn auto_approve_enabled(&self) -> Result<bool, MutationError> {
+        self.auto_approve_enabled_raw()
+            .await
+            .map_err(|e| MutationError::new("storage", e.to_string()))
     }
 
     /// Drill-down data for one ticket: proposal and supplemental docs are
@@ -1002,6 +1044,17 @@ impl AppServices {
         {
             self.derive_ready_inputs(&mut ticket).await;
         }
+        // Automatic proposal approval (design D2): a ticket created with its
+        // proposal already on disk records approval when the setting is on.
+        if ticket.approval.is_none()
+            && ticket
+                .openspec
+                .as_ref()
+                .is_some_and(|link| link.proposal.is_some())
+            && self.auto_approve_enabled().await?
+        {
+            ticket.approve_proposal_automatically();
+        }
 
         self.tickets
             .save(&mut ticket)
@@ -1130,6 +1183,11 @@ impl AppServices {
         // (checklist, design) — the same derivation `create_ticket` runs for
         // a change created with its proposal already on disk.
         self.derive_ready_inputs(&mut ticket).await;
+        // Automatic proposal approval (design D2): the setting applies when a
+        // planner-drafted proposal links back onto the ticket.
+        if ticket.approval.is_none() && self.auto_approve_enabled().await? {
+            ticket.approve_proposal_automatically();
+        }
 
         match advance(
             &mut ticket,
@@ -1968,6 +2026,62 @@ impl AppServices {
         None
     }
 
+    /// Applies automatic approval across the active project's tickets when the
+    /// setting is turned on (design D2): unapproved linked proposals are
+    /// approved, and tickets blocked on `proposal_approval` are approved and
+    /// resumed to their prior status (which republishes the work trigger).
+    /// The caller holds [`Self::binding_lock`]; every save goes through
+    /// [`Self::save_and_publish_locked`] so CAS and publishes stay consistent.
+    async fn sweep_auto_approve_locked(&self) -> Result<(), MutationError> {
+        let Some(active) = self.project.get() else {
+            return Ok(());
+        };
+        let tickets = self
+            .tickets
+            .list()
+            .await
+            .map_err(|e| MutationError::new("storage", e.to_string()))?;
+        for mut ticket in tickets {
+            if !self.ticket_in_project(&ticket, &active) {
+                continue;
+            }
+            let blocked_proposal_approval = ticket.status == Status::Blocked
+                && ticket
+                    .blocked
+                    .as_ref()
+                    .is_some_and(|blocked| blocked.case == EscalationCase::ProposalApproval);
+            if ticket.status == Status::Done
+                || (ticket.status == Status::Blocked && !blocked_proposal_approval)
+            {
+                continue;
+            }
+            let has_proposal = ticket
+                .openspec
+                .as_ref()
+                .is_some_and(|link| link.proposal.is_some());
+            if !has_proposal {
+                continue;
+            }
+            if !blocked_proposal_approval && ticket.approval.is_some() {
+                continue;
+            }
+            if ticket.approval.is_none() {
+                ticket.approve_proposal_automatically();
+            }
+            if blocked_proposal_approval {
+                resume(&mut ticket, Actor::system())
+                    .map_err(|error| MutationError::new("invalid_state", error.to_string()))?;
+            }
+            if let Err(error) = self.save_and_publish_locked(&mut ticket).await {
+                tracing::warn!(
+                    ticket = %ticket.id,
+                    "auto-approving the proposal during the settings sweep failed: {error}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn ticket(&self, id: TicketId) -> Result<Ticket, MutationError> {
         self.tickets
             .get(id)
@@ -1983,7 +2097,10 @@ impl AppServices {
 
     /// The body of [`Self::save_and_publish`] for callers already holding
     /// [`Self::binding_lock`].
-    async fn save_and_publish_locked(&self, ticket: &mut Ticket) -> Result<(), MutationError> {
+    pub(crate) async fn save_and_publish_locked(
+        &self,
+        ticket: &mut Ticket,
+    ) -> Result<(), MutationError> {
         // The prior status decides whether the change delegates to an agent:
         // triggers publish only on status changes (a repeated trigger would
         // run the same step twice). A failed prior read is a real storage

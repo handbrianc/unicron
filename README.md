@@ -848,9 +848,15 @@ title (de-collided against existing changes), reserves
 that intake to the planner, which drafts `proposal.md` (INVEST format), the
 atomic task breakdown, and any supplemental documentation there. Once the
 draft lands on disk, the ticket links it and advances to `ux_researcher` so
-each status agent can evaluate needfulness in turn; approval stays with you at
-the Definition-of-Ready gate. The CLI's `ticket create` still creates
-title-only tickets.
+each status agent can evaluate needfulness in turn. Proposal approval stays
+with you at the Definition-of-Ready gate unless the dashboard's **Auto-approve
+proposals** toggle is on: the persisted `auto_approve_proposals` setting
+(`GET`/`POST /api/settings`, default off) makes Unicorn automatically record
+proposal approval when a proposal is linked or drafted and sweep existing
+pending proposals (including blocked `proposal_approval` tickets, which return
+to their prior status). Automatic approvals are attributed to the system
+actor, not a human; turning the setting off restores the human approval gate.
+The CLI's `ticket create` still creates title-only tickets.
 
 
 ### PRD discovery
@@ -880,7 +886,14 @@ paragraph fallback apply. Under the bestpractices requirements-to-epics
 guidance, it drafts one atomic idea candidate per unique normalised
 requirement statement (equivalent duplicate source intents share one idea),
 so every document intent is covered by exactly one idea and each idea's
-intent statement equals the document statements it covers.
+intent statement equals the document statements it covers. Each idea receives
+a deterministic summarized title: Markdown table/link/emphasis/code noise,
+ID/priority columns, and normative boilerplate are stripped to a concise
+human-readable phrase (bounded to 72 characters). Ideas are drafted in a
+deterministic implementation order — explicit phase/step labels first, then
+foundation, core logic, interfaces, UI, assets/audio, verification, and
+documentation/metadata — preserving source order within a band, and their
+ids and promoted ticket creation follow that order.
 
 Before candidates become tickets, the server stores the raw uploaded bytes
 and manifest under the bound project's

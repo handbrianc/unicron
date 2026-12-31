@@ -2157,15 +2157,279 @@ pub fn extract_document_intents(
         .collect())
 }
 
-fn make_title(statement: &str, index: usize) -> String {
-    let mut title = statement.trim().to_string();
-    for separator in [". ", ": ", " — ", " - "] {
-        if let Some((head, _)) = title.split_once(separator)
-            && head.trim().len() >= 12
-        {
-            title = head.trim().to_string();
-            break;
+fn markdown_links_to_labels(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find("](") {
+            let label = &after_open[..close];
+            let after_url_start = &after_open[close + 2..];
+            if let Some(end) = after_url_start.find(')') {
+                out.push_str(label);
+                rest = &after_url_start[end + 1..];
+                continue;
+            }
         }
+        out.push('[');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clean_inline_markdown(text: &str) -> String {
+    let linked = markdown_links_to_labels(text);
+    let without_markers = linked.replace("**", "").replace("__", "").replace('`', "");
+    let (stripped, _) = strip_list_prefix(&without_markers);
+    normalize_ws(stripped)
+}
+
+fn is_priority_keyword(text: &str) -> bool {
+    let normalized = normalize_ws(text)
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '`' | '[' | ']' | '(' | ')'
+            )
+        })
+        .to_ascii_uppercase();
+    matches!(
+        normalized.as_str(),
+        "MUST"
+            | "MUST NOT"
+            | "SHALL"
+            | "SHALL NOT"
+            | "SHOULD"
+            | "SHOULD NOT"
+            | "MAY"
+            | "REQUIRED"
+            | "OPTIONAL"
+            | "WILL"
+    )
+}
+
+fn is_separator_cell(cell: &str) -> bool {
+    let trimmed = cell.trim();
+    !trimmed.is_empty()
+        && trimmed.contains('-')
+        && trimmed.chars().all(|c| matches!(c, '-' | ':' | '=' | ' '))
+}
+
+fn is_id_or_data_cell(cell: &str) -> bool {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if is_separator_cell(trimmed) || is_priority_keyword(trimmed) {
+        return true;
+    }
+    let bracketed = trimmed.starts_with('[') && trimmed.ends_with(']');
+    let core = trimmed
+        .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '{' | '}' | '<' | '>'))
+        .trim();
+    if core.is_empty() {
+        return true;
+    }
+    let lower = core.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "id" | "priority" | "no" | "number" | "#" | "ref"
+    ) {
+        return true;
+    }
+    let numericish = core.chars().all(|c| {
+        c.is_ascii_digit()
+            || matches!(
+                c,
+                '.' | ',' | '%' | '+' | '-' | ':' | '/' | '#' | 'x' | 'X' | 'e' | 'E'
+            )
+    }) && core.chars().any(|c| c.is_ascii_digit());
+    if numericish {
+        return true;
+    }
+    let has_whitespace = core.chars().any(char::is_whitespace);
+    if !has_whitespace {
+        let token_chars_ok = core.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '#' | ':' | '\\')
+        });
+        let has_digit = core.chars().any(|c| c.is_ascii_digit());
+        if token_chars_ok && has_digit {
+            return true;
+        }
+        if bracketed && core.chars().count() <= 8 {
+            return true;
+        }
+        if core.chars().all(|c| c.is_ascii_hexdigit())
+            && core.chars().count() >= 4
+            && !core.chars().any(|c| c.is_ascii_lowercase())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_meaningful_title(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && !is_priority_keyword(trimmed)
+        && !is_id_or_data_cell(trimmed)
+        && trimmed.chars().any(char::is_alphabetic)
+}
+
+fn word_spans(text: &str) -> Vec<(usize, usize, &str)> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(begin) = start.take() {
+                spans.push((begin, index, &text[begin..index]));
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(begin) = start {
+        spans.push((begin, text.len(), &text[begin..]));
+    }
+    spans
+}
+
+fn alphabetic_word(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+}
+
+fn remove_normative_prefix(text: &str) -> String {
+    let trimmed = text.trim();
+    let spans = word_spans(trimmed);
+    for index in 1..spans.len() {
+        let word = alphabetic_word(spans[index].2);
+        let upper = word.to_ascii_uppercase();
+        let is_not_following = index + 1 < spans.len()
+            && alphabetic_word(spans[index + 1].2).eq_ignore_ascii_case("NOT");
+        let modal_end = if matches!(upper.as_str(), "MUST" | "SHALL" | "SHOULD") && is_not_following
+        {
+            Some(index + 1)
+        } else if matches!(
+            upper.as_str(),
+            "MUST" | "SHALL" | "SHOULD" | "MAY" | "WILL" | "REQUIRED"
+        ) {
+            Some(index)
+        } else {
+            None
+        };
+        let Some(modal_end) = modal_end else {
+            continue;
+        };
+        let prefix_last = alphabetic_word(spans[index - 1].2).to_ascii_lowercase();
+        if matches!(prefix_last.as_str(), "a" | "an" | "the") {
+            continue;
+        }
+        if index > 8 {
+            continue;
+        }
+        let prefix_has_sentence_end = spans[..index].iter().any(|(_, _, word)| {
+            let word = word.trim();
+            word.ends_with('.') || word.ends_with('!') || word.ends_with('?') || word.ends_with(';')
+        });
+        if prefix_has_sentence_end {
+            continue;
+        }
+        let rest = trimmed[spans[modal_end].1..].trim_start();
+        let rest = rest
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '—' | '–'));
+        if rest.is_empty() {
+            return trimmed.to_string();
+        }
+        return rest.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn bold_lead_summary(statement: &str) -> Option<String> {
+    let (stripped, _) = strip_list_prefix(statement.trim());
+    for marker in ["**", "__"] {
+        if let Some(rest) = stripped.strip_prefix(marker)
+            && let Some(end) = rest.find(marker)
+        {
+            let inner = &rest[..end];
+            let cleaned = remove_normative_prefix(&clean_inline_markdown(inner));
+            if is_meaningful_title(&cleaned) {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+fn strip_trailing_punctuation(text: &str) -> String {
+    let mut title = text.trim().to_string();
+    loop {
+        let trimmed = title.trim_end();
+        if let Some(head) = trimmed.strip_suffix("...") {
+            let head = head.trim_end();
+            if !head.is_empty() {
+                return format!("{head}…");
+            }
+        }
+        let Some(last) = trimmed.chars().last() else {
+            return String::new();
+        };
+        if last == '…' {
+            return trimmed.to_string();
+        }
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '—' | '–' | '-') {
+            title = trimmed[..trimmed.len() - last.len_utf8()]
+                .trim_end()
+                .to_string();
+            continue;
+        }
+        return trimmed.to_string();
+    }
+}
+
+fn cut_clause(text: &str, include_colon: bool) -> String {
+    let title = text.trim();
+    let mut separators: Vec<&str> = vec![". ", "; ", " — ", " - "];
+    if include_colon {
+        separators.push(": ");
+    }
+    let mut earliest: Option<usize> = None;
+    for separator in separators {
+        if let Some(position) = title.find(separator) {
+            let head = title[..position].trim();
+            if head.chars().count() >= 12 && is_meaningful_title(head) {
+                earliest = Some(match earliest {
+                    Some(current) => current.min(position),
+                    None => position,
+                });
+            }
+        }
+    }
+    match earliest {
+        Some(position) => title[..position].trim().to_string(),
+        None => title.to_string(),
+    }
+}
+
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) if first.is_lowercase() => {
+            let mut out = first.to_uppercase().to_string();
+            out.extend(chars);
+            out
+        }
+        _ => text.to_string(),
+    }
+}
+
+fn finalize_title(text: &str) -> String {
+    let mut title = strip_trailing_punctuation(&normalize_ws(text));
+    if title.is_empty() {
+        return title;
     }
     if title.chars().count() > 72 {
         let mut cut = String::new();
@@ -2180,22 +2444,502 @@ fn make_title(statement: &str, index: usize) -> String {
             }
             cut.push_str(word);
         }
-        title = if cut.is_empty() {
-            title.chars().take(71).collect()
+        let mut cut = if cut.is_empty() {
+            title.chars().take(71).collect::<String>()
         } else {
-            format!("{cut}…")
+            cut
         };
+        cut = strip_trailing_punctuation(&cut);
+        if cut.is_empty() {
+            cut = strip_trailing_punctuation(&title.chars().take(71).collect::<String>());
+        }
+        title = format!("{cut}…");
     }
-    if title.trim().is_empty() {
-        format!("Idea {}", index + 1)
+    capitalize_first(&title)
+}
+
+fn is_header_label(cell: &str) -> bool {
+    let normalized = cell
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "field"
+            | "value"
+            | "name"
+            | "title"
+            | "description"
+            | "requirement"
+            | "status"
+            | "phase"
+            | "step"
+            | "milestone"
+            | "item"
+            | "detail"
+            | "details"
+            | "owner"
+            | "category"
+            | "type"
+            | "notes"
+            | "acceptance"
+            | "criteria"
+            | "rationale"
+            | "scope"
+            | "document title"
+            | "doc title"
+            | "summary"
+            | "reference"
+    )
+}
+
+fn is_short_key(cell: &str) -> bool {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 40 {
+        return false;
+    }
+    if trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?') {
+        return false;
+    }
+    trimmed.split_whitespace().count() <= 4
+        && !is_id_or_data_cell(trimmed)
+        && !is_priority_keyword(trimmed)
+}
+
+fn table_row_title(statement: &str) -> Option<String> {
+    let raw_cells: Vec<String> = statement
+        .split('|')
+        .map(clean_inline_markdown)
+        .filter(|cell| !cell.is_empty())
+        .collect();
+    if raw_cells.is_empty() {
+        return None;
+    }
+    let cells: Vec<String> = raw_cells
+        .into_iter()
+        .filter(|cell| !is_separator_cell(cell) && !is_id_or_data_cell(cell))
+        .map(|cell| remove_normative_prefix(&cell))
+        .filter(|cell| is_meaningful_title(cell))
+        .collect();
+    if cells.is_empty() {
+        return None;
+    }
+    if cells.len() == 1 {
+        // A key/value metadata row can carry a numeric or date-like value
+        // (`Document version | 1.2`, `Date | 2026-12-31`) that the data-cell
+        // filter drops from `cells`; keep it in the title when the key is the
+        // row's first meaningful cell.
+        let raw_meaningful: Vec<&str> = statement
+            .split('|')
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty() && !is_separator_cell(cell))
+            .collect();
+        if let [key_raw, value_raw, ..] = raw_meaningful.as_slice() {
+            let key = remove_normative_prefix(&clean_inline_markdown(key_raw));
+            if is_meaningful_title(&key) && !is_id_or_data_cell(&key) {
+                let value = clean_inline_markdown(value_raw);
+                if !value.is_empty()
+                    && !is_priority_keyword(&value)
+                    && !is_separator_cell(&value)
+                    && value != strip_trailing_punctuation(&key)
+                {
+                    return Some(format!(
+                        "{}: {}",
+                        strip_trailing_punctuation(&key),
+                        cut_clause(&value, true)
+                    ));
+                }
+            }
+        }
+        return Some(cut_clause(&cells[0], true));
+    }
+    let first = cells[0].trim();
+    let second = cells[1].trim();
+    if is_header_label(first) || is_short_key(first) {
+        let key = strip_trailing_punctuation(first);
+        let value = cut_clause(second, true);
+        if !key.is_empty() && !value.is_empty() {
+            return Some(format!("{key}: {value}"));
+        }
+    }
+    Some(cut_clause(first, true))
+}
+
+fn make_title(statement: &str, index: usize) -> String {
+    let trimmed = statement.trim();
+    if trimmed.is_empty() {
+        return format!("Idea {}", index + 1);
+    }
+    if let Some(bold) = bold_lead_summary(trimmed) {
+        let finalized = finalize_title(&bold);
+        if !finalized.is_empty() {
+            return finalized;
+        }
+    }
+    let (stripped, _) = strip_list_prefix(trimmed);
+    let title = if stripped.contains('|') {
+        table_row_title(stripped).and_then(|title| {
+            let finalized = finalize_title(&title);
+            (!finalized.is_empty()).then_some(finalized)
+        })
     } else {
-        title
+        let cleaned = clean_inline_markdown(stripped);
+        let prose = remove_normative_prefix(&cleaned);
+        let cut = cut_clause(&prose, true);
+        let finalized = finalize_title(&cut);
+        (!finalized.is_empty()).then_some(finalized)
+    };
+    title.unwrap_or_else(|| format!("Idea {}", index + 1))
+}
+
+fn classification_text(statement: &str) -> String {
+    statement
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn phase_sort_key(statement: &str) -> Option<u32> {
+    let labels = ["phase", "step", "milestone"];
+    // A phase marker is an explicit leading label on a clause or table cell
+    // (`Phase 2: ...`, `| REQ-1 | Step 1: ... |`), never an incidental mention
+    // like `scatter phase 1 timer` or `gameplay step 181` mid-sentence.
+    for segment in statement.split(['|', ';', '.', '!', '?', '\n']) {
+        let cleaned = clean_inline_markdown(segment);
+        let normalized = classification_text(&cleaned);
+        let tokens: Vec<&str> = normalized.split_whitespace().collect();
+        let mut start = 0usize;
+        if tokens
+            .first()
+            .is_some_and(|token| matches!(*token, "implementation" | "delivery" | "rollout"))
+        {
+            start = 1;
+        }
+        let Some(token) = tokens.get(start).copied() else {
+            continue;
+        };
+        let candidate = if labels.contains(&token) {
+            tokens.get(start + 1).copied()
+        } else {
+            labels.iter().find_map(|label| {
+                token
+                    .strip_prefix(label)
+                    .filter(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+            })
+        };
+        if let Some(raw) = candidate
+            && !raw.is_empty()
+            && raw.chars().all(|c| c.is_ascii_digit())
+            && let Ok(number) = raw.parse::<u32>()
+        {
+            return Some(number);
+        }
     }
+    None
+}
+
+fn implementation_band(statement: &str) -> u8 {
+    const BAND_KEYWORDS: [&[&str]; 7] = [
+        &[
+            "foundation",
+            "foundations",
+            "foundational",
+            "setup",
+            "set up",
+            "platform",
+            "platforms",
+            "build",
+            "builds",
+            "building",
+            "config",
+            "configuration",
+            "configurations",
+            "configure",
+            "environment",
+            "environments",
+            "tooling",
+            "tool",
+            "tools",
+            "toolchain",
+            "scaffold",
+            "scaffolding",
+            "bootstrap",
+            "initialization",
+            "initialize",
+            "init",
+            "dependency",
+            "dependencies",
+            "package",
+            "packages",
+            "packaging",
+            "workspace",
+            "repository",
+            "repo",
+            "install",
+            "installation",
+            "compiler",
+            "compilation",
+            "compile",
+        ],
+        &[
+            "core",
+            "domain",
+            "domains",
+            "data",
+            "logic",
+            "model",
+            "models",
+            "modeling",
+            "rule",
+            "rules",
+            "engine",
+            "engines",
+            "simulation",
+            "simulations",
+            "simulate",
+            "simulator",
+            "algorithm",
+            "algorithms",
+            "state",
+            "states",
+            "gameplay",
+            "mechanics",
+            "physics",
+            "collision",
+            "collisions",
+            "scoring",
+            "score",
+            "scores",
+            "behavior",
+            "behaviors",
+            "behaviour",
+            "behaviours",
+        ],
+        &[
+            "interface",
+            "interfaces",
+            "integration",
+            "integrations",
+            "integrate",
+            "api",
+            "apis",
+            "endpoint",
+            "endpoints",
+            "network",
+            "networks",
+            "networking",
+            "host",
+            "hosts",
+            "hosting",
+            "input",
+            "inputs",
+            "storage",
+            "store",
+            "stores",
+            "persistence",
+            "persist",
+            "database",
+            "databases",
+            "db",
+            "protocol",
+            "protocols",
+            "ipc",
+            "socket",
+            "sockets",
+        ],
+        &[
+            "ui",
+            "ux",
+            "presentation",
+            "present",
+            "presents",
+            "presenting",
+            "render",
+            "renders",
+            "rendering",
+            "display",
+            "displays",
+            "displaying",
+            "visual",
+            "visuals",
+            "visualization",
+            "layout",
+            "layouts",
+            "theme",
+            "themes",
+            "theming",
+            "accessibility",
+            "accessible",
+            "screen",
+            "screens",
+            "view",
+            "views",
+            "frontend",
+            "front end",
+            "style",
+            "styles",
+            "styling",
+            "graphics",
+            "widget",
+            "widgets",
+            "button",
+            "buttons",
+            "window",
+            "windows",
+            "panel",
+            "panels",
+            "dashboard",
+        ],
+        &[
+            "content",
+            "asset",
+            "assets",
+            "audio",
+            "sound",
+            "sounds",
+            "music",
+            "musical",
+            "art",
+            "arts",
+            "artwork",
+            "artworks",
+            "font",
+            "fonts",
+            "copy",
+            "copywriting",
+            "sprite",
+            "sprites",
+            "texture",
+            "textures",
+            "media",
+            "image",
+            "images",
+            "sound effect",
+            "sound effects",
+        ],
+        &[
+            "verification",
+            "verify",
+            "verifies",
+            "test",
+            "tests",
+            "testing",
+            "tested",
+            "qa",
+            "quality",
+            "acceptance",
+            "coverage",
+            "validation",
+            "validate",
+            "validates",
+            "check",
+            "checks",
+            "checking",
+            "assert",
+            "asserts",
+            "assertion",
+            "assertions",
+            "ci",
+            "harness",
+        ],
+        &[
+            "documentation",
+            "document",
+            "documents",
+            "docs",
+            "doc",
+            "metadata",
+            "reference",
+            "references",
+            "glossary",
+            "appendix",
+            "appendices",
+            "table of contents",
+            "toc",
+            "open questions",
+            "open question",
+            "change history",
+            "revision history",
+            "changelog",
+            "change log",
+            "audience",
+            "status",
+            "date",
+            "field",
+            "fields",
+            "value",
+            "values",
+            "link",
+            "links",
+            "url",
+            "urls",
+            "http",
+            "https",
+            "www",
+            "owner",
+            "author",
+            "authors",
+            "notes",
+            "note",
+            "title",
+            "version",
+            "readme",
+            "footnote",
+            "footnotes",
+            "bibliography",
+        ],
+    ];
+    let trimmed = statement.trim();
+    // Table-of-contents links and table header rows are navigation/metadata,
+    // not implementation work, so they sort with documentation last.
+    let text = classification_text(statement);
+    let table_cells: Vec<&str> = trimmed
+        .split('|')
+        .map(str::trim)
+        .filter(|cell| !cell.is_empty())
+        .collect();
+    let is_table_header = trimmed.starts_with('|')
+        && table_cells.len() >= 2
+        && table_cells
+            .iter()
+            .all(|cell| cell.split_whitespace().count() <= 2)
+        && table_cells.first().is_some_and(|first| {
+            matches!(
+                first.to_ascii_lowercase().as_str(),
+                "id" | "field"
+                    | "tag"
+                    | "goal"
+                    | "priority"
+                    | "requirement"
+                    | "acceptance"
+                    | "name"
+                    | "value"
+            )
+        });
+    if (trimmed.starts_with('[') && trimmed.contains("](")) || is_table_header {
+        return 6;
+    }
+    let padded = format!(" {text} ");
+    let mut best: Option<(usize, u8)> = None;
+    for (band, keywords) in BAND_KEYWORDS.iter().enumerate() {
+        for keyword in *keywords {
+            let needle = format!(" {keyword} ");
+            if let Some(position) = padded.find(&needle)
+                && best.is_none_or(|(best_position, _)| position < best_position)
+            {
+                best = Some((position, band as u8));
+            }
+        }
+    }
+    best.map(|(_, band)| band).unwrap_or(1)
 }
 
 /// Drafts atomic idea candidates partitioning the document intents.
 pub fn draft_atomic_ideas(intents: &[DocumentIntent]) -> Vec<IdeaCandidate> {
-    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    let mut groups: Vec<(String, Vec<String>, usize)> = Vec::new();
     let mut index_by_statement: HashMap<String, usize> = HashMap::new();
     for intent in intents {
         let statement = normalize_ws(&intent.statement);
@@ -2205,15 +2949,23 @@ pub fn draft_atomic_ideas(intents: &[DocumentIntent]) -> Vec<IdeaCandidate> {
         match index_by_statement.get(&statement).copied() {
             Some(index) => groups[index].1.push(intent.id.clone()),
             None => {
-                index_by_statement.insert(statement.clone(), groups.len());
-                groups.push((statement, vec![intent.id.clone()]));
+                let source_order = groups.len();
+                index_by_statement.insert(statement.clone(), source_order);
+                groups.push((statement, vec![intent.id.clone()], source_order));
             }
         }
     }
+    groups.sort_by_key(|(statement, _, source_order)| {
+        (
+            phase_sort_key(statement).unwrap_or(u32::MAX),
+            implementation_band(statement),
+            *source_order,
+        )
+    });
     groups
         .into_iter()
         .enumerate()
-        .map(|(index, (statement, covers))| IdeaCandidate {
+        .map(|(index, (statement, covers, _))| IdeaCandidate {
             id: format!("idea-{}", index + 1),
             title: make_title(&statement, index),
             intent: statement.clone(),
@@ -3713,6 +4465,255 @@ mod tests {
             "{gaps:?}"
         );
         assert!(!gaps.iter().any(|gap| gap.contains("intent")), "{gaps:?}");
+    }
+
+    #[test]
+    fn make_title_summarizes_markdown_table_rows_without_pipes_or_ids() {
+        let title = make_title(
+            "| G-01 | **Collect ghost behaviors** in a `table` | MUST |",
+            0,
+        );
+        assert_eq!(title, "Collect ghost behaviors in a table");
+        assert!(!title.contains('|'), "{title}");
+
+        let title = make_title(
+            "| INP-01 | The system SHALL accept arrow keys | SHOULD |",
+            0,
+        );
+        assert_eq!(title, "Accept arrow keys");
+
+        let title = make_title(
+            "| TC-GHO-15 | [V1] | 0xFF | The system SHALL chase the player |",
+            0,
+        );
+        assert_eq!(title, "Chase the player");
+
+        assert_eq!(make_title("| Field | Value |", 0), "Field: Value");
+        let title = make_title("| Document title | Pac-Man maze chase |", 0);
+        assert_eq!(title, "Document title: Pac-Man maze chase");
+    }
+
+    #[test]
+    fn make_title_strips_normative_boilerplate_to_concise_outcome() {
+        assert_eq!(
+            make_title("The system SHALL accept Markdown uploads.", 0),
+            "Accept Markdown uploads"
+        );
+        assert_eq!(
+            make_title("Faithful mode MUST render all ghosts deterministically.", 0),
+            "Render all ghosts deterministically"
+        );
+        assert_eq!(
+            make_title("Users MUST see a verified result.", 0),
+            "See a verified result"
+        );
+        assert_eq!(
+            make_title(
+                "The application SHOULD persist preferences across restarts.",
+                0
+            ),
+            "Persist preferences across restarts"
+        );
+        let caution = make_title("A MUST is release-blocking for release one.", 0);
+        assert!(
+            caution.starts_with("A MUST is release-blocking"),
+            "unexpected title: {caution}"
+        );
+    }
+
+    #[test]
+    fn make_title_prefers_bold_lead_summary() {
+        assert_eq!(
+            make_title(
+                "**Exact ghost behavior.** Four distinct ghosts chase the player.",
+                0
+            ),
+            "Exact ghost behavior"
+        );
+        assert_eq!(
+            make_title(
+                "- __Deterministic ordering.__ Steps are sorted by phase.",
+                0
+            ),
+            "Deterministic ordering"
+        );
+    }
+
+    #[test]
+    fn make_title_uses_link_label_text() {
+        assert_eq!(
+            make_title(
+                "See the [Pac-Man design doc](https://example.com/spec) for the maze layout.",
+                0
+            ),
+            "See the Pac-Man design doc for the maze layout"
+        );
+        assert_eq!(
+            make_title("[Pac-Man requirements](https://example.com/prd)", 0),
+            "Pac-Man requirements"
+        );
+    }
+
+    #[test]
+    fn make_title_bounds_long_text_and_falls_back_only_when_empty() {
+        let long = "The system SHALL provide a deterministic and thoroughly documented implementation ordering for every drafted PRD requirement with explicit phase labels and stable source order";
+        let title = make_title(long, 0);
+        assert!(
+            title.chars().count() <= 72,
+            "{} chars: {title}",
+            title.chars().count()
+        );
+        assert!(title.ends_with('…'), "{title}");
+        assert_eq!(title, make_title(long, 0));
+        assert_eq!(make_title("   ", 4), "Idea 5");
+    }
+
+    fn intent(id: &str, statement: &str) -> DocumentIntent {
+        DocumentIntent {
+            id: id.to_string(),
+            source_id: "src-01".to_string(),
+            locator: "loc".to_string(),
+            statement: statement.to_string(),
+        }
+    }
+
+    #[test]
+    fn drafting_orders_ideas_by_implementation_band_and_assigns_ids_in_order() {
+        let intents = vec![
+            intent(
+                "i-docs",
+                "The system SHALL provide documentation metadata and a glossary.",
+            ),
+            intent(
+                "i-tests",
+                "The system SHALL provide verification tests coverage and acceptance.",
+            ),
+            intent(
+                "i-ui",
+                "The system SHALL render the presentation display visual layout and theme.",
+            ),
+            intent(
+                "i-content",
+                "The system SHALL provide content assets audio sound music art font and copy.",
+            ),
+            intent(
+                "i-core",
+                "The system SHALL implement core domain data logic model rules engine simulation algorithm state behavior.",
+            ),
+            intent(
+                "i-foundation",
+                "The system SHALL provide foundation setup platform build configuration environment and tooling.",
+            ),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        let covers: Vec<&str> = ideas.iter().map(|idea| idea.covers[0].as_str()).collect();
+        assert_eq!(
+            covers,
+            vec![
+                "i-foundation",
+                "i-core",
+                "i-ui",
+                "i-content",
+                "i-tests",
+                "i-docs"
+            ]
+        );
+        let ids: Vec<&str> = ideas.iter().map(|idea| idea.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["idea-1", "idea-2", "idea-3", "idea-4", "idea-5", "idea-6"]
+        );
+        assert!(
+            ideas[0].title.starts_with("Provide foundation setup"),
+            "unexpected title: {}",
+            ideas[0].title
+        );
+    }
+
+    #[test]
+    fn drafting_phase_markers_take_precedence_over_default_bands() {
+        let intents = vec![
+            intent(
+                "i-foundation",
+                "The system SHALL provide foundation setup platform build configuration.",
+            ),
+            intent(
+                "i-phase2",
+                "Phase 2: The system SHALL render the UI presentation layout.",
+            ),
+            intent(
+                "i-phase1",
+                "Step 1: The system SHALL document metadata and glossary.",
+            ),
+            intent(
+                "i-milestone3",
+                "Milestone 3: The system SHALL provide verification tests and coverage.",
+            ),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        let covers: Vec<&str> = ideas.iter().map(|idea| idea.covers[0].as_str()).collect();
+        assert_eq!(
+            covers,
+            vec!["i-phase1", "i-phase2", "i-milestone3", "i-foundation"]
+        );
+    }
+
+    #[test]
+    fn incidental_phase_or_step_mentions_do_not_reorder_ideas() {
+        let intents = vec![
+            intent(
+                "i-timer",
+                "The schedule MUST reset to Scatter phase 1 timer on level start.",
+            ),
+            intent(
+                "i-death",
+                "Death audio MUST request part 1 at gameplay step 181 and cut at step 316.",
+            ),
+            intent(
+                "i-phase2",
+                "Phase 2: The system SHALL render the UI presentation layout.",
+            ),
+            intent(
+                "i-foundation",
+                "The system SHALL set up the foundation build configuration.",
+            ),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        let covers: Vec<&str> = ideas.iter().map(|idea| idea.covers[0].as_str()).collect();
+        assert_eq!(covers[0], "i-phase2", "explicit phase label sorts first");
+        assert!(
+            !covers.contains(&"i-timer") || covers[0] != "i-timer",
+            "incidental phase mention must not sort before foundation"
+        );
+        assert_eq!(covers.last(), Some(&"i-death"));
+        assert!(
+            covers.iter().position(|&id| id == "i-foundation")
+                < covers.iter().position(|&id| id == "i-timer"),
+            "foundation sorts before a core timer requirement"
+        );
+    }
+
+    #[test]
+    fn drafting_preserves_source_order_within_same_band() {
+        let intents = vec![
+            intent(
+                "i-first",
+                "The system SHALL implement the core engine logic.",
+            ),
+            intent(
+                "i-second",
+                "The system SHALL implement the core model rules.",
+            ),
+            intent(
+                "i-third",
+                "The system SHALL implement the core state simulation.",
+            ),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        let covers: Vec<&str> = ideas.iter().map(|idea| idea.covers[0].as_str()).collect();
+        assert_eq!(covers, vec!["i-first", "i-second", "i-third"]);
+        let ids: Vec<&str> = ideas.iter().map(|idea| idea.id.as_str()).collect();
+        assert_eq!(ids, vec!["idea-1", "idea-2", "idea-3"]);
     }
 
     #[test]

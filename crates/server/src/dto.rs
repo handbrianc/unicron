@@ -752,6 +752,14 @@ pub struct ProjectCreationProgress {
     pub active: bool,
 }
 
+/// Instance settings shown in the dashboard (design D1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SettingsDto {
+    /// Whether Unicorn automatically approves linked proposals.
+    #[serde(default)]
+    pub auto_approve_proposals: bool,
+}
+
 /// The whole board payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct BoardData {
@@ -775,6 +783,10 @@ pub struct BoardData {
     /// older payloads stay compatible.
     #[serde(default)]
     pub terminal_enabled: bool,
+    /// Whether Unicorn automatically approves linked proposals (design D1);
+    /// serde-defaulted off for compatibility with older payloads.
+    #[serde(default)]
+    pub auto_approve_proposals: bool,
 }
 
 /// A created factory project (design D5): the name is the top-level folder

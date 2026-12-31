@@ -286,6 +286,86 @@ async fn verified_discovery_creates_idea_tickets_and_persists_manifest() {
 }
 
 #[tokio::test]
+async fn verified_discovery_promotes_summarized_titles_in_implementation_order() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"# PRD\n\n\
+- The QA suite MUST verify every requirement with deterministic tests.\n\
+- The dashboard SHALL render a presentation layout.\n\
+- The audio engine MUST play original cues with authentic pitch.\n\
+- The system SHALL configure foundation build settings.\n\
+- The core simulation SHALL model gameplay state and collision rules.\n\
+- The local network interface MUST buffer four-way directional turns.\n\
+- The documentation MUST include a glossary and appendix.\n\
+| INP-01 | The input API MUST accept four-way directional events. | MUST |\n";
+
+    let (status, record) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{record}");
+    assert_eq!(record["proof"]["verified"], true);
+
+    let expected_titles = [
+        "Configure foundation build settings",
+        "Model gameplay state and collision rules",
+        "Buffer four-way directional turns",
+        "Accept four-way directional events",
+        "Render a presentation layout",
+        "Play original cues with authentic pitch",
+        "Verify every requirement with deterministic tests",
+        "Include a glossary and appendix",
+    ];
+    let ideas = record["ideas"].as_array().unwrap();
+    assert_eq!(ideas.len(), expected_titles.len(), "{record}");
+    let titles: Vec<&str> = ideas
+        .iter()
+        .map(|idea| idea["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, expected_titles);
+    for (index, idea) in ideas.iter().enumerate() {
+        assert_eq!(idea["id"], format!("idea-{}", index + 1), "{record}");
+    }
+
+    // Promoted tickets are created in the same implementation order, with the
+    // summarized titles (never raw table pipes, ids, or normative boilerplate).
+    let created = record["created_tickets"].as_array().unwrap();
+    assert_eq!(created.len(), expected_titles.len(), "{record}");
+    let created_titles: Vec<&str> = created
+        .iter()
+        .map(|ticket| ticket["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(created_titles, expected_titles);
+    let manifest = read_manifest(&project, record["discovery_id"].as_str().unwrap());
+    let manifest_titles: Vec<&str> = manifest
+        .created_tickets
+        .iter()
+        .map(|ticket| ticket.title.as_str())
+        .collect();
+    assert_eq!(manifest_titles, expected_titles);
+    assert_eq!(
+        manifest
+            .ideas
+            .iter()
+            .map(|idea| idea.title.as_str())
+            .collect::<Vec<_>>(),
+        expected_titles
+    );
+
+    let trigger_ids: Vec<unicron_core::TicketId> = app
+        .triggers
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|trigger| trigger.ticket_id)
+        .collect();
+    let created_ids: Vec<&str> = created
+        .iter()
+        .map(|ticket| ticket["id"].as_str().unwrap())
+        .collect();
+    let trigger_ids: Vec<String> = trigger_ids.iter().map(ToString::to_string).collect();
+    assert_eq!(trigger_ids, created_ids);
+}
+
+#[tokio::test]
 async fn refused_proof_creates_no_tickets_and_returns_gate_refusal() {
     let (_dir, project) = project();
     let app = test_app_with_verifier(Some(project.clone()), None);

@@ -38,7 +38,8 @@ context: |
     swaps in system-1 decision models.
 
   ## Human-in-the-loop (only these cases; ticket goes to blocked)
-  1. Every OpenSpec proposal approval (to meet Definition of Ready).
+  1. Every OpenSpec proposal approval (to meet Definition of Ready), unless
+     the persisted `auto_approve_proposals` setting is enabled.
   2. Initial project solution architectures.
   3. High-risk infrastructure / software architecture changes.
   4. Stopping agentic loops that repeatedly fail.
@@ -148,8 +149,17 @@ context: |
     derives one from the title, reserves `openspec/changes/<id>/`, and the
     planner drafts the proposal there — the reconcile loop links the draft
     back and advances the ticket to the next lifecycle status (`ux_researcher`)
-    for the next status agent (no re-invocation while no draft exists);
-    approval stays with the human at the Definition of Ready gate.
+    for the next status agent (no re-invocation while no draft exists).
+    Proposal approval stays with the human at the Definition of Ready gate
+    unless the persisted `auto_approve_proposals` setting
+    (`factory_state.auto_approve_proposals`, default false, exposed as the
+    dashboard **Auto-approve proposals** toggle and `GET`/`POST
+    /api/settings`) is enabled. When enabled, Unicorn automatically records
+    approval for proposals on creation/attachment and in reconcile, and a
+    toggle-on sweep approves existing active-project pending proposals and
+    resumes tickets blocked on `proposal_approval`; automatic approval uses a
+    system actor with the `unicron auto-approval` identity, while disabled
+    keeps the human approval requirement.
   - OpenCode client: optional basic auth, SSE `/api/event` stream, unknown
     event/message kinds pass through as `Unknown(Value)`.
   - Escalation tuning: `[orchestration] failure_threshold` (default 3).
@@ -488,7 +498,14 @@ context: |
     `vol-16-requirements-to-epics` and `vol-17-story-mapping` guideline
     documents and drafts one atomic idea per unique normalised requirement
     statement (equivalent duplicates share one idea), partitioning the
-    document intents. The manifest and raw sources persist under
+    document intents. Each idea gets a deterministic summarized title (Markdown
+    table/link/emphasis/code noise, ID/priority columns, and normative
+    boilerplate stripped to a concise phrase <=72 chars), and ideas are
+    ordered in deterministic implementation sequence (explicit phase/step
+    labels first, then foundation, core logic, interfaces, UI, assets/audio,
+    verification, and documentation/metadata bands, preserving source order
+    within a band); idea ids and promoted ticket creation follow that order.
+    The manifest and raw sources persist under
     `<project>/openspec/prd-discovery/<discovery-id>/`. Before promotion the
     discovery is verified in Lean 4 against the actual stored source bytes:
     digests are recomputed, intents re-extracted, and generated evidence,

@@ -60,8 +60,8 @@ use unicron_core::pg::{
 };
 use unicron_core::ports::SessionHandle;
 use unicron_core::{
-    ActionOutcome, ActorRole, DEFAULT_FAILURE_THRESHOLD, EventKind, FactoryStateStore,
-    NATS_SUBJECT_PREFIX, Status, Ticket, TicketId, WorkTrigger, machine,
+    ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, EscalationCase, EventKind,
+    FactoryStateStore, NATS_SUBJECT_PREFIX, Status, Ticket, TicketId, WorkTrigger, machine, resume,
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
@@ -694,6 +694,52 @@ pub async fn reconcile_once(
         };
         if !services.ticket_in_project(&ticket, &active) {
             continue;
+        }
+        // Automatic proposal approval safety net (design D2): when enabled,
+        // approve linked proposals and resume tickets blocked on proposal
+        // approval so their prior status's work continues. The setting is
+        // read inside the binding lock so a toggle cannot race the pass.
+        if services.auto_approve_enabled_raw().await? {
+            let blocked_proposal_approval = ticket.status == Status::Blocked
+                && ticket
+                    .blocked
+                    .as_ref()
+                    .is_some_and(|blocked| blocked.case == EscalationCase::ProposalApproval);
+            let has_proposal = ticket
+                .openspec
+                .as_ref()
+                .is_some_and(|link| link.proposal.is_some());
+            if (blocked_proposal_approval
+                || !matches!(ticket.status, Status::Done | Status::Blocked))
+                && has_proposal
+            {
+                let mut changed = false;
+                if ticket.approval.is_none() {
+                    ticket.approve_proposal_automatically();
+                    changed = true;
+                }
+                if blocked_proposal_approval {
+                    if let Err(error) = resume(&mut ticket, Actor::system()) {
+                        warn!(
+                            ticket = %ticket.id,
+                            "resuming an auto-approved blocked ticket failed: {error}"
+                        );
+                        continue;
+                    }
+                    changed = true;
+                }
+                if changed && let Err(error) = services.save_and_publish_locked(&mut ticket).await {
+                    warn!(
+                        ticket = %ticket.id,
+                        "auto-approving the proposal during reconcile failed: {error}"
+                    );
+                }
+                if blocked_proposal_approval {
+                    // The resumed status's trigger was published by the save;
+                    // skip the rest of this pass so it is not published twice.
+                    continue;
+                }
+            }
         }
         if matches!(ticket.status, Status::Done | Status::Blocked) {
             continue;
