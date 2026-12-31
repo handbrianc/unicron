@@ -43,7 +43,7 @@ pub const GUIDELINE_DOCUMENTS: [&str; 2] = ["vol-16-requirements-to-epics", "vol
 pub const MAX_PRD_FILES: usize = 20;
 pub const MAX_PRD_FILE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_PRD_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_PRD_DOCUMENT_INTENTS: usize = 500;
+pub const MAX_PRD_DOCUMENT_INTENTS: usize = 2000;
 const MAX_EXTRACTED_PART_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EXTRACTED_TOTAL_BYTES: usize = MAX_EXTRACTED_PART_BYTES;
 const MAX_EXTRACTED_PARTS: usize = 1024;
@@ -567,17 +567,22 @@ fn html_to_text(input: &str) -> String {
                     } else {
                         out.push_str("\n- ");
                     }
+                } else if matches!(tag_name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+                    if closing {
+                        out.push('\n');
+                    } else {
+                        let level = tag_name[1..].parse::<usize>().unwrap_or(1);
+                        out.push('\n');
+                        for _ in 0..level.max(1) {
+                            out.push('#');
+                        }
+                        out.push(' ');
+                    }
                 } else if matches!(
                     tag_name.as_str(),
                     "br" | "p"
                         | "div"
                         | "tr"
-                        | "h1"
-                        | "h2"
-                        | "h3"
-                        | "h4"
-                        | "h5"
-                        | "h6"
                         | "section"
                         | "article"
                         | "header"
@@ -610,27 +615,158 @@ fn html_to_text(input: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let lines: Vec<&str> = out.lines().map(str::trim).collect();
+    lines.join("\n").trim().to_string()
 }
 
-fn line_blocks(text: &str, locator_prefix: &str, markdown_headings: bool) -> Vec<ExtractedBlock> {
-    let mut blocks = Vec::new();
+fn is_fence_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let compact: String = line
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    compact.len() >= 3 && compact.chars().all(|ch| matches!(ch, '-' | '*' | '_'))
+}
+
+fn is_setext_underline(line: &str) -> bool {
+    let compact: String = line
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    !compact.is_empty()
+        && (compact.chars().all(|ch| ch == '=') || compact.chars().all(|ch| ch == '-'))
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.chars().take_while(|&ch| ch == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return false;
+    }
+    let rest = &trimmed[hashes..];
+    rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace)
+}
+
+fn is_table_separator_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return false;
+    }
+    let mut saw_cell = false;
+    for cell in trimmed.split('|').map(str::trim) {
+        if cell.is_empty() {
+            continue;
+        }
+        saw_cell = true;
+        let core = cell.trim_matches(':');
+        if core.len() < 3 || !core.chars().all(|ch| ch == '-') {
+            return false;
+        }
+    }
+    saw_cell
+}
+
+fn starts_new_block(line: &str) -> bool {
+    let (_, list_like) = strip_list_prefix(line);
+    list_like
+        || line.contains('|')
+        || is_atx_heading(line)
+        || is_horizontal_rule(line)
+        || is_setext_underline(line)
+}
+
+/// Builds logical blocks from line-oriented text. Blank lines delimit
+/// paragraphs, wrapped continuation lines join the open paragraph or list item,
+/// Markdown fences/table delimiter rows/horizontal rules/headings are skipped,
+/// and table rows stay individual blocks.
+fn line_blocks(text: &str, locator_prefix: &str, markdown_syntax: bool) -> Vec<ExtractedBlock> {
+    let mut blocks: Vec<ExtractedBlock> = Vec::new();
+    let mut open: Option<usize> = None;
+    let mut in_fence = false;
     for (line_index, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() {
+            open = None;
             continue;
         }
-        let heading = markdown_headings && line.starts_with('#');
+        if markdown_syntax && is_fence_line(line) {
+            in_fence = !in_fence;
+            open = None;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if markdown_syntax && is_table_separator_row(line) {
+            open = None;
+            continue;
+        }
+        if markdown_syntax && is_setext_underline(line) {
+            if let Some(index) = open
+                && blocks.get(index).is_some_and(|block| {
+                    !block.heading && !starts_new_block(&block.text) && !block.text.contains('|')
+                })
+            {
+                blocks[index].heading = true;
+                open = None;
+                continue;
+            }
+            if is_horizontal_rule(line) {
+                open = None;
+                continue;
+            }
+        }
+        if is_horizontal_rule(line) {
+            open = None;
+            continue;
+        }
+        let heading = markdown_syntax && is_atx_heading(line);
+        if heading {
+            blocks.push(ExtractedBlock {
+                locator: format!("{locator_prefix}:L{}", line_index + 1),
+                text: line.to_string(),
+                explicit_requirement: false,
+                heading: true,
+            });
+            open = None;
+            continue;
+        }
+        let (_, list_like) = strip_list_prefix(line);
+        let is_row = line.contains('|');
+        if list_like || is_row {
+            blocks.push(ExtractedBlock {
+                locator: format!("{locator_prefix}:L{}", line_index + 1),
+                text: line.to_string(),
+                explicit_requirement: false,
+                heading: false,
+            });
+            open = if list_like && !is_row {
+                Some(blocks.len() - 1)
+            } else {
+                None
+            };
+            continue;
+        }
+        if let Some(index) = open
+            && let Some(block) = blocks.get_mut(index)
+        {
+            block.text.push(' ');
+            block.text.push_str(line);
+            continue;
+        }
         blocks.push(ExtractedBlock {
             locator: format!("{locator_prefix}:L{}", line_index + 1),
             text: line.to_string(),
             explicit_requirement: false,
-            heading,
+            heading: false,
         });
+        open = Some(blocks.len() - 1);
     }
     blocks
 }
@@ -731,6 +867,11 @@ fn parse_docx_part(
     let mut paragraph_index = 0usize;
     let mut current = String::new();
     let mut in_text = false;
+    let mut paragraph_heading = false;
+    let is_heading_style = |value: &str| {
+        let lower = value.trim().to_ascii_lowercase();
+        lower.starts_with("heading") || matches!(lower.as_str(), "title" | "subtitle")
+    };
     loop {
         match reader.read_event() {
             Ok(Event::Start(event)) => {
@@ -739,6 +880,16 @@ fn parse_docx_part(
                     in_paragraph = true;
                     paragraph_index += 1;
                     current.clear();
+                    paragraph_heading = false;
+                } else if local == "pstyle" && in_paragraph {
+                    for attr in event.attributes().flatten() {
+                        if local_name(attr.key.as_ref()) == "val"
+                            && let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
+                            && is_heading_style(&value)
+                        {
+                            paragraph_heading = true;
+                        }
+                    }
                 } else if local == "t" && in_paragraph {
                     in_text = true;
                 } else if local == "tab" && in_paragraph {
@@ -749,7 +900,16 @@ fn parse_docx_part(
             }
             Ok(Event::Empty(event)) => {
                 let local = local_name(event.name().as_ref());
-                if local == "tab" && in_paragraph {
+                if local == "pstyle" && in_paragraph {
+                    for attr in event.attributes().flatten() {
+                        if local_name(attr.key.as_ref()) == "val"
+                            && let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
+                            && is_heading_style(&value)
+                        {
+                            paragraph_heading = true;
+                        }
+                    }
+                } else if local == "tab" && in_paragraph {
                     current.push('\t');
                 } else if local == "br" && in_paragraph {
                     current.push('\n');
@@ -773,7 +933,7 @@ fn parse_docx_part(
                             locator: format!("{part}#p{paragraph_index}"),
                             text,
                             explicit_requirement: false,
-                            heading: false,
+                            heading: paragraph_heading,
                         });
                     }
                 }
@@ -1537,9 +1697,10 @@ fn extract_pdf(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdErr
     let normalized = text
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+        .trim()
+        .to_string();
     if normalized.is_empty() {
         return Err(PrdError::Extraction {
             filename: filename.to_string(),
@@ -1601,7 +1762,7 @@ pub fn extract_document_text(filename: &str, bytes: &[u8]) -> Result<ExtractedDo
                     reason: "web document contains no extractable text".to_string(),
                 });
             }
-            let blocks = line_blocks(&extracted, filename, false);
+            let blocks = line_blocks(&extracted, filename, true);
             Ok(ExtractedDocument {
                 text: extracted,
                 blocks,
@@ -1616,18 +1777,23 @@ pub fn extract_document_text(filename: &str, bytes: &[u8]) -> Result<ExtractedDo
 
 fn strip_list_prefix(line: &str) -> (&str, bool) {
     let trimmed = line.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .or_else(|| trimmed.strip_prefix("+ "))
-    {
-        return (rest.trim(), true);
+    if let Some(first) = trimmed.chars().next() {
+        let is_bullet = matches!(
+            first,
+            '-' | '*' | '+' | '•' | '‣' | '◦' | '▪' | '▫' | '–' | '—'
+        );
+        let rest = &trimmed[first.len_utf8()..];
+        if is_bullet && (rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace)) {
+            return (rest.trim(), true);
+        }
     }
     let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
     if !digits.is_empty() {
         let rest = &trimmed[digits.len()..];
-        if let Some(rest) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
-            return (rest.trim(), true);
+        if let Some(after) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))
+            && (after.is_empty() || after.chars().next().is_some_and(char::is_whitespace))
+        {
+            return (after.trim(), true);
         }
     }
     (trimmed, false)
@@ -2483,8 +2649,14 @@ fn generate_prd_evidence_module(
     let mut module = String::new();
     module.push_str(
         "module\nprelude\npublic import Init.Data.List.Basic\npublic import Unicron.PrdDiscovery\n\
+         set_option maxRecDepth 1000000\n\
          @[expose] public section\n\nnamespace UnicronPrdGenerated\nopen Unicron.PrdDiscovery\n\n",
     );
+    let index_by_id: HashMap<&str, (usize, &str)> = intents
+        .iter()
+        .enumerate()
+        .map(|(index, intent)| (intent.id.as_str(), (index, intent.statement.as_str())))
+        .collect();
     module.push_str("def evidence : Evidence := {\n");
     let _ = writeln!(module, "  discoveryId := {},", lean_string(discovery_id));
     module.push_str("  sources := [\n");
@@ -2525,6 +2697,22 @@ fn generate_prd_evidence_module(
             .map(|id| lean_string(id))
             .collect::<Vec<_>>()
             .join(", ");
+        let cover_indexes: Vec<String> = idea
+            .covers
+            .iter()
+            .map(|cover| match index_by_id.get(cover.as_str()) {
+                Some((index, _)) => index.to_string(),
+                None => intents.len().to_string(),
+            })
+            .collect();
+        let cover_statements: Vec<String> = idea
+            .covers
+            .iter()
+            .map(|cover| match index_by_id.get(cover.as_str()) {
+                Some((_, statement)) => lean_string(statement),
+                None => lean_string(""),
+            })
+            .collect();
         let acceptance = idea
             .acceptance
             .iter()
@@ -2533,11 +2721,13 @@ fn generate_prd_evidence_module(
             .join(", ");
         let _ = writeln!(
             module,
-            "    {{ id := {}, title := {}, intent := {}, covers := [{}], acceptance := [{}] }}{comma}",
+            "    {{ id := {}, title := {}, intent := {}, covers := [{}], coverIndexes := [{}], coverStatements := [{}], acceptance := [{}] }}{comma}",
             lean_string(&idea.id),
             lean_string(&idea.title),
             lean_string(&idea.intent),
             covers,
+            cover_indexes.join(", "),
+            cover_statements.join(", "),
             acceptance
         );
     }
@@ -2566,7 +2756,8 @@ fn generate_prd_proof_module() -> String {
         "module\nprelude\npublic import Init.Data.List.Basic\npublic import Unicron.PrdDiscovery\n\
          public import UnicronPrdGenerated\npublic section\n\n",
     );
-    module.push_str("set_option maxRecDepth 100000\n");
+    module.push_str("set_option maxRecDepth 1000000\n");
+    module.push_str("set_option exponentiation.threshold 1000000\n");
     module.push_str("namespace UnicronPrdProofs\nopen Unicron.PrdDiscovery\n");
     for (name, predicate) in [
         ("all_document_intents_covered", "allDocumentIntentsCovered"),
@@ -3315,6 +3506,8 @@ mod tests {
         let digest = sha256_bytes(b"The system SHALL accept Markdown.");
         assert!(evidence.contains(&digest), "{evidence}");
         assert!(evidence.contains("The system SHALL accept Markdown."));
+        assert!(evidence.contains("coverIndexes := [0]"), "{evidence}");
+        assert!(evidence.contains("coverStatements :="), "{evidence}");
         assert!(check.contains("theorem check_coverage_complete"));
         assert!(!check.contains("#print axioms"));
         assert!(!check.contains("import Lean"));
@@ -3399,6 +3592,158 @@ mod tests {
                 .as_deref()
                 .unwrap_or_default()
                 .contains("Lean")
+        );
+    }
+
+    #[test]
+    fn real_lean_verifies_discovery_above_old_intent_bound() {
+        let Some(lean) = prd_lean_bin() else {
+            eprintln!("skipping large real-Lean PRD discovery test: no Lean binary available");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (1..=600)
+            .map(|i| format!("- Requirement {i} SHALL be verified.\n"))
+            .collect::<String>()
+            .into_bytes();
+        let files = vec![PrdFile {
+            filename: "prd.md".to_string(),
+            bytes,
+        }];
+        let prepared = prepare_discovery("prd-600", files, Vec::new()).unwrap();
+        assert_eq!(prepared.manifest.document_intents.len(), 600);
+        for stored in &prepared.source_files {
+            write_discovery_source(root.path(), "prd-600", &stored.stored_path, &stored.bytes)
+                .unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let result = verify_prd_discovery(root.path(), "prd-600", &lean);
+        assert!(
+            result.verified,
+            "error: {:?}, output: {:?}",
+            result.error, result.output
+        );
+        assert_eq!(result.document_intents, 600);
+        assert_eq!(result.ideas, 600);
+    }
+
+    #[test]
+    fn logical_blocks_join_wrapped_lines_and_skip_structural_noise() {
+        let md = "# Overview\n\nThe system SHALL preserve\nwrapped requirement statements\nacross visual lines.\n\n- Users MUST\n  see the active indicator.\n\n```json\n{\"The system SHALL not extract code.\": true}\n```\n\n| Field | Value |\n| --- | :---: |\n| Owner | Team |\n\n---\n\nIntro paragraph\nwithout normative words.\n\nSetext Heading\n==============\n\n• Export audit logs\n"
+            .as_bytes();
+        let doc = extract_document_text("prd.md", md).unwrap();
+        assert!(
+            doc.blocks.iter().any(|block| {
+                block.heading && block.text.trim_start_matches('#').trim() == "Overview"
+            }),
+            "{:?}",
+            doc.blocks
+        );
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|block| block.heading && block.text == "Setext Heading"),
+            "{:?}",
+            doc.blocks
+        );
+        assert!(
+            !doc.blocks
+                .iter()
+                .any(|block| block.text.contains("not extract code")),
+            "{:?}",
+            doc.blocks
+        );
+        assert!(
+            !doc.blocks.iter().any(|block| block.text.contains("---")),
+            "{:?}",
+            doc.blocks
+        );
+
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        let statements: Vec<&str> = intents
+            .iter()
+            .map(|intent| intent.statement.as_str())
+            .collect();
+        assert_eq!(
+            statements,
+            vec![
+                "The system SHALL preserve wrapped requirement statements across visual lines.",
+                "Users MUST see the active indicator.",
+                "| Field | Value |",
+                "| Owner | Team |",
+                "Export audit logs",
+            ]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L3"),
+            "{}",
+            intents[0].locator
+        );
+        let again = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(intents, again);
+    }
+
+    #[test]
+    fn html_and_word_headings_are_excluded_from_intents() {
+        let html = br#"<html><body><h1>Overview</h1><p>Just a plain sentence.</p><h2>Details</h2><p>Second plain sentence.</p></body></html>"#;
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Just a plain sentence.", "Second plain sentence."]
+        );
+
+        let docx = zip_bytes(&[(
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Overview</w:t></w:r></w:p><w:p><w:r><w:t>The system SHALL accept Word uploads.</w:t></w:r></w:p></w:body></w:document>"#,
+        )]);
+        let intents = extract_document_intents("src-02", "prd.docx", &docx).unwrap();
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(
+            intents[0].statement,
+            "The system SHALL accept Word uploads."
+        );
+    }
+
+    #[test]
+    fn raised_intent_limit_accepts_large_discovery_and_refuses_beyond_bound() {
+        let markdown = |count: usize| -> Vec<u8> {
+            (1..=count)
+                .map(|i| format!("- Requirement {i} SHALL hold.\n"))
+                .collect::<String>()
+                .into_bytes()
+        };
+        let prepared = prepare_discovery(
+            "prd-1809",
+            vec![PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: markdown(1809),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(prepared.manifest.document_intents.len(), 1809);
+        assert_eq!(prepared.manifest.ideas.len(), 1809);
+
+        let err = prepare_discovery(
+            "prd-too-many",
+            vec![PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: markdown(MAX_PRD_DOCUMENT_INTENTS + 1),
+            }],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, PrdError::TooManyIntents { count } if *count == MAX_PRD_DOCUMENT_INTENTS + 1),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains(&format!("limit of {MAX_PRD_DOCUMENT_INTENTS}")),
+            "{err}"
         );
     }
 

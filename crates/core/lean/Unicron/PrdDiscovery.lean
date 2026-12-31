@@ -30,6 +30,8 @@ structure IdeaIntent where
   title : String
   intent : String
   covers : List String
+  coverIndexes : List Nat
+  coverStatements : List String
   acceptance : List String
   deriving DecidableEq
 
@@ -40,38 +42,69 @@ structure Evidence where
   ideas : List IdeaIntent
   deriving DecidableEq
 
-def countOccurrences (ids : List String) (target : String) : Nat :=
-  ids.foldl (fun count id => if id == target then count + 1 else count) 0
+-- The evidence generator resolves cover ids to document-intent indexes and
+-- records the covered statements once, so kernel checking is linear in the
+-- number of covers instead of quadratic string scans.
+def pow2 (idx : Nat) : Nat := Nat.pow 2 idx
 
-def Evidence.ideaCovers (e : Evidence) (target : String) : Bool :=
-  e.ideas.any (fun idea => idea.covers.any (fun id => id == target))
+def testBit (mask idx : Nat) : Bool :=
+  (mask / pow2 idx) % 2 == 1
+
+def fullCoverageMask (n : Nat) : Nat :=
+  Nat.pow 2 n - 1
+
+def addCoverBit (mask idx : Nat) : Nat :=
+  if testBit mask idx then
+    mask
+  else
+    mask + pow2 idx
+
+def scanCoverMask (n : Nat) (duplicates : Bool) (mask : Nat) (idx : Nat) : Nat × Bool :=
+  if idx >= n then
+    (mask, false)
+  else
+    let already := testBit mask idx
+    (addCoverBit mask idx, duplicates || already)
+
+def scanIdeaCovers (n : Nat) (acc : Nat × Bool) (idea : IdeaIntent) : Nat × Bool :=
+  idea.coverIndexes.foldl
+    (fun state idx => scanCoverMask n state.2 state.1 idx)
+    acc
+
+def coverageScan (e : Evidence) : Nat × Bool :=
+  e.ideas.foldl (scanIdeaCovers e.documentIntents.length) (0, true)
+
+def unionIdeaCovers (n : Nat) (mask : Nat) (idea : IdeaIntent) : Nat :=
+  idea.coverIndexes.foldl
+    (fun union idx => if idx < n then addCoverBit union idx else union)
+    mask
+
+def coverageUnion (e : Evidence) : Nat :=
+  e.ideas.foldl (unionIdeaCovers e.documentIntents.length) 0
 
 def Evidence.allDocumentIntentsCovered (e : Evidence) : Bool :=
-  e.documentIntents.all (fun intent => e.ideaCovers intent.id)
-
--- Count with `foldl` rather than `flatMap` so the embedded library stays within
--- the minimal `Init.Data.List.Basic` closure (no `Init.Data.List.Impl` needed).
-def countIdeaCovers (ideas : List IdeaIntent) (target : String) : Nat :=
-  ideas.foldl (fun count idea => count + countOccurrences idea.covers target) 0
+  coverageUnion e == fullCoverageMask e.documentIntents.length
 
 def Evidence.allDocumentIntentsCoveredExactlyOnce (e : Evidence) : Bool :=
-  e.documentIntents.all (fun intent => countIdeaCovers e.ideas intent.id == 1)
+  let result := coverageScan e
+  result.2 && result.1 == fullCoverageMask e.documentIntents.length
 
 def Evidence.allCoversKnown (e : Evidence) : Bool :=
-  e.ideas.all (fun idea =>
-    idea.covers.all (fun id =>
-      e.documentIntents.any (fun intent => intent.id == id)))
+  e.ideas.all (fun idea => idea.coverIndexes.all (fun idx => idx < e.documentIntents.length))
 
 def Evidence.allIdeasAtomicNonempty (e : Evidence) : Bool :=
   e.ideas.all (fun idea =>
-    !idea.covers.isEmpty && idea.intent != "" && idea.title != "")
+    !idea.covers.isEmpty &&
+    !idea.coverIndexes.isEmpty &&
+    idea.intent != "" &&
+    idea.title != "")
 
 def Evidence.allIdeaIntentsMatchDocuments (e : Evidence) : Bool :=
   e.ideas.all (fun idea =>
-    idea.covers.all (fun id =>
-      match e.documentIntents.find? (fun intent => intent.id == id) with
-      | some intent => intent.statement == idea.intent && intent.statement != ""
-      | none => false))
+    idea.coverIndexes.length == idea.covers.length &&
+    idea.coverIndexes.length == idea.coverStatements.length &&
+    idea.coverStatements.all (fun statement =>
+      statement != "" && statement == idea.intent))
 
 def Evidence.proofHolds (e : Evidence) : Bool :=
   e.allDocumentIntentsCovered &&
