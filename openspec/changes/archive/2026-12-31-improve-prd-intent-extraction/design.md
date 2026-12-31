@@ -69,14 +69,19 @@ Retain the existing six theorem names and proof lines
 expression layout inside the trusted library and evidence generator:
 
 - Each generated `IdeaIntent` keeps the original string `covers` for binding
-  and adds `coverIndexes : List Nat` and `coverStatements : List String`
-  resolved once from the manifest's document intents. Unknown ids resolve to an
-  out-of-range sentinel (`documentIntents.length`) and statements are empty, so
-  the kernel predicates catch them.
+  and adds `coverIndexes : List Nat`, `coverStatementIds : List Nat`, and
+  `statementId : Nat` resolved once from the manifest's document intents. Every
+  distinct non-empty statement string receives a deterministic numeric id
+  starting at 1 (empty string is 0) shared by intents and ideas. Unknown cover
+  ids resolve to an out-of-range index (`documentIntents.length`) and statement
+  id 0, so the kernel predicates catch them.
 - `allCoversKnown` checks every cover index is below the intent count (linear).
-- `allIdeaIntentsMatchDocuments` checks cover-statements length equals cover
-  indexes length and each statement is non-empty and equal to the idea intent
-  (linear over covers).
+- `allIdeaIntentsMatchDocuments` checks cover-statement-id length equals cover
+  indexes length, the idea statement id is non-zero, and every covered
+  statement id equals the idea statement id (linear numeric comparison over
+  covers). Numeric ids avoid kernel reduction of full `String` equality over
+  every cover, which exhausted Lean's heartbeat budget on real large PRDs even
+  though coverage itself was linear.
 - `allDocumentIntentsCovered` and `allDocumentIntentsCoveredExactlyOnce` fold a
   numeric bitmask over all cover indexes. `pow2`/`testBit` arithmetic over
   `Nat` avoids unavailable bitwise primitives; duplicates or out-of-range

@@ -2652,10 +2652,39 @@ fn generate_prd_evidence_module(
          set_option maxRecDepth 1000000\n\
          @[expose] public section\n\nnamespace UnicronPrdGenerated\nopen Unicron.PrdDiscovery\n\n",
     );
-    let index_by_id: HashMap<&str, (usize, &str)> = intents
+    // Resolve each distinct non-empty statement string to a numeric statement
+    // id once in the trusted generator. The kernel proof can then compare ids
+    // linearly instead of reducing full string equality over every cover.
+    let mut statement_ids: HashMap<&str, usize> = HashMap::new();
+    let mut next_statement_id = 1usize;
+    for intent in intents {
+        if !intent.statement.is_empty() && !statement_ids.contains_key(intent.statement.as_str()) {
+            statement_ids.insert(intent.statement.as_str(), next_statement_id);
+            next_statement_id += 1;
+        }
+    }
+    for idea in ideas {
+        if !idea.intent.is_empty() && !statement_ids.contains_key(idea.intent.as_str()) {
+            statement_ids.insert(idea.intent.as_str(), next_statement_id);
+            next_statement_id += 1;
+        }
+    }
+    let statement_id_of = |statement: &str| -> usize {
+        if statement.is_empty() {
+            0
+        } else {
+            statement_ids.get(statement).copied().unwrap_or(0)
+        }
+    };
+    let index_by_id: HashMap<&str, (usize, usize)> = intents
         .iter()
         .enumerate()
-        .map(|(index, intent)| (intent.id.as_str(), (index, intent.statement.as_str())))
+        .map(|(index, intent)| {
+            (
+                intent.id.as_str(),
+                (index, statement_id_of(&intent.statement)),
+            )
+        })
         .collect();
     module.push_str("def evidence : Evidence := {\n");
     let _ = writeln!(module, "  discoveryId := {},", lean_string(discovery_id));
@@ -2705,14 +2734,15 @@ fn generate_prd_evidence_module(
                 None => intents.len().to_string(),
             })
             .collect();
-        let cover_statements: Vec<String> = idea
+        let cover_statement_ids: Vec<String> = idea
             .covers
             .iter()
             .map(|cover| match index_by_id.get(cover.as_str()) {
-                Some((_, statement)) => lean_string(statement),
-                None => lean_string(""),
+                Some((_, statement_id)) => statement_id.to_string(),
+                None => "0".to_string(),
             })
             .collect();
+        let statement_id = statement_id_of(&idea.intent);
         let acceptance = idea
             .acceptance
             .iter()
@@ -2721,13 +2751,14 @@ fn generate_prd_evidence_module(
             .join(", ");
         let _ = writeln!(
             module,
-            "    {{ id := {}, title := {}, intent := {}, covers := [{}], coverIndexes := [{}], coverStatements := [{}], acceptance := [{}] }}{comma}",
+            "    {{ id := {}, title := {}, intent := {}, covers := [{}], coverIndexes := [{}], coverStatementIds := [{}], statementId := {}, acceptance := [{}] }}{comma}",
             lean_string(&idea.id),
             lean_string(&idea.title),
             lean_string(&idea.intent),
             covers,
             cover_indexes.join(", "),
-            cover_statements.join(", "),
+            cover_statement_ids.join(", "),
+            statement_id,
             acceptance
         );
     }
@@ -3507,7 +3538,8 @@ mod tests {
         assert!(evidence.contains(&digest), "{evidence}");
         assert!(evidence.contains("The system SHALL accept Markdown."));
         assert!(evidence.contains("coverIndexes := [0]"), "{evidence}");
-        assert!(evidence.contains("coverStatements :="), "{evidence}");
+        assert!(evidence.contains("coverStatementIds := [1]"), "{evidence}");
+        assert!(evidence.contains("statementId := 1"), "{evidence}");
         assert!(check.contains("theorem check_coverage_complete"));
         assert!(!check.contains("#print axioms"));
         assert!(!check.contains("import Lean"));

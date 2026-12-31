@@ -31,7 +31,8 @@ structure IdeaIntent where
   intent : String
   covers : List String
   coverIndexes : List Nat
-  coverStatements : List String
+  coverStatementIds : List Nat
+  statementId : Nat
   acceptance : List String
   deriving DecidableEq
 
@@ -102,9 +103,9 @@ def Evidence.allIdeasAtomicNonempty (e : Evidence) : Bool :=
 def Evidence.allIdeaIntentsMatchDocuments (e : Evidence) : Bool :=
   e.ideas.all (fun idea =>
     idea.coverIndexes.length == idea.covers.length &&
-    idea.coverIndexes.length == idea.coverStatements.length &&
-    idea.coverStatements.all (fun statement =>
-      statement != "" && statement == idea.intent))
+    idea.coverIndexes.length == idea.coverStatementIds.length &&
+    idea.statementId != 0 &&
+    idea.coverStatementIds.all (fun id => id == idea.statementId))
 
 def Evidence.proofHolds (e : Evidence) : Bool :=
   e.allDocumentIntentsCovered &&
