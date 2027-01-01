@@ -322,6 +322,35 @@ mod tests {
             other => panic!("expected tool part, got {other:?}"),
         }
     }
+
+    #[test]
+    fn browser_e2e_display_validity_matches_complete_gate_checks() {
+        let mut suite = super::SuiteResultDto {
+            passed: true,
+            summary: "browser e2e passed".to_string(),
+            output_ref: Some("openspec/changes/x/evidence/e2e.log".to_string()),
+            status: "executed".to_string(),
+            evidence: vec!["openspec/changes/x/evidence/e2e.log".to_string()],
+            residual_risk: None,
+            browser_engine: Some("chromium".to_string()),
+            browser_runner_evidence: Some(
+                "openspec/changes/x/evidence/browser-runner.log".to_string(),
+            ),
+        };
+        assert!(suite.is_valid_executed_browser_e2e());
+        suite.browser_engine = Some("   ".to_string());
+        assert!(!suite.is_valid_executed_browser_e2e());
+        suite.browser_engine = Some("chromium".to_string());
+        suite.browser_runner_evidence = Some("../escape.log".to_string());
+        assert!(!suite.is_valid_executed_browser_e2e());
+        suite.browser_runner_evidence =
+            Some("openspec/changes/x/evidence/browser-runner.log".to_string());
+        suite.output_ref = None;
+        assert!(!suite.is_valid_executed_browser_e2e());
+        suite.output_ref = Some("openspec/changes/x/evidence/e2e.log".to_string());
+        suite.summary = "  ".to_string();
+        assert!(!suite.is_valid_executed_browser_e2e());
+    }
 }
 
 /// One recorded suite's result in the drill-down (the verifier's
@@ -347,6 +376,34 @@ pub struct SuiteResultDto {
     /// Repository-relative browser-runner evidence for executed browser E2E.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_runner_evidence: Option<String>,
+}
+
+impl SuiteResultDto {
+    /// Mirrors the Definition-of-Done gate's complete validity checks for an
+    /// executed browser E2E suite; the board only claims the suite passed when
+    /// the gate would also accept it.
+    pub fn is_valid_executed_browser_e2e(&self) -> bool {
+        self.status == "executed"
+            && self.passed
+            && !self.summary.trim().is_empty()
+            && !self.evidence.is_empty()
+            && self
+                .evidence
+                .iter()
+                .all(|path| unicron_core::is_repo_relative_path(path))
+            && self
+                .output_ref
+                .as_deref()
+                .is_some_and(unicron_core::is_repo_relative_path)
+            && self
+                .browser_engine
+                .as_deref()
+                .is_some_and(|engine| !engine.trim().is_empty())
+            && self
+                .browser_runner_evidence
+                .as_deref()
+                .is_some_and(unicron_core::is_repo_relative_path)
+    }
 }
 
 /// The recorded test results the Definition-of-done gate consumed — a wire

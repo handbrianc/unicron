@@ -1,0 +1,16 @@
+{
+  "schema": "1",
+  "environment": "Compose fixture execution environment: Rust toolchain with cargo available",
+  "tools": [
+    {
+      "name": "cargo",
+      "available": true,
+      "path": "/usr/bin/cargo",
+      "version": "cargo 1.97.0",
+      "probe_command": "cargo --version",
+      "exit_code": 0,
+      "probe_output": "cargo 1.97.0 (stub compose fixture)\n"
+    }
+  ],
+  "missing_required": []
+}

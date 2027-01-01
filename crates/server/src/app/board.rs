@@ -3441,12 +3441,7 @@ fn detail_view(
         .test_results
         .as_ref()
         .and_then(|results| results.e2e.as_ref())
-        .is_some_and(|suite| {
-            suite.status == "executed"
-                && suite.passed
-                && suite.browser_engine.is_some()
-                && suite.browser_runner_evidence.is_some()
-        });
+        .is_some_and(SuiteResultDto::is_valid_executed_browser_e2e);
     let browser_verification_section = browser_verification_view(
         browser_facing,
         browser_e2e_passed,

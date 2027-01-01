@@ -1718,6 +1718,14 @@ fn cache_project_preflight_from_change(root: &Path, change_id: &str) {
     let Some(preflight) = read_environment_preflight(root, change_id) else {
         return;
     };
+    if let Err(error) = unicron_config::ensure_project_memory_git_exclude(root) {
+        warn!(
+            project = %root.display(),
+            change = %change_id,
+            "failed to install git exclusion for shared project preflight cache: {error}"
+        );
+        return;
+    }
     if let Err(error) = write_project_preflight(root, &preflight) {
         warn!(
             project = %root.display(),
@@ -2110,6 +2118,12 @@ pub trait HostToolProvisioner: Send + Sync {
         &'a self,
         tool: &'a str,
     ) -> BoxFuture<'a, Result<HostToolInstallOutcome, String>>;
+
+    /// Read-only host probe used when the canonical preflight has no entry for
+    /// a requested tool: `Ok(true)` means the executable is available,
+    /// `Ok(false)` means the host confirms it is absent, and `Err` means the
+    /// host probe could not establish either. Never installs anything.
+    fn probe_tool<'a>(&'a self, tool: &'a str) -> BoxFuture<'a, Result<bool, String>>;
 }
 
 /// Tuning for a [`RoleRunner`].
@@ -3173,9 +3187,17 @@ where
                     &change_id,
                     "test-results.json",
                 )
-                && let Some(results) = &mut ticket.test_results
             {
-                unicron_core::openspec_fs::rebase_test_results(results, &change_id, &dir);
+                if let Some(results) = &mut ticket.test_results {
+                    unicron_core::openspec_fs::rebase_test_results(results, &change_id, &dir);
+                }
+                if let Some(verification) = &mut ticket.browser_verification {
+                    unicron_core::openspec_fs::rebase_browser_verification(
+                        verification,
+                        &change_id,
+                        &dir,
+                    );
+                }
             }
         }
 
@@ -4037,37 +4059,51 @@ where
                         role,
                         ticket.status,
                         "host_tool_validation",
-                        Some(handle.session_id),
+                        Some(handle.session_id.clone()),
                         summary.clone(),
-                        RoleOutcome::failed(Some(tool.clone()), summary, Vec::new()),
+                        RoleOutcome::failed(Some(handle.session_id), summary, Vec::new()),
                     );
                 }
                 let preflight = preflight_for_ticket(ticket, self.root_for(ticket).as_deref());
-                let available = preflight
+                let mut available = preflight
                     .as_ref()
                     .is_some_and(|preflight| preflight.is_available(&tool));
+                // A missing-required entry is sufficient evidence even when
+                // the preflight carries no probed entry for the executable.
+                let mut missing_evidence = preflight
+                    .as_ref()
+                    .is_some_and(|preflight| preflight.is_missing(&tool));
+                let mut probe_error: Option<String> = None;
+                if !available && !missing_evidence {
+                    if let Some(provisioner) = self.host_tools.as_ref() {
+                        match provisioner.probe_tool(&tool).await {
+                            Ok(true) => available = true,
+                            Ok(false) => missing_evidence = true,
+                            Err(error) => probe_error = Some(error),
+                        }
+                    }
+                }
                 if available {
-                    // Preflight records the executable available: never
-                    // escalate an installation; resolve as already available.
+                    // Preflight or a read-only host probe confirms availability:
+                    // never escalate an installation.
                     RoleOutcome::host_tool_ready(handle.session_id, tool)
                 } else {
-                    // A missing-required entry is sufficient evidence even when
-                    // the preflight carries no probed entry for the executable.
-                    let missing_evidence = preflight
-                        .as_ref()
-                        .is_some_and(|preflight| preflight.is_missing(&tool));
                     if !missing_evidence {
+                        let probe_detail = probe_error
+                            .as_deref()
+                            .map(|error| format!("; targeted host probe failed: {error}"))
+                            .unwrap_or_default();
                         let summary = format!(
-                            "host tool request `{tool}` rejected by the executable-name and                              preflight rule: the canonical environment preflight does not                              record `{tool}` unavailable and no targeted host probe confirms                              its absence"
+                            "host tool request `{tool}` rejected by the executable-name and preflight rule: the canonical environment preflight does not record `{tool}` unavailable and no targeted host probe confirms its absence{probe_detail}"
                         );
                         return failed_step(
                             audit,
                             role,
                             ticket.status,
                             "host_tool_validation",
-                            Some(handle.session_id),
+                            Some(handle.session_id.clone()),
                             summary.clone(),
-                            RoleOutcome::failed(Some(tool.clone()), summary, Vec::new()),
+                            RoleOutcome::failed(Some(handle.session_id), summary, Vec::new()),
                         );
                     }
                     // The preflight names every executable it identified as
@@ -4439,6 +4475,7 @@ mod tests {
 
     struct FakeHostToolProvisioner {
         reply: Result<HostToolInstallOutcome, String>,
+        probe_reply: Result<bool, String>,
         requested: Arc<Mutex<Vec<String>>>,
     }
 
@@ -4452,10 +4489,21 @@ mod tests {
                 self.reply.clone()
             })
         }
+
+        fn probe_tool<'a>(&'a self, _tool: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async move { self.probe_reply.clone() })
+        }
     }
 
     fn host_tool_runner(
         reply: Result<HostToolInstallOutcome, String>,
+    ) -> (TestRunner, Arc<Mutex<Vec<String>>>) {
+        host_tool_runner_with_probe(reply, Err("host probe not configured".to_string()))
+    }
+
+    fn host_tool_runner_with_probe(
+        reply: Result<HostToolInstallOutcome, String>,
+        probe_reply: Result<bool, String>,
     ) -> (TestRunner, Arc<Mutex<Vec<String>>>) {
         let requested = Arc::new(Mutex::new(Vec::new()));
         let runner = RoleRunner::new(
@@ -4469,6 +4517,7 @@ mod tests {
                 lifecycle: passing_lifecycle_option(),
                 host_tools: Some(Arc::new(FakeHostToolProvisioner {
                     reply,
+                    probe_reply,
                     requested: requested.clone(),
                 })),
                 ..RunnerOptions::default()
@@ -4494,6 +4543,10 @@ mod tests {
                     None => Err(format!("unexpected host tool install request `{tool}`")),
                 }
             })
+        }
+
+        fn probe_tool<'a>(&'a self, _tool: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async move { Err("host probe not configured".to_string()) })
         }
     }
 
@@ -13921,6 +13974,72 @@ mod tests {
             Some("host_tool_validation")
         );
         assert!(runner.queue().receive().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn host_tool_absent_from_preflight_uses_read_only_probe_for_install_approval() {
+        let request = host_tool_plan("zip", "sudo apt-get install -y zip");
+        let (runner, requested) = host_tool_runner_with_probe(
+            Ok(HostToolInstallOutcome::ApprovalRequired(request.clone())),
+            Ok(false),
+        );
+        let ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket.clone()).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "packaging failed\nunicron-verdict: host-tool-missing: zip",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Blocked);
+        let blocked = saved.blocked.as_ref().expect("blocked");
+        assert_eq!(blocked.case, EscalationCase::HostToolInstallation);
+        assert_eq!(blocked.host_tool, Some(request));
+        assert_eq!(*requested.lock().unwrap(), vec!["zip".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn host_tool_probe_available_resolves_without_install_or_failure() {
+        let (runner, requested) =
+            host_tool_runner_with_probe(Err("must not be called".into()), Ok(true));
+        let ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket.clone()).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "packaging failed\nunicron-verdict: host-tool-missing: zip",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Implementing);
+        assert_eq!(saved.consecutive_failures, 0);
+        assert!(saved.failure_history.is_empty());
+        assert!(saved.blocked.is_none());
+        assert!(requested.lock().unwrap().is_empty());
+        let audit = latest_step_audit(&saved);
+        assert_eq!(audit.failure_stage, None);
+        let retried = runner
+            .queue()
+            .receive()
+            .await
+            .unwrap()
+            .expect("same-status retry trigger");
+        assert_eq!(retried.ticket_id, ticket_id);
+        assert_eq!(retried.status, Status::Implementing);
+        assert_eq!(retried.role, Some(ActorRole::Implementer));
     }
 
     #[test]

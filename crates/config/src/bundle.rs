@@ -241,6 +241,26 @@ impl BundleManifest {
                         omitted.push(BundlePiece::from_piece(piece));
                     }
                 } else {
+                    let covers_base = universal_refs.iter().any(|base| {
+                        piece.document == base.document
+                            && piece.line_start <= base.line_start
+                            && piece.line_end >= base.line_end
+                    });
+                    if covers_base {
+                        return Err(format!(
+                            "bestpractices role bundle `{role}` piece `{}` contains universal piece `{}`; resolve the overlapping manifest selection or remove one side",
+                            piece.id,
+                            universal_refs
+                                .iter()
+                                .find(|base| {
+                                    piece.document == base.document
+                                        && piece.line_start <= base.line_start
+                                        && piece.line_end >= base.line_end
+                                })
+                                .map(|base| base.id.as_str())
+                                .unwrap_or("unknown")
+                        ));
+                    }
                     kept.push(BundlePiece::from_piece(piece));
                 }
             }
@@ -425,6 +445,17 @@ mod tests {
         assert_eq!(resolved.universal[0].id, "vol-01-code#1-scope");
         assert!(resolved.roles["implementer"].pieces.is_empty());
         assert_eq!(resolved.roles["implementer"].omitted.len(), 2);
+    }
+
+    #[test]
+    fn role_piece_containing_a_universal_descendant_is_rejected() {
+        let library = library();
+        let manifest = BundleManifest::parse(
+            r#"{"schema":1,"universal":["vol-01-code#1-1-clarity"],"roles":{"implementer":["vol-01-code#1-scope"]}}"#,
+        )
+        .expect("parse manifest");
+        let error = manifest.resolve(&library).unwrap_err();
+        assert!(error.contains("contains universal piece"), "{error}");
     }
 
     #[test]

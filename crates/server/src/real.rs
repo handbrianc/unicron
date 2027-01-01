@@ -175,6 +175,16 @@ fn is_manual_install_guidance(error: &str) -> bool {
 }
 
 impl HostToolProvisioner for ServerHostToolProvisioner {
+    fn probe_tool<'a>(&'a self, tool: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            match self.backend.probe(tool).await {
+                Ok(probe) => Ok(probe.available),
+                Err(error) if is_manual_install_guidance(&error) => Ok(false),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
     fn request_tool_install<'a>(
         &'a self,
         tool: &'a str,
@@ -354,6 +364,8 @@ pub async fn start(
     }
     let host_tools: Arc<dyn crate::hosttools::HostToolBackend> = configured_host_tools
         .unwrap_or_else(|| Arc::new(crate::hosttools::DirectHostToolBackend::new()));
+    let human_actions =
+        crate::state::HumanActionAuth::from_env().map_err(|error| anyhow::anyhow!(error))?;
     let services = AppServices {
         tickets: Arc::new(PgTicketRepository::new(pool.clone())),
         sessions: Arc::new(OpenCodeSessionGateway::new(
@@ -387,6 +399,7 @@ pub async fn start(
         terminal_enabled,
         terminal_allowed_hosts,
         host_tools: host_tools.clone(),
+        human_actions,
     };
 
     // The shutdown watch stays open for the process lifetime: the sender

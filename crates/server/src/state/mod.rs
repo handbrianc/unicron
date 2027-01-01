@@ -138,6 +138,97 @@ pub const FANOUT_CAPACITY: usize = 256;
 /// by the API's approve default and the server functions.
 pub const DASHBOARD_ACTOR: &str = "dashboard";
 
+/// Human-authorized credentials for sensitive manual actions (browser
+/// verification sign-off/waiver). A credential maps to the human actor name
+/// recorded in the audit trail; role sessions never receive these values.
+/// Production loads `UNICRON_HUMAN_CREDENTIALS` as comma-separated
+/// `actor=credential` entries.
+#[derive(Clone, Debug, Default)]
+pub struct HumanActionAuth {
+    grants: Arc<std::sync::RwLock<Vec<HumanActionGrant>>>,
+}
+
+#[derive(Clone, Debug)]
+struct HumanActionGrant {
+    actor: String,
+    credential: String,
+}
+
+impl HumanActionAuth {
+    /// Parses `UNICRON_HUMAN_CREDENTIALS` (`actor=credential,...`). Missing or
+    /// blank means no human actions are authorized (fail closed).
+    pub fn from_env() -> Result<Self, String> {
+        let raw = match std::env::var("UNICRON_HUMAN_CREDENTIALS") {
+            Ok(raw) if !raw.trim().is_empty() => raw,
+            Ok(_) => return Ok(Self::default()),
+            Err(std::env::VarError::NotPresent) => return Ok(Self::default()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("UNICRON_HUMAN_CREDENTIALS must be valid UTF-8".to_string());
+            }
+        };
+        let auth = Self::default();
+        for entry in raw.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let Some((actor, credential)) = entry.split_once('=') else {
+                return Err(
+                    "UNICRON_HUMAN_CREDENTIALS entries must use `actor=credential`".to_string(),
+                );
+            };
+            let actor = actor.trim();
+            let credential = credential.trim();
+            if actor.is_empty() || credential.len() < 16 {
+                return Err(
+                    "UNICRON_HUMAN_CREDENTIALS requires a non-empty actor and a credential of at least 16 characters"
+                        .to_string(),
+                );
+            }
+            auth.grant(actor, credential);
+        }
+        Ok(auth)
+    }
+
+    /// Registers one human credential/actor grant. Used by configuration and
+    /// tests; duplicate actor names are allowed with distinct credentials.
+    pub fn grant(&self, actor: impl Into<String>, credential: impl Into<String>) {
+        let actor = actor.into().trim().to_string();
+        let credential = credential.into().trim().to_string();
+        if actor.is_empty() || credential.is_empty() {
+            return;
+        }
+        if let Ok(mut grants) = self.grants.write() {
+            grants.push(HumanActionGrant { actor, credential });
+        }
+    }
+
+    /// Returns the actor bound to `presented`, or `None` when the credential
+    /// does not authorize a human action.
+    pub fn authorize(&self, presented: &str) -> Option<String> {
+        let presented = presented.trim();
+        if presented.is_empty() {
+            return None;
+        }
+        let grants = self.grants.read().ok()?;
+        grants
+            .iter()
+            .find(|grant| constant_time_eq(grant.credential.as_bytes(), presented.as_bytes()))
+            .map(|grant| grant.actor.clone())
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in left.iter().zip(right.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
 /// Reconnect backoff for the OpenCode relay.
 pub const RELAY_BACKOFF: Duration = Duration::from_secs(5);
 
@@ -295,6 +386,9 @@ pub struct AppServices {
     /// the in-process local host backend). Tests overwrite this with a
     /// deterministic double.
     pub host_tools: Arc<dyn crate::hosttools::HostToolBackend>,
+    /// Human-authorized credentials for sensitive manual actions. Empty by
+    /// default in tests; production loads `UNICRON_HUMAN_CREDENTIALS`.
+    pub human_actions: HumanActionAuth,
 }
 
 /// Resolves the terminal Host/Origin allowlist from the environment plus the
@@ -358,6 +452,7 @@ impl AppServices {
             terminal_enabled,
             terminal_allowed_hosts,
             host_tools: Arc::new(crate::hosttools::DirectHostToolBackend::new()),
+            human_actions: HumanActionAuth::from_env().map_err(|error| anyhow::anyhow!(error))?,
         })
     }
 
@@ -615,6 +710,17 @@ impl AppServices {
         self.auto_approve_enabled_raw()
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))
+    }
+
+    /// Derives the human actor from a presented credential, refusing with
+    /// `unauthorized` when the credential is missing or unknown.
+    pub fn authorize_human_action(&self, credential: &str) -> Result<String, MutationError> {
+        self.human_actions.authorize(credential).ok_or_else(|| {
+            MutationError::new(
+                "unauthorized",
+                "a valid human authorization credential is required for this action",
+            )
+        })
     }
 
     /// Drill-down data for one ticket: proposal and supplemental docs are

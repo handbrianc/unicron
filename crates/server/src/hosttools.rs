@@ -2434,6 +2434,8 @@ mod tests {
             "my_tool",
             "a.b+c-d",
             "x",
+            "dotnet",
+            "nodejs",
         ] {
             assert!(is_valid_tool_name(valid), "expected `{valid}` valid");
             assert!(
@@ -2458,7 +2460,6 @@ mod tests {
             ("Zip", "identifier"),
             ("GnuWin32.Tar", "identifier"),
             ("Rust", "language"),
-            ("nodejs", "language"),
             ("browser", "capability"),
             ("default-jdk-headless", "package"),
             ("wasm32-unknown-unknown", "target"),
@@ -3007,7 +3008,6 @@ mod tests {
             ("wasm32-unknown-unknown", "target"),
             ("x86_64-unknown-linux-gnu", "target"),
             ("Rust", "language"),
-            ("nodejs", "language"),
             ("python 3.12", "path separators or whitespace"),
             ("tar/zip", "path separators"),
             ("1.2.3", "version"),

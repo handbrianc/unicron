@@ -148,6 +148,7 @@ fn services_with(
 ) -> AppServices {
     AppServices {
         tickets: Arc::new(repo),
+        human_actions: Default::default(),
         sessions: Arc::new(InMemorySessionGateway::new()),
         session_store: Arc::new(InMemorySessionStore::new()),
         transcripts: Arc::new(InMemoryTranscriptStore::new()),

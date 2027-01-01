@@ -76,6 +76,7 @@ fn test_app(project: &Path) -> TestApp {
     let triggers = Arc::new(RecordingSink::default());
     let services = AppServices {
         tickets: Arc::new(InMemoryTicketRepository::new()),
+        human_actions: Default::default(),
         sessions: Arc::new(InMemorySessionGateway::new()),
         session_store: Arc::new(InMemorySessionStore::new()),
         transcripts: Arc::new(InMemoryTranscriptStore::new()),

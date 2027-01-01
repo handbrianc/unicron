@@ -31,6 +31,10 @@ pub const LOOKUP_LIBRARY_DIR: &str = ".unicron/bestpractices";
 pub const LOOKUP_LIBRARY_PATH: &str = ".unicron/bestpractices/library.md";
 /// Anchored git exclude pattern installed for the lookup library.
 pub const LOOKUP_LIBRARY_EXCLUDE_ENTRY: &str = "/.unicron/bestpractices/";
+/// Project-relative path of the shared environment-preflight cache.
+pub const PROJECT_PREFLIGHT_CACHE_PATH: &str = ".unicron/environment-preflight.json";
+/// Anchored git exclude pattern installed for the shared preflight cache.
+pub const PROJECT_PREFLIGHT_EXCLUDE_ENTRY: &str = "/.unicron/environment-preflight.json";
 /// Current project-memory metadata schema version.
 pub const PROJECT_MEMORY_SCHEMA: u32 = 2;
 
@@ -40,6 +44,7 @@ const LOOKUP_METADATA_PREFIX: &str = "<!-- unicron:bestpractices-lookup ";
 const LOOKUP_METADATA_SUFFIX: &str = " -->";
 const UNANCHORED_PROJECT_MEMORY_EXCLUDE_ENTRY: &str = ".unicron/memory/";
 const UNANCHORED_LOOKUP_EXCLUDE_ENTRY: &str = ".unicron/bestpractices/";
+const UNANCHORED_PROJECT_PREFLIGHT_EXCLUDE_ENTRY: &str = ".unicron/environment-preflight.json";
 const REMOTE_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn default_memory_scope() -> String {
@@ -646,6 +651,10 @@ pub fn ensure_project_memory_git_exclude(project: &Path) -> Result<(), String> {
     push_entry(
         LOOKUP_LIBRARY_EXCLUDE_ENTRY,
         UNANCHORED_LOOKUP_EXCLUDE_ENTRY,
+    );
+    push_entry(
+        PROJECT_PREFLIGHT_EXCLUDE_ENTRY,
+        UNANCHORED_PROJECT_PREFLIGHT_EXCLUDE_ENTRY,
     );
     if let Some(parent) = exclude.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
@@ -1436,7 +1445,7 @@ mod tests {
         let first = std::fs::read_to_string(&exclude).unwrap();
         assert_eq!(
             first,
-            "# existing\n*.log\n/.unicron/memory/\n/.unicron/bestpractices/\n"
+            "# existing\n*.log\n/.unicron/memory/\n/.unicron/bestpractices/\n/.unicron/environment-preflight.json\n"
         );
         assert_eq!(first.matches(PROJECT_MEMORY_EXCLUDE_ENTRY).count(), 1);
 
@@ -1447,7 +1456,7 @@ mod tests {
         ensure_project_memory_git_exclude(project.path()).expect("alternate entry");
         assert_eq!(
             std::fs::read_to_string(&exclude).unwrap(),
-            ".unicron/memory/\n/.unicron/bestpractices/\n"
+            ".unicron/memory/\n/.unicron/bestpractices/\n/.unicron/environment-preflight.json\n"
         );
     }
 

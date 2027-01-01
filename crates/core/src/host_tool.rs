@@ -11,8 +11,6 @@ const NON_EXECUTABLE_NAMES: &[&str] = &[
     "typescript",
     "javascript",
     "csharp",
-    "dotnet",
-    "nodejs",
     "wasm",
     "webassembly",
     "browser",
@@ -161,7 +159,9 @@ mod tests {
 
     #[test]
     fn accepts_executable_basenames_and_rejects_non_executables() {
-        for valid in ["zip", "tar", "git", "python3", "git-lfs", "java", "mvn"] {
+        for valid in [
+            "zip", "tar", "git", "python3", "git-lfs", "java", "mvn", "dotnet", "nodejs",
+        ] {
             assert!(validate_host_tool_name(valid).is_ok(), "{valid}");
         }
         for (invalid, expected) in [

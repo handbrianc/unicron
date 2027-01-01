@@ -1494,11 +1494,12 @@ esac
         assert_eq!(
             exclude,
             format!(
-                "# existing\n*.log\n{}\n{}\n",
+                "# existing\n*.log\n{}\n{}\n{}\n",
                 unicron_config::PROJECT_MEMORY_EXCLUDE_ENTRY,
-                unicron_config::LOOKUP_LIBRARY_EXCLUDE_ENTRY
+                unicron_config::LOOKUP_LIBRARY_EXCLUDE_ENTRY,
+                unicron_config::PROJECT_PREFLIGHT_EXCLUDE_ENTRY
             ),
-            "backfill adds memory and lookup exclusions without dropping or duplicating lines"
+            "backfill adds memory, lookup, and preflight exclusions without dropping or duplicating lines"
         );
         let second = bootstrap.ensure(&project).await.expect("second backfill");
         assert!(second.performed.is_empty(), "{second:?}");

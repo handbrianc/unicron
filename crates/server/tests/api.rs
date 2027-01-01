@@ -338,6 +338,7 @@ fn project_app_with_host_tools(
         bootstrap.clone();
     let services = AppServices {
         tickets: Arc::new(InMemoryTicketRepository::new()),
+        human_actions: Default::default(),
         sessions: Arc::new(InMemorySessionGateway::new()),
         session_store: Arc::new(InMemorySessionStore::new()),
         transcripts: transcripts.clone(),
@@ -441,17 +442,26 @@ async fn get(app: &TestApp, uri: &str) -> (StatusCode, Value) {
 }
 
 async fn post(app: &TestApp, uri: &str, body: Value) -> (StatusCode, Value) {
+    post_with_bearer(app, uri, body, None).await
+}
+
+async fn post_with_bearer(
+    app: &TestApp,
+    uri: &str,
+    body: Value,
+    bearer: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(bearer) = bearer {
+        builder = builder.header("authorization", format!("Bearer {bearer}"));
+    }
     let response = app
         .router
         .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(uri)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(builder.body(Body::from(body.to_string())).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -2885,6 +2895,7 @@ async fn a_storage_failure_between_read_and_publish_emits_no_trigger() {
     let sink = Arc::new(RecordingSink::default());
     let services = AppServices {
         tickets: repo.clone(),
+        human_actions: Default::default(),
         sessions: Arc::new(InMemorySessionGateway::new()),
         session_store: Arc::new(InMemorySessionStore::new()),
         transcripts: Arc::new(InMemoryTranscriptStore::new()),
@@ -4412,6 +4423,7 @@ async fn a_failed_persistence_can_be_retried_even_if_it_committed() {
         });
         let services = AppServices {
             tickets: Arc::new(InMemoryTicketRepository::new()),
+            human_actions: Default::default(),
             sessions: Arc::new(InMemorySessionGateway::new()),
             session_store: Arc::new(InMemorySessionStore::new()),
             transcripts: Arc::new(InMemoryTranscriptStore::new()),
@@ -4497,6 +4509,7 @@ async fn a_resumed_create_preserves_the_folder_when_bootstrap_fails() {
         let bootstrap = Arc::new(TestBootstrap::default());
         let services = AppServices {
             tickets: Arc::new(InMemoryTicketRepository::new()),
+            human_actions: Default::default(),
             sessions: Arc::new(InMemorySessionGateway::new()),
             session_store: Arc::new(InMemorySessionStore::new()),
             transcripts: Arc::new(InMemoryTranscriptStore::new()),
@@ -4575,6 +4588,7 @@ async fn a_resumed_create_preserves_the_folder_when_bootstrap_fails() {
 fn restarted_services(app: &TestApp) -> AppServices {
     AppServices {
         tickets: app.services.tickets.clone(),
+        human_actions: Default::default(),
         sessions: app.services.sessions.clone(),
         session_store: app.services.session_store.clone(),
         transcripts: app.services.transcripts.clone(),
@@ -5972,16 +5986,50 @@ async fn browser_verification_human_action_records_signoff_and_waiver_with_audit
     assert_eq!(status, StatusCode::CREATED, "{ticket}");
     let id = ticket["id"].as_str().unwrap().to_string();
 
+    let alice_credential = "alice-human-credential-0001";
+    let dashboard_credential = "dashboard-human-credential-0001";
+    app.services.human_actions.grant("alice", alice_credential);
+    app.services
+        .human_actions
+        .grant("dashboard", dashboard_credential);
+
+    // Missing or unknown human credentials are refused before recording.
+    let (status, refusal) = post(
+        &app,
+        &format!("/api/tickets/{id}/browser-verification"),
+        json!({
+            "status": "manual_smoke_passed",
+            "summary": "clicked without authorization",
+            "evidence_path": "openspec/changes/browser-change/evidence/manual-smoke.md"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{refusal}");
+    assert_eq!(refusal["code"], "unauthorized", "{refusal}");
+    let (status, refusal) = post_with_bearer(
+        &app,
+        &format!("/api/tickets/{id}/browser-verification"),
+        json!({
+            "status": "waived",
+            "summary": "unknown credential",
+            "waiver_reason": "staging environment has no browser runner"
+        }),
+        Some("not-a-real-human-credential"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{refusal}");
+    assert_eq!(refusal["code"], "unauthorized", "{refusal}");
+
     let mut events = app.services.fanout.subscribe();
-    let (status, body) = post(
+    let (status, body) = post_with_bearer(
         &app,
         &format!("/api/tickets/{id}/browser-verification"),
         json!({
             "status": "manual_smoke_passed",
             "summary": "  clicked through checkout  ",
-            "evidence_path": "openspec/changes/browser-change/evidence/manual-smoke.md",
-            "recorded_by": "alice"
+            "evidence_path": "openspec/changes/browser-change/evidence/manual-smoke.md"
         }),
+        Some(alice_credential),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -6031,17 +6079,17 @@ async fn browser_verification_human_action_records_signoff_and_waiver_with_audit
     assert_eq!(audit.1, "browser verification manual_smoke_passed");
     assert_eq!(audit.2, unicron_core::ActionOutcome::Succeeded);
 
-    // Waiver with a blank actor defaults to the dashboard human identity.
+    // The actor is derived from the credential presented for the waiver.
     let mut events = app.services.fanout.subscribe();
-    let (status, body) = post(
+    let (status, body) = post_with_bearer(
         &app,
         &format!("/api/tickets/{id}/browser-verification"),
         json!({
             "status": "waived",
             "summary": "  waiver approved  ",
-            "waiver_reason": "  staging environment has no browser runner  ",
-            "recorded_by": "   "
+            "waiver_reason": "  staging environment has no browser runner  "
         }),
+        Some(dashboard_credential),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -6125,6 +6173,8 @@ async fn browser_verification_rejects_invalid_fields_unknown_status_and_non_brow
     let (_dir, project) = tmp_project();
     write_browser_facing_change(&project, "browser-change");
     let app = test_app(&project);
+    let credential = "reviewer-human-credential-0001";
+    app.services.human_actions.grant("alice", credential);
     let (status, ticket) = post(
         &app,
         "/api/tickets",
@@ -6201,17 +6251,18 @@ async fn browser_verification_rejects_invalid_fields_unknown_status_and_non_brow
             }),
         ),
     ] {
-        let (status, refusal) = post(
+        let (status, refusal) = post_with_bearer(
             &app,
             &format!("/api/tickets/{id}/browser-verification"),
             body,
+            Some(credential),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {refusal}");
         assert_eq!(refusal["code"], "invalid_input", "{case}: {refusal}");
     }
 
-    let (status, refusal) = post(
+    let (status, refusal) = post_with_bearer(
         &app,
         &format!("/api/tickets/{id}/browser-verification"),
         json!({
@@ -6219,6 +6270,7 @@ async fn browser_verification_rejects_invalid_fields_unknown_status_and_non_brow
             "summary": "unknown status",
             "evidence_path": "openspec/changes/browser-change/evidence/smoke.md"
         }),
+        Some(credential),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
@@ -6249,7 +6301,7 @@ async fn browser_verification_rejects_invalid_fields_unknown_status_and_non_brow
     .await;
     assert_eq!(status, StatusCode::CREATED, "{raw}");
     let raw_id = raw["id"].as_str().unwrap();
-    let (status, refusal) = post(
+    let (status, refusal) = post_with_bearer(
         &app,
         &format!("/api/tickets/{raw_id}/browser-verification"),
         json!({
@@ -6257,6 +6309,7 @@ async fn browser_verification_rejects_invalid_fields_unknown_status_and_non_brow
             "summary": "clicked through checkout",
             "evidence_path": "openspec/changes/browser-change/evidence/smoke.md"
         }),
+        Some(credential),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
@@ -6276,6 +6329,8 @@ async fn agent_browser_signoff_text_is_not_human_decision_and_human_action_satis
     let (_dir, project) = tmp_project();
     write_browser_facing_change(&project, "browser-change");
     let app = test_app(&project);
+    let credential = "carol-human-credential-0001";
+    app.services.human_actions.grant("carol", credential);
     let (status, ticket) = post(
         &app,
         "/api/tickets",
@@ -6330,15 +6385,15 @@ async fn agent_browser_signoff_text_is_not_human_decision_and_human_action_satis
     assert!(detail["browser_verification"].is_null(), "{detail}");
 
     // Human manual-smoke sign-off satisfies the browser-verification gate.
-    let (status, body) = post(
+    let (status, body) = post_with_bearer(
         &app,
         &format!("/api/tickets/{id}/browser-verification"),
         json!({
             "status": "manual_smoke_passed",
             "summary": "manually checked the browser flow under chromium",
-            "evidence_path": "openspec/changes/browser-change/evidence/manual-smoke.md",
-            "recorded_by": "carol"
+            "evidence_path": "openspec/changes/browser-change/evidence/manual-smoke.md"
         }),
+        Some(credential),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -6354,15 +6409,15 @@ async fn agent_browser_signoff_text_is_not_human_decision_and_human_action_satis
     assert!(verdict.approved, "{verdict:?}");
 
     // Human waiver also satisfies the browser-verification gate.
-    let (status, body) = post(
+    let (status, body) = post_with_bearer(
         &app,
         &format!("/api/tickets/{id}/browser-verification"),
         json!({
             "status": "waived",
             "summary": "browser smoke waived for staging-only release",
-            "waiver_reason": "staging environment has no browser runner",
-            "recorded_by": "carol"
+            "waiver_reason": "staging environment has no browser runner"
         }),
+        Some(credential),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");

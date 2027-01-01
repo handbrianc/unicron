@@ -38,7 +38,7 @@ where
 /// One probed executable entry recorded by the preflight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ProbedExecutable {
-    #[serde(alias = "tool", alias = "executable")]
+    #[serde(default, alias = "tool", alias = "executable")]
     pub name: String,
     #[serde(default)]
     pub available: bool,
@@ -356,6 +356,7 @@ pub fn command_executable(command: &str) -> Option<&str> {
         .split_whitespace()
         .find(|token| !token.contains('='))
         .map(|token| token.trim_matches(|ch| matches!(ch, '"' | '\'' | '`')))
+        .map(|token| token.rsplit(['/', '\\']).next().unwrap_or(token))
         .filter(|token| !token.is_empty())
 }
 
@@ -382,6 +383,14 @@ mod tests {
         assert!(preflight.is_missing("playwright"));
         assert_eq!(command_executable("cargo test --unit"), Some("cargo"));
         assert_eq!(command_executable("CI=1 npx playwright test"), Some("npx"));
+        assert_eq!(
+            command_executable("/usr/bin/cargo test --unit"),
+            Some("cargo")
+        );
+        assert_eq!(
+            command_executable("\"/usr/local/bin/npx\" playwright test"),
+            Some("npx")
+        );
     }
 
     #[test]
@@ -412,6 +421,25 @@ mod tests {
             vec!["rustc".to_string(), "cargo".to_string()]
         );
         assert!(preflight.prompt_summary().contains("cargo: unavailable"));
+    }
+
+    #[test]
+    fn map_tool_entries_inherit_their_key_as_the_tool_name() {
+        let preflight = EnvironmentPreflight::parse(
+            r#"{
+              "schema": 1,
+              "environment": "map-shaped probe",
+              "tools": {
+                "cargo": {"available":true,"path":"/usr/bin/cargo","version":"1.97","probe_command":"cargo --version","exit_code":0},
+                "playwright": {"available":false,"probe_command":"playwright --version","exit_code":127,"probe_output":"not found"}
+              },
+              "missing_required": ["playwright"]
+            }"#,
+        )
+        .expect("map-shaped preflight parses");
+        assert!(preflight.is_available("cargo"));
+        assert!(preflight.is_missing("playwright"));
+        assert_eq!(preflight.tool("cargo").unwrap().name, "cargo");
     }
 
     #[test]

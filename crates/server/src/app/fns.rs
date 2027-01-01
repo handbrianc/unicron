@@ -141,8 +141,10 @@ pub async fn record_browser_verification(
     summary: String,
     evidence_path: Option<String>,
     waiver_reason: Option<String>,
+    human_credential: String,
 ) -> Result<TicketSummary, MutationError> {
     let id = parse_ticket_id(&id)?;
+    let recorded_by = services()?.authorize_human_action(&human_credential)?;
     let status = match status.as_str() {
         "manual_smoke_passed" => unicron_core::BrowserVerificationStatus::ManualSmokePassed,
         "waived" => unicron_core::BrowserVerificationStatus::Waived,
@@ -156,7 +158,7 @@ pub async fn record_browser_verification(
     services()?
         .record_browser_verification(
             id,
-            DASHBOARD_ACTOR,
+            &recorded_by,
             status,
             &summary,
             evidence_path.as_deref(),

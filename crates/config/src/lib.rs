@@ -35,10 +35,11 @@ pub use library::{SidecarDocument, SidecarLibrary, SidecarPiece, SidecarSection}
 pub use memory::{
     BestPracticesProvider, LOOKUP_LIBRARY_DIR, LOOKUP_LIBRARY_EXCLUDE_ENTRY, LOOKUP_LIBRARY_PATH,
     LookupLibrary, MemoryPiece, PROJECT_MEMORY_DIR, PROJECT_MEMORY_EXCLUDE_ENTRY,
-    PROJECT_MEMORY_SCHEMA, ProjectMemory, ProjectMemoryMetadata, SidecarSourceProvider,
-    base_memory_path, body_sha256, ensure_project_memory_git_exclude, lookup_library_path,
-    materialize_lookup_library, memory_path, read_base_project_memory, read_lookup_library,
-    read_project_memory, render_memory_body, write_project_memory,
+    PROJECT_MEMORY_SCHEMA, PROJECT_PREFLIGHT_CACHE_PATH, PROJECT_PREFLIGHT_EXCLUDE_ENTRY,
+    ProjectMemory, ProjectMemoryMetadata, SidecarSourceProvider, base_memory_path, body_sha256,
+    ensure_project_memory_git_exclude, lookup_library_path, materialize_lookup_library,
+    memory_path, read_base_project_memory, read_lookup_library, read_project_memory,
+    render_memory_body, write_project_memory,
 };
 pub use opencode::{
     DEFAULT_OPENCODE_BIN, DEFAULT_OPENCODE_USERNAME, DEFAULT_OPENCODE_WAIT, ENV_OPENCODE_AUTOSTART,

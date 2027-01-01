@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::preflight::EnvironmentPreflight;
-use crate::ticket::{VerificationPlan, is_repo_relative_path};
+use crate::ticket::{BrowserVerification, VerificationPlan, is_repo_relative_path};
 use crate::{Actor, TestResults, Ticket};
 
 /// Change ids that cannot escape the changes directory: non-empty, no path
@@ -238,6 +238,22 @@ pub fn rebase_test_results(results: &mut TestResults, change_id: &str, change_di
         if let Some(path) = &mut suite.output_ref {
             *path = rebase_change_path(change_id, change_dir, path);
         }
+        if let Some(path) = &mut suite.browser_runner_evidence {
+            *path = rebase_change_path(change_id, change_dir, path);
+        }
+    }
+}
+
+/// Rebase a recorded human browser-verification evidence path when the
+/// linked change's evidence directory moves into the archive. A waiver has no
+/// evidence path; paths elsewhere in the project remain unchanged.
+pub fn rebase_browser_verification(
+    verification: &mut BrowserVerification,
+    change_id: &str,
+    change_dir: &Path,
+) {
+    if let Some(path) = &mut verification.evidence_path {
+        *path = rebase_change_path(change_id, change_dir, path);
     }
 }
 
@@ -709,7 +725,7 @@ mod tests {
         fs::write(archive.join("evidence/unit.log"), "pass").unwrap();
         fs::write(
             archive.join("test-results.json"),
-            r#"{"unit":{"passed":true,"summary":"pass","evidence":["tests/unit.rs","openspec/changes/draft/evidence/unit.log","openspec/changes/draft-other/evidence/no.log","openspec/changes/draft/../bad"],"output_ref":"openspec/changes/draft/evidence/unit.log"}}"#,
+            r#"{"unit":{"passed":true,"summary":"pass","evidence":["tests/unit.rs","openspec/changes/draft/evidence/unit.log","openspec/changes/draft-other/evidence/no.log","openspec/changes/draft/../bad"],"output_ref":"openspec/changes/draft/evidence/unit.log"},"e2e":{"passed":true,"summary":"pass","evidence":["openspec/changes/draft/evidence/e2e.log"],"output_ref":"openspec/changes/draft/evidence/e2e.log","browser_engine":"chromium","browser_runner_evidence":"openspec/changes/draft/evidence/browser-runner.log"}}"#,
         )
         .unwrap();
 
@@ -727,6 +743,15 @@ mod tests {
         assert_eq!(unit.evidence[3], "openspec/changes/draft/../bad");
         assert_eq!(unit.output_ref.as_deref(), Some(unit.evidence[1].as_str()));
         assert!(dir.path().join(unit.output_ref.unwrap()).is_file());
+        let e2e = results.e2e.unwrap();
+        assert_eq!(
+            e2e.browser_runner_evidence.as_deref(),
+            Some("openspec/changes/archive/2026-12-23-draft/evidence/browser-runner.log")
+        );
+        assert_eq!(
+            e2e.evidence[0],
+            "openspec/changes/archive/2026-12-23-draft/evidence/e2e.log"
+        );
         assert_eq!(
             read_change_artifacts(dir.path(), "draft")
                 .proposal

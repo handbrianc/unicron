@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use axum::Json;
 use axum::extract::multipart::Field;
 use axum::extract::{Multipart, Path, State};
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
@@ -50,6 +51,7 @@ impl ApiError {
             | "wrong_project"
             | "host_tool_install_failed"
             | "manual_install_required" => StatusCode::CONFLICT,
+            "unauthorized" => StatusCode::UNAUTHORIZED,
             "invalid_input"
             | "invalid_status"
             | "invalid_case"
@@ -114,9 +116,18 @@ pub async fn metrics(State(services): State<AppServices>) -> ApiResult<RuntimeMe
             ApiError::from_action(MutationError::new("storage", error.to_string()))
         })?;
     let now = chrono::Utc::now();
+    let active_project = services.project.get();
     let mut tickets_by_status: BTreeMap<String, usize> = BTreeMap::new();
     let mut oldest_nonterminal_age_seconds_by_status: BTreeMap<String, u64> = BTreeMap::new();
+    let mut tickets_total = 0usize;
     for ticket in &tickets {
+        let Some(active_project) = active_project.as_deref() else {
+            continue;
+        };
+        if !services.ticket_in_project(ticket, active_project) {
+            continue;
+        }
+        tickets_total += 1;
         let status = ticket.status.to_string();
         *tickets_by_status.entry(status.clone()).or_insert(0) += 1;
         if matches!(ticket.status, Status::Done | Status::Blocked) {
@@ -139,12 +150,11 @@ pub async fn metrics(State(services): State<AppServices>) -> ApiResult<RuntimeMe
         None => None,
     };
     Ok(Json(RuntimeMetricsDto {
-        active_project: services
-            .project
-            .get()
+        active_project: active_project
+            .as_ref()
             .map(|project| project.to_string_lossy().into_owned()),
         generated_at: now.to_rfc3339(),
-        tickets_total: tickets.len(),
+        tickets_total,
         tickets_by_status,
         oldest_nonterminal_age_seconds_by_status,
         queue,
@@ -328,6 +338,17 @@ pub async fn approve(
     ))
 }
 
+fn bearer_credential(headers: &HeaderMap) -> Option<&str> {
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .trim();
+    let (scheme, credential) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !credential.trim().is_empty())
+        .then_some(credential.trim())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct BrowserVerificationRequest {
     /// `manual_smoke_passed` or `waived`.
@@ -337,9 +358,6 @@ pub struct BrowserVerificationRequest {
     pub evidence_path: Option<String>,
     #[serde(default)]
     pub waiver_reason: Option<String>,
-    /// Human recording the decision (audit trail); defaults to `dashboard`.
-    #[serde(default)]
-    pub recorded_by: Option<String>,
 }
 
 /// Record a human-only browser-verification decision (manual smoke sign-off
@@ -347,9 +365,22 @@ pub struct BrowserVerificationRequest {
 pub async fn record_browser_verification(
     State(services): State<AppServices>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<BrowserVerificationRequest>,
 ) -> ApiResult<TicketSummary> {
     let id = parse_ticket_id(&id)?;
+    let credential = bearer_credential(&headers).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            MutationError::new(
+                "unauthorized",
+                "human authorization required: send Authorization: Bearer <credential>",
+            ),
+        )
+    })?;
+    let recorded_by = services
+        .authorize_human_action(credential)
+        .map_err(ApiError::from_action)?;
     let status = match request.status.as_str() {
         "manual_smoke_passed" => unicron_core::BrowserVerificationStatus::ManualSmokePassed,
         "waived" => unicron_core::BrowserVerificationStatus::Waived,
@@ -362,10 +393,6 @@ pub async fn record_browser_verification(
             )));
         }
     };
-    let recorded_by = request
-        .recorded_by
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| DASHBOARD_ACTOR.to_string());
     Ok(Json(
         services
             .record_browser_verification(

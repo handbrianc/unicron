@@ -220,6 +220,7 @@ mod tests {
     fn services(base_url: &str) -> AppServices {
         AppServices {
             tickets: Arc::new(InMemoryTicketRepository::new()),
+            human_actions: Default::default(),
             sessions: Arc::new(InMemorySessionGateway::new()),
             session_store: Arc::new(InMemorySessionStore::new()),
             transcripts: Arc::new(InMemoryTranscriptStore::new()),
