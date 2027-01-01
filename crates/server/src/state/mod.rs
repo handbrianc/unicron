@@ -38,12 +38,12 @@ use unicron_core::ports::StoredSession;
 use unicron_core::{
     Actor, ActorRole, CreatedDiscoveryTicket, DocumentIntent, Escalation, EscalationCase, GateKind,
     GatewayError, HostToolInstallItem, IdeaCandidate, Intake, MAX_PRD_PROMOTE_IDEAS,
-    PRD_SOURCE_EXCERPT_MAX_CHARS, PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError,
-    PrdFile, PrdSourceBinding, RuleBasedGateDecider, SessionHandle, SessionRequest,
-    SourceDocument, Status, StorageError, Ticket, TicketId, TranscriptEntry, WorkTrigger,
-    advance, coverage_gaps, discovery_dir, escalate, evaluate_work_order, load_manifest,
-    new_discovery_id, prepare_discovery, resolve_guideline_documents, resume,
-    source_excerpt_for_idea, valid_discovery_id, write_discovery_source, write_manifest,
+    PRD_SOURCE_EXCERPT_MAX_CHARS, PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile,
+    PrdSourceBinding, RuleBasedGateDecider, SessionHandle, SessionRequest, SourceDocument, Status,
+    StorageError, Ticket, TicketId, TranscriptEntry, WorkTrigger, advance, coverage_gaps,
+    discovery_dir, escalate, evaluate_work_order, load_manifest, new_discovery_id,
+    prepare_discovery, resolve_guideline_documents, resume, source_excerpt_for_idea,
+    valid_discovery_id, write_discovery_source, write_manifest,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
@@ -719,20 +719,26 @@ impl AppServices {
                 format!("status {} invokes no agent role", ticket.status),
             ));
         };
+        // At Ready the default role is Implementer, but remediation triggers
+        // run Gatekeeper; both roles can have an open step for the ticket and
+        // either duplicate must be refused.
+        let mut eligible_roles = vec![role];
+        if ticket.status == Status::Ready {
+            eligible_roles.push(ActorRole::Gatekeeper);
+        }
         let sessions = self
             .session_store
             .list_for_ticket(ticket.id)
             .await
             .map_err(|error| MutationError::new("storage", error.to_string()))?;
-        if sessions
-            .iter()
-            .any(|handle| handle.role == role && handle.opened_at > ticket.updated_at)
-        {
+        if let Some(open) = sessions.iter().find(|handle| {
+            eligible_roles.contains(&handle.role) && handle.opened_at > ticket.updated_at
+        }) {
             return Err(MutationError::new(
                 "step_in_flight",
                 format!(
                     "a {} step for ticket {} is already open; refusing duplicate work",
-                    role_slug(role),
+                    role_slug(open.role),
                     ticket.id
                 ),
             ));
@@ -1244,10 +1250,12 @@ impl AppServices {
                 "ticket title must not be empty",
             ));
         }
-        // Hold the binding lock from the active-project check through the
-        // ticket save and trigger publication so concurrent ticket creation
-        // and binding switches serialize with the auto-approval setting and
-        // cannot race the setting read or reorder admitted work.
+        // Serialize the whole ticket creation path — active-project capture,
+        // auto-approval setting read, rank allocation (list and next work
+        // order), save, and trigger publication — on the binding lock so
+        // concurrent creates cannot read the same maximum rank, a late save
+        // cannot reorder work already admitted, and a disable cannot complete
+        // between the setting read and the automatic approval.
         let _guard = self.lock_binding().await;
         // A ticket's OpenSpec change and its sessions live inside the bound
         // project — refusing before anything is stamped beats creating a
@@ -1269,8 +1277,12 @@ impl AppServices {
     /// project binding changes mid-flight. `ticket_id` overrides the newly
     /// generated aggregate id (used by PRD promotion's stable identity so a
     /// retry recovers the same ticket instead of creating a duplicate).
-    /// Callers own binding serialization (`create_ticket` and PRD promotion
-    /// hold [`Self::binding_lock`]), so this helper must not re-lock it.
+    ///
+    /// Callers must already hold [`Self::binding_lock`] serialization for the
+    /// project: `create_ticket` acquires it around the whole rank allocation,
+    /// auto-approval setting read, save, and publication, and PRD promotion
+    /// holds it across its manifest load/create/write operation. The helper
+    /// never re-locks, so callers with the lock held do not deadlock.
     async fn create_ticket_with_binding(
         &self,
         binding: &Path,
@@ -3043,6 +3055,20 @@ impl AppServices {
                 format!("invalid PRD discovery id `{discovery_id}`"),
             ));
         }
+        self.prd_discovery_promote_locked(&binding, discovery_id, idea_ids)
+            .await
+    }
+
+    /// The body of [`Self::prd_discovery_promote`] for callers already holding
+    /// [`Self::binding_lock`]: loads and revalidates the manifest, creates
+    /// tickets, and writes promotion markers while that lock stays held.
+    async fn prd_discovery_promote_locked(
+        &self,
+        binding: &Path,
+        discovery_id: &str,
+        idea_ids: Vec<String>,
+    ) -> Result<crate::dto::PrdDiscoveryRecordDto, MutationError> {
+        let binding = binding.to_path_buf();
         let id = discovery_id.to_string();
         let promotion_lock = self.binding_lock.promotion_lock(&binding, &id);
         let _promotion_guard = promotion_lock.lock_owned().await;
@@ -3390,6 +3416,11 @@ impl AppServices {
     /// broker role queues are not backlogged. Returns the number of tickets
     /// created in this pass (0 when admission control defers).
     pub async fn auto_promote_prd_discoveries(&self) -> Result<usize, MutationError> {
+        // Hold the project binding lock across the whole automatic promotion
+        // pass (discovery scan, admission reads, manifest load/selection, and
+        // the locked promotion's load/create/write) so it serializes with
+        // manual promotion and never operates on a stale manifest snapshot.
+        let _guard = self.lock_binding().await;
         let Some(binding) = self.project.get() else {
             return Ok(0);
         };
@@ -3483,9 +3514,11 @@ impl AppServices {
             if batch.is_empty() {
                 continue;
             }
-            let generated = batch.len();
-            self.prd_discovery_promote(&discovery_id, batch).await?;
-            return Ok(generated);
+            let promoted_before = manifest.created_tickets.len();
+            let record = self
+                .prd_discovery_promote_locked(&binding, &discovery_id, batch)
+                .await?;
+            return Ok(record.created_tickets.len().saturating_sub(promoted_before));
         }
         Ok(0)
     }

@@ -1885,60 +1885,79 @@ mod reconcile_auto_approval_reads {
 
     #[tokio::test]
     async fn eligible_tickets_read_the_setting_and_approve_and_resume() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path();
-        let (services, setting_reads) = services(project).await;
+        // Pending ticket scenario.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path();
+            let (services, setting_reads) = services(project).await;
+            let mut pending = stamped(
+                Ticket::for_openspec_change("Pending ticket", "pending-change", "proposal"),
+                project,
+            );
+            let pending_id = pending.id;
+            services.tickets.save(&mut pending).await.unwrap();
 
-        let mut pending = stamped(
-            Ticket::for_openspec_change("Pending ticket", "pending-change", "proposal"),
-            project,
-        );
-        let pending_id = pending.id;
-        services.tickets.save(&mut pending).await.unwrap();
+            reconcile_once(&services, Duration::from_secs(60))
+                .await
+                .unwrap();
 
-        let mut blocked = stamped(
-            Ticket::for_openspec_change("Blocked ticket", "blocked-change", "proposal"),
-            project,
-        );
-        unicron_core::escalate(
-            &mut blocked,
-            Escalation::new(EscalationCase::ProposalApproval, "proposal awaits approval"),
-            Actor::human("dashboard"),
-        )
-        .unwrap();
-        let blocked_id = blocked.id;
-        services.tickets.save(&mut blocked).await.unwrap();
+            assert_eq!(
+                setting_reads.load(Ordering::SeqCst),
+                1,
+                "one eligible ticket reads the setting once per pass"
+            );
+            let pending_stored = stored(&services, pending_id).await;
+            assert_eq!(pending_stored.status, Status::Proposed);
+            assert_eq!(
+                pending_stored
+                    .approval
+                    .as_ref()
+                    .expect("pending approved")
+                    .approved_by,
+                AUTO_APPROVAL_IDENTITY
+            );
+        }
 
-        reconcile_once(&services, Duration::from_secs(60))
-            .await
+        // Blocked proposal-approval scenario (separate project so strict
+        // execution order admits it as the earliest unfinished ticket).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path();
+            let (services, setting_reads) = services(project).await;
+            let mut blocked = stamped(
+                Ticket::for_openspec_change("Blocked ticket", "blocked-change", "proposal"),
+                project,
+            );
+            unicron_core::escalate(
+                &mut blocked,
+                Escalation::new(EscalationCase::ProposalApproval, "proposal awaits approval"),
+                Actor::human("dashboard"),
+            )
             .unwrap();
+            let blocked_id = blocked.id;
+            services.tickets.save(&mut blocked).await.unwrap();
 
-        assert_eq!(
-            setting_reads.load(Ordering::SeqCst),
-            2,
-            "each eligible ticket reads the setting once"
-        );
-        let pending_stored = stored(&services, pending_id).await;
-        assert_eq!(pending_stored.status, Status::Proposed);
-        assert_eq!(
-            pending_stored
-                .approval
-                .as_ref()
-                .expect("pending approved")
-                .approved_by,
-            AUTO_APPROVAL_IDENTITY
-        );
-        let blocked_stored = stored(&services, blocked_id).await;
-        assert_eq!(blocked_stored.status, Status::Proposed);
-        assert!(blocked_stored.blocked.is_none());
-        assert_eq!(
-            blocked_stored
-                .approval
-                .as_ref()
-                .expect("blocked approved")
-                .approved_by,
-            AUTO_APPROVAL_IDENTITY
-        );
+            reconcile_once(&services, Duration::from_secs(60))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                setting_reads.load(Ordering::SeqCst),
+                1,
+                "one eligible ticket reads the setting once per pass"
+            );
+            let blocked_stored = stored(&services, blocked_id).await;
+            assert_eq!(blocked_stored.status, Status::Proposed);
+            assert!(blocked_stored.blocked.is_none());
+            assert_eq!(
+                blocked_stored
+                    .approval
+                    .as_ref()
+                    .expect("blocked approved")
+                    .approved_by,
+                AUTO_APPROVAL_IDENTITY
+            );
+        }
     }
 }
 

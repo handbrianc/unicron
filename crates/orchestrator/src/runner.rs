@@ -2175,11 +2175,25 @@ pub trait WorkGate: Send + Sync {
 }
 
 /// Opaque proof that a [`WorkGate`] admitted a ticket; held by the runner
-/// until the role session opens and dropped afterwards. Blanket-implemented
-/// for every `Send + Sync + 'static` value, so tests can return `()` and a
-/// production gate can return a lock guard.
-pub trait WorkAdmission: Send + Sync {}
-impl<T: Send + Sync + 'static> WorkAdmission for T {}
+/// until the role session opens and dropped afterwards. Production gates
+/// implement it to hold a binding lock guard and record the opened session
+/// while that lock is still held, so a second worker's admission check sees
+/// the session instead of starting duplicate work.
+pub trait WorkAdmission: Send + Sync {
+    /// Called by the runner after the role session has opened, while this
+    /// admission token is still alive and before the token is dropped. Gates
+    /// that serialize admission against persisted in-flight checks use it to
+    /// persist the opened session under the admission lock.
+    fn record_session_opened<'a>(
+        &'a self,
+        _handle: &'a SessionHandle,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl WorkAdmission for () {}
+
 impl std::fmt::Debug for dyn WorkAdmission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("WorkAdmission(..)")
@@ -3972,10 +3986,22 @@ where
                 outcome,
             );
         }
-        drop(admission);
         let handle = match open_result {
-            Ok(handle) => handle,
+            Ok(handle) => {
+                if let Some(token) = admission.as_deref()
+                    && let Err(error) = token.record_session_opened(&handle).await
+                {
+                    warn!(
+                        ticket = %ticket.id,
+                        role = %role,
+                        "recording the opened session for work admission failed: {error}"
+                    );
+                }
+                drop(admission);
+                handle
+            }
             Err(error) => {
+                drop(admission);
                 let summary = format!("failed to open the {role} session: {error}");
                 let outcome = RoleOutcome::failed(None, summary.clone(), Vec::new());
                 return failed_step(
@@ -5954,15 +5980,29 @@ mod tests {
     async fn work_gate_admission_is_held_through_session_open() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        struct AdmissionGuard(Arc<AtomicBool>);
+        struct AdmissionGuard {
+            live: Arc<AtomicBool>,
+            recorded: Arc<Mutex<Vec<(SessionHandle, bool)>>>,
+        }
         impl Drop for AdmissionGuard {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
+                self.live.store(false, Ordering::SeqCst);
+            }
+        }
+        impl WorkAdmission for AdmissionGuard {
+            fn record_session_opened<'a>(
+                &'a self,
+                handle: &'a SessionHandle,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                let live = self.live.load(Ordering::SeqCst);
+                self.recorded.lock().unwrap().push((handle.clone(), live));
+                Box::pin(async { Ok(()) })
             }
         }
 
         struct HoldingGate {
             live: Arc<AtomicBool>,
+            recorded: Arc<Mutex<Vec<(SessionHandle, bool)>>>,
         }
         impl WorkGate for HoldingGate {
             fn ensure_ready<'a>(
@@ -5970,9 +6010,10 @@ mod tests {
                 _ticket: &'a Ticket,
             ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>> {
                 let live = self.live.clone();
+                let recorded = self.recorded.clone();
                 Box::pin(async move {
                     live.store(true, Ordering::SeqCst);
-                    Ok(Box::new(AdmissionGuard(live)) as Box<dyn WorkAdmission>)
+                    Ok(Box::new(AdmissionGuard { live, recorded }) as Box<dyn WorkAdmission>)
                 })
             }
         }
@@ -6011,6 +6052,7 @@ mod tests {
 
         let live = Arc::new(AtomicBool::new(false));
         let opened_while_held = Arc::new(AtomicBool::new(false));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
         let gateway = AdmissionCheckingGateway {
             inner: StubSessionGateway::new(),
             live: live.clone(),
@@ -6025,6 +6067,7 @@ mod tests {
             RunnerOptions {
                 work_gate: Some(SharedWorkGate::new(Arc::new(HoldingGate {
                     live: live.clone(),
+                    recorded: recorded.clone(),
                 }))),
                 ..RunnerOptions::default()
             },
@@ -6046,6 +6089,20 @@ mod tests {
         assert!(
             !live.load(Ordering::SeqCst),
             "the admission token drops once the session has opened"
+        );
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "the admission callback runs once for the opened session"
+        );
+        assert_eq!(
+            recorded[0].0.ticket_id, id,
+            "the callback receives the opened session handle"
+        );
+        assert!(
+            recorded[0].1,
+            "the admission token is still alive while the callback records the session"
         );
     }
 

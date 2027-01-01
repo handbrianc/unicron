@@ -2410,6 +2410,24 @@ fn watch_prd_discovery(
     });
 }
 
+/// Decide whether a fetched PRD discovery record should replace the current
+/// displayed record. Identical responses are skipped so ordinary board
+/// refreshes do not rebuild the result view and clear manual selection or
+/// collapse disclosure state when nothing was promoted.
+#[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+fn should_apply_prd_refresh(
+    current: Option<&PrdDiscoveryRecordDto>,
+    updated: &PrdDiscoveryRecordDto,
+    discovery_id: &str,
+) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    current.discovery_id == discovery_id
+        && updated.created_tickets.len() >= current.created_tickets.len()
+        && current != updated
+}
+
 #[cfg(feature = "hydrate")]
 fn refresh_prd_discovery(
     result: RwSignal<Option<PrdDiscoveryRecordDto>>,
@@ -2428,11 +2446,8 @@ fn refresh_prd_discovery(
             let discovery_id = record.discovery_id;
             match fetch_prd_discovery(&discovery_id).await {
                 Ok(updated) => {
-                    let should_apply = result.get_untracked().is_some_and(|current| {
-                        current.discovery_id == discovery_id
-                            && updated.created_tickets.len() >= current.created_tickets.len()
-                    });
-                    if should_apply {
+                    let current = result.get_untracked();
+                    if should_apply_prd_refresh(current.as_ref(), &updated, &discovery_id) {
                         result.set(Some(updated));
                     }
                 }
@@ -4713,8 +4728,8 @@ mod tests {
         definition_of_ready_refusal_view, empty_board_hint, environment_preflight_view,
         host_tool_install_view, intent_proof_view, message_view, next_column, normalized_messages,
         opencode_session_link, parse_session_model, prd_discovery_error_view, prd_discovery_panel,
-        prd_discovery_result_view, project_switch_testid, test_results_view, ticket_browser_facing,
-        verification_plan_view,
+        prd_discovery_result_view, project_switch_testid, should_apply_prd_refresh,
+        test_results_view, ticket_browser_facing, verification_plan_view,
     };
     use crate::dto::{
         AttestationWarningInfo, BestPracticesAuditInfo, BlockedInfo, BoardData, BoardEvent,
@@ -5852,6 +5867,113 @@ mod tests {
         assert!(html.contains("data-ticket-id=\"tkt-2\""), "{html}");
         assert!(!html.contains("data-testid=\"card-work-order\""), "{html}");
         assert!(!html.contains("Execution order"), "{html}");
+    }
+
+    fn prd_refresh_record() -> PrdDiscoveryRecordDto {
+        PrdDiscoveryRecordDto {
+            discovery_id: "disc-refresh".to_string(),
+            document_intents: vec![PrdDiscoveryIntentDto {
+                id: "src-1-i0".to_string(),
+                source_id: "src-1".to_string(),
+                locator: "line 1".to_string(),
+                statement: "The system SHALL search.".to_string(),
+            }],
+            proof: Some(PrdDiscoveryProofDto {
+                verified: true,
+                discovery_id: "disc-refresh".to_string(),
+                theorems: vec!["all_intents_covered".to_string()],
+                ..Default::default()
+            }),
+            created_tickets: vec![PrdDiscoveryTicketDto {
+                id: "tkt-1".to_string(),
+                title: "Search requirements".to_string(),
+                idea_id: "idea-1".to_string(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn prd_refresh_skips_identical_record() {
+        let current = prd_refresh_record();
+        let updated = current.clone();
+        assert!(!should_apply_prd_refresh(
+            Some(&current),
+            &updated,
+            "disc-refresh"
+        ));
+    }
+
+    #[test]
+    fn prd_refresh_applies_changed_tickets_proof_or_intents() {
+        let current = prd_refresh_record();
+
+        let mut more_tickets = current.clone();
+        more_tickets.created_tickets.push(PrdDiscoveryTicketDto {
+            id: "tkt-2".to_string(),
+            title: "Filter requirements".to_string(),
+            idea_id: "idea-2".to_string(),
+        });
+        assert!(should_apply_prd_refresh(
+            Some(&current),
+            &more_tickets,
+            "disc-refresh"
+        ));
+
+        let mut changed_proof = current.clone();
+        changed_proof
+            .proof
+            .as_mut()
+            .unwrap()
+            .theorems
+            .push("coverage_complete".to_string());
+        assert!(should_apply_prd_refresh(
+            Some(&current),
+            &changed_proof,
+            "disc-refresh"
+        ));
+
+        let mut changed_intents = current.clone();
+        changed_intents.document_intents[0].statement = "The system SHALL filter.".to_string();
+        assert!(should_apply_prd_refresh(
+            Some(&current),
+            &changed_intents,
+            "disc-refresh"
+        ));
+    }
+
+    #[test]
+    fn prd_refresh_rejects_regressing_ticket_count() {
+        let current = prd_refresh_record();
+        let mut updated = current.clone();
+        updated.created_tickets.clear();
+        assert!(!should_apply_prd_refresh(
+            Some(&current),
+            &updated,
+            "disc-refresh"
+        ));
+    }
+
+    #[test]
+    fn prd_refresh_rejects_different_discovery_id() {
+        let current = prd_refresh_record();
+        let mut updated = current.clone();
+        updated.created_tickets.push(PrdDiscoveryTicketDto {
+            id: "tkt-2".to_string(),
+            title: "Filter requirements".to_string(),
+            idea_id: "idea-2".to_string(),
+        });
+        assert!(!should_apply_prd_refresh(
+            Some(&current),
+            &updated,
+            "disc-other"
+        ));
+    }
+
+    #[test]
+    fn prd_refresh_requires_current_record() {
+        let updated = prd_refresh_record();
+        assert!(!should_apply_prd_refresh(None, &updated, "disc-refresh"));
     }
 
     #[test]

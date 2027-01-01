@@ -75,6 +75,15 @@ fn test_app_with_handle(
     handle: ProjectHandle,
     verifier: Option<Arc<dyn PrdProofVerifier>>,
 ) -> TestApp {
+    test_app_with_bootstrapper(project, handle, verifier, Arc::new(TestBootstrap))
+}
+
+fn test_app_with_bootstrapper(
+    project: Option<PathBuf>,
+    handle: ProjectHandle,
+    verifier: Option<Arc<dyn PrdProofVerifier>>,
+    project_bootstrapper: Arc<dyn ProjectBootstrapper>,
+) -> TestApp {
     let triggers = Arc::new(RecordingSink::default());
     let services = AppServices {
         tickets: Arc::new(InMemoryTicketRepository::new()),
@@ -94,7 +103,7 @@ fn test_app_with_handle(
         binding_lock: Default::default(),
         projects_root: None,
         triggers: Some(triggers.clone()),
-        project_bootstrapper: Arc::new(TestBootstrap),
+        project_bootstrapper,
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         prd_proof_verifier: verifier,
         best_practices_library: None,
@@ -1111,7 +1120,9 @@ async fn concurrent_promotions_serialize_without_duplicates_and_record_all_promo
     assert_eq!(third.0, StatusCode::OK, "{}", third.1);
     assert_eq!(fourth.0, StatusCode::OK, "{}", fourth.1);
     assert_eq!(app.services.tickets.list().await.unwrap().len(), 3);
-    assert_eq!(app.triggers.0.lock().unwrap().len(), 3);
+    // Strict work order publishes only the earliest unfinished ticket's
+    // trigger; the later disjoint promotions still record their tickets.
+    assert_eq!(app.triggers.0.lock().unwrap().len(), 1);
     let manifest = read_manifest(&project, &discovery_id);
     assert_eq!(manifest.created_tickets.len(), 3);
     let mut idea_ids: Vec<&str> = manifest
@@ -1764,6 +1775,144 @@ async fn verified_discovery_auto_promotes_in_controlled_evaluated_batches() {
         read_manifest(&project, &discovery_id).created_tickets.len(),
         40
     );
+}
+
+#[tokio::test]
+async fn overlapping_auto_and_manual_promotions_record_each_idea_once() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct GatedBootstrapper {
+        armed: Arc<AtomicBool>,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ProjectBootstrapper for GatedBootstrapper {
+        fn ensure<'a>(
+            &'a self,
+            _project: &'a Path,
+        ) -> BoxFuture<'a, Result<BootstrapReport, BootstrapError>> {
+            Box::pin(async move {
+                if self.armed.load(Ordering::SeqCst) {
+                    let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        self.started.notify_one();
+                        self.release.notified().await;
+                    }
+                }
+                Ok(BootstrapReport::default())
+            })
+        }
+    }
+
+    let (_dir, project) = project();
+    let armed = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let bootstrapper = Arc::new(GatedBootstrapper {
+        armed: armed.clone(),
+        started: started.clone(),
+        release: release.clone(),
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let app = test_app_with_bootstrapper(
+        Some(project.clone()),
+        ProjectHandle::new(Some(project.clone())),
+        Some(Arc::new(StructuralPrdProofVerifier)),
+        bootstrapper,
+    );
+    let md = b"# PRD\n\n\
+- The system SHALL implement core rules.\n\
+- The system SHALL implement core movement.\n\
+- The system SHALL render visual presentation.\n";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+    let idea_ids = record_idea_ids(&preview);
+    assert_eq!(idea_ids.len(), 3);
+
+    // Arm the bootstrap gate so the manual promotion holds the promotion lock
+    // while creating its first ticket.
+    armed.store(true, Ordering::SeqCst);
+    let manual_discovery = discovery_id.clone();
+    let manual_ideas = idea_ids.clone();
+    let manual_services = app.services.clone();
+    let manual = tokio::spawn(async move {
+        manual_services
+            .prd_discovery_promote(&manual_discovery, manual_ideas)
+            .await
+    });
+    started.notified().await;
+
+    // Start the automatic pass while the manual promotion is mid-create: it
+    // must wait for the same lock rather than loading/selecting a stale
+    // manifest snapshot.
+    let auto_services = app.services.clone();
+    let auto = tokio::spawn(async move { auto_services.auto_promote_prd_discoveries().await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    release.notify_one();
+
+    let manual_record = manual.await.unwrap().expect("manual promotion");
+    assert_eq!(manual_record.created_tickets.len(), 3);
+    assert_eq!(
+        auto.await.unwrap().expect("automatic promotion"),
+        0,
+        "automatic promotion created nothing after the manual pass promoted every idea"
+    );
+
+    let manifest = read_manifest(&project, &discovery_id);
+    assert_eq!(manifest.created_tickets.len(), 3);
+    let promoted: std::collections::HashSet<&str> = manifest
+        .created_tickets
+        .iter()
+        .map(|ticket| ticket.idea_id.as_str())
+        .collect();
+    assert_eq!(promoted, idea_ids.iter().map(String::as_str).collect());
+    let ticket_ids: std::collections::HashSet<&str> = manifest
+        .created_tickets
+        .iter()
+        .map(|ticket| ticket.id.as_str())
+        .collect();
+    assert_eq!(ticket_ids.len(), 3);
+    assert_eq!(
+        manifest
+            .created_tickets
+            .iter()
+            .map(|ticket| ticket.id.as_str())
+            .collect::<Vec<_>>(),
+        manual_record
+            .created_tickets
+            .iter()
+            .map(|ticket| ticket.id.as_str())
+            .collect::<Vec<_>>(),
+        "created ticket references stay stable"
+    );
+    let tickets = app.services.tickets.list().await.unwrap();
+    assert_eq!(tickets.len(), 3, "no duplicate tickets were created");
+    assert_eq!(app.triggers.0.lock().unwrap().len(), 1);
+
+    // A follow-up manual promotion is idempotent and keeps the same stable
+    // ticket identities.
+    let repeat = app
+        .services
+        .prd_discovery_promote(&discovery_id, idea_ids)
+        .await
+        .unwrap();
+    assert_eq!(repeat.created_tickets.len(), 3);
+    assert_eq!(
+        repeat
+            .created_tickets
+            .iter()
+            .map(|ticket| ticket.id.as_str())
+            .collect::<Vec<_>>(),
+        manual_record
+            .created_tickets
+            .iter()
+            .map(|ticket| ticket.id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(app.services.tickets.list().await.unwrap().len(), 3);
 }
 
 #[tokio::test]

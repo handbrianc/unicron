@@ -7350,6 +7350,256 @@ async fn strict_work_order_admission_refuses_later_and_duplicate_in_flight_steps
 }
 
 #[tokio::test]
+async fn work_gate_admission_persists_opened_session_before_release() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (status, created) = post(&app, "/api/tickets", json!({"title": "admission session"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let ticket_id: unicron_core::TicketId = created["id"].as_str().unwrap().parse().unwrap();
+    let ticket = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+
+    let admission = WorkGate::ensure_ready(&app.services, &ticket)
+        .await
+        .expect("earliest ticket is admissible");
+    let handle = SessionHandle {
+        session_id: "admission-opened".to_string(),
+        ticket_id,
+        role: ActorRole::Planner,
+        model: None,
+        opened_at: chrono::Utc::now() + chrono::Duration::seconds(5),
+    };
+    admission
+        .record_session_opened(&handle)
+        .await
+        .expect("recording the opened session while admission is held");
+    let recorded = app
+        .services
+        .session_store
+        .list_for_ticket(ticket_id)
+        .await
+        .expect("list sessions");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].session_id, "admission-opened");
+    drop(admission);
+
+    let refusal = WorkGate::ensure_ready(&app.services, &ticket)
+        .await
+        .expect_err("duplicate worker must see the persisted session");
+    assert!(refusal.contains("step_in_flight"), "{refusal}");
+}
+
+#[tokio::test]
+async fn work_gate_refuses_duplicate_ready_gatekeeper_and_implementer_sessions() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (status, created) = post(&app, "/api/tickets", json!({"title": "ready remediation"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let ticket_id: unicron_core::TicketId = created["id"].as_str().unwrap().parse().unwrap();
+    let mut stored = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    stored.status = unicron_core::Status::Ready;
+    stored.updated_at = chrono::Utc::now() - chrono::Duration::seconds(60);
+    app.services.tickets.save(&mut stored).await.unwrap();
+    let ticket = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+
+    // A session opened before the ticket's last update is not in flight.
+    let old = SessionHandle {
+        session_id: "old-gatekeeper".to_string(),
+        ticket_id,
+        role: ActorRole::Gatekeeper,
+        model: None,
+        opened_at: ticket.updated_at - chrono::Duration::seconds(60),
+    };
+    app.services
+        .session_store
+        .record_opened(&old)
+        .await
+        .unwrap();
+    WorkGate::ensure_ready(&app.services, &ticket)
+        .await
+        .expect("an old session before updated_at is not in flight");
+
+    // A Gatekeeper remediation session opened after updated_at is in flight
+    // even though Ready's default role is Implementer.
+    let gatekeeper = SessionHandle {
+        session_id: "gatekeeper-remediation".to_string(),
+        ticket_id,
+        role: ActorRole::Gatekeeper,
+        model: None,
+        opened_at: ticket.updated_at + chrono::Duration::seconds(1),
+    };
+    app.services
+        .session_store
+        .record_opened(&gatekeeper)
+        .await
+        .unwrap();
+    let refusal = WorkGate::ensure_ready(&app.services, &ticket)
+        .await
+        .expect_err("duplicate gatekeeper remediation must be refused");
+    assert!(refusal.contains("step_in_flight"), "{refusal}");
+    assert!(refusal.contains("gatekeeper"), "{refusal}");
+
+    // Move updated_at past the gatekeeper session so an Implementer session
+    // opened after it is the in-flight duplicate.
+    let mut refreshed = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    refreshed.updated_at = gatekeeper.opened_at + chrono::Duration::seconds(1);
+    app.services.tickets.save(&mut refreshed).await.unwrap();
+    let implementer = SessionHandle {
+        session_id: "implementer-open".to_string(),
+        ticket_id,
+        role: ActorRole::Implementer,
+        model: None,
+        opened_at: refreshed.updated_at + chrono::Duration::seconds(1),
+    };
+    app.services
+        .session_store
+        .record_opened(&implementer)
+        .await
+        .unwrap();
+    let refusal = WorkGate::ensure_ready(&app.services, &refreshed)
+        .await
+        .expect_err("duplicate implementer work must be refused");
+    assert!(refusal.contains("step_in_flight"), "{refusal}");
+    assert!(refusal.contains("implementer"), "{refusal}");
+}
+
+#[tokio::test]
+async fn concurrent_ticket_creates_allocate_distinct_sequential_work_orders() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let mut events = app.services.fanout.subscribe();
+    let services = app.services.clone();
+    const COUNT: u64 = 16;
+    let results = futures_util::future::join_all((0..COUNT).map(|index| {
+        let services = services.clone();
+        async move {
+            let title = format!("concurrent ticket {index}");
+            services
+                .create_ticket(&title, None, None, vec![], vec![])
+                .await
+        }
+    }))
+    .await;
+    let mut summaries = Vec::new();
+    for result in results {
+        summaries.push(result.expect("concurrent create succeeds"));
+    }
+    let mut ranks: Vec<u64> = summaries
+        .iter()
+        .map(|summary| summary.work_order.expect("work order"))
+        .collect();
+    ranks.sort_unstable();
+    assert_eq!(
+        ranks,
+        (1..=COUNT).collect::<Vec<_>>(),
+        "concurrent creates receive distinct sequential ranks"
+    );
+    let mut created_ids: Vec<String> = summaries.iter().map(|summary| summary.id.clone()).collect();
+    created_ids.sort();
+    created_ids.dedup();
+    assert_eq!(created_ids.len(), COUNT as usize);
+
+    let mut save_order = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let BoardEvent::TicketCreated { ticket_id, .. } = event {
+            save_order.push(ticket_id);
+        }
+    }
+    assert_eq!(
+        save_order.len(),
+        COUNT as usize,
+        "one created event per ticket"
+    );
+    let mut persisted = services.tickets.list().await.unwrap();
+    assert_eq!(persisted.len(), COUNT as usize);
+    persisted.sort_by_key(|ticket| ticket.execution_order_key());
+    let persisted_order: Vec<String> = persisted
+        .iter()
+        .map(|ticket| ticket.id.to_string())
+        .collect();
+    let persisted_ranks: Vec<u64> = persisted
+        .iter()
+        .map(|ticket| ticket.work_order.expect("persisted rank"))
+        .collect();
+    assert_eq!(persisted_ranks, (1..=COUNT).collect::<Vec<_>>());
+    assert_eq!(
+        persisted_order, save_order,
+        "persisted rank order matches save/publication order"
+    );
+    for summary in &summaries {
+        let id: unicron_core::TicketId = summary.id.parse().unwrap();
+        let stored = services.tickets.get(id).await.unwrap().unwrap();
+        assert_eq!(stored.work_order, summary.work_order);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_insertions_do_not_reorder_already_admitted_work() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let first = app
+        .services
+        .create_ticket("admitted first", None, None, vec![], vec![])
+        .await
+        .unwrap();
+    let first_id: unicron_core::TicketId = first.id.parse().unwrap();
+    assert_eq!(first.work_order, Some(1));
+    let session = app
+        .services
+        .open_session(first_id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(session.ticket_id, first_id.to_string());
+
+    let services = app.services.clone();
+    const EXTRA: u64 = 8;
+    let results = futures_util::future::join_all((0..EXTRA).map(|index| {
+        let services = services.clone();
+        async move {
+            let title = format!("inserted ticket {index}");
+            services
+                .create_ticket(&title, None, None, vec![], vec![])
+                .await
+        }
+    }))
+    .await;
+    let mut inserted = Vec::new();
+    for result in results {
+        inserted.push(result.expect("inserted create succeeds"));
+    }
+    let mut ranks: Vec<u64> = inserted
+        .iter()
+        .map(|summary| summary.work_order.expect("rank"))
+        .collect();
+    ranks.sort_unstable();
+    assert_eq!(ranks, (2..=EXTRA + 1).collect::<Vec<_>>());
+    let stored_first = services.tickets.get(first_id).await.unwrap().unwrap();
+    assert_eq!(
+        stored_first.work_order,
+        Some(1),
+        "admitted ticket keeps its rank"
+    );
+    assert_eq!(stored_first.status, unicron_core::Status::Idea);
+    let sessions = services
+        .session_store
+        .list_for_ticket(first_id)
+        .await
+        .unwrap();
+    assert!(
+        sessions
+            .iter()
+            .any(|handle| handle.session_id == session.session_id),
+        "admitted ticket session remains recorded"
+    );
+    let later_id: unicron_core::TicketId = inserted[0].id.parse().unwrap();
+    let later = services.tickets.get(later_id).await.unwrap().unwrap();
+    let refusal = WorkGate::ensure_ready(&services, &later)
+        .await
+        .expect_err("inserted ticket must not be admitted before earlier work");
+    assert!(refusal.contains("out_of_order"), "{refusal}");
+    assert!(refusal.contains(&first_id.to_string()), "{refusal}");
+}
+
+#[tokio::test]
 async fn blocked_earliest_ticket_pauses_later_and_resume_wakes_it() {
     let (_dir, project) = tmp_project();
     let app = test_app(&project);

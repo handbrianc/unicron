@@ -2502,6 +2502,52 @@ fn is_metadata_key(cell: &str) -> bool {
     )
 }
 
+/// Detects an acceptance column header or an acceptance-labelled cell. Matches
+/// leading labels such as `Acceptance:`, `Acceptance - ...`, `Acceptance
+/// criteria`, and `Acceptance test(s)` so genuine requirement prose mentioning
+/// acceptance feedback is not filtered out.
+fn is_acceptance_cell(cell: &str) -> bool {
+    let normalized = clean_inline_markdown(cell)
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    let starts_labelled = |label: &str| -> bool {
+        normalized.strip_prefix(label).is_some_and(|rest| {
+            if rest.is_empty() {
+                return true;
+            }
+            let rest = rest.trim_start();
+            rest.starts_with(':')
+                || rest.starts_with('-')
+                || rest.starts_with('—')
+                || rest.starts_with('–')
+        })
+    };
+    if starts_labelled("acceptance") || starts_labelled("criteria") {
+        return true;
+    }
+    for phrase in [
+        "acceptance criteria",
+        "acceptance criterion",
+        "acceptance test",
+        "acceptance tests",
+        "acceptance scenario",
+        "acceptance scenarios",
+    ] {
+        if let Some(rest) = normalized.strip_prefix(phrase) {
+            let next = rest.chars().next();
+            if next.is_none() || next.is_some_and(|ch| !ch.is_alphanumeric()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_table_header_cell(cell: &str) -> bool {
     let normalized = clean_inline_markdown(cell)
         .trim_end_matches(':')
@@ -4334,7 +4380,9 @@ fn table_row_title(statement: &str) -> Option<String> {
     }
     let cells: Vec<String> = raw_cells
         .into_iter()
-        .filter(|cell| !is_separator_cell(cell) && !is_id_or_data_cell(cell))
+        .filter(|cell| {
+            !is_separator_cell(cell) && !is_id_or_data_cell(cell) && !is_acceptance_cell(cell)
+        })
         .map(|cell| remove_normative_prefix(&cell))
         .filter(|cell| is_meaningful_title(cell))
         .collect();
@@ -4358,13 +4406,29 @@ fn table_row_title(statement: &str) -> Option<String> {
             // discarded (`| The system SHALL accept uploads. | P0 |`) must not
             // re-append that discarded cell to the summarized title.
             let key = remove_normative_prefix(&key_cell);
+            // Acceptance-only metadata rows (`| Acceptance criteria | test plan |`)
+            // must not title the acceptance value; acceptance-labelled cells
+            // were already filtered from `cells` above.
+            if is_acceptance_cell(&key_cell)
+                && !key_cell.contains(':')
+                && !key_cell.contains('-')
+                && !key_cell.contains('—')
+                && !key_cell.contains('–')
+            {
+                return None;
+            }
             let metadata_key =
                 (is_header_label(&key_cell) || is_short_key(&key_cell)) && key == key_cell;
-            if metadata_key && is_meaningful_title(&key) && !is_id_or_data_cell(&key) {
+            if metadata_key
+                && is_meaningful_title(&key)
+                && !is_id_or_data_cell(&key)
+                && !is_acceptance_cell(&key_cell)
+            {
                 let value = clean_inline_markdown(value_raw);
                 if !value.is_empty()
                     && !is_priority_keyword(&value)
                     && !is_separator_cell(&value)
+                    && !is_acceptance_cell(&value)
                     && value != strip_trailing_punctuation(&key)
                 {
                     return Some(format!(
@@ -4874,14 +4938,20 @@ fn requirement_body(statement: &str) -> String {
                 && !is_table_separator(cell)
                 && !is_id_cell(cell)
                 && !is_priority_cell(cell)
+                && !is_acceptance_cell(cell)
         })
         .collect();
     if let Some(cell) = cells.iter().find(|cell| cell_has_modal(cell)) {
         return (*cell).to_string();
     }
+    // When the modal lives in a separate priority column, preserve the
+    // requirement cell's identity by taking the first substantive cell rather
+    // than the longest metadata or acceptance cell.
+    if let Some(cell) = cells.iter().find(|cell| is_meaningful_title(cell)) {
+        return (*cell).to_string();
+    }
     cells
-        .iter()
-        .max_by_key(|cell| cell.split_whitespace().count())
+        .first()
         .map(|cell| (*cell).to_string())
         .unwrap_or_else(|| trimmed.to_string())
 }
@@ -7892,23 +7962,25 @@ The service SHALL provide a simple health endpoint.\n";
 
     #[test]
     fn table_ids_priority_cells_and_inline_markdown_do_not_skew_band_matching() {
+        let stage_of = |statement: &str| {
+            let title = make_title(statement, 0);
+            classify_work_stage(&title, statement).1
+        };
         assert_eq!(
-            implementation_band(
-                "| DOC-01 | The system SHALL configure foundation build settings. | MUST |"
-            ),
-            0
+            stage_of("| DOC-01 | The system SHALL configure foundation build settings. | MUST |"),
+            WORK_STAGE_FOUNDATION
         );
         assert_eq!(
-            implementation_band(
+            stage_of(
                 "| **DOC-01** | `The system SHALL configure foundation build settings.` | **MUST** |"
             ),
-            0
+            WORK_STAGE_FOUNDATION
         );
         assert_eq!(
-            implementation_band(
+            stage_of(
                 "The system SHALL review [see](/docs/spec) and configure foundation build settings."
             ),
-            0
+            WORK_STAGE_FOUNDATION
         );
 
         let intents = vec![
@@ -9624,5 +9696,124 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
         assert_eq!(table_stage.stage, "core");
         assert!(!table_stage.rationale.contains("verification"));
         assert!(!table_stage.rationale.contains("experience"));
+    }
+
+    #[test]
+    fn evaluate_work_order_separate_priority_cell_keeps_requirement_stage_core() {
+        let statement = "| SIM-01 | Move player | MUST | Acceptance: test plan, test suite and traceability matrix |";
+        let intents = vec![intent("i-core-table", statement)];
+        let ideas = draft_atomic_ideas(&intents);
+        assert_eq!(ideas.len(), 1);
+        assert_eq!(ideas[0].title, "Move player");
+        let manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-order-separate-priority".to_string(),
+            sources: vec![SourceDocument {
+                id: "src-01".to_string(),
+                filename: "a.md".to_string(),
+                stored_path: "sources/01-a.md".to_string(),
+                format: SourceFormat::Markdown,
+                sha256: "x".to_string(),
+                byte_len: 1,
+            }],
+            guideline_documents: resolve_guideline_documents(None),
+            document_intents: intents,
+            ideas,
+            proof: None,
+            created_tickets: Vec::new(),
+        };
+        let order = evaluate_work_order(&manifest);
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].stage, "core");
+        assert!(!order[0].rationale.contains("verification"));
+        assert!(!order[0].rationale.contains("experience"));
+        assert!(!order[0].rationale.contains("test plan"));
+        assert!(!order[0].rationale.contains("test suite"));
+        assert!(!order[0].rationale.contains("traceability"));
+    }
+
+    #[test]
+    fn requirement_body_preserves_requirement_cell_and_excludes_acceptance_cells() {
+        assert_eq!(
+            requirement_body(
+                "| SIM-01 | Move player | MUST | Acceptance: test plan, test suite and traceability matrix |"
+            ),
+            "Move player"
+        );
+        assert_eq!(
+            requirement_body(
+                "| SIM-02 | The simulation MUST advance movement on every tick | MUST | Acceptance criteria: test plan |"
+            ),
+            "The simulation MUST advance movement on every tick"
+        );
+        assert_eq!(
+            requirement_body("| SIM-03 | MUST | Acceptance - test plan | Move player |"),
+            "Move player"
+        );
+        assert_eq!(
+            requirement_body("| SIM-04 | Acceptance criterion: test plan | Move player | MUST |"),
+            "Move player"
+        );
+        let genuine = "| SIM-05 | The system SHALL collect user acceptance feedback | MUST |";
+        assert_eq!(
+            requirement_body(genuine),
+            "The system SHALL collect user acceptance feedback"
+        );
+        assert_eq!(
+            requirement_body("The system SHALL collect user acceptance feedback"),
+            "The system SHALL collect user acceptance feedback"
+        );
+        assert!(!is_acceptance_cell(
+            "The system SHALL collect user acceptance feedback"
+        ));
+        assert!(!is_acceptance_cell(
+            "Acceptance feedback SHALL be collected"
+        ));
+        assert!(is_acceptance_cell(
+            "Acceptance: test plan, test suite and traceability matrix"
+        ));
+        assert!(is_acceptance_cell("Acceptance criteria: test plan"));
+        assert!(is_acceptance_cell("acceptance - test plan"));
+        assert!(is_acceptance_cell("Acceptance criterion"));
+    }
+
+    #[test]
+    fn table_row_title_excludes_acceptance_columns() {
+        assert_eq!(
+            table_row_title(
+                "| SIM-01 | Move player | MUST | Acceptance: test plan, test suite and traceability matrix |"
+            ),
+            Some("Move player".to_string())
+        );
+        assert_eq!(
+            table_row_title("| Move player | Acceptance criteria: test plan |"),
+            Some("Move player".to_string())
+        );
+        assert_eq!(
+            table_row_title("| SIM-01 | Move player | Acceptance - test plan | MUST |"),
+            Some("Move player".to_string())
+        );
+        assert_eq!(
+            table_row_title("| SIM-01 | MUST | Move player | Acceptance: test plan |"),
+            Some("Move player".to_string())
+        );
+        assert_eq!(
+            table_row_title("| SIM-01 | MUST | Acceptance: test plan |"),
+            None
+        );
+        assert_eq!(table_row_title("| Acceptance criteria | test plan |"), None);
+        assert_eq!(
+            make_title(
+                "| SIM-01 | Move player | MUST | Acceptance: test plan, test suite and traceability matrix |",
+                0
+            ),
+            "Move player"
+        );
+        assert_eq!(
+            make_title(
+                "| SIM-02 | The system SHALL collect user acceptance feedback | MUST |",
+                0
+            ),
+            "Collect user acceptance feedback"
+        );
     }
 }
