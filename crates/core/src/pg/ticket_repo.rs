@@ -359,6 +359,49 @@ impl TicketRepository for PgTicketRepository {
             })
             .collect()
     }
+
+    async fn max_work_order_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+    ) -> Result<u64, StorageError> {
+        // Project-scoped aggregate only: never materialize ticket rows or
+        // their event histories just to allocate the next rank. NULL ranks
+        // (legacy rows) are ignored by MAX, so COALESCE keeps the baseline 0.
+        let max = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT MAX(work_order) FROM tickets
+             WHERE project = $1 OR ($2::bool AND project IS NULL)",
+        )
+        .bind(project)
+        .bind(include_unstamped)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        match max {
+            None => Ok(0),
+            Some(rank) => u64::try_from(rank).map_err(|_| {
+                StorageError::Backend(format!("stored max work_order {rank} does not fit u64"))
+            }),
+        }
+    }
+
+    async fn linked_change_ids_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+    ) -> Result<Vec<String>, StorageError> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT openspec_change FROM tickets
+             WHERE (project = $1 OR ($2::bool AND project IS NULL))
+               AND openspec_change IS NOT NULL",
+        )
+        .bind(project)
+        .bind(include_unstamped)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(rows)
+    }
 }
 
 impl PgTicketRepository {

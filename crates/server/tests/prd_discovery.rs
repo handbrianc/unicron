@@ -49,6 +49,79 @@ impl TriggerSink for RecordingSink {
     }
 }
 
+/// Wraps the in-memory ticket store to count full-list loads separately from
+/// the lightweight project-scoped rank/link reads.
+struct CountingBoardTickets {
+    inner: InMemoryTicketRepository,
+    list_calls: Arc<AtomicUsize>,
+    max_rank_calls: Arc<AtomicUsize>,
+    linked_ids_calls: Arc<AtomicUsize>,
+}
+
+impl CountingBoardTickets {
+    fn new(
+        list_calls: Arc<AtomicUsize>,
+        max_rank_calls: Arc<AtomicUsize>,
+        linked_ids_calls: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            inner: InMemoryTicketRepository::new(),
+            list_calls,
+            max_rank_calls,
+            linked_ids_calls,
+        }
+    }
+}
+
+impl unicron_server::state::BoardTickets for CountingBoardTickets {
+    fn save<'a>(
+        &'a self,
+        ticket: &'a mut unicron_core::Ticket,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::TicketRepository::save(&self.inner, ticket))
+    }
+
+    fn get(
+        &self,
+        id: unicron_core::TicketId,
+    ) -> BoxFuture<'_, Result<Option<unicron_core::Ticket>, unicron_core::StorageError>> {
+        Box::pin(unicron_core::TicketRepository::get(&self.inner, id))
+    }
+
+    fn list(&self) -> BoxFuture<'_, Result<Vec<unicron_core::Ticket>, unicron_core::StorageError>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(unicron_core::TicketRepository::list(&self.inner))
+    }
+
+    fn max_work_order_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+    ) -> BoxFuture<'a, Result<u64, unicron_core::StorageError>> {
+        self.max_rank_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(unicron_core::TicketRepository::max_work_order_in_project(
+            &self.inner,
+            project,
+            include_unstamped,
+        ))
+    }
+
+    fn linked_change_ids_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+    ) -> BoxFuture<'a, Result<Vec<String>, unicron_core::StorageError>> {
+        self.linked_ids_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(
+            unicron_core::TicketRepository::linked_change_ids_in_project(
+                &self.inner,
+                project,
+                include_unstamped,
+            ),
+        )
+    }
+}
+
 struct TestApp {
     router: axum::Router,
     services: AppServices,
@@ -1775,6 +1848,163 @@ async fn verified_discovery_auto_promotes_in_controlled_evaluated_batches() {
         read_manifest(&project, &discovery_id).created_tickets.len(),
         40
     );
+}
+
+#[tokio::test]
+async fn auto_promotion_skips_damaged_discovery_and_promotes_later_healthy_one() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"The system SHALL accept Markdown uploads.";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let healthy_id = preview["discovery_id"].as_str().unwrap().to_string();
+    let idea_ids = record_idea_ids(&preview);
+
+    // One malformed manifest sorting before the healthy discovery must not
+    // abort the whole automatic pass and permanently starve later ones.
+    let damaged_id = "aaa-damaged";
+    assert!(damaged_id < healthy_id.as_str());
+    let damaged_dir = project.join("openspec/prd-discovery").join(damaged_id);
+    std::fs::create_dir_all(&damaged_dir).unwrap();
+    std::fs::write(damaged_dir.join("manifest.json"), b"{ not valid json").unwrap();
+
+    let promoted = app
+        .services
+        .auto_promote_prd_discoveries()
+        .await
+        .expect("damaged discovery is skipped, not fatal");
+    assert_eq!(promoted, idea_ids.len());
+    let healthy = read_manifest(&project, &healthy_id);
+    assert_eq!(healthy.created_tickets.len(), idea_ids.len());
+    let tickets = app.services.tickets.list().await.unwrap();
+    assert_eq!(tickets.len(), idea_ids.len());
+    assert_eq!(
+        std::fs::read(damaged_dir.join("manifest.json")).unwrap(),
+        b"{ not valid json",
+        "the failed discovery stays untouched"
+    );
+}
+
+#[tokio::test]
+async fn auto_promotion_skips_stale_proof_discovery_and_promotes_later_healthy_one() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"The system SHALL accept Markdown uploads.";
+    let (status, stale_preview) =
+        post_multipart(&app, &[("files", "stale.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{stale_preview}");
+    let stale_id = stale_preview["discovery_id"].as_str().unwrap().to_string();
+    let stale_ideas = record_idea_ids(&stale_preview);
+
+    // Mark the stored proof stale by tampering with the bound source bytes.
+    let stale_manifest = read_manifest(&project, &stale_id);
+    assert!(stale_manifest.proof.as_ref().unwrap().verified);
+    let source_path = project
+        .join("openspec/prd-discovery")
+        .join(&stale_id)
+        .join(&stale_manifest.sources[0].stored_path);
+    std::fs::write(
+        &source_path,
+        b"The system SHALL ignore the verified source digest.",
+    )
+    .unwrap();
+
+    // A later healthy discovery sorts after the stale one.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let healthy_md = b"# PRD\n\n\
+- The system SHALL implement core rules.\n\
+- The system SHALL implement movement.\n";
+    let (status, healthy_preview) =
+        post_multipart(&app, &[("files", "healthy.md", healthy_md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{healthy_preview}");
+    let healthy_id = healthy_preview["discovery_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let healthy_ideas = record_idea_ids(&healthy_preview);
+    assert!(
+        stale_id < healthy_id,
+        "{stale_id} should sort before {healthy_id}"
+    );
+
+    let promoted = app.services.auto_promote_prd_discoveries().await.unwrap();
+    assert_eq!(promoted, healthy_ideas.len());
+    let stale_manifest = read_manifest(&project, &stale_id);
+    assert!(
+        stale_manifest.proof.as_ref().unwrap().verified,
+        "the stored verified flag is unchanged"
+    );
+    assert!(
+        stale_manifest.created_tickets.is_empty(),
+        "the stale discovery stays proof-gated and unpromoted"
+    );
+    let healthy_manifest = read_manifest(&project, &healthy_id);
+    assert_eq!(healthy_manifest.created_tickets.len(), healthy_ideas.len());
+    let tickets = app.services.tickets.list().await.unwrap();
+    assert_eq!(tickets.len(), healthy_ideas.len());
+
+    // Manual promotion of the stale discovery still refuses through the gate.
+    let (status, error) = promote(&app, &stale_id, stale_ideas).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "gate_refused");
+    assert_eq!(error["gate"], "prd_discovery");
+    assert_eq!(
+        app.services.tickets.list().await.unwrap().len(),
+        healthy_ideas.len()
+    );
+    assert_eq!(app.triggers.0.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn batch_promotion_uses_scoped_rank_and_link_reads_instead_of_per_ticket_lists() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md: Vec<u8> = (1..=10)
+        .map(|i| format!("- The system SHALL implement core feature {i} rules.\n"))
+        .collect::<String>()
+        .into_bytes();
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    assert_eq!(preview["ideas"].as_array().unwrap().len(), 10);
+
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let max_rank_calls = Arc::new(AtomicUsize::new(0));
+    let linked_ids_calls = Arc::new(AtomicUsize::new(0));
+    let mut services = app.services.clone();
+    services.tickets = Arc::new(CountingBoardTickets::new(
+        list_calls.clone(),
+        max_rank_calls.clone(),
+        linked_ids_calls.clone(),
+    ));
+
+    assert_eq!(services.auto_promote_prd_discoveries().await.unwrap(), 10);
+    assert_eq!(
+        max_rank_calls.load(Ordering::SeqCst),
+        1,
+        "the batch allocates all ranks from one scoped maximum-rank read"
+    );
+    assert_eq!(
+        linked_ids_calls.load(Ordering::SeqCst),
+        1,
+        "the batch derives change ids from one scoped linked-id read"
+    );
+    assert_eq!(
+        list_calls.load(Ordering::SeqCst),
+        2,
+        "only the unfinished admission count and the first new ticket's order check load tickets"
+    );
+
+    let mut tickets = services.tickets.list().await.unwrap();
+    tickets.sort_by_key(|ticket| ticket.execution_order_key());
+    assert_eq!(tickets.len(), 10);
+    assert_eq!(
+        tickets
+            .iter()
+            .map(|ticket| ticket.work_order.expect("rank"))
+            .collect::<Vec<_>>(),
+        (1..=10).collect::<Vec<_>>()
+    );
+    assert_eq!(app.triggers.0.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

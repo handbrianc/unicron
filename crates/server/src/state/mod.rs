@@ -1267,7 +1267,7 @@ impl AppServices {
             )
         })?;
         let intake = Intake::from_parts(goal, constraints, acceptance);
-        self.create_ticket_with_binding(&binding, title, change_id, intake, None)
+        self.create_ticket_with_binding(&binding, title, change_id, intake, None, None, true, None)
             .await
     }
 
@@ -1290,6 +1290,9 @@ impl AppServices {
         change_id: Option<&str>,
         intake: Option<Intake>,
         ticket_id: Option<TicketId>,
+        preallocated_work_order: Option<u64>,
+        publish_trigger: bool,
+        taken_change_ids: Option<&HashSet<String>>,
     ) -> Result<TicketSummary, MutationError> {
         let title = title.trim();
         if title.is_empty() {
@@ -1310,7 +1313,13 @@ impl AppServices {
         self.ensure_project_bootstrapped(binding).await?;
         let change_id = match explicit_change_id {
             Some(explicit) => explicit,
-            None => self.derive_change_id(binding, title).await?,
+            None => match taken_change_ids {
+                Some(taken) => {
+                    self.derive_change_id_with_taken(binding, title, taken.clone())
+                        .await?
+                }
+                None => self.derive_change_id(binding, title).await?,
+            },
         };
 
         let mut ticket = {
@@ -1384,19 +1393,18 @@ impl AppServices {
             ticket.approve_proposal_automatically();
         }
 
-        let mut project_tickets = self
-            .tickets
-            .list()
-            .await
-            .map_err(|e| MutationError::new("storage", e.to_string()))?;
-        let next_work_order = project_tickets
-            .iter()
-            .filter(|candidate| self.ticket_in_project(candidate, binding))
-            .map(|candidate| candidate.work_order.unwrap_or(0))
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        project_tickets.clear();
+        let next_work_order = match preallocated_work_order {
+            Some(rank) => rank,
+            None => {
+                let project_key = binding.to_string_lossy();
+                let include_unstamped = self.boot_binding.as_deref() == Some(binding);
+                self.tickets
+                    .max_work_order_in_project(&project_key, include_unstamped)
+                    .await
+                    .map_err(|e| MutationError::new("storage", e.to_string()))?
+                    .saturating_add(1)
+            }
+        };
         ticket.work_order = Some(next_work_order);
         self.tickets
             .save(&mut ticket)
@@ -1408,8 +1416,12 @@ impl AppServices {
         });
         // Delegate to the status's role (a proposed ticket's gatekeeper
         // review starts without a human nudge), but only when this ticket is
-        // the earliest unfinished ticket in its project.
-        self.publish_status_trigger(&ticket).await;
+        // the earliest unfinished ticket in its project. Batch callers can
+        // suppress repeated order checks and publish once for the first new
+        // ticket (later ranks cannot be earlier).
+        if publish_trigger {
+            self.publish_status_trigger(&ticket).await;
+        }
         Ok(self.summary(&ticket))
     }
 
@@ -1429,8 +1441,22 @@ impl AppServices {
     /// mid-flight. Only called from `create_ticket`, which refuses an
     /// unbound instance first, so the binding is always present here.
     async fn derive_change_id(&self, project: &Path, title: &str) -> Result<String, MutationError> {
+        let taken = self.linked_change_ids(project).await?;
+        self.derive_change_id_with_taken(project, title, taken)
+            .await
+    }
+
+    /// Derives a free change id against an already-loaded ticket-link set.
+    /// The atomic `create_dir` claim still de-collides concurrent/batched
+    /// creations, so batch callers can reuse one scoped read for the whole
+    /// promotion instead of listing the repository per candidate.
+    async fn derive_change_id_with_taken(
+        &self,
+        project: &Path,
+        title: &str,
+        mut taken: HashSet<String>,
+    ) -> Result<String, MutationError> {
         let base = slugify_title(title);
-        let mut taken = self.linked_change_ids(project).await?;
         let changes = project.join("openspec").join("changes");
         tokio::fs::create_dir_all(&changes)
             .await
@@ -1452,14 +1478,14 @@ impl AppServices {
     /// in [`Self::derive_change_id`]). Scoped to the target project's own
     /// tickets (design D4), so another project's stories never de-collide it.
     async fn linked_change_ids(&self, project: &Path) -> Result<HashSet<String>, MutationError> {
+        let project_key = project.to_string_lossy();
+        let include_unstamped = self.boot_binding.as_deref() == Some(project);
         Ok(self
             .tickets
-            .list()
+            .linked_change_ids_in_project(&project_key, include_unstamped)
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?
             .into_iter()
-            .filter(|ticket| self.ticket_in_project(ticket, project))
-            .filter_map(|ticket| ticket.openspec.map(|link| link.change_id))
             .collect())
     }
 
@@ -2689,18 +2715,68 @@ impl AppServices {
         // finishes, wake the next ticket in exact work order.
         if prior_status.is_some() && prior_status != Some(ticket.status) {
             if ticket.status == Status::Done {
-                if let Some(project) = self.ticket_project(ticket)
-                    && let Ok(Some(next)) =
-                        self.earliest_unfinished_ticket_in_project(&project).await
-                    && next.status.default_role().is_some()
+                if let Err(error) = self
+                    .wake_next_ordered_ticket_after_done_locked(ticket, false)
+                    .await
                 {
-                    self.publish_trigger_raw(&next);
+                    tracing::warn!(
+                        ticket = %ticket.id,
+                        "waking the next ordered ticket after Done failed: {error}"
+                    );
                 }
             } else {
                 self.publish_status_trigger(ticket).await;
             }
         }
         Ok(())
+    }
+
+    /// Ordered wake-up for a ticket durably saved as `Done` by a caller that
+    /// does not hold the binding lock. The production runner's completion
+    /// hook calls this after its direct repository save. Respects the live
+    /// active project binding, the completed ticket's project, exact work
+    /// order, whether the next status invokes a role, and the trigger sink;
+    /// returns the woken ticket id when a trigger was published.
+    pub async fn wake_next_ordered_ticket_after_done(
+        &self,
+        completed: &Ticket,
+    ) -> Result<Option<TicketId>, MutationError> {
+        let _guard = self.lock_binding().await;
+        self.wake_next_ordered_ticket_after_done_locked(completed, true)
+            .await
+    }
+
+    /// The body of [`Self::wake_next_ordered_ticket_after_done`] for callers
+    /// already holding the binding lock. `require_active_project` is true for
+    /// the runner completion hook (an inactive project's trigger is not
+    /// dispatched) and false for the pre-existing AppServices save path that
+    /// already woke the completed ticket's project.
+    async fn wake_next_ordered_ticket_after_done_locked(
+        &self,
+        completed: &Ticket,
+        require_active_project: bool,
+    ) -> Result<Option<TicketId>, MutationError> {
+        if completed.status != Status::Done {
+            return Ok(None);
+        }
+        let Some(project) = self.ticket_project(completed) else {
+            return Ok(None);
+        };
+        if require_active_project && self.project.get().as_deref() != Some(project.as_path()) {
+            return Ok(None);
+        }
+        let next = self
+            .earliest_unfinished_ticket_in_project(&project)
+            .await
+            .map_err(|error| MutationError::new("storage", error.to_string()))?;
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        if next.status.default_role().is_none() || self.triggers.is_none() {
+            return Ok(None);
+        }
+        self.publish_trigger_raw(&next);
+        Ok(Some(next.id))
     }
 
     fn publish_trigger_raw(&self, ticket: &Ticket) {
@@ -3320,6 +3396,19 @@ impl AppServices {
                 ideas.push((*idea).clone());
             }
         }
+        // Allocate the batch's ranks and change-id collision set from one
+        // lightweight project-scoped read each instead of re-listing the
+        // whole repository for every candidate.
+        let project_key = binding.to_string_lossy();
+        let include_unstamped = self.boot_binding.as_deref() == Some(binding.as_path());
+        let mut next_work_order = self
+            .tickets
+            .max_work_order_in_project(&project_key, include_unstamped)
+            .await
+            .map_err(|error| MutationError::new("storage", error.to_string()))?
+            .saturating_add(1);
+        let taken_change_ids = self.linked_change_ids(&binding).await?;
+        let mut published_first_new = false;
         for idea in ideas {
             let constraints: Vec<String> = idea
                 .covers
@@ -3372,14 +3461,21 @@ impl AppServices {
                         None,
                         intake,
                         Some(stable_id),
+                        Some(next_work_order),
+                        !published_first_new,
+                        Some(&taken_change_ids),
                     )
                     .await
                 {
-                    Ok(summary) => CreatedDiscoveryTicket {
-                        id: summary.id,
-                        title: summary.title,
-                        idea_id: idea.id.clone(),
-                    },
+                    Ok(summary) => {
+                        next_work_order = next_work_order.saturating_add(1);
+                        published_first_new = true;
+                        CreatedDiscoveryTicket {
+                            id: summary.id,
+                            title: summary.title,
+                            idea_id: idea.id.clone(),
+                        }
+                    }
                     Err(error) => {
                         if !manifest.created_tickets.is_empty() {
                             let root = binding.clone();
@@ -3487,12 +3583,26 @@ impl AppServices {
         for discovery_id in discovery_ids {
             let root = binding.clone();
             let id = discovery_id.clone();
-            let manifest = tokio::task::spawn_blocking(move || load_manifest(&root, &id))
-                .await
-                .map_err(|error| {
-                    MutationError::internal(format!("PRD discovery load panicked: {error}"))
-                })?
-                .map_err(|error| MutationError::new("storage", error))?;
+            let manifest =
+                match tokio::task::spawn_blocking(move || load_manifest(&root, &id)).await {
+                    Ok(Ok(manifest)) => manifest,
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            discovery = %discovery_id,
+                            %error,
+                            "skipping unreadable or malformed PRD discovery manifest"
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            discovery = %discovery_id,
+                            %error,
+                            "PRD discovery manifest load panicked; skipping discovery"
+                        );
+                        continue;
+                    }
+                };
             if !manifest.proof.as_ref().is_some_and(|proof| proof.verified) {
                 continue;
             }
@@ -3515,9 +3625,21 @@ impl AppServices {
                 continue;
             }
             let promoted_before = manifest.created_tickets.len();
-            let record = self
+            let record = match self
                 .prd_discovery_promote_locked(&binding, &discovery_id, batch)
-                .await?;
+                .await
+            {
+                Ok(record) => record,
+                Err(error) if error.code == "gate_refused" => {
+                    tracing::warn!(
+                        discovery = %discovery_id,
+                        %error,
+                        "PRD discovery automatic promotion was gate-refused; continuing scan"
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             return Ok(record.created_tickets.len().saturating_sub(promoted_before));
         }
         Ok(0)
@@ -3564,6 +3686,17 @@ impl AppServices {
         Some(Doc {
             name: name.to_string(),
             content,
+        })
+    }
+}
+
+impl unicron_orchestrator::runner::DoneWake for AppServices {
+    fn wake_next<'a>(&'a self, ticket: &'a Ticket) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.wake_next_ordered_ticket_after_done(ticket)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
         })
     }
 }

@@ -542,6 +542,10 @@ pub async fn start(
         host_tools: Some(Arc::new(ServerHostToolProvisioner {
             backend: host_tools,
         })),
+        // Production runners save directly through `PgTicketRepository`, so
+        // their durable Done transition must wake the next ticket in exact
+        // work order immediately instead of waiting for reconcile.
+        done_wake: Some(Arc::new(services.clone())),
         ..RunnerOptions::default()
     };
     let fanout = NatsEventFanout::connect(nats_url)

@@ -26,6 +26,49 @@ pub trait BoardTickets: Send + Sync {
         id: TicketId,
     ) -> BoxFuture<'_, Result<Option<Ticket>, unicron_core::StorageError>>;
     fn list(&self) -> BoxFuture<'_, Result<Vec<Ticket>, unicron_core::StorageError>>;
+
+    /// Lightweight project-scoped maximum work-order rank. Defaults to a
+    /// full list (for direct test doubles); the blanket implementation below
+    /// forwards to the core repository's optimized query.
+    fn max_work_order_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+    ) -> BoxFuture<'a, Result<u64, unicron_core::StorageError>> {
+        Box::pin(async move {
+            let tickets = self.list().await?;
+            Ok(tickets
+                .into_iter()
+                .filter(|ticket| {
+                    ticket.project.as_deref() == Some(project)
+                        || (include_unstamped && ticket.project.is_none())
+                })
+                .filter_map(|ticket| ticket.work_order)
+                .max()
+                .unwrap_or(0))
+        })
+    }
+
+    /// Lightweight project-scoped linked change ids. Defaults to a full list
+    /// for direct test doubles; the blanket implementation below forwards to
+    /// the core repository's optimized query.
+    fn linked_change_ids_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+    ) -> BoxFuture<'a, Result<Vec<String>, unicron_core::StorageError>> {
+        Box::pin(async move {
+            let tickets = self.list().await?;
+            Ok(tickets
+                .into_iter()
+                .filter(|ticket| {
+                    ticket.project.as_deref() == Some(project)
+                        || (include_unstamped && ticket.project.is_none())
+                })
+                .filter_map(|ticket| ticket.openspec.map(|link| link.change_id))
+                .collect())
+        })
+    }
 }
 
 impl<R: unicron_core::TicketRepository> BoardTickets for R {
@@ -45,6 +88,36 @@ impl<R: unicron_core::TicketRepository> BoardTickets for R {
 
     fn list(&self) -> BoxFuture<'_, Result<Vec<Ticket>, unicron_core::StorageError>> {
         Box::pin(unicron_core::TicketRepository::list(self))
+    }
+
+    fn max_work_order_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+    ) -> BoxFuture<'a, Result<u64, unicron_core::StorageError>> {
+        Box::pin(async move {
+            unicron_core::TicketRepository::max_work_order_in_project(
+                self,
+                project,
+                include_unstamped,
+            )
+            .await
+        })
+    }
+
+    fn linked_change_ids_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+    ) -> BoxFuture<'a, Result<Vec<String>, unicron_core::StorageError>> {
+        Box::pin(async move {
+            unicron_core::TicketRepository::linked_change_ids_in_project(
+                self,
+                project,
+                include_unstamped,
+            )
+            .await
+        })
     }
 }
 

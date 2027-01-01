@@ -4378,6 +4378,41 @@ fn table_row_title(statement: &str) -> Option<String> {
     if raw_cells.is_empty() {
         return None;
     }
+    // Requirement rows carry an id, priority, or normative modal alongside the
+    // requirement subject. Derive the title from that subject cell instead of
+    // joining every remaining cell as metadata, so an unlabelled trailing
+    // acceptance column (`Test plan and traceability matrix`) cannot leak into
+    // the stored title.
+    let requirement_row = raw_cells.first().is_some_and(|cell| is_id_cell(cell))
+        || raw_cells.iter().any(|cell| {
+            is_priority_cell(cell) || is_priority_keyword(cell) || cell_has_modal(cell)
+        });
+    if requirement_row {
+        let subject_cells: Vec<&str> = raw_cells
+            .iter()
+            .map(String::as_str)
+            .filter(|cell| {
+                !is_separator_cell(cell)
+                    && !is_table_separator(cell)
+                    && !is_id_cell(cell)
+                    && !is_id_or_data_cell(cell)
+                    && !is_priority_cell(cell)
+                    && !is_priority_keyword(cell)
+                    && !is_acceptance_cell(cell)
+            })
+            .collect();
+        let subject = subject_cells
+            .iter()
+            .find(|cell| cell_has_modal(cell))
+            .or_else(|| subject_cells.iter().find(|cell| is_meaningful_title(cell)))
+            .copied();
+        if let Some(subject) = subject {
+            let cleaned = remove_normative_prefix(subject);
+            if is_meaningful_title(&cleaned) {
+                return Some(cut_clause(&cleaned, true));
+            }
+        }
+    }
     let cells: Vec<String> = raw_cells
         .into_iter()
         .filter(|cell| {
@@ -4956,8 +4991,115 @@ fn requirement_body(statement: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string())
 }
 
+/// Acceptance-artifact phrases that label an acceptance column even without an
+/// explicit `Acceptance:` prefix (for example `Test plan and traceability
+/// matrix`). Used only to derive classification evidence from a title; stored
+/// titles, ids, manifests, and proof inputs are never rewritten.
+const ACCEPTANCE_TITLE_PHRASES: &[&str] = &[
+    "acceptance criteria",
+    "acceptance criterion",
+    "acceptance test",
+    "acceptance tests",
+    "acceptance scenario",
+    "acceptance scenarios",
+    "test plan",
+    "test plans",
+    "test suite",
+    "test suites",
+    "test case",
+    "test cases",
+    "test fixture",
+    "test fixtures",
+    "test harness",
+    "test matrix",
+    "test manifest",
+    "test coverage",
+    "traceability matrix",
+    "traceability",
+    "golden trace",
+    "golden traces",
+    "qa plan",
+    "validation plan",
+    "verification plan",
+];
+
+/// Cleans a stored title for stage classification only, removing labelled
+/// acceptance text (`Acceptance: ...`, `(acceptance: ...)`,
+/// `Acceptance criteria ...`) and acceptance-artifact clauses (`Test plan and
+/// traceability matrix`). The original title text is never modified.
+fn title_classification_subject(title: &str) -> String {
+    let cleaned = clean_inline_markdown(title);
+    let chars: Vec<(usize, char)> = cleaned.char_indices().collect();
+    let mut tokens: Vec<(usize, usize, String)> = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index].1.is_ascii_alphanumeric() {
+            let start = chars[index].0;
+            let mut word = String::new();
+            let mut end_index = index;
+            while end_index < chars.len() && chars[end_index].1.is_ascii_alphanumeric() {
+                word.push(chars[end_index].1.to_ascii_lowercase());
+                end_index += 1;
+            }
+            let end = chars
+                .get(end_index)
+                .map(|(byte, _)| *byte)
+                .unwrap_or(cleaned.len());
+            tokens.push((start, end, word));
+            index = end_index;
+        } else {
+            index += 1;
+        }
+    }
+    let words: Vec<&str> = tokens.iter().map(|(_, _, word)| word.as_str()).collect();
+    let mut cut: Option<usize> = None;
+    let mut consider = |position: usize| {
+        cut = Some(cut.map_or(position, |current| current.min(position)));
+    };
+    for (index, word) in words.iter().enumerate() {
+        if matches!(*word, "acceptance" | "criteria") {
+            let next_start = tokens
+                .get(index + 1)
+                .map(|(start, _, _)| *start)
+                .unwrap_or(cleaned.len());
+            let between = &cleaned[tokens[index].1..next_start];
+            let labelled = between
+                .chars()
+                .any(|ch| matches!(ch, ':' | '-' | '—' | '–'))
+                || tokens.get(index + 1).is_none()
+                || (*word == "acceptance"
+                    && tokens.get(index + 1).is_some_and(|(_, _, next)| {
+                        matches!(
+                            next.as_str(),
+                            "criteria" | "criterion" | "test" | "tests" | "scenario" | "scenarios"
+                        )
+                    }));
+            if labelled {
+                consider(tokens[index].0);
+            }
+        }
+    }
+    for phrase in ACCEPTANCE_TITLE_PHRASES {
+        let phrase_words: Vec<&str> = phrase.split_whitespace().collect();
+        let len = phrase_words.len();
+        if len == 0 || len > words.len() {
+            continue;
+        }
+        for start in 0..=words.len() - len {
+            if words[start..start + len] == phrase_words[..] {
+                consider(tokens[start].0);
+            }
+        }
+    }
+    match cut {
+        Some(position) => cleaned[..position].trim().to_string(),
+        None => cleaned,
+    }
+}
+
 fn classify_work_stage(title: &str, statement: &str) -> (u8, &'static str, Vec<&'static str>, u32) {
-    let title_norm = classification_text(title);
+    let title_subject = title_classification_subject(title);
+    let title_norm = classification_text(&title_subject);
     let title_tokens: Vec<&str> = title_norm.split_whitespace().collect();
     let body = requirement_body(statement);
     let body_norm = classification_text(&body);
@@ -9815,5 +9957,85 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
             ),
             "Collect user acceptance feedback"
         );
+        assert_eq!(
+            table_row_title("| SIM-01 | Pause game | MUST | Test plan and traceability matrix |"),
+            Some("Pause game".to_string())
+        );
+        assert_eq!(
+            make_title(
+                "| SIM-01 | Pause game | MUST | Test plan and traceability matrix |",
+                0
+            ),
+            "Pause game"
+        );
+    }
+
+    #[test]
+    fn callout_unlabelled_acceptance_column_keeps_title_and_stage_core() {
+        let statement = "| SIM-01 | Pause game | MUST | Test plan and traceability matrix |";
+        let title = make_title(statement, 0);
+        assert_eq!(title, "Pause game");
+        let (_, stage, matches, score) = classify_work_stage(&title, statement);
+        assert_eq!(stage, WORK_STAGE_CORE);
+        assert_eq!(score, 2);
+        assert_eq!(matches, vec!["pause"]);
+        let rationale = work_order_rationale(None, stage, &matches, score);
+        assert!(!rationale.contains("verification"));
+        assert!(!rationale.contains("experience"));
+        assert!(!rationale.contains("test plan"));
+        assert!(!rationale.contains("traceability"));
+
+        let stored_titles = [
+            "Pause game Acceptance test plan and traceability matrix",
+            "Pause game (acceptance: test plan and traceability matrix)",
+            "Pause game: Acceptance criteria: test plan, test suite and traceability matrix",
+            "Pause game Test plan and traceability matrix",
+        ];
+        for stored in stored_titles {
+            let (_, stored_stage, stored_matches, stored_score) =
+                classify_work_stage(stored, statement);
+            assert_eq!(stored_stage, WORK_STAGE_CORE, "{stored}");
+            assert!(!stored_matches.contains(&"test plan"), "{stored}");
+            assert!(!stored_matches.contains(&"traceability matrix"), "{stored}");
+            assert!(!stored_matches.contains(&"acceptance"), "{stored}");
+            assert_eq!(stored_score, 2, "{stored}");
+        }
+    }
+
+    #[test]
+    fn evaluate_work_order_stored_title_acceptance_noise_keeps_core_and_inputs() {
+        let statement = "| SIM-01 | Pause game | MUST | Test plan and traceability matrix |";
+        let intents = vec![intent("i-core-table", statement)];
+        let ideas = draft_atomic_ideas(&intents);
+        assert_eq!(ideas.len(), 1);
+        assert_eq!(ideas[0].title, "Pause game");
+        let mut manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-order-stored-title".to_string(),
+            sources: vec![SourceDocument {
+                id: "src-01".to_string(),
+                filename: "a.md".to_string(),
+                stored_path: "sources/01-a.md".to_string(),
+                format: SourceFormat::Markdown,
+                sha256: "x".to_string(),
+                byte_len: 1,
+            }],
+            guideline_documents: resolve_guideline_documents(None),
+            document_intents: intents,
+            ideas,
+            proof: None,
+            created_tickets: Vec::new(),
+        };
+        let noisy_title = "Pause game Acceptance test plan and traceability matrix".to_string();
+        manifest.ideas[0].title = noisy_title.clone();
+        let before = manifest.clone();
+        let order = evaluate_work_order(&manifest);
+        assert_eq!(manifest, before);
+        assert_eq!(manifest.ideas[0].title, noisy_title);
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].stage, "core");
+        assert!(!order[0].rationale.contains("verification"));
+        assert!(!order[0].rationale.contains("experience"));
+        assert!(!order[0].rationale.contains("test plan"));
+        assert!(!order[0].rationale.contains("traceability"));
     }
 }

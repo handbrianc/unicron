@@ -782,3 +782,51 @@ async fn loading_a_corrupted_audit_trail_asserts() {
         .unwrap_or("");
     assert!(message.contains("gap-free"), "unexpected panic: {message}");
 }
+
+/// Project-scoped rank and linked-change-id queries ignore other projects
+/// and legacy rows unless `include_unstamped` asks for them.
+#[tokio::test]
+async fn project_scoped_rank_and_link_queries_filter_correctly() {
+    let Some((db, _pool, repo)) = setup("ticket_scoped_reads").await else {
+        return;
+    };
+
+    let mut project_a = proposal_ticket("project a ranked");
+    project_a.project = Some("/projects/a".to_string());
+    project_a.work_order = Some(7);
+    microsecond_precision(&mut project_a);
+    repo.save(&mut project_a).await.unwrap();
+
+    let mut project_b = proposal_ticket("project b ranked");
+    project_b.project = Some("/projects/b".to_string());
+    project_b.work_order = Some(99);
+    microsecond_precision(&mut project_b);
+    repo.save(&mut project_b).await.unwrap();
+
+    assert_eq!(
+        repo.max_work_order_in_project("/projects/a", false)
+            .await
+            .unwrap(),
+        7
+    );
+    assert_eq!(
+        repo.max_work_order_in_project("/projects/missing", false)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        repo.linked_change_ids_in_project("/projects/a", false)
+            .await
+            .unwrap(),
+        vec![CHANGE_ID.to_string()]
+    );
+    assert!(
+        repo.linked_change_ids_in_project("/projects/missing", false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    db.dispose(_pool).await;
+}

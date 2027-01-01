@@ -7724,3 +7724,109 @@ async fn reconcile_processes_only_earliest_ticket_and_wakes_next_after_done() {
     );
     assert_eq!(triggers[0].ticket_id, second_id);
 }
+
+#[tokio::test]
+async fn done_wake_helper_publishes_next_ordered_ticket_only_when_eligible() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (_, first) = post(&app, "/api/tickets", json!({"title": "first waker"})).await;
+    let (_, second) = post(&app, "/api/tickets", json!({"title": "second waker"})).await;
+    let (_, _third) = post(&app, "/api/tickets", json!({"title": "third waker"})).await;
+    let first_id: unicron_core::TicketId = first["id"].as_str().unwrap().parse().unwrap();
+    let second_id: unicron_core::TicketId = second["id"].as_str().unwrap().parse().unwrap();
+
+    let sink = Arc::new(RecordingTriggerSink::default());
+    let mut services = app.services.clone();
+    services.triggers = Some(sink.clone());
+
+    // Model the production runner's direct repository save of a Done ticket.
+    let mut first_ticket = services.tickets.get(first_id).await.unwrap().unwrap();
+    first_ticket.status = unicron_core::Status::Done;
+    services.tickets.save(&mut first_ticket).await.unwrap();
+
+    // Only a Done completed ticket wakes the next one.
+    let second_ticket = services.tickets.get(second_id).await.unwrap().unwrap();
+    assert_eq!(
+        services
+            .wake_next_ordered_ticket_after_done(&second_ticket)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        sink.triggers().is_empty(),
+        "a non-Done ticket must not wake the next ordered ticket"
+    );
+
+    // Done wakes the earliest unfinished ticket in exact work order.
+    assert_eq!(
+        services
+            .wake_next_ordered_ticket_after_done(&first_ticket)
+            .await
+            .unwrap(),
+        Some(second_id)
+    );
+    let triggers = sink.triggers();
+    assert_eq!(triggers.len(), 1, "{triggers:?}");
+    assert_eq!(triggers[0].ticket_id, second_id);
+    assert_eq!(triggers[0].status, unicron_core::Status::Idea);
+    assert_eq!(triggers[0].role, Some(ActorRole::Planner));
+
+    // A blocked earliest ticket pauses all later tickets (no wake).
+    sink.clear();
+    let mut second_ticket = services.tickets.get(second_id).await.unwrap().unwrap();
+    second_ticket.status = unicron_core::Status::Blocked;
+    services.tickets.save(&mut second_ticket).await.unwrap();
+    assert_eq!(
+        services
+            .wake_next_ordered_ticket_after_done(&first_ticket)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        sink.triggers().is_empty(),
+        "a blocked earliest ticket pauses later tickets"
+    );
+
+    // Restore eligibility, then verify the active binding is respected.
+    let mut second_ticket = services.tickets.get(second_id).await.unwrap().unwrap();
+    second_ticket.status = unicron_core::Status::Idea;
+    services.tickets.save(&mut second_ticket).await.unwrap();
+    let other = tempfile::tempdir().unwrap();
+    services.project.set(Some(other.path().to_path_buf()));
+    assert_eq!(
+        services
+            .wake_next_ordered_ticket_after_done(&first_ticket)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        sink.triggers().is_empty(),
+        "a ticket in an inactive project must not wake its next work"
+    );
+
+    services.project.set(Some(project.clone()));
+    assert_eq!(
+        services
+            .wake_next_ordered_ticket_after_done(&first_ticket)
+            .await
+            .unwrap(),
+        Some(second_id)
+    );
+    assert_eq!(sink.triggers().len(), 1);
+
+    // Without a trigger sink there is no wake publication.
+    sink.clear();
+    let mut no_sink = services.clone();
+    no_sink.triggers = None;
+    assert_eq!(
+        no_sink
+            .wake_next_ordered_ticket_after_done(&first_ticket)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(sink.triggers().is_empty());
+}
