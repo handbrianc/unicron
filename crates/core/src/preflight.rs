@@ -57,6 +57,30 @@ impl ProbedExecutable {
     }
 }
 
+/// Which execution environment's probe evidence satisfies a planned command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceContext {
+    /// The command runs inside the runtime container; host-bridge evidence is
+    /// not accepted.
+    Container,
+    /// The command runs through `unicron host-exec`; only host-bridge evidence
+    /// is accepted.
+    HostBridge,
+    /// Either execution environment is acceptable, such as for verified
+    /// Dockerfile host-tool shims.
+    Any,
+}
+
+impl EvidenceContext {
+    fn accepts(self, tool: &ProbedExecutable) -> bool {
+        match self {
+            Self::Container => !tool.is_host_bridge(),
+            Self::HostBridge => tool.is_host_bridge(),
+            Self::Any => true,
+        }
+    }
+}
+
 /// The canonical environment preflight artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct EnvironmentPreflight {
@@ -379,6 +403,18 @@ fn parse_name_list(field: &str, value: &Value) -> Result<Vec<String>, String> {
     }
 }
 
+/// Preserve host-bridge provenance for entries coming from the legacy
+/// `host_bridge_probes` list. `is_host_bridge()` recognizes provenance from
+/// the probe command, so bare commands (for example `cargo --version`) are
+/// normalized to an explicit `unicron host-exec` invocation instead of being
+/// mistaken for container evidence.
+fn ensure_host_bridge_probe_command(entry: &mut ProbedExecutable) {
+    if entry.probe_command.trim().is_empty() || entry.is_host_bridge() {
+        return;
+    }
+    entry.probe_command = format!("unicron host-exec {}", entry.probe_command.trim());
+}
+
 fn normalize_preflight_value(value: Value) -> Result<EnvironmentPreflight, String> {
     let Value::Object(obj) = value else {
         return Err("expected a JSON object".to_string());
@@ -401,9 +437,10 @@ fn normalize_preflight_value(value: Value) -> Result<EnvironmentPreflight, Strin
     if let Some(value) = obj.get("host_bridge_probes")
         && !value.is_null()
     {
-        let entries = parse_tool_list("host_bridge_probes", value)
+        let mut entries = parse_tool_list("host_bridge_probes", value)
             .map_err(|error| format!("`host_bridge_probes`: {error}"))?;
-        for entry in &entries {
+        for entry in &mut entries {
+            ensure_host_bridge_probe_command(entry);
             if entry.available && entry.exit_code == Some(0) {
                 record_host_available(&mut host_available, entry);
             }
@@ -572,6 +609,7 @@ fn missing_tool_candidate(tool: &ProbedExecutable) -> Option<String> {
     }
     command_executable(&tool.probe_command)
         .filter(|name| crate::host_tool::is_valid_host_tool_name(name))
+        .map(str::to_string)
 }
 
 fn record_host_available(
@@ -587,7 +625,7 @@ fn record_host_available(
         }
     }
     if let Some(executable) = command_executable(&entry.probe_command) {
-        host_available.insert(executable);
+        host_available.insert(executable.to_string());
     }
 }
 
@@ -677,18 +715,21 @@ impl EnvironmentPreflight {
         self.tool_for_execution(name, true)
     }
 
-    /// Environment-aware variant of [`Self::tool`]: when `allow_host_bridge`
-    /// is false, host-bridge evidence (`unicron host-exec ...` probes) is
-    /// excluded so it cannot satisfy a command that runs inside the container.
-    pub fn tool_for_execution(
+    /// Execution-context-aware variant of [`Self::tool`]: only entries whose
+    /// probe evidence matches `context` are considered, preferring an
+    /// available, exit-0 entry and otherwise falling back to the first matching
+    /// entry.
+    pub fn tool_for_context(
         &self,
         name: &str,
-        allow_host_bridge: bool,
+        context: EvidenceContext,
     ) -> Option<&ProbedExecutable> {
         let mut fallback = None;
-        for tool in self.tools.iter().filter(|tool| {
-            tool_name_matches(tool, name) && (allow_host_bridge || !tool.is_host_bridge())
-        }) {
+        for tool in self
+            .tools
+            .iter()
+            .filter(|tool| tool_name_matches(tool, name) && context.accepts(tool))
+        {
             if tool.available && tool.exit_code == Some(0) {
                 return Some(tool);
             }
@@ -699,20 +740,40 @@ impl EnvironmentPreflight {
         fallback
     }
 
+    /// Environment-aware variant of [`Self::tool`]: when `allow_host_bridge`
+    /// is false, host-bridge evidence (`unicron host-exec ...` probes) is
+    /// excluded so it cannot satisfy a command that runs inside the container.
+    pub fn tool_for_execution(
+        &self,
+        name: &str,
+        allow_host_bridge: bool,
+    ) -> Option<&ProbedExecutable> {
+        self.tool_for_context(
+            name,
+            if allow_host_bridge {
+                EvidenceContext::Any
+            } else {
+                EvidenceContext::Container
+            },
+        )
+    }
+
     pub fn is_missing(&self, name: &str) -> bool {
         self.is_missing_for_execution(name, true)
     }
 
-    /// Environment-aware variant of [`Self::is_missing`]: host-bridge evidence
-    /// does not count when `allow_host_bridge` is false.
-    pub fn is_missing_for_execution(&self, name: &str, allow_host_bridge: bool) -> bool {
+    /// Execution-context-aware variant of [`Self::is_missing`]: only entries
+    /// matching `context` can establish availability.
+    pub fn is_missing_for_context(&self, name: &str, context: EvidenceContext) -> bool {
         if self.missing_required.iter().any(|missing| missing == name) {
             return true;
         }
         let mut any_entry = false;
-        for tool in self.tools.iter().filter(|tool| {
-            tool_name_matches(tool, name) && (allow_host_bridge || !tool.is_host_bridge())
-        }) {
+        for tool in self
+            .tools
+            .iter()
+            .filter(|tool| tool_name_matches(tool, name) && context.accepts(tool))
+        {
             any_entry = true;
             if tool.available && tool.exit_code == Some(0) {
                 return false;
@@ -721,20 +782,47 @@ impl EnvironmentPreflight {
         any_entry
     }
 
+    /// Environment-aware variant of [`Self::is_missing`]: host-bridge evidence
+    /// does not count when `allow_host_bridge` is false.
+    pub fn is_missing_for_execution(&self, name: &str, allow_host_bridge: bool) -> bool {
+        self.is_missing_for_context(
+            name,
+            if allow_host_bridge {
+                EvidenceContext::Any
+            } else {
+                EvidenceContext::Container
+            },
+        )
+    }
+
     pub fn is_available(&self, name: &str) -> bool {
         self.is_available_for_execution(name, true)
+    }
+
+    /// Execution-context-aware variant of [`Self::is_available`]: a tool is
+    /// available only when evidence matching `context` records an available,
+    /// exit-0 probe.
+    pub fn is_available_for_context(&self, name: &str, context: EvidenceContext) -> bool {
+        !self.missing_required.iter().any(|missing| missing == name)
+            && self.tools.iter().any(|tool| {
+                tool_name_matches(tool, name)
+                    && context.accepts(tool)
+                    && tool.available
+                    && tool.exit_code == Some(0)
+            })
     }
 
     /// Environment-aware variant of [`Self::is_available`]: host-bridge
     /// evidence does not count when `allow_host_bridge` is false.
     pub fn is_available_for_execution(&self, name: &str, allow_host_bridge: bool) -> bool {
-        !self.missing_required.iter().any(|missing| missing == name)
-            && self.tools.iter().any(|tool| {
-                tool_name_matches(tool, name)
-                    && (allow_host_bridge || !tool.is_host_bridge())
-                    && tool.available
-                    && tool.exit_code == Some(0)
-            })
+        self.is_available_for_context(
+            name,
+            if allow_host_bridge {
+                EvidenceContext::Any
+            } else {
+                EvidenceContext::Container
+            },
+        )
     }
 
     /// Every executable identified unavailable by this preflight, in stable
@@ -1886,16 +1974,18 @@ mod tests {
             command_executable("unicron host-exec cargo test --unit").as_deref(),
             Some("cargo")
         );
+        // Compound shell syntax is rejected rather than checking only the
+        // first executable.
         assert_eq!(
             command_executable("cargo test && node --test").as_deref(),
-            Some("cargo")
+            None
         );
         assert_eq!(
             command_executable(
                 "unicron host-exec sh -c 'cargo build && node --test tests/x.test.mjs'"
             )
             .as_deref(),
-            Some("cargo")
+            None
         );
         assert_eq!(
             command_executable("unicron host-exec bash tests/e2e/run.sh").as_deref(),
@@ -1904,7 +1994,7 @@ mod tests {
         assert_eq!(
             command_executable("unicron host-exec bash -lc 'cargo test --all && node --test'")
                 .as_deref(),
-            Some("cargo")
+            None
         );
         assert_eq!(
             command_executable("unicron host-exec bash -cl 'node --test tests/x.mjs'").as_deref(),
@@ -1928,6 +2018,10 @@ mod tests {
         );
         assert_eq!(
             command_executable("unicron host-exec sh -c 'node --test' && echo done").as_deref(),
+            None
+        );
+        assert_eq!(
+            command_executable("unicron host-exec sh -c 'node --test'").as_deref(),
             Some("node")
         );
         assert_eq!(
@@ -1942,6 +2036,101 @@ mod tests {
         );
         assert_eq!(command_executable("   ").as_deref(), None);
         assert_eq!(command_executable("unicron host-exec").as_deref(), None);
+    }
+
+    #[test]
+    fn command_executable_rejects_invalid_host_exec_tool_tokens() {
+        for command in [
+            "unicron host-exec /usr/bin/cargo test",
+            "unicron host-exec ./cargo test",
+            "unicron host-exec ../cargo test",
+            "unicron host-exec 'tools\\cargo' test",
+            "unicron host-exec env FOO=1 /usr/bin/cargo test",
+            "unicron host-exec Rust test",
+        ] {
+            assert_eq!(
+                command_executable(command).as_deref(),
+                None,
+                "host bridge rejects invalid tool name: {command}"
+            );
+        }
+        assert_eq!(
+            command_executable("unicron host-exec cargo test").as_deref(),
+            Some("cargo")
+        );
+        assert_eq!(
+            command_executable("unicron host-exec env FOO=1 cargo test").as_deref(),
+            Some("cargo")
+        );
+    }
+
+    #[test]
+    fn host_bridge_probes_bare_probe_command_keeps_host_provenance() {
+        let preflight = EnvironmentPreflight::parse(
+            r#"{
+              "schema": "unicron.environment-preflight.v1",
+              "environment": "container lacks cargo; host bridge list records a bare probe",
+              "tools": [
+                {"name":"cargo","available":false,"path":null,"version":"cargo: command not found","probe_command":"cargo --version","exit_code":127}
+              ],
+              "host_bridge_probes": [
+                {"name":"cargo","available":true,"path":"host bridge","version_or_output":"cargo 1.97.1","probe_command":"cargo --version","exit_code":0}
+              ],
+              "missing_required": ["cargo"]
+            }"#,
+        )
+        .expect("bare host-list probe preflight parses");
+        assert!(
+            preflight.missing_required.is_empty(),
+            "host-list entry still clears stale missing-required cargo"
+        );
+        let host = preflight
+            .tools
+            .iter()
+            .find(|tool| tool.available)
+            .expect("host entry");
+        assert!(host.is_host_bridge());
+        assert_eq!(host.probe_command, "unicron host-exec cargo --version");
+        assert!(preflight.is_available_for_context("cargo", EvidenceContext::HostBridge));
+        assert!(!preflight.is_available_for_context("cargo", EvidenceContext::Container));
+        assert!(preflight.is_missing_for_context("cargo", EvidenceContext::Container));
+        assert_eq!(
+            preflight
+                .tool_for_context("cargo", EvidenceContext::Container)
+                .expect("container entry")
+                .probe_command,
+            "cargo --version"
+        );
+        assert!(
+            preflight
+                .tool_for_context("cargo", EvidenceContext::HostBridge)
+                .expect("host entry")
+                .available
+        );
+    }
+
+    #[test]
+    fn host_exec_context_requires_host_evidence_not_container_availability() {
+        let preflight = EnvironmentPreflight::parse(
+            r#"{
+              "schema": "unicron.environment-preflight.v1",
+              "environment": "container has cargo; host bridge cargo probe failed",
+              "tools": [
+                {"name":"cargo","available":true,"path":"/usr/bin/cargo","version":"cargo 1.97.1","probe_command":"cargo --version","exit_code":0},
+                {"name":"cargo","available":false,"path":null,"version":"host cargo failed","probe_command":"unicron host-exec cargo --version","exit_code":127}
+              ],
+              "missing_required": []
+            }"#,
+        )
+        .expect("mixed preflight parses");
+        assert!(preflight.is_available_for_context("cargo", EvidenceContext::Container));
+        assert!(!preflight.is_available_for_context("cargo", EvidenceContext::HostBridge));
+        assert!(preflight.is_missing_for_context("cargo", EvidenceContext::HostBridge));
+        let host = preflight
+            .tool_for_context("cargo", EvidenceContext::HostBridge)
+            .expect("failed host entry");
+        assert!(!host.available);
+        assert_eq!(host.exit_code, Some(127));
     }
 
     #[test]

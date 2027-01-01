@@ -942,6 +942,108 @@ async fn reconcile_refreshes_ready_inputs_and_triggers_when_plan_is_corrected() 
     assert_eq!(sink.triggers().len(), triggers.len());
 }
 
+#[tokio::test]
+async fn preflight_read_failure_retains_diagnostic_and_not_found_clears_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let change = dir.path().join("openspec/changes/unreadable-preflight");
+    std::fs::create_dir_all(&change).expect("change dir");
+    std::fs::write(change.join("proposal.md"), DRAFTED_PROPOSAL).expect("proposal");
+    std::fs::write(change.join("tasks.md"), "- [ ] Task\n").expect("tasks");
+    std::fs::write(change.join("design.md"), "# Design\n").expect("design");
+    write_verification_plan(&change);
+
+    let services = services_with(
+        dir.path(),
+        SharedRepo(Arc::new(InMemoryTicketRepository::new())),
+        None,
+    );
+    let summary = services
+        .create_ticket(
+            "unreadable preflight",
+            Some("unreadable-preflight"),
+            None,
+            vec![],
+            vec![],
+        )
+        .await
+        .expect("create");
+    let id: TicketId = summary.id.parse().expect("id");
+    let ticket = services.tickets.get(id).await.unwrap().unwrap();
+    assert!(ticket.environment_preflight.is_some());
+    assert!(ticket.environment_preflight_error.is_none());
+    services.advance(id, Status::Ready).await.expect("ready");
+    services.approve(id, "reviewer").await.expect("approve");
+
+    // Present but invalid UTF-8: a non-NotFound read error must not be
+    // mistaken for a missing artifact; DoR refuses with the read diagnostic.
+    std::fs::write(
+        change.join("environment-preflight.json"),
+        [0xff, 0xfe, 0x00],
+    )
+    .unwrap();
+    let refreshed = services
+        .refresh_ready_inputs(id)
+        .await
+        .expect("refresh")
+        .expect("clearing stale preflight with a diagnostic changes the ticket");
+    assert!(refreshed.environment_preflight.is_none());
+    let read_error = refreshed
+        .environment_preflight_error
+        .clone()
+        .expect("invalid UTF-8 records a read diagnostic");
+    assert!(
+        read_error.contains("reading environment preflight")
+            && read_error.contains("environment-preflight.json")
+            && read_error.contains("UTF-8"),
+        "unexpected read diagnostic: {read_error}"
+    );
+    let refusal = services
+        .advance(id, Status::Implementing)
+        .await
+        .expect_err("DoR refuses without valid preflight");
+    assert_eq!(refusal.code, "gate_refused");
+    assert!(
+        refusal.unmet_criteria.iter().any(|criterion| {
+            criterion.contains("parse/validation error") && criterion.contains(&read_error)
+        }),
+        "refusal must retain the read diagnostic: {refusal:?}"
+    );
+
+    // A persisted parse error survives a subsequent non-NotFound read failure.
+    std::fs::write(change.join("environment-preflight.json"), "{not json").unwrap();
+    let parsed = services
+        .refresh_ready_inputs(id)
+        .await
+        .expect("refresh")
+        .expect("malformed preflight replaces the read diagnostic");
+    let parse_error = parsed
+        .environment_preflight_error
+        .clone()
+        .expect("malformed preflight records a parse error");
+    assert!(parse_error.contains("malformed"), "{parse_error}");
+    std::fs::write(change.join("environment-preflight.json"), [0xff, 0xfe]).unwrap();
+    assert!(
+        services.refresh_ready_inputs(id).await.unwrap().is_none(),
+        "unchanged preserved parse error does not churn the ticket"
+    );
+    let stored = services.tickets.get(id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.environment_preflight_error.as_deref(),
+        Some(parse_error.as_str()),
+        "non-NotFound read failure preserves the previously persisted parse error"
+    );
+
+    // Only NotFound (missing artifact) clears the recorded diagnostic.
+    std::fs::remove_file(change.join("environment-preflight.json")).unwrap();
+    let cleared = services
+        .refresh_ready_inputs(id)
+        .await
+        .expect("refresh")
+        .expect("removing the preflight clears its diagnostic");
+    assert!(cleared.environment_preflight.is_none());
+    assert!(cleared.environment_preflight_error.is_none());
+}
+
 /// While a Gatekeeper step for a refused Ready gate is in flight, reconcile
 /// must not refresh the ticket's on-disk ready inputs: saving the refresh
 /// advances `updated_at` past the session's `opened_at` and resets the

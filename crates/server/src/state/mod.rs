@@ -2702,8 +2702,12 @@ impl AppServices {
         }
         // Canonical environment preflight: attach when parseable, clear any
         // stale preflight when missing/malformed so DoR refuses instead of
-        // consuming stale evidence.
-        match tokio::fs::read_to_string(dir.join("environment-preflight.json")).await {
+        // consuming stale evidence. Only `NotFound` clears the recorded
+        // diagnostic: other read failures (invalid UTF-8, permissions) keep
+        // the previously persisted diagnostic or record the contextual read
+        // error, matching `read_environment_preflight_detailed`.
+        let preflight_path = dir.join("environment-preflight.json");
+        match tokio::fs::read_to_string(&preflight_path).await {
             Ok(raw) => match unicron_core::EnvironmentPreflight::parse(&raw) {
                 Ok(preflight) => {
                     if ticket.environment_preflight.as_ref() != Some(&preflight)
@@ -2720,11 +2724,28 @@ impl AppServices {
                     }
                 }
             },
-            Err(_) => {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if ticket.environment_preflight.is_some()
                     || ticket.environment_preflight_error.is_some()
                 {
                     ticket.clear_environment_preflight(None);
+                }
+            }
+            Err(error) => {
+                let diagnostic = ticket
+                    .environment_preflight_error
+                    .clone()
+                    .filter(|existing| !existing.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "reading environment preflight `{}`: {error}",
+                            preflight_path.display()
+                        )
+                    });
+                if ticket.environment_preflight.is_some()
+                    || ticket.environment_preflight_error.as_deref() != Some(diagnostic.as_str())
+                {
+                    ticket.clear_environment_preflight(Some(diagnostic));
                 }
             }
         }

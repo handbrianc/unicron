@@ -10,7 +10,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::preflight::{command_executable, command_uses_host_exec, is_verified_host_shim};
+use crate::preflight::{
+    EvidenceContext, command_executable, command_uses_host_exec, is_verified_host_shim,
+};
 use crate::ticket::{
     BrowserVerification, PlannedSuite, SuiteResult, SuiteStatus, Ticket, is_repo_relative_path,
 };
@@ -338,20 +340,24 @@ fn push_environment_preflight_unmet(
             ));
             return;
         };
-        // Host-bridge evidence is only valid for commands that actually run on
-        // the host (`unicron host-exec ...`) or for commands with a verified
-        // Dockerfile host-tool shim. A bare `cargo test` runs in the runtime
-        // container, which has no cargo shim, so host cargo evidence must not
-        // satisfy it.
-        let allow_host_bridge =
-            command_uses_host_exec(&suite.command) || is_verified_host_shim(&executable);
-        match preflight.tool_for_execution(&executable, allow_host_bridge) {
+        // Require evidence from the command's actual execution environment:
+        // host-bridge commands (`unicron host-exec ...`, including shell/env
+        // wrappers) must be supported by host-bridge probe entries, verified
+        // Dockerfile host shims accept host or container evidence, and bare
+        // container commands require container evidence.
+        let context = if command_uses_host_exec(&suite.command) {
+            EvidenceContext::HostBridge
+        } else if is_verified_host_shim(&executable) {
+            EvidenceContext::Any
+        } else {
+            EvidenceContext::Container
+        };
+        match preflight.tool_for_context(&executable, context) {
             None => unmet.push(format!(
                 "the canonical environment preflight covers the {label} suite executable `{executable}`"
             )),
             Some(tool) => {
-                if preflight.is_missing_for_execution(&executable, allow_host_bridge) && suite.runnable
-                {
+                if preflight.is_missing_for_context(&executable, context) && suite.runnable {
                     let detail = if tool.probe_command.trim().is_empty() {
                         "recorded unavailable".to_string()
                     } else {
@@ -364,9 +370,7 @@ fn push_environment_preflight_unmet(
                         "the {label} verification command is confirmed runnable in the execution environment (preflight: `{executable}` {detail})"
                     ));
                 }
-                if preflight.is_missing_for_execution(&executable, allow_host_bridge)
-                    && !suite.runnable
-                {
+                if preflight.is_missing_for_context(&executable, context) && !suite.runnable {
                     let detail = suite.evidence.trim();
                     if detail.is_empty() {
                         unmet.push(format!(
@@ -1497,13 +1501,14 @@ mod tests {
         let mut ticket = dor_ready_ticket();
         let mut plan = passing_verification_plan(false);
         let mut unit = planned_suite("unit");
-        unit.command = "unicron host-exec sh -c 'cargo test --unit && node --test'".to_string();
+        unit.command = "unicron host-exec sh -c 'cargo test --unit'".to_string();
         plan.unit = Some(unit);
         let mut integration = planned_suite("integration");
         integration.command =
             "unicron host-exec bash -lc 'cargo test --test integration'".to_string();
         plan.integration = Some(integration);
         ticket.attach_verification_plan(plan);
+        ticket.attach_environment_preflight(host_bridge_cargo_preflight());
         let verdict = check_definition_of_ready(&ticket);
         assert!(verdict.approved, "{verdict:?}");
     }
@@ -1672,6 +1677,66 @@ mod tests {
         plan.integration = Some(integration);
         ticket.attach_verification_plan(plan);
         ticket.attach_environment_preflight(preflight);
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(verdict.approved, "{verdict:?}");
+    }
+
+    #[test]
+    fn dor_host_exec_cargo_requires_host_probe_evidence_not_container_availability() {
+        let container_available_host_failed = EnvironmentPreflight::parse(
+            r#"{
+              "schema": "unicron.environment-preflight.v1",
+              "environment": "container has cargo; host bridge cargo probe failed",
+              "tools": [
+                {"name":"cargo","available":true,"path":"/usr/bin/cargo","version":"cargo 1.97.1","probe_command":"cargo --version","exit_code":0},
+                {"name":"cargo","available":false,"path":null,"version":"host bridge cargo failed","probe_command":"unicron host-exec cargo --version","exit_code":127}
+              ],
+              "missing_required": []
+            }"#,
+        )
+        .expect("mixed preflight parses");
+        let mut ticket = dor_ready_ticket();
+        let mut plan = passing_verification_plan(false);
+        let mut unit = planned_suite("unit");
+        unit.command = "unicron host-exec cargo test --unit".to_string();
+        plan.unit = Some(unit);
+        let mut integration = planned_suite("integration");
+        integration.command = "unicron host-exec cargo test --test integration".to_string();
+        plan.integration = Some(integration);
+        ticket.attach_verification_plan(plan);
+        ticket.attach_environment_preflight(container_available_host_failed);
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(!verdict.approved, "{verdict:?}");
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(
+            joined.contains("unit verification command")
+                && joined.contains("unicron host-exec cargo --version")
+                && joined.contains("recorded unavailable"),
+            "{joined}"
+        );
+
+        let host_available_container_unavailable = EnvironmentPreflight::parse(
+            r#"{
+              "schema": "unicron.environment-preflight.v1",
+              "environment": "container lacks cargo; host bridge supplies cargo",
+              "tools": [
+                {"name":"cargo","available":false,"path":null,"version":"cargo: command not found","probe_command":"cargo --version","exit_code":127},
+                {"name":"cargo","available":true,"path":"host bridge (unicron host-exec)","version":"cargo 1.97.1","probe_command":"unicron host-exec cargo --version","exit_code":0}
+              ],
+              "missing_required": []
+            }"#,
+        )
+        .expect("host-only preflight parses");
+        let mut ticket = dor_ready_ticket();
+        let mut plan = passing_verification_plan(false);
+        let mut unit = planned_suite("unit");
+        unit.command = "unicron host-exec cargo test --unit".to_string();
+        plan.unit = Some(unit);
+        let mut integration = planned_suite("integration");
+        integration.command = "unicron host-exec cargo test --test integration".to_string();
+        plan.integration = Some(integration);
+        ticket.attach_verification_plan(plan);
+        ticket.attach_environment_preflight(host_available_container_unavailable);
         let verdict = check_definition_of_ready(&ticket);
         assert!(verdict.approved, "{verdict:?}");
     }
