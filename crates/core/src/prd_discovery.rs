@@ -2848,13 +2848,9 @@ fn is_navigation_or_metadata_statement(
     // A bare table-of-contents/navigation link row.
     let (without_bullet, _) = strip_list_prefix(statement.trim());
     let without_bullet = without_bullet.trim();
-    if without_bullet.starts_with('[')
+    without_bullet.starts_with('[')
         && without_bullet.contains("](")
         && without_bullet.ends_with(')')
-    {
-        return true;
-    }
-    false
 }
 
 const CONCRETE_ACTION_ROOTS: &[&str] = &[
@@ -5455,10 +5451,15 @@ pub fn source_excerpt_for_idea(
     let max_index = covered_indices.iter().copied().max().unwrap_or(0);
     let mut selected: Vec<(usize, bool, String)> = Vec::new();
     let mut seen = HashSet::new();
-    for index in min_index.saturating_sub(2)
-        ..=(max_index + 2).min(manifest.document_intents.len().saturating_sub(1))
+    let start = min_index.saturating_sub(2);
+    let end = (max_index + 2).min(manifest.document_intents.len().saturating_sub(1));
+    for (index, intent) in manifest
+        .document_intents
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(end.saturating_sub(start).saturating_add(1))
     {
-        let intent = &manifest.document_intents[index];
         let is_covered = idea.covers.iter().any(|id| id == &intent.id);
         if !is_covered && !covered_sources.contains(intent.source_id.as_str()) {
             continue;
