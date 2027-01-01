@@ -522,8 +522,8 @@ fn push_html_boundary(out: &mut String) {
     }
 }
 
-fn push_html_char(out: &mut String, ch: char, in_heading: bool) {
-    if in_heading && ch.is_whitespace() {
+fn push_html_char(out: &mut String, ch: char) {
+    if ch.is_whitespace() {
         if !out.ends_with(' ') && !out.ends_with('\n') {
             out.push(' ');
         }
@@ -655,13 +655,13 @@ fn html_to_text(input: &str) -> HtmlText {
             let entity = &input[i + 1..i + end];
             let decoded = decode_entity(entity);
             for ch in decoded.chars() {
-                push_html_char(&mut out, ch, heading_level.is_some());
+                push_html_char(&mut out, ch);
             }
             i += end + 1;
             continue;
         }
         let ch = input[i..].chars().next().unwrap();
-        push_html_char(&mut out, ch, heading_level.is_some());
+        push_html_char(&mut out, ch);
         i += ch.len_utf8();
     }
     let mut lines = Vec::new();
@@ -718,19 +718,71 @@ fn fence_closes(line: &str, marker: char, min_len: usize) -> bool {
     run >= min_len && trimmed[run..].trim().is_empty()
 }
 
-fn strip_markdown_container_prefix(mut line: &str) -> &str {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FenceContainerToken {
+    Blockquote,
+    List { content_indent: usize },
+}
+
+#[derive(Debug, Clone)]
+struct OpenFence {
+    marker: char,
+    len: usize,
+    container: Vec<FenceContainerToken>,
+}
+
+impl OpenFence {
+    fn open(raw_line: &str) -> Option<Self> {
+        let (container, content) = split_fence_container_prefix(raw_line);
+        let (marker, len) = fence_open(content)?;
+        Some(Self {
+            marker,
+            len,
+            container,
+        })
+    }
+
+    /// Returns the line with only the opening container context stripped, or
+    /// `None` when the line has left that container.
+    fn closer_content<'a>(&self, raw_line: &'a str) -> Option<&'a str> {
+        let mut rest = raw_line;
+        for token in &self.container {
+            match *token {
+                FenceContainerToken::Blockquote => {
+                    rest = rest.trim_start().strip_prefix('>')?;
+                }
+                FenceContainerToken::List { content_indent } => {
+                    let leading_ws = rest.len() - rest.trim_start().len();
+                    if leading_ws < content_indent {
+                        return None;
+                    }
+                    rest = &rest[content_indent..];
+                }
+            }
+        }
+        Some(rest)
+    }
+}
+
+fn split_fence_container_prefix(mut raw_line: &str) -> (Vec<FenceContainerToken>, &str) {
+    let mut container = Vec::new();
     loop {
-        let trimmed = line.trim_start();
+        let trimmed = raw_line.trim_start();
         if let Some(rest) = trimmed.strip_prefix('>') {
-            line = rest;
+            container.push(FenceContainerToken::Blockquote);
+            raw_line = rest;
             continue;
         }
+        let leading_ws = raw_line.len() - trimmed.len();
         let (stripped, list_like) = strip_list_prefix(trimmed);
         if list_like {
-            line = stripped;
+            let marker_bytes = stripped.as_ptr() as usize - trimmed.as_ptr() as usize;
+            let content_indent = leading_ws + marker_bytes;
+            container.push(FenceContainerToken::List { content_indent });
+            raw_line = &raw_line[content_indent..];
             continue;
         }
-        return trimmed;
+        return (container, trimmed);
     }
 }
 
@@ -801,29 +853,53 @@ fn line_blocks(
 ) -> Vec<ExtractedBlock> {
     let mut blocks: Vec<ExtractedBlock> = Vec::new();
     let mut open: Option<usize> = None;
-    let mut fence: Option<(char, usize)> = None;
+    let mut open_list_indent: Option<usize> = None;
+    let mut fence: Option<OpenFence> = None;
     for (line_index, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() {
             open = None;
+            open_list_indent = None;
             continue;
         }
-        if markdown_syntax && let Some((marker, len)) = fence {
-            if fence_closes(strip_markdown_container_prefix(line), marker, len) {
-                fence = None;
-                open = None;
+        if markdown_syntax {
+            let fence_state = fence
+                .as_ref()
+                .map(|active| match active.closer_content(raw_line) {
+                    Some(closer_line) => {
+                        (true, fence_closes(closer_line, active.marker, active.len))
+                    }
+                    None => (false, false),
+                });
+            match fence_state {
+                Some((true, true)) => {
+                    fence = None;
+                    open = None;
+                    open_list_indent = None;
+                    continue;
+                }
+                Some((true, false)) => continue,
+                Some((false, _)) => {
+                    fence = None;
+                    open = None;
+                    open_list_indent = None;
+                    // Fall through so the line that exited the container is
+                    // processed normally (including opening a new fence).
+                }
+                None => {}
             }
-            continue;
-        }
-        if markdown_syntax
-            && let Some(open_fence) = fence_open(strip_markdown_container_prefix(line))
-        {
-            fence = Some(open_fence);
-            open = None;
-            continue;
+            if fence.is_none()
+                && let Some(open_fence) = OpenFence::open(raw_line)
+            {
+                fence = Some(open_fence);
+                open = None;
+                open_list_indent = None;
+                continue;
+            }
         }
         if markdown_syntax && is_table_separator_row(line) {
             open = None;
+            open_list_indent = None;
             continue;
         }
         if markdown_syntax && is_setext_underline(line) {
@@ -834,18 +910,22 @@ fn line_blocks(
             {
                 blocks[index].heading = true;
                 open = None;
+                open_list_indent = None;
                 continue;
             }
             if is_horizontal_rule(line) {
                 open = None;
+                open_list_indent = None;
                 continue;
             }
         }
         if is_horizontal_rule(line) {
             open = None;
+            open_list_indent = None;
             continue;
         }
-        let html_heading = heading_lines.is_some_and(|lines| lines.contains(&(line_index + 1)));
+        let html_heading =
+            heading_lines.is_some_and(|lines| lines.binary_search(&(line_index + 1)).is_ok());
         let heading = html_heading || (markdown_syntax && is_atx_heading(line));
         if heading {
             blocks.push(ExtractedBlock {
@@ -855,11 +935,17 @@ fn line_blocks(
                 heading: true,
             });
             open = None;
+            open_list_indent = None;
             continue;
         }
+        let raw_indent = raw_line.len() - raw_line.trim_start().len();
         let (_, list_like) = strip_list_prefix(line);
         let is_row = line.contains('|');
-        if list_like || is_row {
+        let is_list_continuation = is_row
+            && !list_like
+            && open.is_some()
+            && open_list_indent.is_some_and(|indent| raw_indent > indent);
+        if list_like || (is_row && !is_list_continuation) {
             blocks.push(ExtractedBlock {
                 locator: format!("{locator_prefix}:L{}", line_index + 1),
                 text: line.to_string(),
@@ -871,6 +957,7 @@ fn line_blocks(
             } else {
                 None
             };
+            open_list_indent = if list_like { Some(raw_indent) } else { None };
             continue;
         }
         if let Some(index) = open
@@ -887,6 +974,7 @@ fn line_blocks(
             heading: false,
         });
         open = Some(blocks.len() - 1);
+        open_list_indent = None;
     }
     blocks
 }
@@ -4410,6 +4498,104 @@ heading</h2><p>Second plain sentence.</p></body></html>"#;
                 .map(|intent| intent.statement.as_str())
                 .collect::<Vec<_>>(),
             vec!["``` The system SHALL log events."]
+        );
+    }
+
+    #[test]
+    fn html_heading_line_provenance_excludes_all_headings_from_intents() {
+        let html = br#"<html><body><h1>Overview</h1><p>The system SHALL accept uploads.</p><h2>Details</h2><p>Users MUST see results.</p><h3>Appendix</h3></body></html>"#;
+        let doc = extract_document_text("prd.html", html).unwrap();
+        assert_eq!(
+            doc.blocks.iter().filter(|block| block.heading).count(),
+            3,
+            "{:?}",
+            doc.blocks
+        );
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "The system SHALL accept uploads.",
+                "Users MUST see results."
+            ]
+        );
+    }
+
+    #[test]
+    fn html_paragraph_source_blank_lines_collapse_into_one_requirement() {
+        let html = br#"<html><body><p>The system SHALL accept
+
+all uploads.</p><p>Users MUST see results.</p></body></html>"#;
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "The system SHALL accept all uploads.",
+                "Users MUST see results."
+            ]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.html:L1"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn top_level_fence_keeps_quoted_backticks_as_literal_code() {
+        let md = b"```text\n> ```\nThe system SHALL not extract sample code.\n```\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L5"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn blockquoted_fence_ends_when_blockquote_exits() {
+        let md = b"> ```text\n> The system SHALL not extract quoted code.\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L3"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn indented_bullet_continuation_with_pipe_stays_one_intent() {
+        let md = b"- The system SHALL accept\n  A | B as valid inputs.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(
+            intents[0].statement,
+            "The system SHALL accept A | B as valid inputs."
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L1"),
+            "{}",
+            intents[0].locator
         );
     }
 }
