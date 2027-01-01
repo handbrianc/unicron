@@ -939,6 +939,31 @@ summary:focus-visible {
   overflow-wrap: anywhere;
 }
 
+.prd-discovery-manual {
+  margin: var(--space-2) 0;
+  padding: var(--space-2);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.prd-discovery-manual-summary {
+  cursor: pointer;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.prd-discovery-manual-note {
+  margin: var(--space-2) 0 var(--space-1);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.prd-discovery-manual-candidates {
+  margin: var(--space-2) 0;
+}
+
 .prd-discovery-candidates {
   display: flex;
   flex-direction: column;
@@ -1012,6 +1037,7 @@ summary:focus-visible {
 }
 
 .prd-discovery-candidate-title {
+  flex: 1 1 200px;
   font-weight: 600;
   overflow-wrap: anywhere;
 }

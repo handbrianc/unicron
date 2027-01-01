@@ -999,8 +999,9 @@ tickets synchronously; the reconcile loop then automatically promotes
 unpromoted candidates in evaluated work order, in controlled batches of at
 most 32, refilling only while the active project has at most eight unfinished
 tickets and broker role queues are below the pending guard. The board shows
-evaluated rank/stage, promotion progress, and that processing continues
-automatically. The operator can still select candidates and `POST
+evaluated rank/stage, live-refreshing promotion progress, and that processing
+continues automatically with no selection required. An optional collapsed
+manual override still lets the operator select candidates and `POST
 /api/prd/discovery/{id}/promote` with a JSON body `{"idea_ids":["…"]}` to
 promote an explicit batch and get the updated discovery record (at most 32
 selected candidates per request; empty, unknown, or unverified selections are
