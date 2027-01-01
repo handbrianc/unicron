@@ -378,6 +378,37 @@ pub struct SuiteResultDto {
     pub browser_runner_evidence: Option<String>,
 }
 
+/// Wire-side mirror of the core gate's repository-relative evidence path rule.
+/// Kept local because the hydrate (wasm) build does not link `unicron-core`;
+/// keep in lockstep with `unicron_core::is_repo_relative_path`.
+fn is_repo_relative_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return false;
+    }
+    if trimmed.contains("://") || trimmed.contains('\\') || trimmed.contains('\0') {
+        return false;
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('~') {
+        return false;
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_relative() {
+        return false;
+    }
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                components.push(part.to_string_lossy().into_owned());
+            }
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    !(components.is_empty() || components.first().is_some_and(|part| part == "tmp"))
+}
+
 impl SuiteResultDto {
     /// Mirrors the Definition-of-Done gate's complete validity checks for an
     /// executed browser E2E suite; the board only claims the suite passed when
@@ -387,14 +418,11 @@ impl SuiteResultDto {
             && self.passed
             && !self.summary.trim().is_empty()
             && !self.evidence.is_empty()
-            && self
-                .evidence
-                .iter()
-                .all(|path| unicron_core::is_repo_relative_path(path))
+            && self.evidence.iter().all(|path| is_repo_relative_path(path))
             && self
                 .output_ref
                 .as_deref()
-                .is_some_and(unicron_core::is_repo_relative_path)
+                .is_some_and(is_repo_relative_path)
             && self
                 .browser_engine
                 .as_deref()
@@ -402,7 +430,7 @@ impl SuiteResultDto {
             && self
                 .browser_runner_evidence
                 .as_deref()
-                .is_some_and(unicron_core::is_repo_relative_path)
+                .is_some_and(is_repo_relative_path)
     }
 }
 
