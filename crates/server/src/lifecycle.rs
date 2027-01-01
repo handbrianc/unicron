@@ -413,12 +413,17 @@ impl SystemProjectLifecycle {
         Ok(changed)
     }
 
-    async fn commit_project(
+    /// Stages all project changes except `.unicron/**`, refuses tracked or
+    /// staged `.unicron` internal state paths, and commits with `message` under
+    /// the explicit Unicron identity. Returns whether a commit was created; a
+    /// clean tree is a successful no-op. When `report` is provided, records
+    /// commit status/branch/sha for the post-Done lifecycle report.
+    async fn commit_project_changes(
         &self,
         project_root: &Path,
-        change_id: &str,
-        report: &mut LifecycleReport,
-    ) -> Result<(), String> {
+        message: &str,
+        mut report: Option<&mut LifecycleReport>,
+    ) -> Result<bool, String> {
         let repo_args = ["rev-parse", "--is-inside-work-tree"];
         let output = self
             .run_command(&self.git_bin, &repo_args, project_root)
@@ -443,18 +448,18 @@ impl SystemProjectLifecycle {
         unicron_config::ensure_project_memory_git_exclude(project_root)
             .map_err(|error| format!("ensuring project memory git exclusion failed: {error}"))?;
 
-        let tracked_paths = [".unicron/memory", ".unicron/bestpractices"];
+        let tracked_paths = [".unicron"];
         let mut tracked_args = vec!["ls-files", "--"];
         tracked_args.extend(tracked_paths);
         let output = self
             .run_command(&self.git_bin, &tracked_args, project_root)
             .await
             .map_err(|error| {
-                format!("checking tracked project memory or lookup library failed: {error}")
+                format!("checking tracked project internal .unicron state failed: {error}")
             })?;
         if !output.status.success() {
             return Err(format!(
-                "checking tracked project memory failed: {}",
+                "checking tracked project internal .unicron state failed: {}",
                 command_failure(&self.git_bin, &tracked_args, &output)
             ));
         }
@@ -466,7 +471,7 @@ impl SystemProjectLifecycle {
             .collect();
         if !tracked.is_empty() {
             return Err(format!(
-                "project memory or bestpractices lookup path is tracked in git and must not be committed: {}",
+                "project internal .unicron state is tracked or staged in git and must not be committed: {}",
                 tracked.join(", ")
             ));
         }
@@ -487,18 +492,18 @@ impl SystemProjectLifecycle {
             ));
         }
 
-        let staged_paths = [".unicron/memory", ".unicron/bestpractices"];
+        let staged_paths = [".unicron"];
         let mut staged_memory_args = vec!["diff", "--cached", "--name-only", "--"];
         staged_memory_args.extend(staged_paths);
         let output = self
             .run_command(&self.git_bin, &staged_memory_args, project_root)
             .await
             .map_err(|error| {
-                format!("checking staged project memory or lookup library failed: {error}")
+                format!("checking staged project internal .unicron state failed: {error}")
             })?;
         if !output.status.success() {
             return Err(format!(
-                "checking staged project memory failed: {}",
+                "checking staged project internal .unicron state failed: {}",
                 command_failure(&self.git_bin, &staged_memory_args, &output)
             ));
         }
@@ -510,7 +515,7 @@ impl SystemProjectLifecycle {
             .collect();
         if !staged_memory.is_empty() {
             return Err(format!(
-                "project memory or bestpractices lookup path was staged for commit: {}",
+                "project internal .unicron state was staged for commit: {}",
                 staged_memory.join(", ")
             ));
         }
@@ -524,16 +529,18 @@ impl SystemProjectLifecycle {
             Some(0) => {
                 // Nothing staged: a successful no-op, still recording the
                 // current branch and HEAD when the repository has them.
-                report.committed = false;
-                report.branch = self
-                    .git_value(project_root, &["rev-parse", "--abbrev-ref", "HEAD"])
-                    .await
-                    .ok();
-                report.commit_sha = self
-                    .git_value(project_root, &["rev-parse", "HEAD"])
-                    .await
-                    .ok();
-                return Ok(());
+                if let Some(report) = report.as_deref_mut() {
+                    report.committed = false;
+                    report.branch = self
+                        .git_value(project_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                        .await
+                        .ok();
+                    report.commit_sha = self
+                        .git_value(project_root, &["rev-parse", "HEAD"])
+                        .await
+                        .ok();
+                }
+                return Ok(false);
             }
             Some(1) => {}
             _ => {
@@ -544,7 +551,6 @@ impl SystemProjectLifecycle {
             }
         }
 
-        let message = format!("unicron: complete {change_id}");
         let commit_args = [
             "-c",
             "user.name=Unicron",
@@ -552,7 +558,7 @@ impl SystemProjectLifecycle {
             "user.email=unicron@localhost",
             "commit",
             "-m",
-            message.as_str(),
+            message,
         ];
         let output = self
             .run_command(&self.git_bin, &commit_args, project_root)
@@ -565,18 +571,34 @@ impl SystemProjectLifecycle {
             ));
         }
 
-        report.committed = true;
-        report.branch = Some(
-            self.git_value(project_root, &["rev-parse", "--abbrev-ref", "HEAD"])
-                .await
-                .map_err(|error| format!("reading the current git branch failed: {error}"))?,
-        );
-        report.commit_sha = Some(
-            self.git_value(project_root, &["rev-parse", "HEAD"])
-                .await
-                .map_err(|error| format!("reading the current git commit failed: {error}"))?,
-        );
-        Ok(())
+        if let Some(report) = report {
+            report.committed = true;
+            report.branch = Some(
+                self.git_value(project_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .await
+                    .map_err(|error| format!("reading the current git branch failed: {error}"))?,
+            );
+            report.commit_sha = Some(
+                self.git_value(project_root, &["rev-parse", "HEAD"])
+                    .await
+                    .map_err(|error| format!("reading the current git commit failed: {error}"))?,
+            );
+        }
+        Ok(true)
+    }
+
+    /// Final lifecycle commit: message `unicron: complete <change-id>` with
+    /// the report fields updated for the Definition of Done.
+    async fn commit_project(
+        &self,
+        project_root: &Path,
+        change_id: &str,
+        report: &mut LifecycleReport,
+    ) -> Result<(), String> {
+        let message = format!("unicron: complete {change_id}");
+        self.commit_project_changes(project_root, &message, Some(report))
+            .await
+            .map(|_| ())
     }
 }
 
@@ -1196,6 +1218,47 @@ impl ProjectLifecycle for SystemProjectLifecycle {
             report.completed = true;
             report.error = None;
             Ok(report)
+        })
+    }
+
+    /// Durable implementation checkpoint (design D6): commit the project's
+    /// current work (excluding `.unicron/**`) under message
+    /// `unicron: checkpoint <change-id>` without requiring OpenSpec archive
+    /// outputs, proofs, or guidance refresh. A clean tree is a successful
+    /// no-op; operational failures return `Err`.
+    fn checkpoint_implementation<'a>(
+        &'a self,
+        ticket: &'a Ticket,
+        project_root: &'a Path,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let Some(change_id) = ticket.openspec.as_ref().map(|link| link.change_id.clone())
+            else {
+                return Err(
+                    "ticket has no linked OpenSpec change; checkpoint requires a linked change"
+                        .to_string(),
+                );
+            };
+            if change_id.trim().is_empty() {
+                return Err(
+                    "ticket's linked OpenSpec change id is empty; checkpoint requires a linked \
+                     change"
+                        .to_string(),
+                );
+            }
+            if !tokio::fs::metadata(project_root)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir())
+            {
+                return Err(format!(
+                    "project root `{}` is not an accessible directory",
+                    project_root.display()
+                ));
+            }
+            let message = format!("unicron: checkpoint {change_id}");
+            self.commit_project_changes(project_root, &message, None)
+                .await
+                .map(|_| ())
         })
     }
 }
@@ -3538,5 +3601,201 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
                 assert!(error.contains("AGENTS.md"), "{error}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_commits_project_work_with_identity_and_excludes_unicron() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        std::fs::write(project.join("README.md"), "implementation work\n").unwrap();
+        let memory = project.join(".unicron/memory/implementer.md");
+        std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
+        std::fs::write(&memory, "local memory\n").unwrap();
+        let internal_note = project.join(".unicron/notes.txt");
+        std::fs::write(&internal_note, "internal state\n").unwrap();
+        init_git(&project);
+        let lifecycle = SystemProjectLifecycle::new().with_timeout(Duration::from_secs(10));
+
+        lifecycle
+            .checkpoint_implementation(&ticket(), &project)
+            .await
+            .expect("checkpoint succeeds");
+
+        assert_eq!(
+            git_output(&project, &["log", "-1", "--pretty=%s"]),
+            format!("unicron: checkpoint {CHANGE_ID}")
+        );
+        assert_eq!(
+            git_output(&project, &["log", "-1", "--pretty=%an <%ae>"]),
+            "Unicron <unicron@localhost>"
+        );
+        let committed = git_output(
+            &project,
+            &["show", "--name-only", "--pretty=format:", "HEAD"],
+        );
+        assert!(committed.contains("README.md"), "{committed}");
+        assert!(
+            !committed.contains(".unicron"),
+            "checkpoint must exclude all .unicron state: {committed}"
+        );
+        assert_eq!(
+            git_output(&project, &["ls-files", "--", ".unicron"]),
+            "",
+            "no .unicron paths may be tracked"
+        );
+        assert!(memory.exists(), "local memory stays on disk");
+        assert!(internal_note.exists(), "internal state stays on disk");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_refuses_pre_staged_unicron_internal_state() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("README.md"), "baseline\n").unwrap();
+        init_git(&project);
+        configure_git_identity(&project);
+        for args in [
+            vec!["add", "--", "README.md"],
+            vec!["commit", "--quiet", "-m", "baseline"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&project)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+
+        write_project_change(&project);
+        std::fs::write(project.join("README.md"), "implementation work\n").unwrap();
+        let internal_note = project.join(".unicron/notes.txt");
+        std::fs::create_dir_all(internal_note.parent().unwrap()).unwrap();
+        std::fs::write(&internal_note, "internal state\n").unwrap();
+        let status = Command::new("git")
+            .args(["add", "--", ".unicron/notes.txt"])
+            .current_dir(&project)
+            .status()
+            .unwrap();
+        assert!(status.success(), "staging .unicron/notes.txt");
+        let head_before = git_output(&project, &["rev-parse", "HEAD"]);
+
+        let lifecycle = SystemProjectLifecycle::new().with_timeout(Duration::from_secs(10));
+        let error = lifecycle
+            .checkpoint_implementation(&ticket(), &project)
+            .await
+            .expect_err("pre-staged .unicron state must be refused");
+        assert!(
+            error.contains("staged") && error.contains(".unicron/notes.txt"),
+            "{error}"
+        );
+        assert!(
+            error.contains("unicron state"),
+            "error must identify internal unicron state: {error}"
+        );
+        assert_eq!(
+            git_output(&project, &["rev-parse", "HEAD"]),
+            head_before,
+            "refused checkpoint must not create a commit"
+        );
+        let committed = git_output(
+            &project,
+            &["show", "--name-only", "--pretty=format:", "HEAD"],
+        );
+        assert!(
+            !committed.contains(".unicron"),
+            "checkpoint must not commit .unicron state: {committed}"
+        );
+        assert_eq!(
+            git_output(&project, &["ls-files", "--", ".unicron"]),
+            ".unicron/notes.txt",
+            "pre-staged internal state stays staged but uncommitted"
+        );
+        assert!(internal_note.exists(), "internal state stays on disk");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_on_clean_tree_is_a_successful_noop() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("README.md"), "baseline\n").unwrap();
+        init_git(&project);
+        configure_git_identity(&project);
+        for args in [
+            vec!["add", "--", "README.md"],
+            vec!["commit", "--quiet", "-m", "baseline"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&project)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let head_before = git_output(&project, &["rev-parse", "HEAD"]);
+        let lifecycle = SystemProjectLifecycle::new().with_timeout(Duration::from_secs(10));
+
+        lifecycle
+            .checkpoint_implementation(&ticket(), &project)
+            .await
+            .expect("clean checkpoint succeeds");
+
+        assert_eq!(
+            git_output(&project, &["rev-parse", "HEAD"]),
+            head_before,
+            "clean tree must not create a commit"
+        );
+        assert_eq!(
+            git_output(&project, &["log", "-1", "--pretty=%s"]),
+            "baseline"
+        );
+        assert!(
+            git_output(&project, &["status", "--porcelain"]).is_empty(),
+            "work tree stays clean"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_outside_git_repository_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("README.md"), "not a repo\n").unwrap();
+        let lifecycle = SystemProjectLifecycle::new().with_timeout(Duration::from_secs(10));
+
+        let error = lifecycle
+            .checkpoint_implementation(&ticket(), &project)
+            .await
+            .expect_err("outside a git repository must fail");
+        assert!(error.contains("not a git repository"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_requires_linked_change_and_directory_project_root() {
+        let lifecycle = SystemProjectLifecycle::new();
+        let error = lifecycle
+            .checkpoint_implementation(&Ticket::new("unlinked"), Path::new("/tmp"))
+            .await
+            .expect_err("unlinked ticket must fail");
+        assert!(error.contains("no linked OpenSpec change"), "{error}");
+
+        let empty = Ticket::for_openspec_change("empty link", "", "proposal");
+        let error = lifecycle
+            .checkpoint_implementation(&empty, Path::new("/tmp"))
+            .await
+            .expect_err("empty change id must fail");
+        assert!(error.contains("empty"), "{error}");
+
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("not-a-directory");
+        std::fs::write(&file, "file\n").unwrap();
+        let error = lifecycle
+            .checkpoint_implementation(&ticket(), &file)
+            .await
+            .expect_err("non-directory project root must fail");
+        assert!(error.contains("not an accessible directory"), "{error}");
     }
 }

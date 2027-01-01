@@ -46,6 +46,10 @@ pub struct ChangeArtifacts {
     /// `environment-preflight.json` — shared across roles and consumed by the
     /// Definition of Ready gate.
     pub environment_preflight: Option<EnvironmentPreflight>,
+    /// Parse/validation failure for a present but invalid
+    /// `environment-preflight.json`, so callers can surface the detail instead
+    /// of treating it as silently absent.
+    pub environment_preflight_error: Option<String>,
 }
 
 impl ChangeArtifacts {
@@ -292,22 +296,56 @@ pub fn read_verification_plan(project_root: &Path, change_id: &str) -> Option<Ve
 }
 
 /// The canonical execution-environment preflight a change records
-/// (`openspec/changes/<id>/environment-preflight.json`). A missing or
-/// malformed file is `None`: the DoR gate then reports the preflight criterion
-/// as unmet instead of guessing.
+/// (`openspec/changes/<id>/environment-preflight.json`), distinguishing a
+/// missing file (`Ok(None)`) from read/parse/validation errors (`Err` with the
+/// artifact path and detail). An invalid change id is rejected.
+pub fn read_environment_preflight_detailed(
+    project_root: &Path,
+    change_id: &str,
+) -> Result<Option<EnvironmentPreflight>, String> {
+    if !valid_change_id(change_id) {
+        return Err(format!("invalid change id `{change_id}`"));
+    }
+    let dir =
+        resolve_change_dir_for_artifact(project_root, change_id, "environment-preflight.json")
+            .map_err(|error| {
+                format!("resolving environment preflight for change `{change_id}`: {error}")
+            })?;
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    let path = project_root.join(dir).join("environment-preflight.json");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "reading environment preflight `{}`: {error}",
+                path.display()
+            ));
+        }
+    };
+    let preflight = EnvironmentPreflight::parse(&raw).map_err(|error| {
+        format!(
+            "environment preflight `{}` is invalid: {error}",
+            path.display()
+        )
+    })?;
+    Ok(Some(preflight))
+}
+
+/// The canonical execution-environment preflight a change records
+/// (`openspec/changes/<id>/environment-preflight.json`). A missing, malformed,
+/// or invalid file is `None`: the DoR gate then reports the preflight criterion
+/// as unmet instead of guessing. Use [`read_environment_preflight_detailed`]
+/// when the error detail matters.
 pub fn read_environment_preflight(
     project_root: &Path,
     change_id: &str,
 ) -> Option<EnvironmentPreflight> {
-    if !valid_change_id(change_id) {
-        return None;
-    }
-    let dir =
-        resolve_change_dir_for_artifact(project_root, change_id, "environment-preflight.json")
-            .ok()??;
-    let path = project_root.join(dir).join("environment-preflight.json");
-    let raw = std::fs::read_to_string(path).ok()?;
-    EnvironmentPreflight::parse(&raw).ok()
+    read_environment_preflight_detailed(project_root, change_id)
+        .ok()
+        .flatten()
 }
 
 /// The change ids currently on disk under `<root>/openspec/changes` — the
@@ -491,8 +529,11 @@ pub fn read_change_artifacts(project_root: &Path, change_id: &str) -> ChangeArti
     let current_state_doc = read("design.md").or_else(|| read("design-notes.md"));
     let verification_plan = read("verification-plan.json")
         .and_then(|raw| serde_json::from_str::<VerificationPlan>(&raw).ok());
-    let environment_preflight =
-        read("environment-preflight.json").and_then(|raw| EnvironmentPreflight::parse(&raw).ok());
+    let (environment_preflight, environment_preflight_error) =
+        match read_environment_preflight_detailed(project_root, change_id) {
+            Ok(preflight) => (preflight, None),
+            Err(error) => (None, Some(error)),
+        };
     ChangeArtifacts {
         proposal,
         supplemental_docs,
@@ -500,6 +541,7 @@ pub fn read_change_artifacts(project_root: &Path, change_id: &str) -> ChangeArti
         current_state_doc,
         verification_plan,
         environment_preflight,
+        environment_preflight_error,
     }
 }
 
@@ -533,9 +575,8 @@ pub fn apply_change_artifacts(ticket: &mut Ticket, change_id: &str, artifacts: &
     }
     if let Some(preflight) = &artifacts.environment_preflight {
         ticket.attach_environment_preflight(preflight.clone());
-    } else if ticket.environment_preflight.is_some() {
-        ticket.environment_preflight = None;
-        ticket.updated_at = crate::time::now();
+    } else {
+        ticket.clear_environment_preflight(artifacts.environment_preflight_error.clone());
     }
 }
 
@@ -1046,6 +1087,72 @@ mod tests {
             ticket.environment_preflight.is_none(),
             "a malformed preflight clears stale preflight input"
         );
+    }
+
+    #[test]
+    fn detailed_preflight_reader_surfaces_invalid_artifacts_and_apply_records_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        temp_change(
+            dir.path(),
+            "draft",
+            &[
+                ("proposal.md", "INVEST: one deliverable"),
+                ("environment-preflight.json", "{not json"),
+            ],
+        );
+
+        assert!(
+            read_environment_preflight_detailed(dir.path(), "../escape").is_err(),
+            "invalid change id is rejected"
+        );
+        assert_eq!(
+            read_environment_preflight_detailed(dir.path(), "ghost").unwrap(),
+            None,
+            "missing change is simply absent"
+        );
+
+        let error = read_environment_preflight_detailed(dir.path(), "draft")
+            .expect_err("malformed preflight reports an error");
+        assert!(
+            error.contains("environment-preflight.json") && error.contains("malformed"),
+            "{error}"
+        );
+        assert!(read_environment_preflight(dir.path(), "draft").is_none());
+
+        let artifacts = read_change_artifacts(dir.path(), "draft");
+        assert!(artifacts.environment_preflight.is_none());
+        assert!(
+            artifacts
+                .environment_preflight_error
+                .as_deref()
+                .is_some_and(|detail| detail.contains("malformed"))
+        );
+        let mut ticket = Ticket::new("an idea");
+        apply_change_artifacts(&mut ticket, "draft", &artifacts);
+        assert!(ticket.environment_preflight.is_none());
+        assert!(ticket.environment_preflight_error.is_some());
+
+        fs::write(
+            dir.path()
+                .join("openspec/changes/draft/environment-preflight.json"),
+            r#"{
+                "schema": 1,
+                "environment": "linux container with cargo",
+                "tools": [
+                    {"name":"cargo","available":true,"path":"/usr/bin/cargo","version":"1.97","probe_command":"cargo --version","exit_code":0}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let detailed = read_environment_preflight_detailed(dir.path(), "draft")
+            .unwrap()
+            .expect("valid preflight read");
+        assert!(detailed.is_available("cargo"));
+        let artifacts = read_change_artifacts(dir.path(), "draft");
+        assert!(artifacts.environment_preflight_error.is_none());
+        apply_change_artifacts(&mut ticket, "draft", &artifacts);
+        assert!(ticket.environment_preflight.is_some());
+        assert!(ticket.environment_preflight_error.is_none());
     }
 
     #[test]

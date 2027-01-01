@@ -5744,6 +5744,228 @@ async fn restart_snapshot_saved_marker_accepts_typed_404_for_empty_200() {
 }
 
 #[tokio::test]
+async fn first_attempt_typed_404_snapshot_closes_session_and_preserves_durable_rows() {
+    let api = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get(|| async {
+            (StatusCode::NOT_FOUND, axum::Json(json!({"error":"gone"})))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let mut app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "gone before first finalize"}),
+    )
+    .await;
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    let gateway = Arc::new(InMemorySessionGateway::new());
+    let handle = unicron_core::SessionGateway::open(
+        &*gateway,
+        unicron_core::SessionRequest {
+            ticket_id,
+            role: ActorRole::Implementer,
+            model: None,
+            directory: None,
+        },
+    )
+    .await
+    .unwrap();
+    let store = Arc::new(InMemorySessionStore::new());
+    unicron_core::SessionStore::record_opened(&*store, &handle)
+        .await
+        .unwrap();
+    // No prior closing/snapshot_saved marker: this is the first finalization
+    // attempt, where a typed 404 must still confirm the remote is gone.
+    app.services.registry = SessionRegistry::new();
+    app.services.sessions = gateway;
+    app.services.session_store = store.clone();
+
+    let durable = unicron_core::TranscriptEntry {
+        speaker: "assistant".to_string(),
+        content: "durable before 404".to_string(),
+        at: chrono::Utc::now(),
+        model: None,
+        previous_model: None,
+        tools: Vec::new(),
+    };
+    app.transcripts
+        .append(&handle.session_id, &durable)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(app.services.registry.open_for_ticket(&ticket_id).is_empty());
+    let records = unicron_core::SessionStore::list_session_records_for_ticket(&*store, ticket_id)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].closed);
+    assert!(records[0].closed_at.is_some());
+    assert_eq!(
+        app.transcripts.read(&handle.session_id).await.unwrap(),
+        vec![durable],
+        "the failed fetch must preserve durable transcript rows"
+    );
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        0,
+        "closed sessions must not be closed again"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn typed_404_remote_close_records_closed_session() {
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_counter = delete_calls.clone();
+    let api = axum::Router::new()
+        .route(
+            "/api/session/{session_id}/message",
+            axum::routing::get(|| async {
+                axum::Json(json!({"data": [{
+                    "type": "assistant",
+                    "id": "msg_1",
+                    "time": {"created": 1700000000000i64},
+                    "agent": "stub",
+                    "content": [{"type": "text", "text": "before gone"}]
+                }]}))
+            }),
+        )
+        .route(
+            "/api/session/{session_id}",
+            axum::routing::get(|| async {
+                (StatusCode::NOT_FOUND, axum::Json(json!({"error":"gone"})))
+            })
+            .delete(move || {
+                let delete_counter = delete_counter.clone();
+                async move {
+                    delete_counter.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::NOT_FOUND, axum::Json(json!({"error":"gone"})))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let mut app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "gone on delete"})).await;
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    let opener = Arc::new(InMemorySessionGateway::new());
+    let handle = unicron_core::SessionGateway::open(
+        &*opener,
+        unicron_core::SessionRequest {
+            ticket_id,
+            role: ActorRole::Implementer,
+            model: None,
+            directory: None,
+        },
+    )
+    .await
+    .unwrap();
+    let store = Arc::new(InMemorySessionStore::new());
+    unicron_core::SessionStore::record_opened(&*store, &handle)
+        .await
+        .unwrap();
+    app.services.registry.insert(handle.clone());
+    app.services.sessions = Arc::new(unicron_orchestrator::OpenCodeSessionGateway::new(
+        (*app.services.client).clone(),
+        project.clone(),
+    ));
+    app.services.session_store = store.clone();
+
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+    assert!(app.services.registry.open_for_ticket(&ticket_id).is_empty());
+    let records = unicron_core::SessionStore::list_session_records_for_ticket(&*store, ticket_id)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].closed);
+    assert!(records[0].closed_at.is_some());
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn public_snapshot_treats_typed_404_as_already_closed_and_keeps_durable_rows() {
+    let api = axum::Router::new().route(
+        "/api/session/{session_id}/message",
+        axum::routing::get(|| async {
+            (StatusCode::NOT_FOUND, axum::Json(json!({"error":"gone"})))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let (_dir, project) = tmp_project();
+    let app = test_app_with_client(&project, &base);
+    let (_, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "best effort snapshot gone"}),
+    )
+    .await;
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+    let (_, session) = post(
+        &app,
+        &format!("/api/tickets/{ticket_id}/sessions"),
+        json!({}),
+    )
+    .await;
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+
+    let durable = unicron_core::TranscriptEntry {
+        speaker: "assistant".to_string(),
+        content: "durable before best effort 404".to_string(),
+        at: chrono::Utc::now(),
+        model: None,
+        previous_model: None,
+        tools: Vec::new(),
+    };
+    app.transcripts.append(&session_id, &durable).await.unwrap();
+
+    app.services
+        .snapshot_session_transcript(&session_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.transcripts.read(&session_id).await.unwrap(),
+        vec![durable]
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn snapshot_refuses_to_replace_durable_rows_with_unrenderable_live_rows() {
     let app = axum::Router::new().route(
         "/api/session/{session_id}/message",
@@ -6854,4 +7076,240 @@ async fn metrics_reports_ticket_counts_and_null_in_memory_queue() {
         "{metrics}"
     );
     assert!(metrics["queue"].is_null(), "{metrics}");
+}
+
+/// Writes a change whose on-disk ready inputs satisfy every Definition of
+/// Ready criterion when attached: tasks.md atomicity, design.md current-state
+/// documentation, a runnable verification plan citing the canonical preflight,
+/// and the matching environment preflight.
+fn write_remediable_ready_change(project: &Path, change_id: &str) {
+    let change = project.join("openspec/changes").join(change_id);
+    std::fs::create_dir_all(&change).unwrap();
+    std::fs::write(change.join("proposal.md"), "# Proposal\n\nremediable\n").unwrap();
+    std::fs::write(change.join("tasks.md"), "- [ ] One\n").unwrap();
+    std::fs::write(change.join("design.md"), "Design\n").unwrap();
+    std::fs::write(
+        change.join("verification-plan.json"),
+        r#"{
+            "browser_facing": false,
+            "unit": {"command": "cargo test --lib", "runnable": true,
+                     "evidence": "canonical preflight probe ok",
+                     "test_paths": ["tests/unit.rs"]},
+            "integration": {"command": "cargo test --test integration", "runnable": true,
+                            "evidence": "canonical preflight probe ok",
+                            "test_paths": ["tests/integration.rs"]},
+            "environment": "canonical preflight probe ok"
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        change.join("environment-preflight.json"),
+        r#"{
+            "schema": 1,
+            "environment": "linux with rust",
+            "tools": [
+                {"name": "cargo", "available": true, "path": "/usr/bin/cargo",
+                 "version": "1.98.0", "probe_command": "cargo --version",
+                 "exit_code": 0, "probe_output": "cargo 1.98.0"}
+            ],
+            "missing_required": []
+        }"#,
+    )
+    .unwrap();
+}
+
+/// Creates a Ready ticket with a refused DoR gate for a missing verification
+/// plan. `remove_plan` also removes the on-disk plan so reconcile's refresh
+/// cannot satisfy the gate; otherwise the valid plan remains for the refresh.
+async fn ready_ticket_with_refused_dor(
+    app: &TestApp,
+    project: &Path,
+    change_id: &str,
+    approved: bool,
+    remove_plan: bool,
+) -> unicron_core::TicketId {
+    let (status, ticket) = post(
+        app,
+        "/api/tickets",
+        json!({"title": format!("ready {change_id}"), "change_id": change_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+    app.services
+        .advance(id, unicron_core::Status::Ready)
+        .await
+        .unwrap();
+    if approved {
+        app.services.approve(id, "reviewer").await.unwrap();
+    }
+    if remove_plan {
+        let plan = project
+            .join("openspec/changes")
+            .join(change_id)
+            .join("verification-plan.json");
+        std::fs::remove_file(&plan).unwrap();
+    }
+    let mut stored = app.services.tickets.get(id).await.unwrap().unwrap();
+    stored.verification_plan = None;
+    app.services.tickets.save(&mut stored).await.unwrap();
+    let refusal = app
+        .services
+        .advance(id, unicron_core::Status::Implementing)
+        .await
+        .expect_err("missing plan refuses ready");
+    assert_eq!(refusal.code, "gate_refused");
+    id
+}
+
+/// Bounded ready remediation (design D4): an approved Ready ticket whose
+/// refreshed DoR inputs still fail the gate publishes a Gatekeeper trigger for
+/// Ready, and the same per-status throttle suppresses repeated ticks.
+#[tokio::test]
+async fn reconcile_triggers_bounded_gatekeeper_remediation_for_approved_refused_ready() {
+    let (_dir, project) = tmp_project();
+    write_remediable_ready_change(&project, "remediate-ready");
+    let app = test_app(&project);
+    let ticket_id =
+        ready_ticket_with_refused_dor(&app, &project, "remediate-ready", true, true).await;
+
+    let sink = Arc::new(RecordingTriggerSink::default());
+    let mut services = app.services.clone();
+    services.triggers = Some(sink.clone());
+
+    reconcile_once(&services, std::time::Duration::from_secs(0))
+        .await
+        .unwrap();
+    let triggers = sink.triggers();
+    assert_eq!(triggers.len(), 1, "{triggers:?}");
+    assert_eq!(triggers[0].ticket_id, ticket_id);
+    assert_eq!(triggers[0].status, unicron_core::Status::Ready);
+    assert_eq!(triggers[0].role, Some(ActorRole::Gatekeeper));
+
+    // The remediation publication counts toward the Ready throttle: a second
+    // tick with a positive interval must not republish the same ticket.
+    sink.clear();
+    reconcile_once(&services, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        sink.triggers().is_empty(),
+        "unmet DoR remediation must honor the reconcile throttle: {:?}",
+        sink.triggers()
+    );
+}
+
+/// A Ready ticket without recorded human approval stays on the existing
+/// proposal-approval escalation path; reconcile must not auto-trigger a
+/// gatekeeper remediation for it.
+#[tokio::test]
+async fn reconcile_does_not_trigger_gatekeeper_remediation_without_approval() {
+    let (_dir, project) = tmp_project();
+    write_remediable_ready_change(&project, "unapproved-ready");
+    let app = test_app(&project);
+    let ticket_id =
+        ready_ticket_with_refused_dor(&app, &project, "unapproved-ready", false, true).await;
+
+    let sink = Arc::new(RecordingTriggerSink::default());
+    let mut services = app.services.clone();
+    services.triggers = Some(sink.clone());
+    reconcile_once(&services, std::time::Duration::from_secs(0))
+        .await
+        .unwrap();
+
+    assert!(
+        sink.triggers().is_empty(),
+        "unapproved Ready ticket must not receive a gatekeeper remediation: {:?}",
+        sink.triggers()
+    );
+    let stored = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    assert_eq!(stored.status, unicron_core::Status::Ready);
+    assert!(stored.approval.is_none());
+}
+
+/// When reconcile's ready-input refresh satisfies the DoR gate after the disk
+/// plan is corrected, the normal status trigger (Implementer at Ready) flows
+/// instead of a Gatekeeper remediation.
+#[tokio::test]
+async fn reconcile_refresh_that_meets_dor_publishes_normal_implementer_trigger() {
+    let (_dir, project) = tmp_project();
+    write_remediable_ready_change(&project, "corrected-ready");
+    let app = test_app(&project);
+    let ticket_id =
+        ready_ticket_with_refused_dor(&app, &project, "corrected-ready", true, false).await;
+
+    let sink = Arc::new(RecordingTriggerSink::default());
+    let mut services = app.services.clone();
+    services.triggers = Some(sink.clone());
+    reconcile_once(&services, std::time::Duration::from_secs(0))
+        .await
+        .unwrap();
+
+    let stored = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    assert!(
+        stored.verification_plan.is_some(),
+        "reconcile must refresh the corrected valid plan before judging the gate"
+    );
+    assert!(
+        sink.triggers()
+            .iter()
+            .all(|trigger| trigger.role != Some(ActorRole::Gatekeeper)),
+        "a satisfied DoR gate must not publish gatekeeper remediation: {:?}",
+        sink.triggers()
+    );
+
+    // The refreshed ticket's updated_at is newer than this pass's now, so the
+    // normal Ready trigger flows on the next tick as the ordinary Implementer
+    // status trigger rather than a Gatekeeper remediation.
+    reconcile_once(&services, std::time::Duration::from_secs(0))
+        .await
+        .unwrap();
+    let triggers = sink.triggers();
+    assert_eq!(triggers.len(), 1, "{triggers:?}");
+    assert_eq!(triggers[0].ticket_id, ticket_id);
+    assert_eq!(triggers[0].status, unicron_core::Status::Ready);
+    assert_eq!(triggers[0].role, Some(ActorRole::Implementer));
+    assert_ne!(triggers[0].role, Some(ActorRole::Gatekeeper));
+}
+
+/// Remediation publishes honor the same Gatekeeper pending-backlog guard as
+/// the normal reconcile path.
+#[tokio::test]
+async fn reconcile_gatekeeper_remediation_respects_pending_backlog_limit() {
+    let (_dir, project) = tmp_project();
+    write_remediable_ready_change(&project, "backlogged-ready");
+    let app = test_app(&project);
+    let ticket_id =
+        ready_ticket_with_refused_dor(&app, &project, "backlogged-ready", true, true).await;
+
+    let metrics = QueueMetrics {
+        consumers: vec![ConsumerMetrics {
+            role: "gatekeeper".to_string(),
+            pending: RECONCILE_ROLE_PENDING_LIMIT,
+            ..ConsumerMetrics::default()
+        }],
+        ..QueueMetrics::default()
+    };
+    let sink = Arc::new(RecordingTriggerSink::with_queue_metrics(metrics));
+    let mut services = app.services.clone();
+    services.triggers = Some(sink.clone());
+    reconcile_once(&services, std::time::Duration::from_secs(0))
+        .await
+        .unwrap();
+
+    assert!(
+        sink.triggers().is_empty(),
+        "gatekeeper backlog at limit must suppress remediation: {:?}",
+        sink.triggers()
+    );
+    assert_eq!(
+        app.services
+            .tickets
+            .get(ticket_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        unicron_core::Status::Ready
+    );
 }

@@ -164,6 +164,17 @@ impl ProjectLifecycle for ActivityTrackingLifecycle {
             self.inner.finalize_done(ticket, project_root).await
         })
     }
+
+    /// A pre-verification implementation checkpoint is ordinary in-progress
+    /// work, not the post-Done lifecycle: delegate directly without marking
+    /// the ticket working or publishing lifecycle board refreshes (design D6).
+    fn checkpoint_implementation<'a>(
+        &'a self,
+        ticket: &'a Ticket,
+        project_root: &'a Path,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.inner.checkpoint_implementation(ticket, project_root)
+    }
 }
 
 /// Adapts the server's host-tool backend to the orchestrator's provisioning
@@ -939,6 +950,28 @@ pub async fn reconcile_once(
         if matches!(ticket.status, Status::Done | Status::Blocked) {
             continue;
         }
+        // A Ready step still in flight owns the ticket's inputs: the runner
+        // saves the ticket only at step end, so a session opened after the
+        // ticket's last save means the active agent has not reported back.
+        // Refreshing from disk here would save the ticket and advance
+        // `updated_at` past the session's `opened_at`, making the live step
+        // look finished and resetting the reconcile throttle — which would
+        // publish duplicate remediation triggers mid-step. Defer the whole
+        // ticket pass until the step saves the ticket normally.
+        if ticket.status == Status::Ready {
+            let sessions = services.session_store.list_for_ticket(ticket.id).await?;
+            let in_flight = [ActorRole::Implementer, ActorRole::Gatekeeper]
+                .into_iter()
+                .find(|role| step_is_in_flight(*role, ticket.updated_at, sessions.clone()));
+            if let Some(role) = in_flight {
+                debug!(
+                    ticket = %ticket.id,
+                    %role,
+                    "ready step session is in flight; deferring the ticket pass"
+                );
+                continue;
+            }
+        }
         // A refused ready gate can recover when the linked change's on-disk
         // ready inputs are corrected (for example a fixed verification plan):
         // refresh from disk before the refused-gate wait check so the
@@ -1006,6 +1039,41 @@ pub async fn reconcile_once(
                     }
                 }
             }
+            // Bounded ready remediation (design D4): a Ready ticket whose
+            // proposal is already human-approved and whose refreshed DoR
+            // inputs still do not satisfy the gate would otherwise wait
+            // forever because no agent was asked to repair the change's
+            // verification plan/preflight. Publish a Gatekeeper trigger for
+            // the same Ready status under the ordinary reconcile guards;
+            // an unapproved ticket stays on the proposal-approval escalation
+            // path below.
+            if gate == GateKind::DefinitionOfReady
+                && ticket.status == Status::Ready
+                && ticket.approval.is_some()
+            {
+                let published = publish_gatekeeper_remediation(
+                    services,
+                    &ticket,
+                    &mut pending_by_role,
+                    interval,
+                    now,
+                )
+                .await?;
+                if published {
+                    debug!(
+                        ticket = %ticket.id,
+                        %gate,
+                        "gatekeeper remediation triggered for the refused Definition of Ready"
+                    );
+                } else {
+                    debug!(
+                        ticket = %ticket.id,
+                        %gate,
+                        "gate refused; gatekeeper remediation skipped by reconcile guards"
+                    );
+                }
+                continue;
+            }
             debug!(ticket = %ticket.id, %gate, "gate refused; the ticket waits for human input");
             continue;
         }
@@ -1070,6 +1138,79 @@ pub async fn reconcile_once(
         throttle.record_publish(ticket.id, ticket.status, ticket.updated_at, now);
     }
     Ok(())
+}
+
+/// Publishes a bounded gatekeeper remediation trigger for a Ready ticket whose
+/// Definition of Ready remains refused despite a recorded human approval
+/// (design D4). Applies the same in-flight, throttle, pending-backlog, and
+/// bootstrap guards as the normal reconcile path, and counts the publication
+/// toward the same per-status throttle and pending cap. Returns whether a
+/// trigger was published.
+async fn publish_gatekeeper_remediation(
+    services: &AppServices,
+    ticket: &Ticket,
+    pending_by_role: &mut Option<HashMap<ActorRole, u64>>,
+    interval: chrono::Duration,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, unicron_core::StorageError> {
+    let role = ActorRole::Gatekeeper;
+    let step_in_flight = step_is_in_flight(
+        role,
+        ticket.updated_at,
+        services.session_store.list_for_ticket(ticket.id).await?,
+    );
+    if step_in_flight {
+        debug!(ticket = %ticket.id, %role, "remediation session is in flight; the trigger waits");
+        return Ok(false);
+    }
+    let throttle = services.registry.reconcile_throttle();
+    if !throttle.is_due(ticket.id, Status::Ready, ticket.updated_at, now, interval) {
+        debug!(
+            ticket = %ticket.id,
+            status = %ticket.status,
+            %role,
+            "remediation backoff not due; skipping the trigger"
+        );
+        return Ok(false);
+    }
+    if let Some(pending) = pending_by_role.as_ref() {
+        let role_pending = pending.get(&role).copied().unwrap_or(0);
+        if role_pending >= RECONCILE_ROLE_PENDING_LIMIT {
+            debug!(
+                ticket = %ticket.id,
+                %role,
+                pending = role_pending,
+                "role pending backlog at limit; skipping the remediation trigger"
+            );
+            return Ok(false);
+        }
+    }
+    if let Err(error) = services
+        .ensure_ticket_project_bootstrapped_locked(ticket)
+        .await
+    {
+        warn!(
+            ticket = %ticket.id,
+            "project bootstrap refused the remediation trigger: {error}"
+        );
+        return Ok(false);
+    }
+    let Some(sink) = services.triggers.as_ref() else {
+        return Ok(false);
+    };
+    let mut trigger = WorkTrigger::for_status(ticket.id, Status::Ready);
+    trigger.role = Some(role);
+    sink.publish_trigger(trigger);
+    if let Some(pending) = pending_by_role.as_mut() {
+        *pending.entry(role).or_insert(0) += 1;
+    }
+    throttle.record_publish(ticket.id, Status::Ready, ticket.updated_at, now);
+    info!(
+        ticket = %ticket.id,
+        %role,
+        "gatekeeper remediation triggered for refused Definition of Ready"
+    );
+    Ok(true)
 }
 
 /// Builds the initial per-role pending count from broker consumer metrics.
@@ -1161,6 +1302,72 @@ mod lifecycle_activity_tests {
             refreshes += 1;
         }
         assert_eq!(refreshes, 2, "start and finish each announce a refresh");
+    }
+
+    struct CheckpointLifecycle {
+        registry: SessionRegistry,
+        during: Arc<AtomicBool>,
+    }
+
+    impl ProjectLifecycle for CheckpointLifecycle {
+        fn finalize_done<'a>(
+            &'a self,
+            _ticket: &'a Ticket,
+            _project_root: &'a Path,
+        ) -> BoxFuture<'a, Result<LifecycleReport, String>> {
+            Box::pin(async { Err("checkpoint test must not finalize".to_string()) })
+        }
+
+        fn checkpoint_implementation<'a>(
+            &'a self,
+            ticket: &'a Ticket,
+            _project_root: &'a Path,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            self.during.store(
+                self.registry.is_ticket_working(&ticket.id),
+                Ordering::SeqCst,
+            );
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_delegates_without_marking_ticket_working() {
+        let registry = SessionRegistry::new();
+        let fanout = InMemoryFanout::shared(16);
+        let mut rx = fanout.subscribe();
+        let during = Arc::new(AtomicBool::new(false));
+        let inner = Arc::new(CheckpointLifecycle {
+            registry: registry.clone(),
+            during: Arc::clone(&during),
+        });
+        let lifecycle = ActivityTrackingLifecycle {
+            inner,
+            registry: registry.clone(),
+            fanout,
+        };
+        let ticket = Ticket::new("checkpoint indicator");
+        let ticket_id = ticket.id;
+
+        lifecycle
+            .checkpoint_implementation(&ticket, Path::new("/tmp"))
+            .await
+            .expect("checkpoint result");
+        assert!(
+            !during.load(Ordering::SeqCst),
+            "checkpoint must not mark the ticket working"
+        );
+        assert!(
+            !registry.is_ticket_working(&ticket_id),
+            "checkpoint leaves the ticket working flag clear"
+        );
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "checkpoint must not announce a lifecycle board refresh"
+        );
     }
 }
 

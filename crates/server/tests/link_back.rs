@@ -20,8 +20,8 @@ use unicron_core::memory::{
     InMemorySessionStore, InMemoryTicketRepository, InMemoryTranscriptStore, InMemoryWorkQueue,
 };
 use unicron_core::{
-    ActionOutcome, Actor, ActorRole, GateKind, QueueError, Status, StorageError, Ticket, TicketId,
-    TicketRepository, TranscriptEntry, WorkQueue, WorkTrigger,
+    ActionOutcome, Actor, ActorRole, GateKind, QueueError, SessionHandle, Status, StorageError,
+    Ticket, TicketId, TicketRepository, TranscriptEntry, WorkQueue, WorkTrigger,
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
@@ -943,6 +943,202 @@ async fn reconcile_refreshes_ready_inputs_and_triggers_when_plan_is_corrected() 
 }
 
 #[tokio::test]
+async fn preflight_read_failure_retains_diagnostic_and_not_found_clears_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let change = dir.path().join("openspec/changes/unreadable-preflight");
+    std::fs::create_dir_all(&change).expect("change dir");
+    std::fs::write(change.join("proposal.md"), DRAFTED_PROPOSAL).expect("proposal");
+    std::fs::write(change.join("tasks.md"), "- [ ] Task\n").expect("tasks");
+    std::fs::write(change.join("design.md"), "# Design\n").expect("design");
+    write_verification_plan(&change);
+
+    let services = services_with(
+        dir.path(),
+        SharedRepo(Arc::new(InMemoryTicketRepository::new())),
+        None,
+    );
+    let summary = services
+        .create_ticket(
+            "unreadable preflight",
+            Some("unreadable-preflight"),
+            None,
+            vec![],
+            vec![],
+        )
+        .await
+        .expect("create");
+    let id: TicketId = summary.id.parse().expect("id");
+    let ticket = services.tickets.get(id).await.unwrap().unwrap();
+    assert!(ticket.environment_preflight.is_some());
+    assert!(ticket.environment_preflight_error.is_none());
+    services.advance(id, Status::Ready).await.expect("ready");
+    services.approve(id, "reviewer").await.expect("approve");
+
+    // Present but invalid UTF-8: a non-NotFound read error must not be
+    // mistaken for a missing artifact; DoR refuses with the read diagnostic.
+    std::fs::write(
+        change.join("environment-preflight.json"),
+        [0xff, 0xfe, 0x00],
+    )
+    .unwrap();
+    let refreshed = services
+        .refresh_ready_inputs(id)
+        .await
+        .expect("refresh")
+        .expect("clearing stale preflight with a diagnostic changes the ticket");
+    assert!(refreshed.environment_preflight.is_none());
+    let read_error = refreshed
+        .environment_preflight_error
+        .clone()
+        .expect("invalid UTF-8 records a read diagnostic");
+    assert!(
+        read_error.contains("reading environment preflight")
+            && read_error.contains("environment-preflight.json")
+            && read_error.contains("UTF-8"),
+        "unexpected read diagnostic: {read_error}"
+    );
+    let refusal = services
+        .advance(id, Status::Implementing)
+        .await
+        .expect_err("DoR refuses without valid preflight");
+    assert_eq!(refusal.code, "gate_refused");
+    assert!(
+        refusal.unmet_criteria.iter().any(|criterion| {
+            criterion.contains("parse/validation error") && criterion.contains(&read_error)
+        }),
+        "refusal must retain the read diagnostic: {refusal:?}"
+    );
+
+    // A persisted parse error survives a subsequent non-NotFound read failure.
+    std::fs::write(change.join("environment-preflight.json"), "{not json").unwrap();
+    let parsed = services
+        .refresh_ready_inputs(id)
+        .await
+        .expect("refresh")
+        .expect("malformed preflight replaces the read diagnostic");
+    let parse_error = parsed
+        .environment_preflight_error
+        .clone()
+        .expect("malformed preflight records a parse error");
+    assert!(parse_error.contains("malformed"), "{parse_error}");
+    std::fs::write(change.join("environment-preflight.json"), [0xff, 0xfe]).unwrap();
+    assert!(
+        services.refresh_ready_inputs(id).await.unwrap().is_none(),
+        "unchanged preserved parse error does not churn the ticket"
+    );
+    let stored = services.tickets.get(id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.environment_preflight_error.as_deref(),
+        Some(parse_error.as_str()),
+        "non-NotFound read failure preserves the previously persisted parse error"
+    );
+
+    // Only NotFound (missing artifact) clears the recorded diagnostic.
+    std::fs::remove_file(change.join("environment-preflight.json")).unwrap();
+    let cleared = services
+        .refresh_ready_inputs(id)
+        .await
+        .expect("refresh")
+        .expect("removing the preflight clears its diagnostic");
+    assert!(cleared.environment_preflight.is_none());
+    assert!(cleared.environment_preflight_error.is_none());
+}
+
+/// While a Gatekeeper step for a refused Ready gate is in flight, reconcile
+/// must not refresh the ticket's on-disk ready inputs: saving the refresh
+/// advances `updated_at` past the session's `opened_at` and resets the
+/// reconcile throttle, which would publish duplicate remediation triggers
+/// during the same step.
+#[tokio::test]
+async fn reconcile_defers_ready_refresh_and_remediation_while_step_in_flight() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let change = dir.path().join("openspec/changes/in-flight-ready");
+    std::fs::create_dir_all(&change).expect("change dir");
+    std::fs::write(change.join("proposal.md"), DRAFTED_PROPOSAL).expect("proposal");
+    std::fs::write(change.join("tasks.md"), "- [ ] Task\n").expect("tasks");
+    std::fs::write(change.join("design.md"), "# Design\n").expect("design");
+
+    let sink = Arc::new(RecordingSink::default());
+    let services = services_with(
+        dir.path(),
+        SharedRepo(Arc::new(InMemoryTicketRepository::new())),
+        Some(sink.clone()),
+    );
+    let summary = services
+        .create_ticket(
+            "in-flight ready",
+            Some("in-flight-ready"),
+            None,
+            vec![],
+            vec![],
+        )
+        .await
+        .expect("create");
+    let id: TicketId = summary.id.parse().expect("id");
+    services.advance(id, Status::Ready).await.expect("ready");
+    services.approve(id, "reviewer").await.expect("approve");
+    let refusal = services
+        .advance(id, Status::Implementing)
+        .await
+        .expect_err("missing plan refuses ready");
+    assert_eq!(refusal.code, "gate_refused");
+
+    // First pass publishes the initial Gatekeeper remediation trigger and
+    // records the throttle against the ticket's current updated_at.
+    let triggers_before = sink.triggers().len();
+    reconcile_once(&services, std::time::Duration::from_secs(60))
+        .await
+        .expect("initial remediation reconcile");
+    let triggers = sink.triggers();
+    assert_eq!(triggers.len(), triggers_before + 1, "{triggers:?}");
+    let initial = triggers.last().expect("remediation trigger");
+    assert_eq!(initial.ticket_id, id);
+    assert_eq!(initial.status, Status::Ready);
+    assert_eq!(initial.role, Some(ActorRole::Gatekeeper));
+
+    let before = services.tickets.get(id).await.unwrap().unwrap();
+    let opened_at = chrono::Utc::now();
+    assert!(opened_at > before.updated_at);
+    let handle = SessionHandle {
+        session_id: "in-flight-gatekeeper-session".to_string(),
+        ticket_id: id,
+        role: ActorRole::Gatekeeper,
+        model: None,
+        opened_at,
+    };
+    services
+        .session_store
+        .record_opened(&handle)
+        .await
+        .expect("record open session");
+
+    // A corrected ready input on disk would normally refresh and save the
+    // ticket, bumping updated_at and resetting the reconcile throttle.
+    std::fs::write(change.join("design.md"), "# Updated during active step\n")
+        .expect("design update");
+
+    reconcile_once(&services, std::time::Duration::from_secs(60))
+        .await
+        .expect("in-flight reconcile");
+
+    let stored = services.tickets.get(id).await.unwrap().unwrap();
+    assert_eq!(stored.version, before.version, "refresh is deferred");
+    assert_eq!(
+        stored.updated_at, before.updated_at,
+        "updated_at stays stable while the step is in flight"
+    );
+    assert_eq!(
+        stored.current_state_doc, before.current_state_doc,
+        "on-disk artifact is not applied during an active step"
+    );
+    assert_eq!(
+        sink.triggers().len(),
+        triggers.len(),
+        "no duplicate remediation trigger is published mid-step"
+    );
+}
+
+#[tokio::test]
 async fn reconcile_preserves_reviewer_atomicity_verdicts() {
     for actor in [
         Actor::human("reviewer"),
@@ -993,7 +1189,18 @@ async fn reconcile_preserves_reviewer_atomicity_verdicts() {
             Some("Updated design\n")
         );
         assert_eq!(stored.status, Status::Ready);
-        assert_eq!(sink.triggers().len(), triggers_before);
+        let new_triggers = &sink.triggers()[triggers_before..];
+        assert!(
+            !new_triggers.is_empty(),
+            "an approved refused-ready ticket triggers bounded gatekeeper remediation"
+        );
+        assert!(
+            new_triggers
+                .iter()
+                .all(|trigger| trigger.status == Status::Ready
+                    && trigger.role == Some(ActorRole::Gatekeeper)),
+            "reconcile only publishes gatekeeper remediation triggers: {new_triggers:?}"
+        );
         assert_eq!(
             services
                 .advance(id, Status::Implementing)

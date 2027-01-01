@@ -110,11 +110,12 @@ impl TicketRepository for PgTicketRepository {
         // the write itself carries the full aggregate.
         //
         // The binds follow the column list: $6 is the expected version (the
-        // WHERE clause) and $21 the bumped version (the VALUES list) — they
+        // WHERE clause) and $26 the bumped version (the VALUES list) — they
         // sit out of line so every other bind matches its column position.
-        // `project`, `intent_proof`, `verification_plan`, and `lifecycle` are
-        // the last columns ($22–$25), appended so the pre-existing binds keep
-        // their positions.
+        // `project`, `intent_proof`, `verification_plan`,
+        // `environment_preflight`, `browser_verification`, `lifecycle`, and
+        // `environment_preflight_error` are the trailing columns ($21–$25,
+        // $27, $28), appended so the pre-existing binds keep their positions.
         let result = sqlx::query(
             r#"
             INSERT INTO tickets (
@@ -124,8 +125,8 @@ impl TicketRepository for PgTicketRepository {
                 blocked, blocked_case, blocked_reason, consecutive_failures,
                 failure_history, gate_results, project, intent_proof,
                 verification_plan, environment_preflight, browser_verification,
-                lifecycle
-            ) VALUES ($1, $2, $3, $4, $5, $26, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $27)
+                lifecycle, environment_preflight_error
+            ) VALUES ($1, $2, $3, $4, $5, $26, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $27, $28)
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 status = EXCLUDED.status,
@@ -150,6 +151,7 @@ impl TicketRepository for PgTicketRepository {
                 environment_preflight = EXCLUDED.environment_preflight,
                 browser_verification = EXCLUDED.browser_verification,
                 lifecycle = EXCLUDED.lifecycle,
+                environment_preflight_error = EXCLUDED.environment_preflight_error,
                 version = tickets.version + 1
             WHERE tickets.version = $6
             "#,
@@ -181,6 +183,7 @@ impl TicketRepository for PgTicketRepository {
         .bind(&browser_verification)
         .bind(next_version)
         .bind(&lifecycle)
+        .bind(ticket.environment_preflight_error.as_deref())
         .execute(&mut *tx)
         .await
         .map_err(storage_error)?;
@@ -279,8 +282,9 @@ impl TicketRepository for PgTicketRepository {
                    openspec, openspec_change, approval, atomicity,
                    current_state_doc, project, intake, dashboard_facing, test_results,
                    intent_proof, verification_plan, environment_preflight,
-                   browser_verification, lifecycle, blocked, blocked_case,
-                   blocked_reason, consecutive_failures, failure_history, gate_results
+                   browser_verification, lifecycle, environment_preflight_error,
+                   blocked, blocked_case, blocked_reason, consecutive_failures,
+                   failure_history, gate_results
             FROM tickets WHERE id = $1
             "#,
         )
@@ -303,8 +307,9 @@ impl TicketRepository for PgTicketRepository {
                    openspec, openspec_change, approval, atomicity,
                    current_state_doc, project, intake, dashboard_facing, test_results,
                    intent_proof, verification_plan, environment_preflight,
-                   browser_verification, lifecycle, blocked, blocked_case,
-                   blocked_reason, consecutive_failures, failure_history, gate_results
+                   browser_verification, lifecycle, environment_preflight_error,
+                   blocked, blocked_case, blocked_reason, consecutive_failures,
+                   failure_history, gate_results
             FROM tickets ORDER BY id
             "#,
         )
@@ -380,6 +385,7 @@ struct TicketRow {
     intent_proof: Option<Value>,
     verification_plan: Option<Value>,
     environment_preflight: Option<Value>,
+    environment_preflight_error: Option<String>,
     browser_verification: Option<Value>,
     lifecycle: Option<Value>,
     blocked: Option<Value>,
@@ -456,6 +462,7 @@ impl TicketRow {
             intent_proof,
             verification_plan,
             environment_preflight,
+            self.environment_preflight_error,
             browser_verification,
             lifecycle,
             blocked,

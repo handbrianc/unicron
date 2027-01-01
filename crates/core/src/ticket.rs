@@ -703,6 +703,11 @@ pub struct Ticket {
     /// `environment-preflight.json` (Definition of Ready gate input).
     #[serde(default)]
     pub environment_preflight: Option<crate::preflight::EnvironmentPreflight>,
+    /// Parse/validation error recorded when the linked change's
+    /// `environment-preflight.json` is present but invalid; omitted from
+    /// serialization when absent so legacy payloads stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_preflight_error: Option<String>,
     /// Human-recorded browser verification decision (Definition of Done gate
     /// input for browser-facing tickets).
     #[serde(default)]
@@ -747,6 +752,7 @@ impl Ticket {
             intent_proof: None,
             verification_plan: None,
             environment_preflight: None,
+            environment_preflight_error: None,
             browser_verification: None,
             lifecycle: None,
             blocked: None,
@@ -877,7 +883,21 @@ impl Ticket {
         preflight: crate::preflight::EnvironmentPreflight,
     ) {
         self.environment_preflight = Some(preflight);
+        self.environment_preflight_error = None;
         self.updated_at = now();
+    }
+
+    /// Clear the attached environment preflight and record why the linked
+    /// artifact could not be parsed/validated, preserving `updated_at` when
+    /// neither the preflight nor the error changed.
+    pub fn clear_environment_preflight(&mut self, error: Option<String>) {
+        let changed =
+            self.environment_preflight.is_some() || self.environment_preflight_error != error;
+        self.environment_preflight = None;
+        self.environment_preflight_error = error;
+        if changed {
+            self.updated_at = now();
+        }
     }
 
     /// Record a human browser-verification decision and emit an audit event.
@@ -990,6 +1010,7 @@ impl Ticket {
         intent_proof: Option<IntentProofResult>,
         verification_plan: Option<VerificationPlan>,
         environment_preflight: Option<crate::preflight::EnvironmentPreflight>,
+        environment_preflight_error: Option<String>,
         browser_verification: Option<BrowserVerification>,
         lifecycle: Option<LifecycleReport>,
         blocked: Option<BlockInfo>,
@@ -1024,6 +1045,7 @@ impl Ticket {
             intent_proof,
             verification_plan,
             environment_preflight,
+            environment_preflight_error,
             browser_verification,
             lifecycle,
             blocked,
@@ -1267,6 +1289,8 @@ mod tests {
             Vec::new(),
         );
         ticket.project = Some("/projects/cookie-shop".to_string());
+        ticket.environment_preflight_error =
+            Some("environment preflight JSON is malformed: expected value".to_string());
         let rebuilt = Ticket::reassemble(
             ticket.id,
             ticket.title.clone(),
@@ -1284,6 +1308,7 @@ mod tests {
             ticket.intent_proof.clone(),
             ticket.verification_plan.clone(),
             ticket.environment_preflight.clone(),
+            ticket.environment_preflight_error.clone(),
             ticket.browser_verification.clone(),
             ticket.lifecycle.clone(),
             ticket.blocked.clone(),
@@ -1292,6 +1317,11 @@ mod tests {
             ticket.failure_history.clone(),
             ticket.gate_results.clone(),
             ticket.events.clone(),
+        );
+        assert_eq!(
+            rebuilt.environment_preflight_error.as_deref(),
+            Some("environment preflight JSON is malformed: expected value"),
+            "recorded preflight parse/validation error survives reassembly"
         );
         assert_eq!(
             rebuilt, ticket,
@@ -1332,5 +1362,62 @@ mod tests {
         assert!(!bad.is_valid());
         let _ = invalid.record_browser_verification("bob", verification);
         assert_eq!(invalid.browser_verification.unwrap().actor, "alice");
+    }
+
+    #[test]
+    fn environment_preflight_error_omits_none_and_round_trips_some() {
+        let ticket = Ticket::new("preflight error");
+        let encoded = serde_json::to_value(&ticket).unwrap();
+        assert!(
+            encoded.get("environment_preflight_error").is_none(),
+            "None error must be omitted from serialized tickets"
+        );
+        let decoded: Ticket = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.environment_preflight_error.is_none());
+
+        let mut with_error = ticket.clone();
+        with_error.clear_environment_preflight(Some("malformed preflight".to_string()));
+        let encoded = serde_json::to_value(&with_error).unwrap();
+        assert_eq!(
+            encoded["environment_preflight_error"],
+            "malformed preflight"
+        );
+        let decoded: Ticket = serde_json::from_value(encoded).unwrap();
+        assert_eq!(
+            decoded.environment_preflight_error.as_deref(),
+            Some("malformed preflight")
+        );
+        assert!(decoded.environment_preflight.is_none());
+
+        let mut attached = decoded;
+        attached.attach_environment_preflight(crate::test_support::passing_preflight());
+        assert!(attached.environment_preflight.is_some());
+        assert!(attached.environment_preflight_error.is_none());
+    }
+
+    #[test]
+    fn clear_environment_preflight_updates_timestamp_only_when_changed() {
+        let mut ticket = Ticket::new("preflight timestamps");
+        let stamp: DateTime<Utc> = DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        ticket.updated_at = stamp;
+        ticket.clear_environment_preflight(None);
+        assert_eq!(ticket.updated_at, stamp);
+        assert!(ticket.environment_preflight_error.is_none());
+
+        ticket.clear_environment_preflight(Some("bad preflight".to_string()));
+        assert_ne!(ticket.updated_at, stamp);
+        assert_eq!(
+            ticket.environment_preflight_error.as_deref(),
+            Some("bad preflight")
+        );
+
+        let changed_at = ticket.updated_at;
+        ticket.clear_environment_preflight(Some("bad preflight".to_string()));
+        assert_eq!(
+            ticket.updated_at, changed_at,
+            "same error and no attached preflight leaves timestamp untouched"
+        );
     }
 }
