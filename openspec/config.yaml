@@ -761,7 +761,9 @@ context: |
     host bind path the wrapper creates it before the bridge with ownership
     from configured `UNICRON_UID`/`UNICRON_GID` or the invoking account,
     falling back to non-root `1000:1000` for root, rejects the reserved
-    maximum 32-bit ID, forwards the resolved UID/GID to Compose, leaves
+    maximum 32-bit ID, forwards the resolved UID/GID to Compose, resolves
+    `.env` interpolation under that same effective identity so wrapper and
+    Compose agree on paths, leaves
     existing host directories and contents untouched, and fails actionably
     with identity-checked rollback of the fresh empty directory if ownership
     cannot be applied), Unix socket

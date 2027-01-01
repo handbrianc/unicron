@@ -1077,7 +1077,10 @@ invoking host account's effective UID/GID, falling back to a non-root
 32-bit value SHALL be rejected for either ID. The wrapper SHALL pass the
 resolved `UNICRON_UID`/`UNICRON_GID` values to the `docker compose`
 subprocess so the app runtime matches the host identity when those variables
-were unset or empty, while preserving explicit configuration. Existing host
+were unset or empty, while preserving explicit configuration. `.env` values
+interpolated from the runtime identity SHALL resolve under that same effective
+identity environment so the wrapper's projects mount and bridge plan matches
+Compose. Existing host
 bind-mount directories SHALL NOT be chowned and their existing contents SHALL
 keep their ownership. Selecting the Docker-managed named volume
 (`UNICRON_PROJECTS_HOST_PATH=projects`) SHALL NOT trigger host directory

@@ -138,6 +138,7 @@ enum ProbeOutcome {
 /// syntax the bridge settings need: comments, optional `export`, quoted
 /// values, and Compose-style variable interpolation in unquoted and
 /// double-quoted values (single-quoted values stay literal).
+#[cfg(test)]
 fn load_dotenv(contents: &str) -> anyhow::Result<BTreeMap<String, String>> {
     let process_env =
         |key: &str| std::env::var_os(key).map(|value| value.to_string_lossy().into_owned());
@@ -740,22 +741,76 @@ where
     })
 }
 
-fn resolve_up_plan(cwd: &Path) -> anyhow::Result<UpPlan> {
+#[cfg(unix)]
+fn effective_runtime_identity(
+    process_env: &impl Fn(&str) -> Option<String>,
+    dotenv: &BTreeMap<String, String>,
+) -> anyhow::Result<(u32, u32)> {
+    let non_empty = |key: &str| env_value(process_env, dotenv, key);
+    let (default_uid, default_gid) = current_nonzero_identity();
+    let uid = parse_runtime_id(
+        ENV_UNICRON_UID,
+        non_empty(ENV_UNICRON_UID).as_deref(),
+        default_uid,
+    )?;
+    let gid = parse_runtime_id(
+        ENV_UNICRON_GID,
+        non_empty(ENV_UNICRON_GID).as_deref(),
+        default_gid,
+    )?;
+    Ok((uid, gid))
+}
+
+fn resolve_up_plan_with<F>(
+    cwd: &Path,
+    process_env: &F,
+    home: Option<&Path>,
+    unix: bool,
+) -> anyhow::Result<UpPlan>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let dotenv_path = cwd.join(".env");
-    let dotenv = match std::fs::read_to_string(&dotenv_path) {
-        Ok(contents) => {
-            load_dotenv(&contents).with_context(|| format!("parsing {}", dotenv_path.display()))?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+    let contents = match std::fs::read_to_string(&dotenv_path) {
+        Ok(contents) => Some(contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(error).with_context(|| format!("reading {}", dotenv_path.display()));
         }
     };
+    let dotenv = match contents.as_deref() {
+        Some(contents) => load_dotenv_with(contents, process_env)
+            .with_context(|| format!("parsing {}", dotenv_path.display()))?,
+        None => BTreeMap::new(),
+    };
+    // `unicron up` exports the resolved runtime identity to Compose, so any
+    // `.env` interpolation that reads `UNICRON_UID`/`UNICRON_GID` must resolve
+    // with that same effective identity. Re-parse the dotenv values once the
+    // effective identity is known so the wrapper's projects mount/bridge plan
+    // and the Compose subprocess agree on interpolated paths.
+    #[cfg(unix)]
+    let dotenv = match contents.as_deref() {
+        Some(contents) => {
+            let (uid, gid) = effective_runtime_identity(process_env, &dotenv)?;
+            let effective_env = |key: &str| match key {
+                ENV_UNICRON_UID => Some(uid.to_string()),
+                ENV_UNICRON_GID => Some(gid.to_string()),
+                _ => process_env(key),
+            };
+            load_dotenv_with(contents, &effective_env)
+                .with_context(|| format!("parsing {}", dotenv_path.display()))?
+        }
+        None => dotenv,
+    };
+    let lookup = |key: &str| env_value(process_env, &dotenv, key);
+    resolve_plan_with(cwd, &lookup, home, unix)
+}
+
+fn resolve_up_plan(cwd: &Path) -> anyhow::Result<UpPlan> {
     let process_env =
         |key: &str| std::env::var_os(key).map(|value| value.to_string_lossy().into_owned());
-    let lookup = |key: &str| env_value(&process_env, &dotenv, key);
     let home = home_dir();
-    resolve_plan_with(cwd, &lookup, home.as_deref(), cfg!(unix))
+    resolve_up_plan_with(cwd, &process_env, home.as_deref(), cfg!(unix))
 }
 
 fn backend_for(plan: &UpPlan) -> Arc<dyn HostToolBackend> {
@@ -1440,6 +1495,32 @@ mod tests {
         assert!(plan.maps.is_empty());
         assert_eq!(plan.warnings.len(), 1);
         assert!(plan.warnings[0].contains("named Docker volume"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotenv_paths_interpolate_with_the_effective_identity_passed_to_compose() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let expected_path = dir.path().join("projects-1001");
+        std::fs::write(
+            dir.path().join(".env"),
+            format!(
+                "UNICRON_PROJECTS_HOST_PATH={}/projects-${{UNICRON_UID:-1000}}\n\
+                 UNICRON_UID=1001\n\
+                 UNICRON_GID=1001\n",
+                dir.path().display()
+            ),
+        )
+        .expect("write .env");
+
+        let plan = resolve_up_plan_with(dir.path(), &|_| None, Some(dir.path()), true)
+            .expect("plan resolved under effective identity");
+        assert_eq!(plan.runtime_identity, Some((1001, 1001)));
+        assert_eq!(plan.projects_host, Some(expected_path.clone()));
+        assert_eq!(
+            plan.maps,
+            vec![format!("/projects={}", expected_path.display())]
+        );
     }
 
     #[cfg(unix)]

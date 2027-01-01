@@ -65,7 +65,11 @@ honoring explicit UID/GID configuration. The wrapper also passes those resolved
 `UNICRON_UID`/`UNICRON_GID` values to the `docker compose` subprocess, so when
 the variables were unset or empty the app runs as the same host identity that
 owns the new directory instead of Compose's `1000:1000` fallback; explicit
-configuration resolves to the same values and is preserved.
+configuration resolves to the same values and is preserved. `.env` values are
+re-parsed with that same effective identity available to interpolation before
+planning paths and path maps, so a value such as
+`UNICRON_PROJECTS_HOST_PATH=/tmp/projects-${UNICRON_UID:-1000}` resolves to the
+same path in the wrapper plan and in the Compose subprocess.
 
 Create parents separately, then use `create_dir` for the final directory and
 treat `AlreadyExists` as an existing path without changing ownership or
