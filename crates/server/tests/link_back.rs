@@ -450,8 +450,8 @@ async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_ux_researcher(
         RunnerOptions::default(),
     );
 
-    // Two linked idea tickets; creation publishes one idea (planner) trigger
-    // per ticket through the sink bridge.
+    // Two linked idea tickets; strict work order publishes a planner trigger
+    // only for the earliest ticket. The later control waits untouched.
     let drafted = services
         .create_ticket("draft me", Some("draft-me"), None, Vec::new(), Vec::new())
         .await
@@ -462,31 +462,45 @@ async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_ux_researcher(
         .expect("create");
     let drafted_id: TicketId = drafted.id.parse().expect("uuid");
     let control_id: TicketId = control.id.parse().expect("uuid");
-    assert_eq!(queue.len(), 2, "one planner trigger per created ticket");
+    assert_eq!(
+        queue.len(),
+        1,
+        "only the earliest created ticket is triggered"
+    );
 
-    // The planner runs for both: each step completes, the advance attempt
-    // hits the proposal gate (no proposal yet) and records the refusal —
-    // the tickets stay idea.
+    // The planner runs for the earliest ticket: the step completes, the
+    // advance attempt hits the proposal gate (no proposal yet) and records
+    // the refusal — the ticket stays idea.
     assert!(runner.run_once().await.expect("run"));
-    assert!(runner.run_once().await.expect("run"));
-    assert!(queue.is_empty(), "the planner triggers were consumed");
-    for id in [drafted_id, control_id] {
-        let stored = services
-            .tickets
-            .get(id)
-            .await
-            .expect("get")
-            .expect("stored");
-        assert_eq!(
-            stored.status,
-            Status::Idea,
-            "the recorded refusal kept the ticket in idea"
-        );
-        let refusal = stored
+    assert!(queue.is_empty(), "the planner trigger was consumed");
+    let stored = services
+        .tickets
+        .get(drafted_id)
+        .await
+        .expect("get")
+        .expect("stored");
+    assert_eq!(
+        stored.status,
+        Status::Idea,
+        "the recorded refusal kept the ticket in idea"
+    );
+    let refusal = stored
+        .latest_gate_result(GateKind::Proposal)
+        .expect("the advance attempt evaluated the proposal gate");
+    assert!(!refusal.approved);
+    let control_stored = services
+        .tickets
+        .get(control_id)
+        .await
+        .expect("get")
+        .expect("stored");
+    assert_eq!(control_stored.status, Status::Idea);
+    assert!(
+        control_stored
             .latest_gate_result(GateKind::Proposal)
-            .expect("the advance attempt evaluated the proposal gate");
-        assert!(!refusal.approved);
-    }
+            .is_none(),
+        "a later ticket receives no planner step while an earlier ticket is unfinished"
+    );
 
     // The agent "writes" the draft for the drafted ticket's change — the
     // file lands on disk unnoticed by the runner.

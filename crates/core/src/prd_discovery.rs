@@ -4455,316 +4455,544 @@ fn phase_sort_key(statement: &str) -> Option<u32> {
     None
 }
 
-fn implementation_band(statement: &str) -> u8 {
-    const BAND_KEYWORDS: [&[&str]; 7] = [
+/// Work stage inferred for a candidate title: foundation and legal
+/// constraints come first, then core mechanics, then presentation/content,
+/// platform delivery, verification, and documentation. The stage is evaluated
+/// deterministically from the requirement title with whole-word phrase
+/// matches and a minimum evidence score; statements with no strong stage
+/// signal stay in the core stage and preserve source order.
+pub const WORK_STAGE_FOUNDATION: &str = "foundation";
+pub const WORK_STAGE_CORE: &str = "core";
+pub const WORK_STAGE_EXPERIENCE: &str = "experience";
+pub const WORK_STAGE_DELIVERY: &str = "delivery";
+pub const WORK_STAGE_VERIFICATION: &str = "verification";
+pub const WORK_STAGE_DOCUMENTATION: &str = "documentation";
+
+const MIN_STAGE_SCORE: u32 = 2;
+
+/// Evaluated work order for one idea candidate in a discovery manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaWorkOrder {
+    pub idea_id: String,
+    /// 1-based rank in the evaluated work order.
+    pub rank: u32,
+    pub phase: Option<u32>,
+    /// One of `foundation`, `core`, `experience`, `delivery`, `verification`,
+    /// `documentation`.
+    pub stage: String,
+    pub rationale: String,
+}
+
+type StageLexicon = &'static [(&'static str, u32)];
+
+const STAGE_LEXICONS: [(u8, &str, StageLexicon); 6] = [
+    (
+        0,
+        WORK_STAGE_FOUNDATION,
         &[
-            "foundation",
-            "foundations",
-            "foundational",
-            "setup",
-            "set up",
-            "platform",
-            "platforms",
-            "build pipeline",
-            "build pipelines",
-            "build toolchain",
-            "build toolchains",
-            "build system",
-            "build systems",
-            "build configuration",
-            "build configurations",
-            "build environment",
-            "build environments",
-            "build script",
-            "build scripts",
-            "build tooling",
-            "build setup",
-            "build infrastructure",
-            "config",
-            "configuration",
-            "configurations",
-            "configure",
-            "environment",
-            "environments",
-            "tooling",
-            "tool",
-            "tools",
-            "toolchain",
-            "scaffold",
-            "scaffolding",
-            "bootstrap",
-            "initialization",
-            "initialize",
-            "init",
-            "dependency",
-            "dependencies",
-            "package",
-            "packages",
-            "packaging",
-            "workspace",
-            "repository",
-            "repo",
-            "install",
-            "installation",
-            "compiler",
-            "compilation",
-            "compile",
+            ("scaffold", 4),
+            ("scaffolding", 4),
+            ("toolchain", 4),
+            ("workspace", 3),
+            ("repository", 3),
+            ("bootstrap", 4),
+            ("build system", 4),
+            ("build pipeline", 4),
+            ("asset pipeline", 4),
+            ("data model", 4),
+            ("canonical data tables", 4),
+            ("data table", 3),
+            ("data tables", 3),
+            ("schema", 3),
+            ("shared core library", 4),
+            ("core library", 3),
+            ("parsing", 3),
+            ("extraction", 3),
+            ("implemented in rust", 4),
+            ("rust codebase", 3),
+            ("foundation", 4),
+            ("setup", 3),
+            ("environment", 2),
+            ("legal gate", 5),
+            ("legal notices", 5),
+            ("legal notice", 5),
+            ("reviewed by legal", 5),
+            ("legal checklist", 5),
+            ("legal review", 5),
+            ("legal approval", 5),
+            ("intellectual property", 5),
+            ("provenance", 5),
+            ("license clean", 4),
+            ("licensed originals", 5),
+            ("until licensed", 4),
+            ("rom dumps", 5),
+            ("rom data", 5),
+            ("roms", 3),
+            ("rom loading", 4),
+            ("privacy", 4),
+            ("personal data", 4),
+            ("consent", 3),
+            ("compliance", 3),
+            ("telemetry", 3),
         ],
+    ),
+    (
+        1,
+        WORK_STAGE_CORE,
         &[
-            "core",
-            "domain",
-            "domains",
-            "data",
-            "logic",
-            "model",
-            "models",
-            "modeling",
-            "rule",
-            "rules",
-            "engine",
-            "engines",
-            "simulation",
-            "simulations",
-            "simulate",
-            "simulator",
-            "algorithm",
-            "algorithms",
-            "state",
-            "states",
-            "gameplay",
-            "mechanics",
-            "physics",
-            "collision",
-            "collisions",
-            "scoring",
-            "score",
-            "scores",
-            "behavior",
-            "behaviors",
-            "behaviour",
-            "behaviours",
+            ("game loop", 4),
+            ("state machine", 4),
+            ("game flow", 3),
+            ("tick", 3),
+            ("ticks", 3),
+            ("fixed step", 3),
+            ("simulation", 3),
+            ("simulate", 3),
+            ("gameplay", 3),
+            ("movement", 3),
+            ("move", 2),
+            ("motion", 2),
+            ("collision", 3),
+            ("physics", 3),
+            ("rules", 2),
+            ("rule", 2),
+            ("scoring", 3),
+            ("score", 2),
+            ("lives", 2),
+            ("levels", 2),
+            ("level", 2),
+            ("maze", 3),
+            ("ghost", 2),
+            ("ghosts", 2),
+            ("ai", 2),
+            ("pathfinding", 3),
+            ("spawn", 2),
+            ("timer", 2),
+            ("timing", 2),
+            ("input", 2),
+            ("controls", 2),
+            ("player", 2),
+            ("players", 2),
+            ("credits", 2),
+            ("credit", 2),
+            ("coin", 2),
+            ("coins", 2),
+            ("fruit", 2),
+            ("pellet", 2),
+            ("pellets", 2),
+            ("energizer", 2),
+            ("frightened", 2),
+            ("fright", 2),
+            ("chase", 2),
+            ("scatter", 2),
+            ("elroy", 2),
+            ("death", 2),
+            ("revive", 2),
+            ("keyboard", 2),
+            ("joystick", 2),
+            ("buttons", 2),
+            ("mode", 2),
+            ("modes", 2),
+            ("pause", 2),
+            ("progression", 2),
+            ("deterministic", 2),
+            ("prng", 2),
+            ("random", 2),
+            ("behavior", 2),
+            ("behaviour", 2),
+            ("engine", 2),
+            ("logic", 2),
+            ("algorithm", 2),
+            ("state", 1),
+            ("actor", 2),
+            ("actors", 2),
+            ("speed", 2),
+            ("direction", 2),
+            ("directional", 2),
+            ("turn", 2),
+            ("turns", 2),
+            ("turning", 2),
+            ("house", 2),
+            ("sprite", 1),
+            ("display", 1),
+            ("audio", 1),
+            ("sound", 1),
         ],
+    ),
+    (
+        2,
+        WORK_STAGE_EXPERIENCE,
         &[
-            "interface",
-            "interfaces",
-            "integration",
-            "integrations",
-            "integrate",
-            "api",
-            "apis",
-            "endpoint",
-            "endpoints",
-            "network",
-            "networks",
-            "networking",
-            "host",
-            "hosts",
-            "hosting",
-            "input",
-            "inputs",
-            "storage",
-            "store",
-            "stores",
-            "persistence",
-            "persist",
-            "database",
-            "databases",
-            "db",
-            "protocol",
-            "protocols",
-            "ipc",
-            "socket",
-            "sockets",
+            ("render", 4),
+            ("rendering", 4),
+            ("visual", 4),
+            ("sprite", 4),
+            ("sprites", 4),
+            ("palette", 4),
+            ("palettes", 4),
+            ("audio", 4),
+            ("sound", 4),
+            ("sounds", 4),
+            ("music", 4),
+            ("art", 4),
+            ("artwork", 4),
+            ("placeholder", 3),
+            ("font", 3),
+            ("fonts", 3),
+            ("hud", 4),
+            ("overlay", 3),
+            ("overlays", 3),
+            ("crt", 4),
+            ("shader", 4),
+            ("canvas", 4),
+            ("presentation", 4),
+            ("theme", 3),
+            ("tileset", 4),
+            ("tile art", 4),
+            ("bezel", 4),
+            ("portrait", 4),
+            ("scaling", 4),
+            ("options flow", 4),
+            ("operator settings", 4),
+            ("dip switch", 4),
+            ("dip switches", 4),
+            ("service mode", 4),
+            ("configuration", 2),
+            ("draw order", 4),
+            ("color prom", 4),
+            ("framebuffer", 4),
+            ("pixel aspect", 4),
+            ("logical canvas", 4),
+            ("sprite art", 4),
+            ("audio cue", 4),
+            ("audio cues", 4),
+            ("display", 2),
         ],
+    ),
+    (
+        3,
+        WORK_STAGE_DELIVERY,
         &[
-            "ui",
-            "ux",
-            "presentation",
-            "present",
-            "presents",
-            "presenting",
-            "render",
-            "renders",
-            "rendering",
-            "display",
-            "displays",
-            "displaying",
-            "visual",
-            "visuals",
-            "visualization",
-            "layout",
-            "layouts",
-            "theme",
-            "themes",
-            "theming",
-            "accessibility",
-            "accessible",
-            "screen",
-            "screens",
-            "view",
-            "views",
-            "frontend",
-            "front end",
-            "style",
-            "styles",
-            "styling",
-            "graphics",
-            "widget",
-            "widgets",
-            "button",
-            "buttons",
-            "window",
-            "windows",
-            "panel",
-            "panels",
-            "dashboard",
+            ("webassembly", 5),
+            ("wasm", 5),
+            ("waka host", 5),
+            ("lan", 5),
+            ("host binary", 5),
+            ("host machine", 4),
+            ("host role", 4),
+            ("host", 3),
+            ("http", 4),
+            ("cross platform", 5),
+            ("linux", 4),
+            ("macos", 4),
+            ("windows", 4),
+            ("deployment", 5),
+            ("deploy", 4),
+            ("desktop shell", 5),
+            ("native desktop", 5),
+            ("concurrent browser clients", 5),
+            ("latency", 4),
+            ("load time", 4),
+            ("embedded read only asset", 5),
+            ("static application server", 5),
+            ("allowlisted embedded", 5),
+            ("rust workspace", 4),
+            ("pinned toolchain", 4),
+            ("reproducible build", 4),
+            ("artifact hash", 4),
+            ("serve", 2),
+            ("serves", 2),
+            ("serving", 3),
+            ("server", 2),
+            ("browser", 3),
+            ("browsers", 3),
+            ("network", 3),
+            ("networking", 3),
+            ("web app", 4),
+            ("web bundle", 4),
+            ("executable", 3),
+            ("wasi", 4),
+            ("wasm32", 4),
+            ("compatibility", 3),
+            ("performance", 3),
+            ("availability", 3),
+            ("portability", 3),
+            ("delivery", 4),
+            ("scalability", 3),
+            ("concurrent", 3),
+            ("install", 2),
+            ("packaging", 4),
+            ("package", 2),
+            ("distribution", 3),
         ],
+    ),
+    (
+        4,
+        WORK_STAGE_VERIFICATION,
         &[
-            "content",
-            "asset",
-            "assets",
-            "audio",
-            "sound",
-            "sounds",
-            "music",
-            "musical",
-            "art",
-            "arts",
-            "artwork",
-            "artworks",
-            "font",
-            "fonts",
-            "copy",
-            "copywriting",
-            "sprite",
-            "sprites",
-            "texture",
-            "textures",
-            "media",
-            "image",
-            "images",
-            "sound effect",
-            "sound effects",
+            ("test plan", 5),
+            ("test plans", 5),
+            ("test suite", 5),
+            ("test suites", 5),
+            ("test case", 5),
+            ("test cases", 5),
+            ("test fixture", 5),
+            ("test fixtures", 5),
+            ("test harness", 5),
+            ("test matrix", 5),
+            ("test manifest", 5),
+            ("test coverage", 5),
+            ("test row", 5),
+            ("acceptance criteria", 5),
+            ("acceptance test", 5),
+            ("acceptance tests", 5),
+            ("acceptance scenario", 5),
+            ("acceptance scenarios", 5),
+            ("traceability matrix", 5),
+            ("golden trace", 5),
+            ("golden traces", 5),
+            ("automated golden", 5),
+            ("global test rules", 5),
+            ("manual test", 5),
+            ("qa plan", 5),
+            ("qa test", 5),
+            ("must be tested", 5),
+            ("shall be tested", 5),
+            ("verified against", 5),
+            ("validation plan", 4),
+            ("verification plan", 4),
+            ("passing tests", 4),
+            ("traceability", 4),
+            ("verification", 3),
+            ("verify", 3),
+            ("tests", 3),
+            ("testing", 3),
+            ("assert", 3),
+            ("acceptance", 3),
+            ("qa", 3),
+            ("test", 1),
+            ("coverage", 2),
         ],
+    ),
+    (
+        5,
+        WORK_STAGE_DOCUMENTATION,
         &[
-            "verification",
-            "verify",
-            "verifies",
-            "test",
-            "tests",
-            "testing",
-            "tested",
-            "qa",
-            "quality",
-            "acceptance",
-            "coverage",
-            "validation",
-            "validate",
-            "validates",
-            "check",
-            "checks",
-            "checking",
-            "assert",
-            "asserts",
-            "assertion",
-            "assertions",
-            "ci",
-            "harness",
+            ("documentation", 5),
+            ("docs", 4),
+            ("readme", 5),
+            ("glossary", 5),
+            ("appendix", 4),
+            ("appendices", 4),
+            ("user guide", 5),
+            ("developer guide", 5),
+            ("release notes", 4),
+            ("source register", 4),
+            ("reference document", 4),
+            ("bibliography", 4),
+            ("changelog", 4),
+            ("table of contents", 5),
+            ("open questions", 4),
+            ("document every", 4),
+            ("documenting", 3),
+            ("document", 2),
+            ("guide", 3),
         ],
-        &[
-            "documentation",
-            "document",
-            "documents",
-            "docs",
-            "doc",
-            "metadata",
-            "reference",
-            "references",
-            "glossary",
-            "appendix",
-            "appendices",
-            "table of contents",
-            "toc",
-            "open questions",
-            "open question",
-            "change history",
-            "revision history",
-            "changelog",
-            "change log",
-            "audience",
-            "status",
-            "date",
-            "field",
-            "fields",
-            "value",
-            "values",
-            "link",
-            "links",
-            "url",
-            "urls",
-            "http",
-            "https",
-            "www",
-            "owner",
-            "author",
-            "authors",
-            "notes",
-            "note",
-            "title",
-            "version",
-            "readme",
-            "footnote",
-            "footnotes",
-            "bibliography",
-        ],
-    ];
-    let trimmed = statement.trim();
-    // Table-of-contents links and table header rows are navigation/metadata,
-    // not implementation work, so they sort with documentation last.
-    let text = classification_text(statement);
-    let table_cells: Vec<&str> = if is_markdown_table_row(trimmed) {
-        split_table_pipe_segments(trimmed)
-            .into_iter()
-            .map(str::trim)
-            .filter(|cell| !cell.is_empty())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let is_table_header = trimmed.starts_with('|')
-        && table_cells.len() >= 2
-        && table_cells
-            .iter()
-            .all(|cell| cell.split_whitespace().count() <= 2)
-        && table_cells.first().is_some_and(|first| {
-            matches!(
-                first.to_ascii_lowercase().as_str(),
-                "id" | "field"
-                    | "tag"
-                    | "goal"
-                    | "priority"
-                    | "requirement"
-                    | "acceptance"
-                    | "name"
-                    | "value"
-            )
-        });
-    if (trimmed.starts_with('[') && trimmed.contains("](")) || is_table_header {
-        return 6;
+    ),
+];
+
+fn phrase_in_tokens(tokens: &[&str], phrase: &str) -> bool {
+    let words: Vec<&str> = phrase.split_whitespace().collect();
+    if words.is_empty() || words.len() > tokens.len() {
+        return false;
     }
-    let padded = format!(" {text} ");
-    let mut best: Option<(usize, u8)> = None;
-    for (band, keywords) in BAND_KEYWORDS.iter().enumerate() {
-        for keyword in *keywords {
-            let needle = format!(" {keyword} ");
-            if let Some(position) = padded.find(&needle)
-                && best.is_none_or(|(best_position, _)| position < best_position)
-            {
-                best = Some((position, band as u8));
+    tokens
+        .windows(words.len())
+        .any(|window| window == words.as_slice())
+}
+
+fn is_table_separator(cell: &str) -> bool {
+    !cell.is_empty()
+        && cell
+            .chars()
+            .all(|ch| ch == '-' || ch == ':' || ch == '|' || ch == ' ')
+        && cell.contains('-')
+}
+
+fn is_id_cell(cell: &str) -> bool {
+    !cell.is_empty()
+        && !cell.contains(char::is_whitespace)
+        && cell
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        && cell.chars().any(|ch| ch.is_ascii_digit())
+        && cell.chars().any(|ch| ch.is_ascii_alphabetic())
+        && cell.len() <= 24
+}
+
+fn is_priority_cell(cell: &str) -> bool {
+    matches!(
+        cell.trim().trim_matches(|ch| ch == '[' || ch == ']'),
+        "MUST"
+            | "MUST NOT"
+            | "SHALL"
+            | "SHALL NOT"
+            | "SHOULD"
+            | "SHOULD NOT"
+            | "MAY"
+            | "OPTIONAL"
+            | "REQUIRED"
+    )
+}
+
+fn cell_has_modal(cell: &str) -> bool {
+    cell.split_whitespace()
+        .map(|word| word.trim_matches(|ch: char| !ch.is_ascii_alphabetic()))
+        .any(|word| {
+            matches!(
+                word,
+                "MUST" | "SHALL" | "SHOULD" | "MAY" | "MUSTNOT" | "SHALLNOT" | "SHOULDNOT"
+            )
+        })
+}
+
+/// The requirement cell of a Markdown table row (excluding id, priority, and
+/// acceptance columns) or the raw statement for prose/list intents. Used only
+/// to recover the subject of a statement for deterministic stage evaluation;
+/// acceptance criteria and incidental cross-references are not classification
+/// evidence.
+fn requirement_body(statement: &str) -> String {
+    let trimmed = statement.trim();
+    if !trimmed.contains('|') {
+        return trimmed.to_string();
+    }
+    let cells: Vec<&str> = trimmed
+        .split('|')
+        .map(str::trim)
+        .filter(|cell| {
+            !cell.is_empty()
+                && !is_table_separator(cell)
+                && !is_id_cell(cell)
+                && !is_priority_cell(cell)
+        })
+        .collect();
+    if let Some(cell) = cells.iter().find(|cell| cell_has_modal(cell)) {
+        return (*cell).to_string();
+    }
+    cells
+        .iter()
+        .max_by_key(|cell| cell.split_whitespace().count())
+        .map(|cell| (*cell).to_string())
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
+fn classify_work_stage(title: &str, statement: &str) -> (u8, &'static str, Vec<&'static str>, u32) {
+    let title_norm = classification_text(title);
+    let title_tokens: Vec<&str> = title_norm.split_whitespace().collect();
+    let body = requirement_body(statement);
+    let body_norm = classification_text(&body);
+    let body_tokens: Vec<&str> = body_norm.split_whitespace().take(16).collect();
+    let mut best_rank = 1u8;
+    let mut best_name = WORK_STAGE_CORE;
+    let mut best_matches: Vec<&'static str> = Vec::new();
+    let mut best_score = 0u32;
+    for (rank, name, lexicon) in STAGE_LEXICONS {
+        let mut matches = Vec::new();
+        let mut score = 0u32;
+        for (phrase, weight) in lexicon {
+            if phrase_in_tokens(&title_tokens, phrase) || phrase_in_tokens(&body_tokens, phrase) {
+                matches.push(*phrase);
+                score = score.saturating_add(*weight);
             }
         }
+        if score > best_score || (score == best_score && score > 0 && rank < best_rank) {
+            best_rank = rank;
+            best_name = name;
+            best_matches = matches;
+            best_score = score;
+        }
     }
-    best.map(|(_, band)| band).unwrap_or(1)
+    if best_score < MIN_STAGE_SCORE {
+        return (1, WORK_STAGE_CORE, Vec::new(), 0);
+    }
+    (best_rank, best_name, best_matches, best_score)
+}
+
+fn stage_rank_for_intent(title: &str, statement: &str) -> u8 {
+    classify_work_stage(title, statement).0
+}
+
+fn work_order_rationale(phase: Option<u32>, stage: &str, matches: &[&str], score: u32) -> String {
+    let mut parts = Vec::new();
+    if let Some(phase) = phase {
+        parts.push(format!("explicit phase/step/milestone {phase}"));
+    }
+    if score > 0 {
+        parts.push(format!("{stage} stage (matched: {})", matches.join(", ")));
+    } else {
+        parts.push(format!("{stage} stage (default for unclassified work)"));
+    }
+    parts.push("source order breaks ties".to_string());
+    parts.join("; ")
+}
+
+/// Evaluates the deterministic work order of a discovery manifest. The order
+/// is stable for identical manifests: explicit phase/step/milestone labels
+/// first, then dependency stage (foundation, core, presentation/content,
+/// platform delivery, verification, documentation), then source order from
+/// the covered document intents. No persisted mutable ordering state is
+/// required: existing verified manifests evaluate the same way as new ones.
+pub fn evaluate_work_order(manifest: &PrdDiscoveryManifest) -> Vec<IdeaWorkOrder> {
+    let intent_position: HashMap<&str, usize> = manifest
+        .document_intents
+        .iter()
+        .enumerate()
+        .map(|(index, intent)| (intent.id.as_str(), index))
+        .collect();
+    struct Entry<'a> {
+        idea_id: &'a str,
+        key: (u32, u8, usize, usize),
+        phase: Option<u32>,
+        stage: &'static str,
+        matches: Vec<&'static str>,
+        score: u32,
+    }
+    let mut entries: Vec<Entry<'_>> = manifest
+        .ideas
+        .iter()
+        .enumerate()
+        .map(|(index, idea)| {
+            let source_order = idea
+                .covers
+                .iter()
+                .filter_map(|intent_id| intent_position.get(intent_id.as_str()).copied())
+                .min()
+                .unwrap_or(index);
+            let phase = phase_sort_key(&idea.intent);
+            let (stage_rank, stage, matches, score) =
+                classify_work_stage(&idea.title, &idea.intent);
+            Entry {
+                idea_id: idea.id.as_str(),
+                key: (phase.unwrap_or(u32::MAX), stage_rank, source_order, index),
+                phase,
+                stage,
+                matches,
+                score,
+            }
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.key);
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| IdeaWorkOrder {
+            idea_id: entry.idea_id.to_string(),
+            rank: index as u32 + 1,
+            phase: entry.phase,
+            stage: entry.stage.to_string(),
+            rationale: work_order_rationale(entry.phase, entry.stage, &entry.matches, entry.score),
+        })
+        .collect()
 }
 
 /// Drafts atomic idea candidates partitioning the document intents.
@@ -4787,23 +5015,27 @@ pub fn draft_atomic_ideas(intents: &[DocumentIntent]) -> Vec<IdeaCandidate> {
         }
     }
     groups.sort_by_cached_key(|(statement, _, source_order)| {
+        let title = make_title(statement, *source_order);
         (
             phase_sort_key(statement).unwrap_or(u32::MAX),
-            implementation_band(statement),
+            stage_rank_for_intent(&title, statement),
             *source_order,
         )
     });
     groups
         .into_iter()
         .enumerate()
-        .map(|(index, (statement, covers, _))| IdeaCandidate {
-            id: format!("idea-{}", index + 1),
-            title: make_title(&statement, index),
-            intent: statement.clone(),
-            covers,
-            acceptance: vec![format!(
-                "The delivered change satisfies the requirement intent: {statement}"
-            )],
+        .map(|(index, (statement, covers, source_order))| {
+            let title = make_title(&statement, source_order);
+            IdeaCandidate {
+                id: format!("idea-{}", index + 1),
+                title,
+                intent: statement.clone(),
+                covers,
+                acceptance: vec![format!(
+                    "The delivered change satisfies the requirement intent: {statement}"
+                )],
+            }
         })
         .collect()
 }
@@ -9241,5 +9473,156 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
             result.is_err(),
             "fabricated mismatched statement evidence unexpectedly verified"
         );
+    }
+
+    #[test]
+    fn evaluate_work_order_orders_stages_and_is_deterministic() {
+        let intents = vec![
+            intent(
+                "i-docs",
+                "The system SHALL provide documentation and a glossary appendix.",
+            ),
+            intent(
+                "i-verification",
+                "The system SHALL provide a test plan, acceptance criteria, and traceability matrix.",
+            ),
+            intent(
+                "i-delivery",
+                "The system SHALL compile the browser runtime to WebAssembly and serve it over LAN HTTP.",
+            ),
+            intent(
+                "i-experience",
+                "The system SHALL render visual sprite presentation and audio cues.",
+            ),
+            intent(
+                "i-core",
+                "The system SHALL implement core gameplay simulation rules, movement, and collision.",
+            ),
+            intent(
+                "i-foundation",
+                "The system SHALL provide the foundation scaffold, toolchain, and build system.",
+            ),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        let manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-order".to_string(),
+            sources: vec![SourceDocument {
+                id: "src-01".to_string(),
+                filename: "a.md".to_string(),
+                stored_path: "sources/01-a.md".to_string(),
+                format: SourceFormat::Markdown,
+                sha256: "x".to_string(),
+                byte_len: 1,
+            }],
+            guideline_documents: resolve_guideline_documents(None),
+            document_intents: intents,
+            ideas,
+            proof: None,
+            created_tickets: Vec::new(),
+        };
+        let first = evaluate_work_order(&manifest);
+        let second = evaluate_work_order(&manifest);
+        assert_eq!(first, second);
+        let ranks: Vec<u32> = first.iter().map(|entry| entry.rank).collect();
+        assert_eq!(ranks, vec![1, 2, 3, 4, 5, 6]);
+        let covered_by_id: HashMap<&str, &str> = manifest
+            .ideas
+            .iter()
+            .map(|idea| (idea.id.as_str(), idea.covers[0].as_str()))
+            .collect();
+        let ordered_covered: Vec<&str> = first
+            .iter()
+            .map(|entry| covered_by_id[entry.idea_id.as_str()])
+            .collect();
+        assert_eq!(
+            ordered_covered,
+            vec![
+                "i-foundation",
+                "i-core",
+                "i-experience",
+                "i-delivery",
+                "i-verification",
+                "i-docs"
+            ]
+        );
+        let stages: Vec<&str> = first.iter().map(|entry| entry.stage.as_str()).collect();
+        assert_eq!(
+            stages,
+            vec![
+                "foundation",
+                "core",
+                "experience",
+                "delivery",
+                "verification",
+                "documentation"
+            ]
+        );
+        assert!(first[0].rationale.contains("foundation"));
+        assert!(first[4].rationale.contains("verification"));
+    }
+
+    #[test]
+    fn evaluate_work_order_honors_phase_and_ignores_acceptance_noise() {
+        let intents = vec![
+            intent(
+                "i-phase2",
+                "Phase 2: The system SHALL render the UI presentation layout.",
+            ),
+            intent(
+                "i-core-table",
+                "| SIM-01 | The simulation MUST advance movement on every tick with collision rules. | MUST | Acceptance: test plan and audio render check |",
+            ),
+            intent(
+                "i-phase1",
+                "Step 1: The system SHALL provide documentation and glossary.",
+            ),
+            intent(
+                "i-core-second",
+                "The system SHALL implement deterministic ghost scatter and chase behavior.",
+            ),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        let mut manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-order-phase".to_string(),
+            sources: vec![SourceDocument {
+                id: "src-01".to_string(),
+                filename: "a.md".to_string(),
+                stored_path: "sources/01-a.md".to_string(),
+                format: SourceFormat::Markdown,
+                sha256: "x".to_string(),
+                byte_len: 1,
+            }],
+            guideline_documents: resolve_guideline_documents(None),
+            document_intents: intents,
+            ideas,
+            proof: None,
+            created_tickets: Vec::new(),
+        };
+        // Deliberately shuffle the stored idea array to prove evaluation does
+        // not depend on manifest iteration order.
+        manifest.ideas.reverse();
+        let order = evaluate_work_order(&manifest);
+        let covered_by_id: HashMap<&str, &str> = manifest
+            .ideas
+            .iter()
+            .map(|idea| (idea.id.as_str(), idea.covers[0].as_str()))
+            .collect();
+        let ordered_covered: Vec<&str> = order
+            .iter()
+            .map(|entry| covered_by_id[entry.idea_id.as_str()])
+            .collect();
+        // Explicit phases sort first; the core table requirement stays core
+        // despite acceptance-column test/render words.
+        assert_eq!(ordered_covered[0], "i-phase1");
+        assert_eq!(ordered_covered[1], "i-phase2");
+        assert_eq!(ordered_covered[2], "i-core-table");
+        assert_eq!(ordered_covered[3], "i-core-second");
+        let table_stage = order
+            .iter()
+            .find(|entry| covered_by_id[entry.idea_id.as_str()] == "i-core-table")
+            .unwrap();
+        assert_eq!(table_stage.stage, "core");
+        assert!(!table_stage.rationale.contains("verification"));
+        assert!(!table_stage.rationale.contains("experience"));
     }
 }

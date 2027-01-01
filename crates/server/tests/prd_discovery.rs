@@ -23,6 +23,7 @@ use unicron_core::memory::{
 use unicron_core::{ActorRole, PrdDiscoveryManifest, Status, WorkTrigger, sha256_bytes};
 use unicron_opencode_client::OpenCodeClient;
 use unicron_server::bootstrap::{BootstrapError, BootstrapReport, ProjectBootstrapper};
+use unicron_server::dto::{ConsumerMetrics, QueueMetrics};
 use unicron_server::prd::{PrdProofVerifier, StructuralPrdProofVerifier};
 use unicron_server::state::{AppServices, ProjectHandle, SessionRegistry, TriggerSink};
 use unicron_server::{events::InMemoryFanout, serve::build_router};
@@ -334,10 +335,14 @@ async fn verified_discovery_previews_then_promotes_idea_tickets_and_persists_man
         let change_dir = project.join("openspec/changes").join(&link.change_id);
         assert!(change_dir.is_dir(), "reserved change directory exists");
     }
-    assert_eq!(app.triggers.0.lock().unwrap().len(), 3);
+    // Strict execution order: only the earliest promoted ticket is triggered;
+    // later tickets wait until every earlier ticket reaches done.
+    assert_eq!(app.triggers.0.lock().unwrap().len(), 1);
+    let first_created_id = promoted["created_tickets"][0]["id"].as_str().unwrap();
     for trigger in app.triggers.0.lock().unwrap().iter() {
         assert_eq!(trigger.status, Status::Idea);
         assert_eq!(trigger.role, Some(ActorRole::Planner));
+        assert_eq!(trigger.ticket_id.to_string(), first_created_id);
     }
 
     // Detail after promotion shows the created tickets and matches the record.
@@ -439,7 +444,8 @@ async fn verified_discovery_promotes_summarized_titles_in_implementation_order()
         .map(|ticket| ticket["id"].as_str().unwrap())
         .collect();
     let trigger_ids: Vec<String> = trigger_ids.iter().map(ToString::to_string).collect();
-    assert_eq!(trigger_ids, created_ids);
+    // Strict work order dispatches only the earliest promoted ticket.
+    assert_eq!(trigger_ids, vec![created_ids[0].to_string()]);
 }
 
 #[tokio::test]
@@ -860,7 +866,9 @@ async fn promoting_a_subset_creates_only_selected_tickets_and_leaves_others_unpr
     assert_eq!(status, StatusCode::OK, "{record}");
     assert_eq!(record["created_tickets"].as_array().unwrap().len(), 3);
     assert_eq!(app.services.tickets.list().await.unwrap().len(), 3);
-    assert_eq!(app.triggers.0.lock().unwrap().len(), 3);
+    // Only the earliest unfinished ticket keeps its trigger; the later
+    // promotions do not dispatch out of order.
+    assert_eq!(app.triggers.0.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1650,4 +1658,197 @@ async fn over_cap_upload_refuses_with_named_limit_and_no_artifacts() {
     assert!(!project.join("openspec/prd-discovery").exists());
     assert!(app.services.tickets.list().await.unwrap().is_empty());
     assert!(app.triggers.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn verified_discovery_auto_promotes_in_controlled_evaluated_batches() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md: Vec<u8> = (1..=40)
+        .map(|i| format!("- The system SHALL implement core feature {i} rules.\n"))
+        .collect::<String>()
+        .into_bytes();
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    assert_eq!(preview["proof"]["verified"], true);
+    assert_eq!(preview["ideas"].as_array().unwrap().len(), 40);
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+    let idea_ids = record_idea_ids(&preview);
+    assert!(preview["created_tickets"].as_array().unwrap().is_empty());
+    assert!(app.triggers.0.lock().unwrap().is_empty());
+
+    // First automation pass promotes the evaluated-order prefix capped at 32.
+    assert_eq!(
+        app.services.auto_promote_prd_discoveries().await.unwrap(),
+        32
+    );
+    let manifest = read_manifest(&project, &discovery_id);
+    assert_eq!(manifest.created_tickets.len(), 32);
+    let promoted_idea_ids: Vec<&str> = manifest
+        .created_tickets
+        .iter()
+        .map(|ticket| ticket.idea_id.as_str())
+        .collect();
+    assert_eq!(
+        promoted_idea_ids,
+        idea_ids[..32]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+    let mut tickets = app.services.tickets.list().await.unwrap();
+    tickets.sort_by_key(|ticket| ticket.execution_order_key());
+    assert_eq!(tickets.len(), 32);
+    let orders: Vec<u64> = tickets
+        .iter()
+        .map(|ticket| ticket.work_order.expect("work order"))
+        .collect();
+    assert_eq!(orders, (1..=32).collect::<Vec<_>>());
+    assert_eq!(app.triggers.0.lock().unwrap().len(), 1);
+    assert_eq!(
+        app.triggers.0.lock().unwrap()[0].ticket_id.to_string(),
+        manifest.created_tickets[0].id
+    );
+
+    // Above the low-water mark of 8 unfinished tickets, the pass defers.
+    assert_eq!(
+        app.services.auto_promote_prd_discoveries().await.unwrap(),
+        0
+    );
+    assert_eq!(app.services.tickets.list().await.unwrap().len(), 32);
+
+    // Finishing 24 tickets drops the unfinished count to 8, admitting the
+    // remaining 8 candidates in evaluated order with continuing work ranks.
+    for ticket in tickets.iter_mut().take(24) {
+        ticket.status = Status::Done;
+        app.services.tickets.save(ticket).await.unwrap();
+    }
+    assert_eq!(
+        app.services.auto_promote_prd_discoveries().await.unwrap(),
+        8
+    );
+    let manifest = read_manifest(&project, &discovery_id);
+    assert_eq!(manifest.created_tickets.len(), 40);
+    let promoted_idea_ids: Vec<&str> = manifest
+        .created_tickets
+        .iter()
+        .map(|ticket| ticket.idea_id.as_str())
+        .collect();
+    assert_eq!(
+        promoted_idea_ids,
+        idea_ids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    let mut tickets = app.services.tickets.list().await.unwrap();
+    tickets.sort_by_key(|ticket| ticket.execution_order_key());
+    assert_eq!(tickets.len(), 40);
+    assert_eq!(
+        tickets
+            .iter()
+            .map(|ticket| ticket.work_order.unwrap())
+            .collect::<Vec<_>>(),
+        (1..=40).collect::<Vec<_>>()
+    );
+    // No duplicate work was created for the remaining promotion.
+    assert_eq!(app.triggers.0.lock().unwrap().len(), 1);
+
+    // A completed discovery is idempotent: nothing remains to promote.
+    for ticket in tickets.iter_mut().skip(24) {
+        ticket.status = Status::Done;
+        app.services.tickets.save(ticket).await.unwrap();
+    }
+    assert_eq!(
+        app.services.auto_promote_prd_discoveries().await.unwrap(),
+        0
+    );
+    assert_eq!(
+        read_manifest(&project, &discovery_id).created_tickets.len(),
+        40
+    );
+}
+
+#[tokio::test]
+async fn manual_session_for_later_ticket_is_refused_out_of_order() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"# PRD\n\n\
+- The system SHALL implement core rules.\n\
+- The system SHALL implement core movement.\n\
+- The system SHALL render visual presentation.\n";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+    let (status, record) = promote(&app, &discovery_id, record_idea_ids(&preview)).await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    let mut tickets = app.services.tickets.list().await.unwrap();
+    tickets.sort_by_key(|ticket| ticket.execution_order_key());
+    assert_eq!(tickets.len(), 3);
+    let first_id = tickets[0].id;
+    let second_id = tickets[1].id;
+    let third_id = tickets[2].id;
+    assert_eq!(tickets[0].work_order, Some(1));
+    assert_eq!(tickets[1].work_order, Some(2));
+    assert_eq!(tickets[2].work_order, Some(3));
+
+    for later in [second_id, third_id] {
+        let error = app
+            .services
+            .open_session(later, None, None)
+            .await
+            .expect_err("later ticket session must be refused");
+        assert_eq!(error.code, "out_of_order", "{}", error.message);
+        assert!(
+            error.message.contains(&first_id.to_string()),
+            "{}",
+            error.message
+        );
+    }
+    // The earliest ticket remains workable.
+    let session = app
+        .services
+        .open_session(first_id, None, None)
+        .await
+        .expect("earliest ticket session");
+    assert_eq!(session.ticket_id, first_id.to_string());
+}
+
+#[tokio::test]
+async fn auto_promotion_defers_when_role_broker_backlog_is_at_limit() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"# PRD\n\n\
+- The system SHALL implement core rules.\n\
+- The system SHALL implement core movement.\n\
+- The system SHALL render visual presentation.\n";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+
+    struct BackloggedSink;
+    impl TriggerSink for BackloggedSink {
+        fn publish_trigger(&self, _trigger: WorkTrigger) {}
+        fn queue_metrics(&self) -> BoxFuture<'_, Result<Option<QueueMetrics>, String>> {
+            Box::pin(async {
+                Ok(Some(QueueMetrics {
+                    consumers: vec![ConsumerMetrics {
+                        role: "planner".to_string(),
+                        pending: unicron_server::real::RECONCILE_ROLE_PENDING_LIMIT,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }))
+            })
+        }
+    }
+
+    let mut services = app.services.clone();
+    services.triggers = Some(Arc::new(BackloggedSink));
+    assert_eq!(services.auto_promote_prd_discoveries().await.unwrap(), 0);
+    assert!(services.tickets.list().await.unwrap().is_empty());
+    assert!(app.triggers.0.lock().unwrap().is_empty());
+
+    // Once the backlog clears, the same verified discovery auto-promotes.
+    assert_eq!(
+        app.services.auto_promote_prd_discoveries().await.unwrap(),
+        3
+    );
+    assert_eq!(app.services.tickets.list().await.unwrap().len(), 3);
 }

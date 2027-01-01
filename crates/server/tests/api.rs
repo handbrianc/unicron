@@ -6956,10 +6956,11 @@ async fn reconcile_skips_publish_when_role_consumer_pending_at_limit() {
     );
 }
 
-/// A single reconcile pass over many old tickets publishes at most the bounded
-/// per-role pending limit, even when the broker queue starts empty.
+/// Strict project execution order: a single reconcile pass over many old
+/// tickets publishes only the earliest ticket, even when the broker queue
+/// starts empty and room remains under the per-role pending limit.
 #[tokio::test]
-async fn reconcile_caps_publishes_per_role_per_pass() {
+async fn reconcile_processes_only_earliest_ticket_in_work_order() {
     let root = tempfile::tempdir().unwrap();
     let (app, _) = project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
     let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
@@ -6974,19 +6975,22 @@ async fn reconcile_caps_publishes_per_role_per_pass() {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{ticket}");
-        ticket_ids.push(
+        ticket_ids.push((
+            ticket["work_order"].as_u64().expect("work order"),
             ticket["id"]
                 .as_str()
                 .unwrap()
                 .parse::<unicron_core::TicketId>()
                 .unwrap(),
-        );
+        ));
     }
-    for ticket_id in &ticket_ids {
+    for (_, ticket_id) in &ticket_ids {
         let mut stored = app.services.tickets.get(*ticket_id).await.unwrap().unwrap();
         stored.updated_at = chrono::Utc::now() - chrono::Duration::seconds(3600);
         app.services.tickets.save(&mut stored).await.unwrap();
     }
+    ticket_ids.sort_by_key(|(order, _)| *order);
+    let earliest_id = ticket_ids[0].1;
 
     let sink = Arc::new(RecordingTriggerSink::with_queue_metrics(
         QueueMetrics::default(),
@@ -7000,23 +7004,11 @@ async fn reconcile_caps_publishes_per_role_per_pass() {
     let triggers = sink.triggers();
     assert_eq!(
         triggers.len(),
-        RECONCILE_ROLE_PENDING_LIMIT as usize,
-        "single pass must cap publishes per role: {triggers:?}"
+        1,
+        "strict work order publishes only the earliest ticket: {triggers:?}"
     );
-    assert!(
-        triggers
-            .iter()
-            .all(|trigger| trigger.role == Some(ActorRole::Planner)),
-        "all old idea tickets target the planner role: {triggers:?}"
-    );
-    let mut published: Vec<_> = triggers.iter().map(|trigger| trigger.ticket_id).collect();
-    published.sort();
-    published.dedup();
-    assert_eq!(
-        published.len(),
-        triggers.len(),
-        "triggers are distinct: {triggers:?}"
-    );
+    assert_eq!(triggers[0].ticket_id, earliest_id);
+    assert_eq!(triggers[0].role, Some(ActorRole::Planner));
 }
 
 /// The runtime metrics endpoint reports the active project, generated
@@ -7312,4 +7304,173 @@ async fn reconcile_gatekeeper_remediation_respects_pending_backlog_limit() {
             .status,
         unicron_core::Status::Ready
     );
+}
+
+#[tokio::test]
+async fn strict_work_order_admission_refuses_later_and_duplicate_in_flight_steps() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (status, first) = post(&app, "/api/tickets", json!({"title": "first ordered work"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let (status, second) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "second ordered work"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let first_id: unicron_core::TicketId = first["id"].as_str().unwrap().parse().unwrap();
+    let second_id: unicron_core::TicketId = second["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(first["work_order"], json!(1), "{first}");
+    assert_eq!(second["work_order"], json!(2), "{second}");
+
+    let first_ticket = app.services.tickets.get(first_id).await.unwrap().unwrap();
+    let second_ticket = app.services.tickets.get(second_id).await.unwrap().unwrap();
+    WorkGate::ensure_ready(&app.services, &first_ticket)
+        .await
+        .expect("earliest ticket is admissible");
+    let refusal = WorkGate::ensure_ready(&app.services, &second_ticket)
+        .await
+        .expect_err("later ticket must be refused");
+    assert!(refusal.contains("out_of_order"), "{refusal}");
+    assert!(refusal.contains(&first_id.to_string()), "{refusal}");
+
+    // A session opened for the earliest ticket's current status makes a
+    // duplicate trigger for that same ticket/status non-admissible.
+    let session = app
+        .services
+        .open_session(first_id, None, None)
+        .await
+        .expect("open earliest session");
+    assert_eq!(session.ticket_id, first_id.to_string());
+    let refusal = WorkGate::ensure_ready(&app.services, &first_ticket)
+        .await
+        .expect_err("duplicate in-flight trigger must be refused");
+    assert!(refusal.contains("step_in_flight"), "{refusal}");
+}
+
+#[tokio::test]
+async fn blocked_earliest_ticket_pauses_later_and_resume_wakes_it() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (_, first) = post(&app, "/api/tickets", json!({"title": "first paused work"})).await;
+    let (_, second) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "second waiting work"}),
+    )
+    .await;
+    let first_id: unicron_core::TicketId = first["id"].as_str().unwrap().parse().unwrap();
+    let second_id: unicron_core::TicketId = second["id"].as_str().unwrap().parse().unwrap();
+
+    let sink = Arc::new(RecordingTriggerSink::default());
+    let mut services = app.services.clone();
+    services.triggers = Some(sink.clone());
+    sink.clear();
+
+    let (status, blocked) = post(
+        &app,
+        &format!("/api/tickets/{first_id}/escalate"),
+        json!({"case": "failing_tests", "reason": "pause the queue", "evidence": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+    assert_eq!(blocked["status"], "blocked");
+
+    // While the earliest ticket is blocked, the later ticket is refused and
+    // reconcile does not dispatch it.
+    let second_ticket = services.tickets.get(second_id).await.unwrap().unwrap();
+    let refusal = WorkGate::ensure_ready(&services, &second_ticket)
+        .await
+        .expect_err("later ticket must wait for blocked earlier ticket");
+    assert!(refusal.contains("out_of_order"), "{refusal}");
+    reconcile_once(&services, std::time::Duration::from_secs(0))
+        .await
+        .unwrap();
+    assert!(
+        sink.triggers()
+            .iter()
+            .all(|trigger| trigger.ticket_id != second_id),
+        "later ticket must not be dispatched while earliest is blocked: {:?}",
+        sink.triggers()
+    );
+
+    // Resuming the earliest ticket publishes its resumed status trigger.
+    sink.clear();
+    let resumed = services.resume(first_id).await.expect("resume earliest");
+    assert_eq!(resumed.status, "idea");
+    let triggers = sink.triggers();
+    assert!(
+        triggers
+            .iter()
+            .any(|trigger| trigger.ticket_id == first_id
+                && trigger.status == unicron_core::Status::Idea),
+        "resuming earliest ticket must publish its trigger: {triggers:?}"
+    );
+    let second_ticket = services.tickets.get(second_id).await.unwrap().unwrap();
+    let refusal = WorkGate::ensure_ready(&services, &second_ticket)
+        .await
+        .expect_err("later ticket remains out of order after resume");
+    assert!(refusal.contains("out_of_order"), "{refusal}");
+}
+
+#[tokio::test]
+async fn reconcile_processes_only_earliest_ticket_and_wakes_next_after_done() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (_, first) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "first reconcile work"}),
+    )
+    .await;
+    let (_, second) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "second reconcile work"}),
+    )
+    .await;
+    let first_id: unicron_core::TicketId = first["id"].as_str().unwrap().parse().unwrap();
+    let second_id: unicron_core::TicketId = second["id"].as_str().unwrap().parse().unwrap();
+    for ticket_id in [first_id, second_id] {
+        let mut ticket = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+        ticket.updated_at = chrono::Utc::now() - chrono::Duration::seconds(3600);
+        app.services.tickets.save(&mut ticket).await.unwrap();
+    }
+
+    let sink = Arc::new(RecordingTriggerSink::with_queue_metrics(
+        QueueMetrics::default(),
+    ));
+    let mut services = app.services.clone();
+    services.triggers = Some(sink.clone());
+    reconcile_once(&services, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    let triggers = sink.triggers();
+    assert_eq!(
+        triggers.len(),
+        1,
+        "only earliest ticket may be reconciled: {triggers:?}"
+    );
+    assert_eq!(triggers[0].ticket_id, first_id);
+
+    // Finishing the earliest ticket makes the second ticket eligible on the
+    // next reconcile pass.
+    let mut first_ticket = services.tickets.get(first_id).await.unwrap().unwrap();
+    first_ticket.status = unicron_core::Status::Done;
+    services.tickets.save(&mut first_ticket).await.unwrap();
+    let mut second_ticket = services.tickets.get(second_id).await.unwrap().unwrap();
+    second_ticket.updated_at = chrono::Utc::now() - chrono::Duration::seconds(3600);
+    services.tickets.save(&mut second_ticket).await.unwrap();
+    sink.clear();
+    reconcile_once(&services, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    let triggers = sink.triggers();
+    assert_eq!(
+        triggers.len(),
+        1,
+        "next earliest ticket must wake after done: {triggers:?}"
+    );
+    assert_eq!(triggers[0].ticket_id, second_id);
 }

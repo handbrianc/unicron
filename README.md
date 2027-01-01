@@ -993,18 +993,23 @@ requirement documents in Markdown (`.md`, `.markdown`), PDF (`.pdf`), Word
 including compressed diagram pages), web (`.html`, `.htm`, `.xhtml`), and XML
 (`.xml`) formats. The browser uploads the files to `POST /api/prd/discovery`
 as multipart form data with file parts named `files`; `GET
-/api/prd/discovery/{id}` returns a stored discovery. Upload is a preview:
-it verifies the proof and stores the manifest without creating any tickets or
-planner triggers. The operator then selects candidates in the board panel and
-`POST /api/prd/discovery/{id}/promote` with a JSON body
-`{"idea_ids":["…"]}` promotes only the selected candidates and returns the
-updated discovery record (at most 32 selected candidates per request; empty,
-unknown, or unverified selections are refused, and re-promoting already
-promoted ids is idempotent). Uploads are bounded (at most 20 files, 20 MiB per
-file, 64 MiB total, 2000 extracted document intents, and 512 drafted idea
-candidates) and fail closed with a named reason for unsupported or legacy
-formats (`.doc`/`.ppt`/`.xls`), empty files, corrupt archives or XML, and
-oversized inputs; rejected uploads create no manifest or tickets.
+/api/prd/discovery/{id}` returns a stored discovery. The upload request
+verifies the proof and stores the manifest as a preview without creating
+tickets synchronously; the reconcile loop then automatically promotes
+unpromoted candidates in evaluated work order, in controlled batches of at
+most 32, refilling only while the active project has at most eight unfinished
+tickets and broker role queues are below the pending guard. The board shows
+evaluated rank/stage, promotion progress, and that processing continues
+automatically. The operator can still select candidates and `POST
+/api/prd/discovery/{id}/promote` with a JSON body `{"idea_ids":["…"]}` to
+promote an explicit batch and get the updated discovery record (at most 32
+selected candidates per request; empty, unknown, or unverified selections are
+refused, and re-promoting already promoted ids is idempotent). Uploads are
+bounded (at most 20 files, 20 MiB per file, 64 MiB total, 2000 extracted
+document intents, and 512 drafted idea candidates) and fail closed with a
+named reason for unsupported or legacy formats (`.doc`/`.ppt`/`.xls`), empty
+files, corrupt archives or XML, and oversized inputs; rejected uploads create
+no manifest or tickets.
 
 The server extracts normalised text and deterministic atomic requirement
 intents with source locators, then retains only intents that would result in
@@ -1037,11 +1042,17 @@ document intent is covered by exactly one idea and each
 idea's intent statement equals the document statements it covers. Each idea receives
 a deterministic summarized title: Markdown table/link/emphasis/code noise,
 ID/priority columns, and normative boilerplate are stripped to a concise
-human-readable phrase (bounded to 72 characters). Ideas are drafted in a
-deterministic implementation order — explicit phase/step labels first, then
-foundation, core logic, interfaces, UI, assets/audio, verification, and
-documentation/metadata — preserving source order within a band, and their
-ids and promoted ticket creation follow that order.
+human-readable phrase (bounded to 72 characters). Ideas are evaluated in a
+deterministic work order: explicit phase/step/milestone labels first, then
+dependency stage — foundation/legal constraints, core simulation/mechanics,
+presentation/content, platform delivery, verification, documentation — with
+source order of covered intents breaking ties within a stage. Stage evidence
+uses whole-word matches from the candidate title and requirement subject
+(acceptance/id/priority columns excluded), so incidental words cannot reorder
+work; existing verified manifests evaluate the same way without rewriting
+idea ids or invalidating proofs. API candidates carry their 1-based
+`work_order`, `work_stage`, and `work_rationale`, and drafting, promotion, and
+persisted ticket ranks follow that evaluated order.
 
 Before candidates become tickets, the server stores the raw uploaded bytes
 and manifest under the bound project's
@@ -1064,18 +1075,26 @@ missing/refused proof, unavailable Lean verifier, or timeout fails closed.
 The proof result (with theorem names, source bindings, and any failure
 reason) is persisted in the manifest.
 
-Only human-selected, verified candidates are promoted to `idea` tickets (the
-upload itself creates none). Promotion iterates the selected candidates in
-manifest implementation order, skips ids already recorded as promoted, and
-creates at most 32 tickets per request. Each promoted ticket carries the idea
-intent as its intake goal, the covered source references (file, locator,
-intent id) as constraints, and the idea acceptance criteria as acceptance; it
-receives a reserved OpenSpec change id and triggers the existing planner flow
-so an OpenSpec proposal is drafted from it. A refused proof creates no tickets
-and returns a `prd_discovery` gate refusal with the unmet criteria. In the production stack the proof runs through the isolated
-Lean verifier worker socket (`UNICRON_LEAN_VERIFIER_SOCKET`, protocol kind
-`prd_discovery`) and refuses when that socket is not configured; the
-in-memory test harness injects the structural predicate verifier instead.
+Verified candidates are promoted to `idea` tickets automatically in evaluated
+work order (batches of at most 32 as admission capacity allows) or through
+explicit selection; promotion skips ids already recorded as promoted. Each
+promoted ticket carries the idea intent as its intake goal, the covered source
+references (file, locator, intent id) as constraints, the idea acceptance
+criteria as acceptance, a reserved OpenSpec change id, and a persisted
+project `work_order` rank matching the promoted sequence. Tickets persist
+`work_order` (migration `0014`, exposed on ticket summaries; legacy rows fall
+back to creation order). Only the earliest unfinished ticket in a project's
+work order may run: status-trigger publication suppresses later tickets, the
+server work gate refuses non-earliest tickets with `out_of_order` and
+duplicate in-flight steps with `step_in_flight`, manual session opening
+refuses later tickets, and reconcile only processes the earliest unfinished
+ticket. When the earliest ticket reaches `done`, the next one is triggered;
+a `blocked` earliest ticket pauses the queue until a human resumes it. A
+refused proof creates no tickets and returns a `prd_discovery` gate refusal
+with the unmet criteria. In the production stack the proof runs through the
+isolated Lean verifier worker socket (`UNICRON_LEAN_VERIFIER_SOCKET`,
+protocol kind `prd_discovery`) and refuses when that socket is not configured;
+the in-memory test harness injects the structural predicate verifier instead.
 
 ### Factory throughput and observability
 

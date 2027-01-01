@@ -1011,6 +1011,30 @@ context: |
     is treated as remote-gone in snapshot finalization and public snapshots,
     preserving durable snapshot rows while non-404 errors remain retryable.
 
+  - PRD full automation and ordered execution
+    (prd-full-automation-and-ordered-execution): PRD discovery evaluates a
+    deterministic work order from explicit phase/step/milestone labels, then
+    dependency stage (foundation/legal constraints, core simulation/mechanics,
+    presentation/content, platform delivery, verification, documentation)
+    using whole-word title + requirement-subject evidence, then source order;
+    `evaluate_work_order` returns rank/stage/rationale and works on existing
+    verified manifests without rewriting idea ids. Drafting and promotion
+    follow evaluated order. Reconcile auto-promotes unpromoted verified
+    candidates in batches of at most 32 when the active project has at most 8
+    unfinished tickets and broker role pending counts are below the reconcile
+    guard. Tickets persist `work_order` (migration `0014`, Postgres
+    insert/select/row mapping, `TicketSummary` field; legacy rows read None and
+    sort by creation order) assigned sequentially on creation. Strict execution
+    order: only the earliest unfinished ticket (Done is finished; Blocked
+    pauses until resume) may run. Server `publish_status_trigger` suppresses
+    later tickets and wakes the next on Done; server `WorkGate` admission
+    refuses non-earliest with `out_of_order` and duplicate in-flight steps with
+    `step_in_flight` while holding the binding lock; manual `open_session`
+    refuses out-of-order tickets; reconcile processes only the earliest
+    unfinished ticket per project. PRD discovery API returns ideas in evaluated
+    order with `work_order`/`work_stage`/`work_rationale`; board shows
+    candidate rank/stage, promotion progress, and ticket work-order ranks.
+
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.
   - MANDATORY change lifecycle — every change MUST have: its own branch or worktree

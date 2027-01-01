@@ -365,19 +365,9 @@ async fn enabling_the_setting_sweeps_pending_and_resumes_blocked_proposals() {
     write_proposal(&project, "sweep-blocked");
     let app = test_app(&project);
 
-    // Pending proposal ticket, created while the setting is off.
-    let (status, pending) = post(
-        &app,
-        "/api/tickets",
-        json!({"title": "Pending sweep", "change_id": "sweep-pending"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{pending}");
-    let pending_id = ticket_id(&pending);
-    let pending_stored = app.services.tickets.get(pending_id).await.unwrap().unwrap();
-    assert!(pending_stored.approval.is_none());
-
-    // Blocked proposal-approval ticket, prior status Proposed.
+    // Blocked proposal-approval ticket, prior status Proposed. It is created
+    // first so it is earliest in the project's strict work order and its
+    // resumed trigger is published after the sweep.
     let (status, blocked) = post(
         &app,
         "/api/tickets",
@@ -404,6 +394,19 @@ async fn enabling_the_setting_sweeps_pending_and_resumes_blocked_proposals() {
         blocked_stored.blocked.as_ref().unwrap().prior_status,
         Status::Proposed
     );
+
+    // Pending proposal ticket, created while the setting is off. It is later
+    // in work order so its transition does not publish a trigger.
+    let (status, pending) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "Pending sweep", "change_id": "sweep-pending"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{pending}");
+    let pending_id = ticket_id(&pending);
+    let pending_stored = app.services.tickets.get(pending_id).await.unwrap().unwrap();
+    assert!(pending_stored.approval.is_none());
 
     // A ticket from another project must stay untouched by the sweep.
     let mut other = Ticket::for_openspec_change(
@@ -512,12 +515,14 @@ async fn reconcile_safety_net_approves_and_resumes_when_enabled() {
     let mut pending =
         Ticket::for_openspec_change("Safety net pending", "safety-pending", "proposal text");
     pending.project = Some(project.to_string_lossy().into_owned());
+    pending.work_order = Some(1);
     let pending_id = pending.id;
     app.services.tickets.save(&mut pending).await.unwrap();
 
     let mut blocked =
         Ticket::for_openspec_change("Safety net blocked", "safety-blocked", "proposal text");
     blocked.project = Some(project.to_string_lossy().into_owned());
+    blocked.work_order = Some(2);
     let blocked_id = blocked.id;
     app.services.tickets.save(&mut blocked).await.unwrap();
     let (status, escalated) = post(
@@ -534,9 +539,28 @@ async fn reconcile_safety_net_approves_and_resumes_when_enabled() {
         .await
         .unwrap();
 
+    // Strict work order: only the earliest unfinished ticket (pending) is
+    // processed; the later blocked ticket stays untouched for now.
     let pending_stored = app.services.tickets.get(pending_id).await.unwrap().unwrap();
     assert_eq!(pending_stored.status, Status::Proposed);
     assert_automatic_approval(&pending_stored);
+    let blocked_stored = app.services.tickets.get(blocked_id).await.unwrap().unwrap();
+    assert_eq!(blocked_stored.status, Status::Blocked);
+    assert!(blocked_stored.approval.is_none());
+
+    // Once the earlier ticket finishes, the blocked ticket becomes earliest
+    // and reconcile's safety net approves and resumes it with its trigger.
+    let mut pending_stored = pending_stored;
+    pending_stored.status = Status::Done;
+    app.services
+        .tickets
+        .save(&mut pending_stored)
+        .await
+        .unwrap();
+    app.triggers.clear();
+    reconcile_once(&app.services, Duration::from_secs(60))
+        .await
+        .unwrap();
 
     let blocked_stored = app.services.tickets.get(blocked_id).await.unwrap().unwrap();
     assert_eq!(blocked_stored.status, Status::Proposed);

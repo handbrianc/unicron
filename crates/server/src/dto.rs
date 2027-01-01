@@ -27,6 +27,9 @@ pub struct TicketSummary {
     pub active: bool,
     /// How many agent sessions have worked this ticket.
     pub session_count: u32,
+    /// Persisted project execution-order rank, when assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_order: Option<u64>,
     pub updated_at: String,
 }
 
@@ -1250,6 +1253,16 @@ pub struct PrdDiscoveryIdeaDto {
     /// Document intent ids this idea covers (an atomic partition).
     pub covers: Vec<String>,
     pub acceptance: Vec<String>,
+    /// 1-based evaluated work-order rank for this candidate.
+    #[serde(default)]
+    pub work_order: u32,
+    /// Evaluated dependency stage (`foundation`, `core`, `experience`,
+    /// `delivery`, `verification`, `documentation`).
+    #[serde(default)]
+    pub work_stage: String,
+    /// Deterministic rationale for the evaluated stage/rank.
+    #[serde(default)]
+    pub work_rationale: String,
 }
 
 /// One source digest binding declared in the verified proof.

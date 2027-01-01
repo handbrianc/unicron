@@ -37,12 +37,13 @@ use unicron_core::memory::{
 use unicron_core::ports::StoredSession;
 use unicron_core::{
     Actor, ActorRole, CreatedDiscoveryTicket, DocumentIntent, Escalation, EscalationCase, GateKind,
-    GatewayError, HostToolInstallItem, Intake, MAX_PRD_PROMOTE_IDEAS, PRD_SOURCE_EXCERPT_MAX_CHARS,
-    PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile, PrdSourceBinding,
-    RuleBasedGateDecider, SessionHandle, SessionRequest, SourceDocument, Status, StorageError,
-    Ticket, TicketId, TranscriptEntry, WorkTrigger, advance, coverage_gaps, discovery_dir,
-    escalate, load_manifest, new_discovery_id, prepare_discovery, resolve_guideline_documents,
-    resume, source_excerpt_for_idea, valid_discovery_id, write_discovery_source, write_manifest,
+    GatewayError, HostToolInstallItem, IdeaCandidate, Intake, MAX_PRD_PROMOTE_IDEAS,
+    PRD_SOURCE_EXCERPT_MAX_CHARS, PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError,
+    PrdFile, PrdSourceBinding, RuleBasedGateDecider, SessionHandle, SessionRequest,
+    SourceDocument, Status, StorageError, Ticket, TicketId, TranscriptEntry, WorkTrigger,
+    advance, coverage_gaps, discovery_dir, escalate, evaluate_work_order, load_manifest,
+    new_discovery_id, prepare_discovery, resolve_guideline_documents, resume,
+    source_excerpt_for_idea, valid_discovery_id, write_discovery_source, write_manifest,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
@@ -132,6 +133,15 @@ impl<S: unicron_core::SessionStore> SessionLedger for S {
 /// slow subscribers — one capacity for both stacks (the in-memory wiring and
 /// the real server's broadcaster).
 pub const FANOUT_CAPACITY: usize = 256;
+
+/// Maximum candidates auto-promoted for one verified PRD discovery in one
+/// automation pass (mirrors the 32-candidate promotion request cap).
+pub const PRD_AUTO_PROMOTE_BATCH: usize = MAX_PRD_PROMOTE_IDEAS;
+
+/// Low-water mark for unfinished tickets in the active project: automatic
+/// promotion refills the next batch only while at most this many unfinished
+/// tickets remain, keeping the board and queue bounded.
+pub const PRD_AUTO_REFILL_BELOW: usize = 8;
 
 /// The actor name recorded for every action a human takes from the dashboard
 /// (advance, escalate, resume, approve) — the audit trail's spelling, agreed
@@ -576,6 +586,58 @@ impl AppServices {
         self.ticket_project(ticket).as_deref() == Some(project)
     }
 
+    /// The earliest unfinished ticket of a project in deterministic execution
+    /// order (persisted work order, then legacy creation order). `Done` is the
+    /// only finished status; `Blocked` stays unfinished so a blocked earlier
+    /// ticket pauses all later tickets until a human resumes it.
+    pub(crate) async fn earliest_unfinished_ticket_in_project(
+        &self,
+        project: &Path,
+    ) -> Result<Option<Ticket>, StorageError> {
+        let mut tickets = self.tickets.list().await?;
+        tickets.retain(|ticket| {
+            self.ticket_in_project(ticket, project) && ticket.status != Status::Done
+        });
+        tickets.sort_by_key(|ticket| ticket.execution_order_key());
+        Ok(tickets.into_iter().next())
+    }
+
+    /// Refuses a ticket that is not the earliest unfinished ticket of its
+    /// project (the strict execution-order gate). Returns `None` when eligible.
+    pub(crate) async fn order_refusal_for_ticket(
+        &self,
+        ticket: &Ticket,
+    ) -> Result<Option<MutationError>, StorageError> {
+        let Some(project) = self.ticket_project(ticket) else {
+            return Ok(Some(MutationError::new(
+                "wrong_project",
+                format!("ticket {} belongs to no project", ticket.id),
+            )));
+        };
+        let Some(earliest) = self.earliest_unfinished_ticket_in_project(&project).await? else {
+            return Ok(None);
+        };
+        if earliest.id == ticket.id {
+            return Ok(None);
+        }
+        let order = |ticket: &Ticket| {
+            ticket
+                .work_order
+                .map(|rank| format!("work order {rank}"))
+                .unwrap_or_else(|| "legacy creation order".to_string())
+        };
+        Ok(Some(MutationError::new(
+            "out_of_order",
+            format!(
+                "ticket {} ({}) is not yet eligible: ticket {} ({}) is earlier in this project's work order",
+                ticket.id,
+                order(ticket),
+                earliest.id,
+                order(&earliest),
+            ),
+        )))
+    }
+
     /// The live active project, or `no_project` when the instance is unbound
     /// (design D1).
     pub fn active_project_or_refuse(&self) -> Result<PathBuf, MutationError> {
@@ -644,6 +706,37 @@ impl AppServices {
         let guard = self.lock_binding().await;
         self.ensure_ticket_project_bootstrapped_locked(ticket)
             .await?;
+        if let Some(refusal) = self
+            .order_refusal_for_ticket(ticket)
+            .await
+            .map_err(|error| MutationError::new("storage", error.to_string()))?
+        {
+            return Err(refusal);
+        }
+        let Some(role) = ticket.status.default_role() else {
+            return Err(MutationError::new(
+                "invalid_state",
+                format!("status {} invokes no agent role", ticket.status),
+            ));
+        };
+        let sessions = self
+            .session_store
+            .list_for_ticket(ticket.id)
+            .await
+            .map_err(|error| MutationError::new("storage", error.to_string()))?;
+        if sessions
+            .iter()
+            .any(|handle| handle.role == role && handle.opened_at > ticket.updated_at)
+        {
+            return Err(MutationError::new(
+                "step_in_flight",
+                format!(
+                    "a {} step for ticket {} is already open; refusing duplicate work",
+                    role_slug(role),
+                    ticket.id
+                ),
+            ));
+        }
         Ok(guard)
     }
 
@@ -668,16 +761,19 @@ impl AppServices {
             .list()
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?;
-        let mut summaries: Vec<TicketSummary> = tickets
+        let mut active_tickets: Vec<&Ticket> = tickets
             .iter()
             .filter(|ticket| {
                 active
                     .as_deref()
                     .is_some_and(|project| self.ticket_in_project(ticket, project))
             })
+            .collect();
+        active_tickets.sort_by_key(|ticket| ticket.execution_order_key());
+        let summaries: Vec<TicketSummary> = active_tickets
+            .iter()
             .map(|ticket| self.summary(ticket))
             .collect();
-        summaries.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)));
         let creation_active = self
             .binding_lock
             .active
@@ -1276,6 +1372,20 @@ impl AppServices {
             ticket.approve_proposal_automatically();
         }
 
+        let mut project_tickets = self
+            .tickets
+            .list()
+            .await
+            .map_err(|e| MutationError::new("storage", e.to_string()))?;
+        let next_work_order = project_tickets
+            .iter()
+            .filter(|candidate| self.ticket_in_project(candidate, binding))
+            .map(|candidate| candidate.work_order.unwrap_or(0))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        project_tickets.clear();
+        ticket.work_order = Some(next_work_order);
         self.tickets
             .save(&mut ticket)
             .await
@@ -1285,8 +1395,9 @@ impl AppServices {
             status: ticket.status.to_string(),
         });
         // Delegate to the status's role (a proposed ticket's gatekeeper
-        // review starts without a human nudge).
-        self.publish_status_trigger(&ticket);
+        // review starts without a human nudge), but only when this ticket is
+        // the earliest unfinished ticket in its project.
+        self.publish_status_trigger(&ticket).await;
         Ok(self.summary(&ticket))
     }
 
@@ -2114,6 +2225,13 @@ impl AppServices {
         // between the check and the gateway call.
         let _guard = self.lock_binding().await;
         self.ensure_ticket_in_active_project(&ticket)?;
+        if let Some(refusal) = self
+            .order_refusal_for_ticket(&ticket)
+            .await
+            .map_err(|error| MutationError::new("storage", error.to_string()))?
+        {
+            return Err(refusal);
+        }
         let role = role.or_else(|| ticket.status.default_role());
         let Some(role) = role else {
             return Err(MutationError::new(
@@ -2555,18 +2673,25 @@ impl AppServices {
         });
         // A fresh ticket has no prior status: its trigger is published
         // directly by `create_ticket`. A repeated trigger for an unchanged
-        // status would run the same step twice.
+        // status would run the same step twice. When the earliest ticket
+        // finishes, wake the next ticket in exact work order.
         if prior_status.is_some() && prior_status != Some(ticket.status) {
-            self.publish_status_trigger(ticket);
+            if ticket.status == Status::Done {
+                if let Some(project) = self.ticket_project(ticket)
+                    && let Ok(Some(next)) =
+                        self.earliest_unfinished_ticket_in_project(&project).await
+                    && next.status.default_role().is_some()
+                {
+                    self.publish_trigger_raw(&next);
+                }
+            } else {
+                self.publish_status_trigger(ticket).await;
+            }
         }
         Ok(())
     }
 
-    /// Delegates a status to the orchestrator lane: publishes the work
-    /// trigger for the status's configured role. No-op without a trigger
-    /// sink (the in-memory stack has no lane) and for statuses that invoke
-    /// no agent role (idea delegates to the planner, done/blocked to nobody).
-    pub fn publish_status_trigger(&self, ticket: &Ticket) {
+    fn publish_trigger_raw(&self, ticket: &Ticket) {
         let Some(sink) = &self.triggers else {
             return;
         };
@@ -2576,12 +2701,41 @@ impl AppServices {
         sink.publish_trigger(WorkTrigger::for_status(ticket.id, ticket.status));
     }
 
+    /// Delegates a status to the orchestrator lane: publishes the work
+    /// trigger for the status's configured role, but only when the ticket is
+    /// the earliest unfinished ticket in its project. No-op without a trigger
+    /// sink (the in-memory stack has no lane) and for statuses that invoke no
+    /// agent role (idea delegates to the planner, done/blocked to nobody).
+    pub async fn publish_status_trigger(&self, ticket: &Ticket) {
+        if ticket.status.default_role().is_none() {
+            return;
+        }
+        match self.order_refusal_for_ticket(ticket).await {
+            Ok(None) => self.publish_trigger_raw(ticket),
+            Ok(Some(refusal)) => {
+                tracing::debug!(
+                    ticket = %ticket.id,
+                    reason = %refusal.message,
+                    "work-order gate suppressed the status trigger"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    ticket = %ticket.id,
+                    %error,
+                    "checking work order before publishing the status trigger failed"
+                );
+            }
+        }
+    }
+
     fn summary(&self, ticket: &Ticket) -> TicketSummary {
         let sessions = self.registry.list_for_ticket(&ticket.id);
         TicketSummary {
             id: ticket.id.to_string(),
             title: ticket.title.clone(),
             status: ticket.status.to_string(),
+            work_order: ticket.work_order,
             change_id: ticket.openspec.as_ref().map(|o| o.change_id.clone()),
             has_proposal: ticket
                 .openspec
@@ -3126,11 +3280,21 @@ impl AppServices {
             .iter()
             .map(|intent| (intent.id.as_str(), intent))
             .collect();
-        let ideas = manifest.ideas.clone();
-        for idea in ideas {
-            if !selected_set.contains(idea.id.as_str()) || promoted.contains(&idea.id) {
+        let ideas_by_id: HashMap<&str, &IdeaCandidate> = manifest
+            .ideas
+            .iter()
+            .map(|idea| (idea.id.as_str(), idea))
+            .collect();
+        let mut ideas: Vec<IdeaCandidate> = Vec::new();
+        for work in evaluate_work_order(&manifest) {
+            if !selected_set.contains(work.idea_id.as_str()) || promoted.contains(&work.idea_id) {
                 continue;
             }
+            if let Some(idea) = ideas_by_id.get(work.idea_id.as_str()) {
+                ideas.push((*idea).clone());
+            }
+        }
+        for idea in ideas {
             let constraints: Vec<String> = idea
                 .covers
                 .iter()
@@ -3217,6 +3381,113 @@ impl AppServices {
                 .map_err(map_prd_error)?;
         }
         Ok(crate::prd::record_dto(&manifest))
+    }
+
+    /// Controlled automatic processing of verified PRD discoveries: promotes
+    /// the next batch of unpromoted candidates (at most
+    /// [`PRD_AUTO_PROMOTE_BATCH`]) in evaluated work order when the active
+    /// project has at most [`PRD_AUTO_REFILL_BELOW`] unfinished tickets and the
+    /// broker role queues are not backlogged. Returns the number of tickets
+    /// created in this pass (0 when admission control defers).
+    pub async fn auto_promote_prd_discoveries(&self) -> Result<usize, MutationError> {
+        let Some(binding) = self.project.get() else {
+            return Ok(0);
+        };
+        // Discover stored manifests first: projects without PRD discoveries
+        // need no ticket-list pass or queue-metrics lookup.
+        let root = binding.join(unicron_core::PRD_DISCOVERY_ROOT);
+        let mut discovery_ids: Vec<String> = match tokio::fs::read_dir(&root).await {
+            Ok(mut entries) => {
+                let mut ids = Vec::new();
+                while let Some(entry) = entries
+                    .next_entry()
+                    .await
+                    .map_err(|error| MutationError::new("storage", error.to_string()))?
+                {
+                    let Ok(name) = entry.file_name().into_string() else {
+                        continue;
+                    };
+                    if !valid_discovery_id(&name) {
+                        continue;
+                    }
+                    if entry
+                        .path()
+                        .join(unicron_core::PRD_DISCOVERY_MANIFEST)
+                        .is_file()
+                    {
+                        ids.push(name);
+                    }
+                }
+                ids
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(MutationError::new("storage", error.to_string())),
+        };
+        if discovery_ids.is_empty() {
+            return Ok(0);
+        }
+        discovery_ids.sort();
+        // Queue-aware admission: do not enqueue more promotion work while any
+        // role consumer already carries a pending backlog at the reconcile
+        // guard limit.
+        if let Some(sink) = self.triggers.as_ref()
+            && let Ok(Some(metrics)) = sink.queue_metrics().await
+            && metrics
+                .consumers
+                .iter()
+                .any(|consumer| consumer.pending >= crate::real::RECONCILE_ROLE_PENDING_LIMIT)
+        {
+            return Ok(0);
+        }
+        let tickets = self
+            .tickets
+            .list()
+            .await
+            .map_err(|error| MutationError::new("storage", error.to_string()))?;
+        let unfinished = tickets
+            .iter()
+            .filter(|ticket| {
+                self.ticket_in_project(ticket, &binding) && ticket.status != Status::Done
+            })
+            .count();
+        if unfinished > PRD_AUTO_REFILL_BELOW {
+            return Ok(0);
+        }
+        for discovery_id in discovery_ids {
+            let root = binding.clone();
+            let id = discovery_id.clone();
+            let manifest = tokio::task::spawn_blocking(move || load_manifest(&root, &id))
+                .await
+                .map_err(|error| {
+                    MutationError::internal(format!("PRD discovery load panicked: {error}"))
+                })?
+                .map_err(|error| MutationError::new("storage", error))?;
+            if !manifest.proof.as_ref().is_some_and(|proof| proof.verified) {
+                continue;
+            }
+            let promoted: HashSet<String> = manifest
+                .created_tickets
+                .iter()
+                .map(|ticket| ticket.idea_id.clone())
+                .collect();
+            let mut batch = Vec::new();
+            for entry in evaluate_work_order(&manifest) {
+                if promoted.contains(&entry.idea_id) {
+                    continue;
+                }
+                batch.push(entry.idea_id);
+                if batch.len() >= PRD_AUTO_PROMOTE_BATCH {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            let generated = batch.len();
+            self.prd_discovery_promote(&discovery_id, batch).await?;
+            return Ok(generated);
+        }
+        Ok(0)
     }
 
     /// Loads a stored PRD discovery result for the bound project.

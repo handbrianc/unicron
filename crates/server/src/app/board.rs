@@ -784,8 +784,11 @@ fn prd_discovery_panel(
                 </h2>
                 <p class="prd-discovery-hint muted">
                     "Upload PRD documents to preview and verify extracted requirements \
-                     and idea candidates before any tickets exist; then select candidates \
-                     below to promote into idea tickets."
+                     and idea candidates before any tickets exist. A verified discovery is \
+                     automatically promoted in evaluated work order in controlled batches, \
+                     and only the earliest unfinished ticket is worked at a time. You can \
+                     still select candidates below to promote into idea tickets as an \
+                     explicit batch (max 32)."
                 </p>
             </div>
             <div class="prd-discovery-controls">
@@ -866,7 +869,7 @@ fn run_prd_discovery(
                 pending.set(false);
                 let verified = record.proof.as_ref().is_some_and(|proof| proof.verified);
                 status.set(Some(if verified {
-                    "Proof verified. Select idea candidates below and promote them to create idea tickets."
+                    "Proof verified. Automatic promotion continues in evaluated work order as earlier tickets finish; select candidates below to promote an explicit batch."
                         .to_string()
                 } else {
                     "PRD discovery finished, but the proof is not verified; promotion is disabled."
@@ -1135,6 +1138,11 @@ fn prd_discovery_result_view(
         .iter()
         .map(|ticket| (ticket.idea_id.clone(), ticket.clone()))
         .collect();
+    let promoted_count = ideas
+        .iter()
+        .filter(|idea| promoted_by_idea.contains_key(&idea.id))
+        .count();
+    let remaining_count = idea_count.saturating_sub(promoted_count);
     let manifest_idea_ids: Vec<String> = ideas.iter().map(|idea| idea.id.clone()).collect();
     let selected = RwSignal::new(HashSet::<String>::new());
     let board_refresh_for_promote = board_refresh;
@@ -1149,6 +1157,9 @@ fn prd_discovery_result_view(
             let change_id = idea.id;
             let title = idea.title;
             let intent = idea.intent;
+            let work_order = idea.work_order;
+            let work_stage = idea.work_stage;
+            let work_rationale = idea.work_rationale;
             let promoted_ticket = promoted_by_idea.get(&id_text).cloned();
             let promoted = promoted_ticket.is_some();
             let promoted_attr = if promoted { "true" } else { "false" };
@@ -1157,6 +1168,40 @@ fn prd_discovery_result_view(
             } else {
                 "prd-discovery-candidate"
             };
+            let work_order_view = (work_order > 0 || !work_stage.is_empty()).then(|| {
+                let rationale = work_rationale.clone();
+                let stage_text = work_stage.clone();
+                let stage_attr = work_stage;
+                view! {
+                    <span
+                        class="prd-discovery-candidate-order"
+                        data-testid="prd-discovery-candidate-order"
+                        title=rationale
+                    >
+                        {(work_order > 0).then(|| {
+                            view! {
+                                <span
+                                    class="prd-discovery-candidate-rank"
+                                    data-testid="prd-discovery-candidate-rank"
+                                >
+                                    {format!("#{work_order}")}
+                                </span>
+                            }
+                        })}
+                        {(!stage_text.is_empty()).then(|| {
+                            view! {
+                                <span
+                                    class="prd-discovery-candidate-stage"
+                                    data-testid="prd-discovery-candidate-stage"
+                                    data-stage=stage_attr
+                                >
+                                    {stage_text}
+                                </span>
+                            }
+                        })}
+                    </span>
+                }
+            });
             view! {
                 <li
                     class=candidate_class
@@ -1164,6 +1209,7 @@ fn prd_discovery_result_view(
                     data-idea-id=id_attr
                     data-promoted=promoted_attr
                 >
+                    {work_order_view}
                     <label class="prd-discovery-candidate-select">
                         <input
                             type="checkbox"
@@ -1295,6 +1341,28 @@ fn prd_discovery_result_view(
                 <h4 class="prd-discovery-group-title">
                     {format!("Idea candidates ({idea_count})")}
                 </h4>
+                <div
+                    class="prd-discovery-progress"
+                    data-testid="prd-discovery-progress"
+                    data-promoted=promoted_count.to_string()
+                    data-total=idea_count.to_string()
+                    data-remaining=remaining_count.to_string()
+                >
+                    <p
+                        class="prd-discovery-progress-text"
+                        data-testid="prd-discovery-progress-text"
+                    >
+                        {format!(
+                            "Promoted {promoted_count} of {idea_count} candidates; {remaining_count} remaining."
+                        )}
+                    </p>
+                    <p
+                        class="prd-discovery-auto-note muted"
+                        data-testid="prd-discovery-auto-note"
+                    >
+                        "Automatic promotion continues in evaluated work order as earlier tickets finish; select below for an explicit batch (max 32)."
+                    </p>
+                </div>
                 <p
                     class="prd-discovery-selection-hint muted"
                     data-testid="prd-discovery-selection-hint"
@@ -2353,6 +2421,7 @@ fn card_view(
     message: RwSignal<Option<String>>,
 ) -> impl IntoView {
     let tid = ticket.id.clone();
+    let work_order = ticket.work_order;
     let blocked = ticket.blocked.clone();
     let next = next_column(&ticket.status);
     let blocked_board_refresh = board_refresh.clone();
@@ -2450,6 +2519,17 @@ fn card_view(
         >
             <div class="card-title">{ticket.title.clone()}</div>
             <div class="card-meta">
+                {work_order.map(|rank| {
+                    view! {
+                        <span
+                            class="chip card-work-order"
+                            data-testid="card-work-order"
+                            title=format!("Execution order #{rank}")
+                        >
+                            {format!("#{rank}")}
+                        </span>
+                    }
+                })}
                 {ticket
                     .change_id
                     .clone()
@@ -4430,7 +4510,7 @@ mod tests {
     use super::{
         BoardIsland, BoardRefreshState, DetailRefreshState, PRD_DISCOVERY_ACCEPT,
         TranscriptRefreshState, best_practices_audit_view, board_event_refreshes_detail,
-        browser_verification_view, column_label, creation_step_label,
+        browser_verification_view, card_view, column_label, creation_step_label,
         definition_of_ready_refusal_view, empty_board_hint, environment_preflight_view,
         host_tool_install_view, intent_proof_view, message_view, next_column, normalized_messages,
         opencode_session_link, parse_session_model, prd_discovery_error_view, prd_discovery_panel,
@@ -4444,8 +4524,8 @@ mod tests {
         KeptPieceInfo, MutationError, OmittedPieceInfo, PlannedSuiteDto, PracticeAttestationInfo,
         PrdDiscoveryIdeaDto, PrdDiscoveryIntentDto, PrdDiscoveryProofDto, PrdDiscoveryRecordDto,
         PrdDiscoverySourceDto, PrdDiscoveryTicketDto, ProbedExecutableDto, ProofArtifactDto,
-        QaAdherenceInfo, SuiteResultDto, TestResultsDto, TranscriptMessage, TranscriptModel,
-        VerificationPlanDto,
+        QaAdherenceInfo, SuiteResultDto, TestResultsDto, TicketSummary, TranscriptMessage,
+        TranscriptModel, VerificationPlanDto,
     };
     use leptos::prelude::*;
 
@@ -5139,6 +5219,23 @@ mod tests {
         })
     }
 
+    fn render_card(ticket: TicketSummary) -> String {
+        Owner::new().with(move || {
+            let board = RwSignal::new(BoardData::default());
+            let detail = RwSignal::new(None);
+            let message = RwSignal::new(None);
+            card_view(
+                ticket,
+                board,
+                Arc::new(BoardRefreshState::default()),
+                detail,
+                Arc::new(DetailRefreshState::default()),
+                message,
+            )
+            .to_html()
+        })
+    }
+
     fn opening_tag<'a>(html: &'a str, marker: &str) -> &'a str {
         let at = html
             .find(marker)
@@ -5195,6 +5292,12 @@ mod tests {
         assert!(html.contains("preview and verify"), "{html}");
         assert!(html.contains("before any tickets exist"), "{html}");
         assert!(html.contains("promote into idea tickets"), "{html}");
+        assert!(html.contains("automatically promoted"), "{html}");
+        assert!(html.contains("evaluated work order"), "{html}");
+        assert!(html.contains("controlled batches"), "{html}");
+        assert!(html.contains("earliest unfinished ticket"), "{html}");
+        assert!(html.contains("explicit batch"), "{html}");
+        assert!(html.contains("max 32"), "{html}");
     }
 
     #[test]
@@ -5345,6 +5448,9 @@ mod tests {
                     intent: "Search the catalog".to_string(),
                     covers: vec!["src-1-i0".to_string()],
                     acceptance: vec![],
+                    work_order: 1,
+                    work_stage: "foundation".to_string(),
+                    work_rationale: "foundation stage (matched: schema, model)".to_string(),
                 },
                 PrdDiscoveryIdeaDto {
                     id: "idea-2".to_string(),
@@ -5352,6 +5458,9 @@ mod tests {
                     intent: "Filter the catalog".to_string(),
                     covers: vec!["src-1-i1".to_string()],
                     acceptance: vec![],
+                    work_order: 2,
+                    work_stage: "core".to_string(),
+                    work_rationale: "core stage (matched: search, filter)".to_string(),
                 },
                 PrdDiscoveryIdeaDto {
                     id: "idea-3".to_string(),
@@ -5359,6 +5468,9 @@ mod tests {
                     intent: "Export filtered rows".to_string(),
                     covers: vec!["src-1-i2".to_string()],
                     acceptance: vec![],
+                    work_order: 3,
+                    work_stage: "delivery".to_string(),
+                    work_rationale: "delivery stage (matched: export)".to_string(),
                 },
             ],
             proof: Some(PrdDiscoveryProofDto {
@@ -5383,6 +5495,20 @@ mod tests {
             html.contains("Select candidates to promote (0 selected, max 32)"),
             "{html}"
         );
+        let progress = opening_tag(&html, "data-testid=\"prd-discovery-progress\"");
+        assert!(progress.contains("data-promoted=\"1\""), "{progress}");
+        assert!(progress.contains("data-total=\"3\""), "{progress}");
+        assert!(progress.contains("data-remaining=\"2\""), "{progress}");
+        assert!(
+            html.contains("Promoted 1 of 3 candidates; 2 remaining."),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "Automatic promotion continues in evaluated work order as earlier tickets finish"
+            ),
+            "{html}"
+        );
         assert!(
             html.contains("data-testid=\"prd-discovery-candidate-checkbox\""),
             "{html}"
@@ -5405,6 +5531,20 @@ mod tests {
         assert!(promoted.contains("Promoted"), "{promoted}");
         assert!(promoted.contains("tkt-9"), "{promoted}");
         assert!(promoted.contains("disabled"), "{promoted}");
+        assert!(promoted.contains("#1"), "{promoted}");
+        assert!(
+            promoted.contains("data-testid=\"prd-discovery-candidate-rank\""),
+            "{promoted}"
+        );
+        assert!(
+            promoted.contains("data-testid=\"prd-discovery-candidate-stage\""),
+            "{promoted}"
+        );
+        assert!(promoted.contains("data-stage=\"foundation\""), "{promoted}");
+        assert!(
+            promoted.contains("title=\"foundation stage (matched: schema, model)\""),
+            "{promoted}"
+        );
 
         let selectable = candidate_blocks
             .iter()
@@ -5415,6 +5555,41 @@ mod tests {
             "{selectable}"
         );
         assert!(!selectable.contains("disabled"), "{selectable}");
+        assert!(selectable.contains("#2"), "{selectable}");
+        assert!(selectable.contains("data-stage=\"core\""), "{selectable}");
+        assert!(
+            selectable.contains("title=\"core stage (matched: search, filter)\""),
+            "{selectable}"
+        );
+    }
+
+    #[test]
+    fn ticket_card_shows_work_order_rank_only_when_present() {
+        let ranked = TicketSummary {
+            id: "tkt-1".to_string(),
+            title: "Ordered ticket".to_string(),
+            status: "ready".to_string(),
+            work_order: Some(2),
+            ..Default::default()
+        };
+        let html = render_card(ranked);
+        assert!(html.contains("data-ticket-id=\"tkt-1\""), "{html}");
+        assert!(html.contains("Ordered ticket"), "{html}");
+        assert!(html.contains("data-testid=\"card-work-order\""), "{html}");
+        assert!(html.contains("#2"), "{html}");
+        assert!(html.contains("title=\"Execution order #2\""), "{html}");
+
+        let unranked = TicketSummary {
+            id: "tkt-2".to_string(),
+            title: "Unranked ticket".to_string(),
+            status: "ready".to_string(),
+            work_order: None,
+            ..Default::default()
+        };
+        let html = render_card(unranked);
+        assert!(html.contains("data-ticket-id=\"tkt-2\""), "{html}");
+        assert!(!html.contains("data-testid=\"card-work-order\""), "{html}");
+        assert!(!html.contains("Execution order"), "{html}");
     }
 
     #[test]
@@ -5427,6 +5602,7 @@ mod tests {
                 intent: "Search the catalog".to_string(),
                 covers: vec!["src-1-i0".to_string()],
                 acceptance: vec![],
+                ..Default::default()
             }],
             proof: Some(PrdDiscoveryProofDto {
                 verified: false,

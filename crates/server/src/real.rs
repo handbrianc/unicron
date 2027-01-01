@@ -869,6 +869,25 @@ pub async fn reconcile_once(
         None => None,
     };
     let tickets = services.tickets.list().await?;
+    // Strict project execution order: only the earliest unfinished ticket of
+    // each project is eligible for automated reconcile work (the order key is
+    // persisted work_order, then legacy creation order). Later tickets are
+    // skipped until every earlier ticket is Done.
+    let mut earliest_by_project: HashMap<PathBuf, (u64, i64, unicron_core::TicketId)> =
+        HashMap::new();
+    for ticket in &tickets {
+        if ticket.status == Status::Done {
+            continue;
+        }
+        let Some(project) = services.ticket_project(ticket) else {
+            continue;
+        };
+        let key = ticket.execution_order_key();
+        let entry = earliest_by_project.entry(project).or_insert(key);
+        if key < *entry {
+            *entry = key;
+        }
+    }
     let interval =
         chrono::Duration::from_std(interval).unwrap_or_else(|_| chrono::Duration::seconds(1));
     let now = chrono::Utc::now();
@@ -883,6 +902,13 @@ pub async fn reconcile_once(
             continue;
         };
         if !services.ticket_in_project(&ticket, &active) {
+            continue;
+        }
+        if earliest_by_project.get(&active).copied() != Some(ticket.execution_order_key()) {
+            debug!(
+                ticket = %ticket.id,
+                "ticket is not earliest unfinished in project work order; skipping"
+            );
             continue;
         }
         // Automatic proposal approval safety net (design D2): when enabled,
@@ -1131,11 +1157,14 @@ pub async fn reconcile_once(
             continue;
         }
         debug!(ticket = %ticket.id, status = %ticket.status, "re-deriving the work trigger");
-        services.publish_status_trigger(&ticket);
+        services.publish_status_trigger(&ticket).await;
         if let Some(pending) = pending_by_role.as_mut() {
             *pending.entry(role).or_insert(0) += 1;
         }
         throttle.record_publish(ticket.id, ticket.status, ticket.updated_at, now);
+    }
+    if let Err(error) = services.auto_promote_prd_discoveries().await {
+        warn!(%error, "auto-promoting verified PRD discoveries failed");
     }
     Ok(())
 }
