@@ -13,8 +13,8 @@ use unicron_core::prd_discovery::{MAX_PRD_FILE_BYTES, MAX_PRD_FILES, MAX_PRD_TOT
 use unicron_core::{Escalation, HostToolInstallRequest, PrdError, PrdFile, Status, TicketId};
 
 use crate::dto::{
-    BoardData, MutationError, PrdDiscoveryRecordDto, ProjectData, SessionInfo, TicketDetail,
-    TicketSummary, TranscriptData,
+    BoardData, MutationError, PrdDiscoveryRecordDto, ProjectData, SessionInfo, SettingsDto,
+    TicketDetail, TicketSummary, TranscriptData,
 };
 use crate::state::{self, AppServices, DASHBOARD_ACTOR};
 
@@ -99,6 +99,27 @@ pub async fn health() -> &'static str {
 
 pub async fn board(State(services): State<AppServices>) -> ApiResult<BoardData> {
     Ok(Json(services.board().await.map_err(ApiError::from_action)?))
+}
+
+/// The persisted instance settings (design D1).
+pub async fn get_settings(State(services): State<AppServices>) -> ApiResult<SettingsDto> {
+    Ok(Json(
+        services.settings().await.map_err(ApiError::from_action)?,
+    ))
+}
+
+/// Update instance settings and return the persisted values. Turning on
+/// proposal auto-approval sweeps the active project's pending proposals.
+pub async fn set_settings(
+    State(services): State<AppServices>,
+    Json(settings): Json<SettingsDto>,
+) -> ApiResult<SettingsDto> {
+    Ok(Json(
+        services
+            .set_auto_approve_proposals(settings.auto_approve_proposals)
+            .await
+            .map_err(ApiError::from_action)?,
+    ))
 }
 
 /// The projects available under the configured projects root (design D6).

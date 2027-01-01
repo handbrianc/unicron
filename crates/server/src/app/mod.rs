@@ -183,5 +183,10 @@ mod tests {
         assert!(css.contains("box-shadow: -8px 0 24px var(--shadow);"));
         assert!(css.contains("box-shadow: 0 0 0 3px var(--active-ring);"));
         assert!(css.contains("outline: 2px solid var(--focus-ring);"));
+        // The auto-approve toggle follows the same pressed/accent language and
+        // wraps on narrow viewports.
+        assert!(css.contains(".auto-approve-toggle[aria-pressed=\"true\"]"));
+        assert!(css.contains(".auto-approve-setting"));
+        assert!(css.contains("prefers-reduced-motion: reduce"));
     }
 }

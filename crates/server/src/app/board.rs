@@ -174,6 +174,9 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let prd_status = RwSignal::new(None::<String>);
     let prd_result = RwSignal::new(None::<PrdDiscoveryRecordDto>);
     let prd_error = RwSignal::new(None::<MutationError>);
+    // Instance-level auto-approval setting (kanban-board spec): a second lock
+    // keeps a click from racing a duplicate server call while persisting.
+    let auto_approve_pending = RwSignal::new(false);
     let project_bound = Memo::new(move |_| board.get().project.is_some());
 
     // --- live updates (client only; a no-op while rendering on the server) ---
@@ -513,6 +516,12 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                 }}
             </section>
 
+            {move || {
+                project_bound.get().then(|| {
+                    auto_approve_toggle(board, auto_approve_pending, message)
+                })
+            }}
+
             <div class="board-toolbar">
                 <input
                     class="input"
@@ -670,6 +679,71 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
             }}
         </div>
     }
+}
+
+/// Accessible toggle for the persisted `auto_approve_proposals` setting. The
+/// SSR render shows the persisted state (and hydration reconciles from the same
+/// board signal); clicking flips the desired state through the settings server
+/// fn, applies the returned value to the board signal, and surfaces failures on
+/// the board's message line.
+fn auto_approve_toggle(
+    board: RwSignal<BoardData>,
+    pending: RwSignal<bool>,
+    message: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let is_on = move || board.get().auto_approve_proposals;
+    view! {
+        <div class="auto-approve-setting" data-testid="auto-approve-setting">
+            <button
+                type="button"
+                class="button auto-approve-toggle"
+                data-testid="auto-approve-toggle"
+                aria-pressed=move || if is_on() { "true" } else { "false" }.to_string()
+                aria-describedby="auto-approve-hint"
+                title="Toggle whether proposals are approved automatically"
+                disabled=move || pending.get()
+                on:click=move |_| toggle_auto_approve_action(board, pending, message)
+            >
+                <span class="auto-approve-track" aria-hidden="true"></span>
+                <span class="auto-approve-label">"Auto-approve proposals"</span>
+                <span class="auto-approve-state" aria-hidden="true">
+                    {move || if is_on() { "On" } else { "Off" }}
+                </span>
+            </button>
+            <p id="auto-approve-hint" class="auto-approve-hint muted">
+                {move || {
+                    if is_on() {
+                        "On — proposals are approved automatically."
+                    } else {
+                        "Off — proposals require human approval."
+                    }
+                }}
+            </p>
+        </div>
+    }
+}
+
+fn toggle_auto_approve_action(
+    board: RwSignal<BoardData>,
+    pending: RwSignal<bool>,
+    message: RwSignal<Option<String>>,
+) {
+    spawn_local(async move {
+        if pending.get_untracked() {
+            return;
+        }
+        let next = !board.get_untracked().auto_approve_proposals;
+        pending.set(true);
+        let result = crate::app::fns::set_auto_approve_proposals(next).await;
+        pending.set(false);
+        match result {
+            Ok(enabled) => {
+                board.update(|data| data.auto_approve_proposals = enabled);
+                message.set(None);
+            }
+            Err(error) => message.set(Some(error.to_string())),
+        }
+    });
 }
 
 // --- PRD discovery panel (prd-discovery design D6) ------------------------------
@@ -4159,6 +4233,55 @@ mod tests {
             bound.contains("data-testid=\"prd-discovery-files\""),
             "{bound}"
         );
+    }
+
+    #[test]
+    fn auto_approve_toggle_reflects_persisted_state_when_bound() {
+        let enabled_initial = BoardData {
+            project: Some("/tmp/project".to_string()),
+            auto_approve_proposals: true,
+            ..Default::default()
+        };
+        let enabled =
+            Owner::new().with(|| view! { <BoardIsland initial=enabled_initial /> }.to_html());
+        assert!(
+            enabled.contains("data-testid=\"auto-approve-toggle\""),
+            "{enabled}"
+        );
+        assert!(enabled.contains("aria-pressed=\"true\""), "{enabled}");
+        assert!(enabled.contains("Auto-approve proposals"), "{enabled}");
+        assert!(
+            enabled.contains("proposals are approved automatically"),
+            "{enabled}"
+        );
+
+        let disabled_initial = BoardData {
+            project: Some("/tmp/project".to_string()),
+            auto_approve_proposals: false,
+            ..Default::default()
+        };
+        let disabled =
+            Owner::new().with(|| view! { <BoardIsland initial=disabled_initial /> }.to_html());
+        assert!(
+            disabled.contains("data-testid=\"auto-approve-toggle\""),
+            "{disabled}"
+        );
+        assert!(disabled.contains("aria-pressed=\"false\""), "{disabled}");
+        assert!(
+            disabled.contains("proposals require human approval"),
+            "{disabled}"
+        );
+    }
+
+    #[test]
+    fn auto_approve_toggle_is_hidden_when_no_project_is_bound() {
+        let unbound =
+            Owner::new().with(|| view! { <BoardIsland initial=BoardData::default() /> }.to_html());
+        assert!(
+            !unbound.contains("data-testid=\"auto-approve-toggle\""),
+            "{unbound}"
+        );
+        assert!(!unbound.contains("Auto-approve proposals"), "{unbound}");
     }
 
     #[test]

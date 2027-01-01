@@ -145,6 +145,10 @@ pub fn build_router(services: AppServices) -> Router {
     let app: Router<AppState> = Router::new()
         .route("/api/health", get(crate::api::health))
         .route("/api/board", get(crate::api::board))
+        .route(
+            "/api/settings",
+            get(crate::api::get_settings).post(crate::api::set_settings),
+        )
         .route("/api/tickets", post(crate::api::create_ticket))
         .route(
             "/api/projects",

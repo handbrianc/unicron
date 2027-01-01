@@ -448,6 +448,7 @@ impl crate::ports::EscalationStore for InMemoryEscalationStore {
 #[derive(Default)]
 pub struct InMemoryFactoryStateStore {
     active_project: Mutex<Option<String>>,
+    auto_approve_proposals: Mutex<bool>,
 }
 
 impl InMemoryFactoryStateStore {
@@ -463,6 +464,15 @@ impl crate::ports::FactoryStateStore for InMemoryFactoryStateStore {
 
     async fn set_active(&self, path: Option<&str>) -> Result<(), StorageError> {
         *lock(&self.active_project) = path.map(|path| path.to_string());
+        Ok(())
+    }
+
+    async fn get_auto_approve_proposals(&self) -> Result<bool, StorageError> {
+        Ok(*lock(&self.auto_approve_proposals))
+    }
+
+    async fn set_auto_approve_proposals(&self, enabled: bool) -> Result<(), StorageError> {
+        *lock(&self.auto_approve_proposals) = enabled;
         Ok(())
     }
 }
@@ -1273,5 +1283,28 @@ mod tests {
 
         store.set_active(None).await.unwrap();
         assert_eq!(store.get_active().await.unwrap(), None);
+    }
+
+    /// The proposal auto-approval setting defaults off and round-trips
+    /// independently of the active project binding (design D1).
+    #[tokio::test]
+    async fn factory_state_store_round_trips_auto_approve_proposals() {
+        let store = InMemoryFactoryStateStore::new();
+        assert!(!store.get_auto_approve_proposals().await.unwrap());
+
+        store
+            .set_active(Some("/projects/cookie-shop"))
+            .await
+            .unwrap();
+        store.set_auto_approve_proposals(true).await.unwrap();
+        assert!(store.get_auto_approve_proposals().await.unwrap());
+        assert_eq!(
+            store.get_active().await.unwrap().as_deref(),
+            Some("/projects/cookie-shop"),
+            "changing the setting preserves the active project"
+        );
+
+        store.set_auto_approve_proposals(false).await.unwrap();
+        assert!(!store.get_auto_approve_proposals().await.unwrap());
     }
 }

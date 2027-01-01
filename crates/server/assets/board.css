@@ -582,6 +582,125 @@ summary:focus-visible {
   }
 }
 
+/* --- auto-approve proposals setting -------------------------------------- */
+
+/* Compact settings bar under the bound-project strip: the whole control is a
+   native button (pressed styling + switch track) with a stable visible label
+   and an on/off state cue. Wraps cleanly on narrow screens. */
+.auto-approve-setting {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.auto-approve-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  max-width: 100%;
+  min-width: 0;
+  padding: 4px 10px;
+  font-size: 0.85rem;
+}
+
+.auto-approve-track {
+  position: relative;
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  width: 30px;
+  height: 16px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-muted);
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.auto-approve-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: transform 0.15s ease, background-color 0.15s ease;
+}
+
+.auto-approve-toggle[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.auto-approve-toggle[aria-pressed="true"] .auto-approve-track {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.auto-approve-toggle[aria-pressed="true"] .auto-approve-track::after {
+  transform: translateX(14px);
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--active-ring);
+}
+
+.auto-approve-toggle[aria-pressed="true"] .auto-approve-state {
+  color: var(--accent);
+}
+
+.auto-approve-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.auto-approve-state {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.auto-approve-hint {
+  flex: 1 1 220px;
+  min-width: 0;
+  margin: 0;
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.auto-approve-toggle:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+@media (max-width: 520px) {
+  .auto-approve-setting {
+    padding: var(--space-2);
+  }
+
+  .auto-approve-toggle {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .auto-approve-hint {
+    flex-basis: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .auto-approve-track,
+  .auto-approve-track::after {
+    transition: none;
+  }
+}
+
 /* --- PRD discovery (prd-discovery design D6) ----------------------------- */
 
 /* Bound-board document discovery panel: same surface/border language as the

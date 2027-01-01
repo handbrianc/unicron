@@ -39,6 +39,19 @@ async fn the_active_project_round_trips_through_the_single_row() {
         Some("/projects/pet-shop")
     );
 
+    // The auto-approval setting defaults off, round-trips, and never
+    // overwrites the active project binding (design D1).
+    assert!(!store.get_auto_approve_proposals().await.unwrap());
+    store.set_auto_approve_proposals(true).await.unwrap();
+    assert!(store.get_auto_approve_proposals().await.unwrap());
+    assert_eq!(
+        store.get_active().await.unwrap().as_deref(),
+        Some("/projects/pet-shop"),
+        "changing the setting preserves the active project"
+    );
+    store.set_auto_approve_proposals(false).await.unwrap();
+    assert!(!store.get_auto_approve_proposals().await.unwrap());
+
     // Clearing unbinds (`set_active(None)` keeps the port honest, design
     // D6) — and the upsert never grows the table beyond its one row.
     store.set_active(None).await.unwrap();

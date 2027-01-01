@@ -58,10 +58,9 @@ use unicron_core::pg::{
     PgEscalationStore, PgFactoryStateStore, PgSessionStore, PgTicketRepository, PgTranscriptStore,
     connect, run_migrations,
 };
-use unicron_core::ports::SessionHandle;
 use unicron_core::{
-    ActionOutcome, ActorRole, DEFAULT_FAILURE_THRESHOLD, EventKind, FactoryStateStore,
-    NATS_SUBJECT_PREFIX, Status, Ticket, TicketId, WorkTrigger, machine,
+    ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, EscalationCase, EventKind,
+    FactoryStateStore, NATS_SUBJECT_PREFIX, Status, Ticket, TicketId, WorkTrigger, machine, resume,
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_orchestrator::{
@@ -74,7 +73,9 @@ use crate::bootstrap::{SystemProjectBootstrapper, parse_model_ref};
 use crate::dto::BoardEvent;
 use crate::events::InMemoryFanout;
 use crate::lifecycle::SystemProjectLifecycle;
-use crate::state::{AppServices, FANOUT_CAPACITY, ProjectHandle, SessionRegistry, TriggerSink};
+use crate::state::{
+    AppServices, FANOUT_CAPACITY, ProjectHandle, SessionRegistry, TriggerSink, step_is_in_flight,
+};
 
 /// The reconcile-loop interval override, in milliseconds.
 const ENV_RECONCILE_MS: &str = "UNICRON_RECONCILE_MS";
@@ -158,6 +159,19 @@ impl TranscriptFinalizer for ServerTranscriptFinalizer {
 
     fn finalize_ticket<'a>(&'a self, ticket_id: TicketId) -> BoxFuture<'a, Result<u32, String>> {
         Box::pin(async move { self.services.finalize_ticket_sessions(ticket_id).await })
+    }
+
+    fn record_opened<'a>(
+        &'a self,
+        handle: &'a unicron_core::SessionHandle,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.services
+                .session_store
+                .record_opened(handle)
+                .await
+                .map_err(|error| error.to_string())
+        })
     }
 }
 
@@ -695,6 +709,68 @@ pub async fn reconcile_once(
         if !services.ticket_in_project(&ticket, &active) {
             continue;
         }
+        // Automatic proposal approval safety net (design D2): when enabled,
+        // approve linked proposals and resume tickets blocked on proposal
+        // approval so their prior status's work continues. Eligibility is
+        // checked in memory first so tickets that cannot need automatic
+        // approval (done, blocked outside proposal approval, without a
+        // proposal, or already approved) never read the setting while the
+        // binding lock is held.
+        let blocked_proposal_approval = ticket.status == Status::Blocked
+            && ticket
+                .blocked
+                .as_ref()
+                .is_some_and(|blocked| blocked.case == EscalationCase::ProposalApproval);
+        let has_proposal = ticket
+            .openspec
+            .as_ref()
+            .is_some_and(|link| link.proposal.is_some());
+        let can_auto_approve = (blocked_proposal_approval
+            || !matches!(ticket.status, Status::Done | Status::Blocked))
+            && has_proposal
+            && (blocked_proposal_approval || ticket.approval.is_none());
+        if can_auto_approve {
+            // Defer approval while a step session is still running: the
+            // approval event advances `updated_at`, which would make later
+            // passes mistake this live session for a finished step and
+            // queue duplicate work. Checking this before the setting read
+            // also keeps in-flight tickets from touching the setting.
+            if services.auto_approval_step_in_flight(&ticket).await? {
+                debug!(
+                    ticket = %ticket.id,
+                    "deferring automatic proposal approval: a step session is in flight"
+                );
+            } else if services.auto_approve_enabled_raw().await? {
+                // The setting is read inside the binding lock so a toggle
+                // cannot race the pass.
+                let mut changed = false;
+                if ticket.approval.is_none() {
+                    ticket.approve_proposal_automatically();
+                    changed = true;
+                }
+                if blocked_proposal_approval {
+                    if let Err(error) = resume(&mut ticket, Actor::system()) {
+                        warn!(
+                            ticket = %ticket.id,
+                            "resuming an auto-approved blocked ticket failed: {error}"
+                        );
+                        continue;
+                    }
+                    changed = true;
+                }
+                if changed && let Err(error) = services.save_and_publish_locked(&mut ticket).await {
+                    warn!(
+                        ticket = %ticket.id,
+                        "auto-approving the proposal during reconcile failed: {error}"
+                    );
+                }
+                if blocked_proposal_approval {
+                    // The resumed status's trigger was published by the save;
+                    // skip the rest of this pass so it is not published twice.
+                    continue;
+                }
+            }
+        }
         if matches!(ticket.status, Status::Done | Status::Blocked) {
             continue;
         }
@@ -806,19 +882,6 @@ pub async fn reconcile_once(
     Ok(())
 }
 
-/// Whether a step for `role` is still in flight: its session opened after
-/// the ticket's last save (the runner saves the ticket only at step end).
-/// Sessions opened before the last save belong to finished steps.
-fn step_is_in_flight(
-    role: ActorRole,
-    last_save: chrono::DateTime<chrono::Utc>,
-    sessions: Vec<SessionHandle>,
-) -> bool {
-    sessions
-        .iter()
-        .any(|handle| handle.role == role && handle.opened_at > last_save)
-}
-
 /// Whether a refused gate leaves the ticket waiting for human input (the
 /// reconcile loop then skips it). A refused Definition of Done never waits
 /// (record-test-results D6): the refusal is a failed step, so the escalation
@@ -840,6 +903,7 @@ fn gate_criteria_met(gate: GateKind, ticket: &Ticket) -> bool {
 #[cfg(test)]
 mod reconcile_in_flight {
     use super::*;
+    use unicron_core::ports::SessionHandle;
 
     fn handle(role: ActorRole, opened_at: chrono::DateTime<chrono::Utc>) -> SessionHandle {
         SessionHandle {
@@ -1014,6 +1078,366 @@ mod reconcile_in_flight {
             &privacy,
             &refused(GateKind::DefinitionOfDone)
         ));
+    }
+}
+
+/// Regression coverage for the reconcile auto-approval safety net's
+/// eligibility gate: tickets that cannot need automatic approval must not
+/// read the factory-state setting while holding the binding lock.
+#[cfg(test)]
+mod reconcile_auto_approval_reads {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::bootstrap::{BootstrapError, BootstrapReport, ProjectBootstrapper};
+    use crate::state::{FactoryStateRecords, SessionLedger};
+    use unicron_core::memory::{
+        InMemoryEscalationStore, InMemoryFactoryStateStore, InMemorySessionGateway,
+        InMemorySessionStore, InMemoryTicketRepository, InMemoryTranscriptStore,
+    };
+    use unicron_core::ticket::AUTO_APPROVAL_IDENTITY;
+    use unicron_core::{Escalation, SessionHandle};
+
+    #[derive(Default)]
+    struct TestBootstrap;
+
+    impl ProjectBootstrapper for TestBootstrap {
+        fn ensure<'a>(
+            &'a self,
+            _project: &'a std::path::Path,
+        ) -> BoxFuture<'a, Result<BootstrapReport, BootstrapError>> {
+            Box::pin(async { Ok(BootstrapReport::default()) })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSink(std::sync::Mutex<Vec<WorkTrigger>>);
+
+    impl RecordingSink {
+        fn triggers(&self) -> Vec<WorkTrigger> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl TriggerSink for RecordingSink {
+        fn publish_trigger(&self, trigger: WorkTrigger) {
+            self.0.lock().unwrap().push(trigger);
+        }
+    }
+
+    struct CountingFactoryState {
+        inner: InMemoryFactoryStateStore,
+        setting_reads: Arc<AtomicUsize>,
+    }
+
+    impl FactoryStateRecords for CountingFactoryState {
+        fn get_active(&self) -> BoxFuture<'_, Result<Option<String>, unicron_core::StorageError>> {
+            Box::pin(unicron_core::ports::FactoryStateStore::get_active(
+                &self.inner,
+            ))
+        }
+
+        fn set_active<'a>(
+            &'a self,
+            path: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+            Box::pin(unicron_core::ports::FactoryStateStore::set_active(
+                &self.inner,
+                path,
+            ))
+        }
+
+        fn get_auto_approve_proposals(
+            &self,
+        ) -> BoxFuture<'_, Result<bool, unicron_core::StorageError>> {
+            Box::pin(async move {
+                self.setting_reads.fetch_add(1, Ordering::SeqCst);
+                unicron_core::ports::FactoryStateStore::get_auto_approve_proposals(&self.inner)
+                    .await
+            })
+        }
+
+        fn set_auto_approve_proposals(
+            &self,
+            enabled: bool,
+        ) -> BoxFuture<'_, Result<(), unicron_core::StorageError>> {
+            Box::pin(
+                unicron_core::ports::FactoryStateStore::set_auto_approve_proposals(
+                    &self.inner,
+                    enabled,
+                ),
+            )
+        }
+    }
+
+    async fn services(project: &std::path::Path) -> (AppServices, Arc<AtomicUsize>) {
+        let inner = InMemoryFactoryStateStore::new();
+        unicron_core::ports::FactoryStateStore::set_auto_approve_proposals(&inner, true)
+            .await
+            .unwrap();
+        let setting_reads = Arc::new(AtomicUsize::new(0));
+        let factory_state = Arc::new(CountingFactoryState {
+            inner,
+            setting_reads: setting_reads.clone(),
+        });
+        let services = AppServices {
+            tickets: Arc::new(InMemoryTicketRepository::new()),
+            sessions: Arc::new(InMemorySessionGateway::new()),
+            session_store: Arc::new(InMemorySessionStore::new()),
+            transcripts: Arc::new(InMemoryTranscriptStore::new()),
+            escalations: Arc::new(InMemoryEscalationStore::new()),
+            factory_state,
+            fanout: InMemoryFanout::shared(64),
+            client: Arc::new(
+                OpenCodeClient::new("http://127.0.0.1:1")
+                    .expect("client with unreachable endpoint"),
+            ),
+            registry: SessionRegistry::new(),
+            project: ProjectHandle::new(Some(project.to_path_buf())),
+            boot_binding: Some(project.to_path_buf()),
+            binding_lock: Default::default(),
+            projects_root: None,
+            triggers: None,
+            project_bootstrapper: Arc::new(TestBootstrap),
+            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            prd_proof_verifier: Some(Arc::new(crate::prd::StructuralPrdProofVerifier)),
+            best_practices_library: None,
+            terminal_enabled: false,
+            terminal_allowed_hosts: Vec::new(),
+            host_tools: Arc::new(crate::hosttools::DirectHostToolBackend::new()),
+        };
+        (services, setting_reads)
+    }
+
+    fn stamped(mut ticket: Ticket, project: &std::path::Path) -> Ticket {
+        ticket.project = Some(project.to_string_lossy().into_owned());
+        ticket
+    }
+
+    async fn stored(services: &AppServices, id: TicketId) -> Ticket {
+        services
+            .tickets
+            .get(id)
+            .await
+            .unwrap()
+            .expect("ticket stored")
+    }
+
+    #[tokio::test]
+    async fn ineligible_tickets_skip_the_auto_approval_setting_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let (services, setting_reads) = services(project).await;
+
+        let mut done = stamped(
+            Ticket::for_openspec_change("Done ticket", "done-change", "proposal"),
+            project,
+        );
+        done.status = Status::Done;
+        let done_id = done.id;
+        services.tickets.save(&mut done).await.unwrap();
+
+        let mut approved = stamped(
+            Ticket::for_openspec_change("Already approved", "approved-change", "proposal"),
+            project,
+        );
+        approved.approve_proposal("dashboard");
+        let approved_id = approved.id;
+        services.tickets.save(&mut approved).await.unwrap();
+
+        let mut no_proposal = stamped(Ticket::new("No proposal"), project);
+        let no_proposal_id = no_proposal.id;
+        services.tickets.save(&mut no_proposal).await.unwrap();
+
+        let mut blocked_other = stamped(Ticket::new("Blocked outside proposal approval"), project);
+        unicron_core::escalate(
+            &mut blocked_other,
+            Escalation::new(EscalationCase::FailingTests, "tests keep failing"),
+            Actor::human("dashboard"),
+        )
+        .unwrap();
+        let blocked_other_id = blocked_other.id;
+        services.tickets.save(&mut blocked_other).await.unwrap();
+
+        let mut in_flight = stamped(
+            Ticket::for_openspec_change("In-flight ticket", "inflight-change", "proposal"),
+            project,
+        );
+        let old_updated = chrono::Utc::now() - chrono::Duration::minutes(10);
+        in_flight.updated_at = old_updated;
+        let in_flight_id = in_flight.id;
+        services.tickets.save(&mut in_flight).await.unwrap();
+        SessionLedger::record_opened(
+            services.session_store.as_ref(),
+            &SessionHandle {
+                session_id: "gatekeeper-in-flight".to_string(),
+                ticket_id: in_flight_id,
+                role: ActorRole::Gatekeeper,
+                model: None,
+                opened_at: chrono::Utc::now() - chrono::Duration::minutes(5),
+            },
+        )
+        .await
+        .unwrap();
+
+        reconcile_once(&services, Duration::from_secs(60))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            setting_reads.load(Ordering::SeqCst),
+            0,
+            "tickets that cannot need automatic approval must not read the setting"
+        );
+        assert!(stored(&services, done_id).await.approval.is_none());
+        assert!(stored(&services, approved_id).await.approval.is_some());
+        assert!(stored(&services, no_proposal_id).await.approval.is_none());
+        assert_eq!(
+            stored(&services, blocked_other_id).await.status,
+            Status::Blocked
+        );
+        let in_flight_stored = stored(&services, in_flight_id).await;
+        assert!(in_flight_stored.approval.is_none());
+        assert_eq!(in_flight_stored.updated_at, old_updated);
+    }
+
+    /// Regression for the runner/mirror race: the runner persists the opened
+    /// session through [`ServerTranscriptFinalizer::record_opened`] before
+    /// releasing work admission, while the async transcript mirror's
+    /// `session.created` binding is still delayed. Auto-approval must defer
+    /// (no `updated_at` advance, no trigger) until the step's end-of-step save
+    /// moves `updated_at` past the session, then resume.
+    #[tokio::test]
+    async fn runner_recorded_session_defers_auto_approval_until_step_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let (mut services, _) = services(project).await;
+        let triggers = Arc::new(RecordingSink::default());
+        services.triggers = Some(triggers.clone());
+
+        let mut pending = stamped(
+            Ticket::for_openspec_change(
+                "Runner in-flight ticket",
+                "runner-inflight-change",
+                "proposal",
+            ),
+            project,
+        );
+        let old_updated = chrono::Utc::now() - chrono::Duration::minutes(10);
+        pending.updated_at = old_updated;
+        let pending_id = pending.id;
+        services.tickets.save(&mut pending).await.unwrap();
+
+        let finalizer = ServerTranscriptFinalizer {
+            services: services.clone(),
+        };
+        let handle = SessionHandle {
+            session_id: "gatekeeper-runner-in-flight".to_string(),
+            ticket_id: pending_id,
+            role: ActorRole::Gatekeeper,
+            model: None,
+            opened_at: chrono::Utc::now() - chrono::Duration::seconds(1),
+        };
+        finalizer.record_opened(&handle).await.unwrap();
+        // The mirror later binds the same session asynchronously; the
+        // identical binding is idempotent and must not reopen the race.
+        SessionLedger::record_opened(services.session_store.as_ref(), &handle)
+            .await
+            .unwrap();
+
+        reconcile_once(&services, Duration::ZERO).await.unwrap();
+        let stored_ticket = stored(&services, pending_id).await;
+        assert!(
+            stored_ticket.approval.is_none(),
+            "auto-approval must defer while the recorded session is in flight"
+        );
+        assert_eq!(
+            stored_ticket.updated_at, old_updated,
+            "deferred approval must not advance updated_at"
+        );
+        assert!(
+            triggers.triggers().is_empty(),
+            "no duplicate work trigger while the session is in flight"
+        );
+
+        // The runner's end-of-step save advances updated_at past the session;
+        // auto-approval and work re-derivation resume on later passes.
+        let mut finished = stored_ticket;
+        finished.updated_at = chrono::Utc::now();
+        services.tickets.save(&mut finished).await.unwrap();
+        reconcile_once(&services, Duration::ZERO).await.unwrap();
+        let approved = stored(&services, pending_id).await;
+        assert!(
+            approved.approval.is_some(),
+            "auto-approval resumes once the step has completed"
+        );
+        reconcile_once(&services, Duration::ZERO).await.unwrap();
+        assert!(
+            triggers
+                .triggers()
+                .iter()
+                .any(|trigger| trigger.ticket_id == pending_id),
+            "the approved ticket's work trigger is republished, got {:?}",
+            triggers.triggers()
+        );
+    }
+
+    #[tokio::test]
+    async fn eligible_tickets_read_the_setting_and_approve_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let (services, setting_reads) = services(project).await;
+
+        let mut pending = stamped(
+            Ticket::for_openspec_change("Pending ticket", "pending-change", "proposal"),
+            project,
+        );
+        let pending_id = pending.id;
+        services.tickets.save(&mut pending).await.unwrap();
+
+        let mut blocked = stamped(
+            Ticket::for_openspec_change("Blocked ticket", "blocked-change", "proposal"),
+            project,
+        );
+        unicron_core::escalate(
+            &mut blocked,
+            Escalation::new(EscalationCase::ProposalApproval, "proposal awaits approval"),
+            Actor::human("dashboard"),
+        )
+        .unwrap();
+        let blocked_id = blocked.id;
+        services.tickets.save(&mut blocked).await.unwrap();
+
+        reconcile_once(&services, Duration::from_secs(60))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            setting_reads.load(Ordering::SeqCst),
+            2,
+            "each eligible ticket reads the setting once"
+        );
+        let pending_stored = stored(&services, pending_id).await;
+        assert_eq!(pending_stored.status, Status::Proposed);
+        assert_eq!(
+            pending_stored
+                .approval
+                .as_ref()
+                .expect("pending approved")
+                .approved_by,
+            AUTO_APPROVAL_IDENTITY
+        );
+        let blocked_stored = stored(&services, blocked_id).await;
+        assert_eq!(blocked_stored.status, Status::Proposed);
+        assert!(blocked_stored.blocked.is_none());
+        assert_eq!(
+            blocked_stored
+                .approval
+                .as_ref()
+                .expect("blocked approved")
+                .approved_by,
+            AUTO_APPROVAL_IDENTITY
+        );
     }
 }
 

@@ -795,6 +795,23 @@ pub trait FactoryStateStore: Send + Sync {
         &self,
         path: Option<&str>,
     ) -> impl Future<Output = Result<(), StorageError>> + Send;
+
+    /// Whether Unicorn automatically approves linked proposals (design D1).
+    /// Defaulted off so existing stores and test doubles keep compiling.
+    fn get_auto_approve_proposals(
+        &self,
+    ) -> impl Future<Output = Result<bool, StorageError>> + Send {
+        async { Ok(false) }
+    }
+
+    /// Persist the proposal auto-approval setting. Defaulted no-op so existing
+    /// stores and test doubles keep compiling.
+    fn set_auto_approve_proposals(
+        &self,
+        _enabled: bool,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send {
+        async { Ok(()) }
+    }
 }
 
 #[cfg(test)]

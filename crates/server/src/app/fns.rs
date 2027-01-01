@@ -178,3 +178,13 @@ pub async fn get_transcript(
     let id = parse_ticket_id(&id)?;
     services()?.transcript(id, &session_id).await
 }
+
+/// Toggle automatic approval of linked proposals (design D1/D2); returns the
+/// persisted setting value.
+#[server(prefix = "/fn", endpoint = "set_auto_approve_proposals")]
+pub async fn set_auto_approve_proposals(enabled: bool) -> Result<bool, MutationError> {
+    Ok(services()?
+        .set_auto_approve_proposals(enabled)
+        .await?
+        .auto_approve_proposals)
+}
