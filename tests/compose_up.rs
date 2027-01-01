@@ -194,6 +194,75 @@ mod unix {
     }
 
     #[test]
+    fn up_creates_missing_host_projects_dir_with_host_ownership() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let host_tools = dir.path().join("host-tools");
+        let docker_log = dir.path().join("docker.log");
+        std::fs::create_dir_all(&home).expect("home");
+
+        let fake_docker = dir.path().join("fake-docker");
+        std::fs::write(
+            &fake_docker,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${FAKE_DOCKER_LOG:?}\"\nexit 0\n",
+        )
+        .expect("fake docker");
+        let mut permissions = std::fs::metadata(&fake_docker)
+            .expect("fake docker metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_docker, permissions).expect("chmod fake docker");
+
+        // The wrapper creates a missing default host projects directory owned
+        // by the configured runtime identity (or the invoking account).
+        let (expected_uid, expected_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let (target_uid, target_gid) = if expected_uid == 0 {
+            (23456, 34567)
+        } else {
+            (expected_uid, expected_gid)
+        };
+
+        let up = Command::new(env!("CARGO_BIN_EXE_unicron"))
+            .args(["up", "-d"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("UNICRON_UID", target_uid.to_string())
+            .env("UNICRON_GID", target_gid.to_string())
+            .env("UNICRON_HOST_TOOLS_HOST_DIR", &host_tools)
+            .env("UNICRON_DOCKER_BIN", &fake_docker)
+            .env("FAKE_DOCKER_LOG", &docker_log)
+            .output()
+            .expect("run unicron up");
+        let pid_path = host_tools.join("bridge.pid");
+        let _guard = BridgeGuard::from_pid_file(&pid_path);
+        assert!(
+            up.status.success(),
+            "up failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&up.stdout),
+            String::from_utf8_lossy(&up.stderr)
+        );
+
+        let projects = home.join("projects");
+        let metadata = std::fs::metadata(&projects).expect("host projects directory");
+        assert!(metadata.is_dir());
+        assert_eq!(
+            (metadata.uid(), metadata.gid()),
+            (target_uid, target_gid),
+            "missing host projects directory must be owned by the runtime identity"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&docker_log)
+                .expect("docker log")
+                .trim(),
+            "compose up -d"
+        );
+    }
+
+    #[test]
     fn up_starts_authenticated_tcp_bridge_from_dotenv() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("home");

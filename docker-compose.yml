@@ -71,7 +71,8 @@ services:
       UNICRON_UID: ${UNICRON_UID:-1000}
       UNICRON_GID: ${UNICRON_GID:-1000}
       # `projects` selects the named volume whose root the entrypoint chowns;
-      # any host path is left untouched.
+      # host paths are created by `unicron up` when missing and are never
+      # chowned by this entrypoint.
       UNICRON_PROJECTS_SOURCE: ${UNICRON_PROJECTS_HOST_PATH:-~/projects}
       UNICRON_BIND: 0.0.0.0:8080
       # Projects are created by unicron (from the dashboard, by name) under
@@ -165,8 +166,10 @@ services:
       # directory's projects folder on the host running Compose); set
       # UNICRON_PROJECTS_HOST_PATH in .env to an absolute or ./ relative host
       # directory, or to `projects` to use the Docker-managed named volume.
-      # Pre-create ~/projects as the host user so Docker does not create it
-      # root-owned; existing root-owned trees need a one-time host chown.
+      # `unicron up` creates a missing host source directory with the runtime
+      # UID/GID before Compose starts; plain `docker compose up` leaves a
+      # missing bind source root-owned (pre-create it as yourself), and
+      # existing root-owned trees need a one-time host chown.
       - ${UNICRON_PROJECTS_HOST_PATH:-~/projects}:${UNICRON_PROJECTS_ROOT:-/projects}
       # Host tool bridge socket directory (host path mounted into the app):
       # pre-create the host directory as the runtime user so the host bridge
