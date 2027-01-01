@@ -2949,9 +2949,9 @@ fn generate_prd_evidence_module(
             }
         }
     }
-    for old_index in 0..intents.len() {
-        if old_to_new[old_index].is_none() {
-            old_to_new[old_index] = Some(ordered_old_indexes.len());
+    for (old_index, slot) in old_to_new.iter_mut().enumerate() {
+        if slot.is_none() {
+            *slot = Some(ordered_old_indexes.len());
             ordered_old_indexes.push(old_index);
         }
     }
