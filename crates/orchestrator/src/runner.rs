@@ -88,8 +88,8 @@ use unicron_core::{
     TranscriptEntry, TransitionError, TurnLatencySummary, WorkQueue, WorkTrigger,
     apply_change_artifacts, change_ids_on_disk, check_definition_of_done_without_lifecycle,
     escalate, machine, proposal_awaiting_approval, read_change_artifacts,
-    read_environment_preflight, read_project_preflight, read_test_results,
-    read_verification_plan, valid_change_id, validate_host_tool_name, write_project_preflight,
+    read_environment_preflight, read_project_preflight, read_test_results, read_verification_plan,
+    valid_change_id, validate_host_tool_name, write_project_preflight,
 };
 
 use crate::engine::{EscalationEngine, OutcomeKind, RoleOutcome};

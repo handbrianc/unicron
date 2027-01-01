@@ -68,7 +68,9 @@ pub use gate::{
     GateDecider, GateKind, GateResult, GateVerdict, RuleBasedGateDecider, check_definition_of_done,
     check_definition_of_done_without_lifecycle, check_definition_of_ready, check_proposal_present,
 };
-pub use host_tool::{is_valid_host_tool_name, validate_host_tool_name};
+pub use host_tool::{
+    is_valid_host_tool_name, validate_host_tool_basename, validate_host_tool_name,
+};
 pub use intent_proof::{
     ArtifactKind, ClaimArtifact, IntentClaim, IntentProofManifest, IntentProofResult,
     ProofArtifactBinding, VerifiedClaim, verify_intent_proof,

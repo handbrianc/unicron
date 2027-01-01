@@ -143,6 +143,7 @@ fn git_ls_remote_head(url: &str) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::opencode::strip_human_credentials(&mut command);
 
     let program = command.get_program().to_string_lossy().into_owned();
     let child = command

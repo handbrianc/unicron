@@ -112,14 +112,19 @@ where
         Some(ToolsValue::List(tools)) => tools,
         Some(ToolsValue::Map(map)) => map
             .into_iter()
-            .filter_map(|(name, value)| {
-                let mut tool: ProbedExecutable = serde_json::from_value(value).ok()?;
+            .map(|(name, value)| {
+                let mut tool: ProbedExecutable =
+                    serde_json::from_value(value).map_err(|error| {
+                        <D::Error as serde::de::Error>::custom(format!(
+                            "invalid preflight tool entry `{name}`: {error}"
+                        ))
+                    })?;
                 if tool.name.trim().is_empty() {
                     tool.name = name;
                 }
-                Some(tool)
+                Ok(tool)
             })
-            .collect(),
+            .collect::<Result<Vec<ProbedExecutable>, D::Error>>()?,
     })
 }
 
@@ -889,6 +894,23 @@ mod tests {
         assert!(preflight.is_available("cargo"));
         assert!(preflight.is_missing("playwright"));
         assert_eq!(preflight.tool("cargo").unwrap().name, "cargo");
+    }
+
+    #[test]
+    fn malformed_map_tool_entry_fails_closed_instead_of_dropping_it() {
+        let error = EnvironmentPreflight::parse(
+            r#"{
+              "schema": 1,
+              "environment": "map-shaped probe",
+              "tools": {
+                "cargo": {"available":true,"path":"/usr/bin/cargo","version":"1.97","probe_command":"cargo --version","exit_code":0},
+                "playwright": {"available":"not-a-bool","probe_command":"playwright --version","exit_code":127}
+              }
+            }"#,
+        )
+        .expect_err("malformed map entry must fail closed");
+        assert!(error.contains("malformed"), "{error}");
+        assert!(error.contains("playwright"), "{error}");
     }
 
     #[test]

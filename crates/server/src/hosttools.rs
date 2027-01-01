@@ -32,8 +32,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 
+use unicron_config::opencode::HUMAN_CREDENTIAL_ENV_VARS;
 use unicron_core::{
-    HostToolInstallRequest, validate_host_tool_name as validate_core_host_tool_name,
+    HostToolInstallRequest, validate_host_tool_basename,
+    validate_host_tool_name as validate_core_host_tool_name,
 };
 
 /// Environment variable naming the host tool bridge socket.
@@ -851,7 +853,7 @@ impl LocalHostOperator {
     }
 
     async fn probe(&self, tool: &str) -> Result<HostProbe, String> {
-        validate_tool_name(tool)?;
+        validate_tool_basename(tool)?;
         let path_maps = self.path_maps_wire();
         if let Some(path) = self.resolve_executable(tool) {
             return Ok(HostProbe {
@@ -878,7 +880,7 @@ impl LocalHostOperator {
         args: Vec<String>,
         cwd: PathBuf,
     ) -> Result<HostRunResult, String> {
-        validate_tool_name(tool)?;
+        validate_tool_basename(tool)?;
         let host_cwd = self.translate_cwd(&cwd)?;
         let Some(executable) = self.resolve_executable(tool) else {
             let plan = self.compute_plan(tool).await?;
@@ -1137,6 +1139,11 @@ impl LocalHostOperator {
     }
 
     async fn compute_plan(&self, tool: &str) -> Result<HostToolInstallRequest, String> {
+        // Installation eligibility applies only when planning installation of
+        // an absent tool: an already-installed binary such as `gcc-13` or
+        // `clang-18` is executable through the bridge even though it is not a
+        // curated installation target.
+        validate_tool_name(tool)?;
         let os_manager = self.detect_package_manager();
         let mut checked: Vec<String> = Vec::new();
         if let Some((manager_name, manager_path)) = os_manager.as_ref() {
@@ -1240,7 +1247,7 @@ impl LocalHostOperator {
         tool: &str,
         password: Option<&str>,
     ) -> Result<HostInstallResult, String> {
-        validate_tool_name(tool)?;
+        validate_tool_basename(tool)?;
         let probe = self.probe(tool).await?;
         if probe.available {
             return Ok(HostInstallResult {
@@ -1889,6 +1896,22 @@ fn validate_tool_name(tool: &str) -> Result<(), String> {
     validate_core_host_tool_name(tool)
 }
 
+/// Validate a host tool for execution or resolution: any safe executable
+/// basename is allowed, including installed versioned binaries such as
+/// `gcc-13` and `clang-18`. For names that are not even executable basenames
+/// (for example language labels or version strings), keep the shared
+/// validator's more specific installation-eligibility diagnostic so callers
+/// preserve the established error reasons.
+fn validate_tool_basename(tool: &str) -> Result<(), String> {
+    match validate_host_tool_basename(tool) {
+        Ok(()) => Ok(()),
+        Err(basename_error) => match validate_tool_name(tool) {
+            Err(name_error) => Err(name_error),
+            Ok(()) => Err(basename_error),
+        },
+    }
+}
+
 /// Validate a package identifier: `[A-Za-z0-9][A-Za-z0-9.+_-]*`.
 fn validate_package_name(package: &str) -> Result<(), String> {
     if identifier_is_valid(package) {
@@ -2393,8 +2416,17 @@ fn executable_candidate_names(name: &str, pathext: Option<&str>) -> Vec<String> 
     candidates
 }
 
+/// Remove human-only credential variables from a host command so host tool
+/// children never inherit them from the server or bridge process.
+fn sanitize_host_command(command: &mut Command) {
+    for variable in HUMAN_CREDENTIAL_ENV_VARS {
+        command.env_remove(variable);
+    }
+}
+
 /// Build a command for a host executable or package manager. On Windows,
-/// `.cmd` and `.bat` scripts are launched through `cmd.exe /C`.
+/// `.cmd` and `.bat` scripts are launched through `cmd.exe /C`. Every host
+/// command is sanitized of human-only credentials before it can be spawned.
 fn host_command(program: &Path) -> Command {
     #[cfg(windows)]
     {
@@ -2405,10 +2437,13 @@ fn host_command(program: &Path) -> Command {
         if extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat") {
             let mut command = Command::new("cmd.exe");
             command.arg("/C").arg(program);
+            sanitize_host_command(&mut command);
             return command;
         }
     }
-    Command::new(program)
+    let mut command = Command::new(program);
+    sanitize_host_command(&mut command);
+    command
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -2444,7 +2479,12 @@ fn host_uid() -> u32 {
             }
         }
     }
-    if let Ok(output) = std::process::Command::new("id").arg("-u").output()
+    let mut id_command = std::process::Command::new("id");
+    id_command.arg("-u");
+    for variable in HUMAN_CREDENTIAL_ENV_VARS {
+        id_command.env_remove(variable);
+    }
+    if let Ok(output) = id_command.output()
         && let Ok(text) = String::from_utf8(output.stdout)
         && let Ok(uid) = text.trim().parse::<u32>()
     {
@@ -2455,7 +2495,7 @@ fn host_uid() -> u32 {
 
 #[cfg(unix)]
 async fn sudo_passwordless(sudo: &Path) -> bool {
-    let mut command = Command::new(sudo);
+    let mut command = host_command(sudo);
     command
         .kill_on_drop(true)
         .args(["-n", "true"])
@@ -2562,6 +2602,7 @@ fn bound_captured(stdout: &[u8], stderr: &[u8], secret: Option<&str>) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicron_config::opencode::ENV_HUMAN_CREDENTIALS;
 
     #[test]
     fn tool_names_are_validated() {
@@ -3218,6 +3259,121 @@ mod tests {
         let error = operator.install("Rust", None).await.unwrap_err();
         assert!(error.contains("invalid host tool name"), "{error}");
         assert!(error.contains("language"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_versioned_host_tools_probe_and_run() {
+        let dir = tempfile::tempdir().unwrap();
+        write_executable(dir.path(), "gcc-13", "#!/bin/sh\necho gcc-13-ok\n");
+        write_executable(dir.path(), "clang-18", "#!/bin/sh\necho clang-18-ok\n");
+        let operator = LocalHostOperator::new()
+            .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
+
+        for (tool, expected) in [("gcc-13", "gcc-13-ok"), ("clang-18", "clang-18-ok")] {
+            let probe = operator.probe(tool).await.unwrap();
+            assert!(probe.available, "{tool} must probe as available: {probe:?}");
+            assert!(probe.plan.is_none(), "{tool} available needs no plan");
+            let run = operator
+                .run(tool, Vec::new(), dir.path().to_path_buf())
+                .await
+                .unwrap();
+            assert!(!run.missing, "{tool} must run");
+            assert_eq!(run.exit_code, Some(0));
+            assert_eq!(run.stdout.trim(), expected);
+        }
+
+        // Absent tools still receive the installation-eligibility diagnostic
+        // while planning, and unsupported absent tools still get manual
+        // guidance instead of an unverified install plan.
+        let empty = tempfile::tempdir().unwrap();
+        let absent_operator = LocalHostOperator::new()
+            .with_path_override(vec![empty.path().to_string_lossy().into_owned()]);
+        let error = absent_operator.probe("gcc-13").await.unwrap_err();
+        assert!(error.contains("invalid host tool name"), "{error}");
+        assert!(error.contains("version"), "{error}");
+        let error = absent_operator
+            .run("gcc-13", Vec::new(), empty.path().to_path_buf())
+            .await
+            .unwrap_err();
+        assert!(error.contains("invalid host tool name"), "{error}");
+        assert!(error.contains("version"), "{error}");
+        let error = absent_operator.probe("ripgrep").await.unwrap_err();
+        assert!(error.contains("unsupported host tool `ripgrep`"), "{error}");
+        assert!(error.contains("manually"), "{error}");
+        let error = absent_operator.install("gcc-13", None).await.unwrap_err();
+        assert!(error.contains("invalid host tool name"), "{error}");
+        assert!(error.contains("version"), "{error}");
+
+        // Invalid executable basenames remain refused before resolution.
+        for invalid in ["../bin/sh", "bin/sh", "gcc 13", "gcc;rm"] {
+            let error = operator.probe(invalid).await.unwrap_err();
+            assert!(
+                error.contains("invalid host tool name"),
+                "{invalid}: {error}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_commands_strip_human_credentials() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "printf '%s' \"${UNICRON_HUMAN_CREDENTIALS:-absent}\""])
+            .env(ENV_HUMAN_CREDENTIALS, "operator-secret");
+        sanitize_host_command(&mut command);
+        let output = command.output().await.expect("run sh");
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "absent",
+            "host commands must not inherit human credentials"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_run_omits_inherited_human_credentials() {
+        const CHILD_MARKER: &str = "UNICRON_HOSTTOOLS_CREDENTIAL_ENV_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("child runtime");
+            runtime.block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let operator = LocalHostOperator::new();
+                let result = operator
+                    .run(
+                        "sh",
+                        vec![
+                            "-c".to_string(),
+                            "printf '%s' \"${UNICRON_HUMAN_CREDENTIALS:-absent}\"".to_string(),
+                        ],
+                        dir.path().to_path_buf(),
+                    )
+                    .await
+                    .expect("run host tool");
+                assert_eq!(result.exit_code, Some(0));
+                assert_eq!(
+                    result.stdout, "absent",
+                    "host tool children must not inherit UNICRON_HUMAN_CREDENTIALS"
+                );
+            });
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hosttools::tests::host_run_omits_inherited_human_credentials",
+                "--test-threads=1",
+            ])
+            .env(CHILD_MARKER, "1")
+            .env(ENV_HUMAN_CREDENTIALS, "alice=super-secret-token")
+            .status()
+            .expect("spawn child test");
+        assert!(status.success());
     }
 
     #[cfg(unix)]

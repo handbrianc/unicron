@@ -133,7 +133,8 @@ impl Drop for TemporaryCheckout {
 }
 
 fn clone_sidecar(url: &str, destination: &Path) -> Result<(), String> {
-    let child = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .args([
             "clone",
             "--depth=1",
@@ -148,7 +149,9 @@ fn clone_sidecar(url: &str, destination: &Path) -> Result<(), String> {
         )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::opencode::strip_human_credentials(&mut command);
+    let child = command
         .spawn()
         .map_err(|error| format!("starting bestpractices sidecar clone: {error}"))?;
 

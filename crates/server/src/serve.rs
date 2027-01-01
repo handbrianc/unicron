@@ -262,6 +262,13 @@ pub fn build_router(services: AppServices) -> Router {
 
 /// Run the dashboard until the process is stopped.
 pub async fn serve(config: Config) -> anyhow::Result<()> {
+    // Establish the OS-enforced credential boundary before any OpenCode child,
+    // agent process, or host command can be spawned: on Linux this denies
+    // same-UID reads of the server's `/proc/<pid>/environ` for the human-only
+    // credentials loaded below by `real::start`. Environment reads from the
+    // process's own memory keep working after hardening.
+    crate::credential_boundary::harden_process_dumpability()
+        .map_err(|error| anyhow::anyhow!(error))?;
     let bind: SocketAddr = config
         .bind_addr()
         .parse()

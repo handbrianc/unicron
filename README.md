@@ -681,9 +681,18 @@ UNICRON_HUMAN_CREDENTIALS=alice=<at-least-16-character-secret>
 # Multiple grantors: UNICRON_HUMAN_CREDENTIALS=alice=<secret1>,bob=<secret2>
 ```
 
-Only the unicron server reads the variable; spawned OpenCode and agent
-processes have it stripped from their environment, so agent sessions never
-receive the credential values. Record a decision by sending the matched
+Only the unicron server reads the variable; every server-spawned child
+process (OpenCode/agent processes, host-tool commands including the direct
+host-tool backend, project git/OpenSpec/CodeGraph commands, and terminal
+shells) has it stripped from its environment, so agent sessions never receive
+the credential values. On Linux, `unicron serve` (and
+`unicron host-bridge`) also set `prctl(PR_SET_DUMPABLE, 0)` at startup, so the
+kernel denies same-UID agent processes access to the server's
+`/proc/<pid>/environ` (and ptrace/memory reads) even though the bundled image
+runs agents and the server under the same UID (1000). The server keeps its
+parsed grants in memory and continues to read its own environment normally.
+On non-Linux platforms the `/proc` dumpability boundary does not apply, but
+child-environment stripping still does. Record a decision by sending the matched
 credential as an HTTP bearer token in the `Authorization` header to
 `POST /api/tickets/{id}/browser-verification`:
 

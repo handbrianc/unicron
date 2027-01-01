@@ -58,12 +58,13 @@ pub const ENV_OPENCODE_USERNAME: &str = "OPENCODE_USERNAME";
 pub const ENV_HUMAN_CREDENTIALS: &str = "UNICRON_HUMAN_CREDENTIALS";
 
 /// All environment variables that hold human-only authorization credentials
-/// and therefore must be removed from any spawned agent-accessible process.
-const HUMAN_CREDENTIAL_ENV_VARS: &[&str] = &[ENV_HUMAN_CREDENTIALS];
+/// and therefore must be removed from any spawned child process (agent,
+/// OpenCode, host tool, or shell) that could run alongside an agent.
+pub const HUMAN_CREDENTIAL_ENV_VARS: &[&str] = &[ENV_HUMAN_CREDENTIALS];
 
 /// Remove human-only authorization credentials from a child command's
 /// environment before spawning it.
-fn strip_human_credentials(command: &mut Command) {
+pub fn strip_human_credentials(command: &mut Command) {
     for variable in HUMAN_CREDENTIAL_ENV_VARS {
         command.env_remove(variable);
     }

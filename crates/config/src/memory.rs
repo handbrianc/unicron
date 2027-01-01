@@ -580,11 +580,14 @@ fn ensure_no_tracked_path(project: &Path, path: &str, label: &str) -> Result<(),
     if !project.join(".git").exists() {
         return Ok(());
     }
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(project)
         .args(["ls-files", "--", path])
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    crate::opencode::strip_human_credentials(&mut command);
+    let output = command
         .output()
         .map_err(|error| format!("failed to check tracked project memory with git: {error}"))?;
     if !output.status.success() {
@@ -670,11 +673,13 @@ pub fn ensure_project_memory_git_exclude(project: &Path) -> Result<(), String> {
 }
 
 fn resolve_git_exclude(project: &Path, dot_git: &Path) -> Result<PathBuf, String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .current_dir(project)
         .args(["rev-parse", "--git-path", "info/exclude"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output();
+        .env("GIT_TERMINAL_PROMPT", "0");
+    crate::opencode::strip_human_credentials(&mut command);
+    let output = command.output();
     match output {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -993,6 +998,7 @@ fn git_ls_remote_head_hash(url: &str) -> Result<String, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::opencode::strip_human_credentials(&mut command);
     let child = command
         .spawn()
         .map_err(|error| format!("failed to run git ls-remote `{url}`: {error}"))?;

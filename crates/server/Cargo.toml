@@ -75,6 +75,11 @@ web-sys = { version = "0.3", optional = true, features = [
 wasm-bindgen = { version = "0.2", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# `prctl(PR_SET_DUMPABLE, 0)` denies same-UID reads of the server's
+# `/proc/<pid>/environ` (see `credential_boundary`).
+libc = { workspace = true }
+
 [features]
 default = ["ssr"]
 ssr = [

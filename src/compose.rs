@@ -825,6 +825,11 @@ async fn ensure_host_bridge(plan: &UpPlan) -> anyhow::Result<BridgeStart> {
     if let Some(token) = &plan.token {
         command.env(ENV_HOST_TOOLS_TOKEN, token);
     }
+    // The bridge never needs human-only credentials; keep them out of its
+    // environment (and `/proc/<pid>/environ`) from the moment it starts.
+    for variable in unicron_config::opencode::HUMAN_CREDENTIAL_ENV_VARS {
+        command.env_remove(variable);
+    }
     detach_command(&mut command);
     let mut child = command.spawn().with_context(|| {
         format!(

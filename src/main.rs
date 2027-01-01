@@ -233,6 +233,11 @@ fn parse_host_path_maps(raw: &[String]) -> anyhow::Result<Vec<(String, String)>>
 }
 
 async fn host_bridge(args: HostBridgeArgs) -> anyhow::Result<()> {
+    // The host bridge spawns host commands as the operator account; harden its
+    // own `/proc/<pid>/environ` on Linux too so a same-UID host command cannot
+    // recover human-only credentials from the bridge process.
+    unicron_server::credential_boundary::harden_process_dumpability()
+        .map_err(|error| anyhow::anyhow!(error))?;
     let maps = parse_host_path_maps(&args.maps)?;
     let token = std::env::var(unicron_server::hosttools::ENV_HOST_TOOLS_TOKEN)
         .ok()

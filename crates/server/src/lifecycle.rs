@@ -256,6 +256,9 @@ impl SystemProjectLifecycle {
             .current_dir(project_root)
             .args(args)
             .kill_on_drop(true);
+        for variable in unicron_config::opencode::HUMAN_CREDENTIAL_ENV_VARS {
+            command.env_remove(variable);
+        }
         let display = format!("`{program} {}`", args.join(" "));
         match tokio::time::timeout(self.command_timeout, command.output()).await {
             Err(_) => Err(format!(

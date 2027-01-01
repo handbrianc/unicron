@@ -213,6 +213,9 @@ impl SystemProjectBootstrapper {
     ) -> Result<(), BootstrapError> {
         let mut command = tokio::process::Command::new(program);
         command.current_dir(project).args(args).kill_on_drop(true);
+        for variable in unicron_config::opencode::HUMAN_CREDENTIAL_ENV_VARS {
+            command.env_remove(variable);
+        }
         let display = format!("`{program} {}`", args.join(" "));
         let output = match tokio::time::timeout(self.command_timeout, command.output()).await {
             Err(_) => {

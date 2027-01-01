@@ -391,6 +391,8 @@ mod tests {
             "wasm-bindgen-test-runner",
             "cargo",
             "rustc",
+            "gcc-13",
+            "clang-18",
         ] {
             assert!(validate_host_tool_basename(valid).is_ok(), "{valid}");
         }
