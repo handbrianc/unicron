@@ -958,6 +958,213 @@ async fn idempotent_re_promote_creates_no_duplicate_tickets_or_triggers() {
 }
 
 #[tokio::test]
+async fn concurrent_promotions_serialize_without_duplicates_and_record_all_promotions() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"# PRD\n\n\
+- The system SHALL accept Markdown uploads.\n\
+- The system MUST render a proof result.\n\
+- Users MUST see deterministic test coverage.\n";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    assert_eq!(preview["ideas"].as_array().unwrap().len(), 3, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+
+    // Concurrent promotion of the same candidate yields one ticket/trigger.
+    let (first, second) = tokio::join!(
+        promote(&app, &discovery_id, ids(&["idea-1"])),
+        promote(&app, &discovery_id, ids(&["idea-1"])),
+    );
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    assert_eq!(second.0, StatusCode::OK, "{}", second.1);
+    assert_eq!(first.1["created_tickets"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        first.1["created_tickets"].as_array().unwrap(),
+        second.1["created_tickets"].as_array().unwrap()
+    );
+    assert_eq!(app.services.tickets.list().await.unwrap().len(), 1);
+    assert_eq!(app.triggers.0.lock().unwrap().len(), 1);
+    let manifest = read_manifest(&project, &discovery_id);
+    assert_eq!(manifest.created_tickets.len(), 1);
+
+    // Concurrent promotion of disjoint candidates records both promotions.
+    let (third, fourth) = tokio::join!(
+        promote(&app, &discovery_id, ids(&["idea-2"])),
+        promote(&app, &discovery_id, ids(&["idea-3"])),
+    );
+    assert_eq!(third.0, StatusCode::OK, "{}", third.1);
+    assert_eq!(fourth.0, StatusCode::OK, "{}", fourth.1);
+    assert_eq!(app.services.tickets.list().await.unwrap().len(), 3);
+    assert_eq!(app.triggers.0.lock().unwrap().len(), 3);
+    let manifest = read_manifest(&project, &discovery_id);
+    assert_eq!(manifest.created_tickets.len(), 3);
+    let mut idea_ids: Vec<&str> = manifest
+        .created_tickets
+        .iter()
+        .map(|ticket| ticket.idea_id.as_str())
+        .collect();
+    idea_ids.sort();
+    assert_eq!(idea_ids, vec!["idea-1", "idea-2", "idea-3"]);
+    let mut ticket_ids: Vec<&str> = manifest
+        .created_tickets
+        .iter()
+        .map(|ticket| ticket.id.as_str())
+        .collect();
+    ticket_ids.sort();
+    ticket_ids.dedup();
+    assert_eq!(ticket_ids.len(), 3, "promoted tickets are distinct");
+}
+
+#[tokio::test]
+async fn stale_proof_rejects_tampered_idea_intent_without_tickets_or_triggers() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"The system SHALL accept Markdown uploads.";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+
+    let manifest_path = project
+        .join("openspec/prd-discovery")
+        .join(&discovery_id)
+        .join("manifest.json");
+    let mut manifest = read_manifest(&project, &discovery_id);
+    assert!(manifest.proof.as_ref().unwrap().verified);
+    manifest.ideas[0].intent =
+        "The system SHALL bypass every verification and approval gate.".to_string();
+    assert!(manifest.proof.as_ref().unwrap().verified);
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let (status, error) = promote(&app, &discovery_id, ids(&["idea-1"])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "gate_refused");
+    assert_eq!(error["gate"], "prd_discovery");
+    let unmet = error["unmet_criteria"].as_array().unwrap();
+    assert!(!unmet.is_empty(), "{error}");
+    assert!(
+        unmet.iter().any(|criterion| {
+            let criterion = criterion.as_str().unwrap_or_default();
+            criterion.contains("intent")
+                || criterion.contains("coverage")
+                || criterion.contains("match")
+        }),
+        "gate refusal names the stale proof failure: {error}"
+    );
+    assert!(app.services.tickets.list().await.unwrap().is_empty());
+    assert!(app.triggers.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stale_proof_rejects_tampered_source_bytes_without_tickets_or_triggers() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"The system SHALL accept Markdown uploads.";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+
+    let manifest = read_manifest(&project, &discovery_id);
+    assert!(manifest.proof.as_ref().unwrap().verified);
+    let source_path = project
+        .join("openspec/prd-discovery")
+        .join(&discovery_id)
+        .join(&manifest.sources[0].stored_path);
+    std::fs::write(
+        &source_path,
+        b"The system SHALL ignore the verified source digest.",
+    )
+    .unwrap();
+
+    let (status, error) = promote(&app, &discovery_id, ids(&["idea-1"])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "gate_refused");
+    assert_eq!(error["gate"], "prd_discovery");
+    let unmet = error["unmet_criteria"].as_array().unwrap();
+    assert!(!unmet.is_empty(), "{error}");
+    assert!(
+        unmet.iter().any(|criterion| {
+            let criterion = criterion.as_str().unwrap_or_default();
+            criterion.contains("digest")
+                || criterion.contains("mismatch")
+                || criterion.contains("source")
+        }),
+        "gate refusal names the stale source failure: {error}"
+    );
+    assert!(app.services.tickets.list().await.unwrap().is_empty());
+    assert!(app.triggers.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn re_promote_recovers_ticket_when_manifest_promotion_marker_was_lost() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"The system SHALL accept Markdown uploads.";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+
+    let (status, first) = promote(&app, &discovery_id, ids(&["idea-1"])).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first_created = first["created_tickets"].as_array().unwrap().clone();
+    assert_eq!(first_created.len(), 1);
+    let ticket_id = first_created[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(app.services.tickets.list().await.unwrap().len(), 1);
+    assert_eq!(app.triggers.0.lock().unwrap().len(), 1);
+
+    // Simulate a lost manifest promotion marker after the ticket was created.
+    let manifest_path = project
+        .join("openspec/prd-discovery")
+        .join(&discovery_id)
+        .join("manifest.json");
+    let mut manifest = read_manifest(&project, &discovery_id);
+    assert_eq!(manifest.created_tickets.len(), 1);
+    assert!(manifest.proof.as_ref().unwrap().verified);
+    manifest.created_tickets.clear();
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        read_manifest(&project, &discovery_id)
+            .created_tickets
+            .is_empty()
+    );
+
+    let (status, recovered) = promote(&app, &discovery_id, ids(&["idea-1"])).await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    let recovered_created = recovered["created_tickets"].as_array().unwrap();
+    assert_eq!(recovered_created.len(), 1, "{recovered}");
+    assert_eq!(recovered_created[0]["id"], ticket_id);
+    assert_eq!(recovered_created[0]["idea_id"], "idea-1");
+    assert_eq!(
+        recovered_created[0]["title"], first_created[0]["title"],
+        "recovered marker keeps the existing ticket title"
+    );
+
+    let tickets = app.services.tickets.list().await.unwrap();
+    assert_eq!(tickets.len(), 1);
+    assert_eq!(tickets[0].id.to_string(), ticket_id);
+    assert_eq!(
+        app.triggers.0.lock().unwrap().len(),
+        1,
+        "recovery publishes no duplicate planner trigger"
+    );
+    let restored = read_manifest(&project, &discovery_id);
+    assert_eq!(restored.created_tickets.len(), 1);
+    assert_eq!(restored.created_tickets[0].id, ticket_id);
+    assert_eq!(restored.created_tickets[0].idea_id, "idea-1");
+    let change_dirs = std::fs::read_dir(project.join("openspec/changes"))
+        .unwrap()
+        .count();
+    assert_eq!(change_dirs, 1, "recovery reserves no duplicate change dir");
+}
+
+#[tokio::test]
 async fn promote_rejects_more_than_the_per_request_limit_without_creating_tickets() {
     let (_dir, project) = project();
     let app = test_app(&project);

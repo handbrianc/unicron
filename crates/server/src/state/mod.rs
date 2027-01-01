@@ -38,11 +38,11 @@ use unicron_core::ports::StoredSession;
 use unicron_core::{
     Actor, ActorRole, CreatedDiscoveryTicket, DocumentIntent, Escalation, EscalationCase, GateKind,
     GatewayError, HostToolInstallItem, Intake, MAX_PRD_PROMOTE_IDEAS, PRD_SOURCE_EXCERPT_MAX_CHARS,
-    PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile, RuleBasedGateDecider,
-    SessionHandle, SessionRequest, SourceDocument, Status, StorageError, Ticket, TicketId,
-    TranscriptEntry, WorkTrigger, advance, coverage_gaps, discovery_dir, escalate, load_manifest,
-    new_discovery_id, prepare_discovery, resolve_guideline_documents, resume,
-    source_excerpt_for_idea, valid_discovery_id, write_discovery_source, write_manifest,
+    PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile, PrdSourceBinding,
+    RuleBasedGateDecider, SessionHandle, SessionRequest, SourceDocument, Status, StorageError,
+    Ticket, TicketId, TranscriptEntry, WorkTrigger, advance, coverage_gaps, discovery_dir,
+    escalate, load_manifest, new_discovery_id, prepare_discovery, resolve_guideline_documents,
+    resume, source_excerpt_for_idea, valid_discovery_id, write_discovery_source, write_manifest,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
@@ -1105,6 +1105,11 @@ impl AppServices {
                 "ticket title must not be empty",
             ));
         }
+        // Hold the binding lock from the active-project check through the
+        // ticket save and trigger publication so concurrent ticket creation
+        // and binding switches serialize with the auto-approval setting and
+        // cannot race the setting read or reorder admitted work.
+        let _guard = self.lock_binding().await;
         // A ticket's OpenSpec change and its sessions live inside the bound
         // project — refusing before anything is stamped beats creating a
         // ticket into nowhere (design D7).
@@ -1115,20 +1120,25 @@ impl AppServices {
             )
         })?;
         let intake = Intake::from_parts(goal, constraints, acceptance);
-        self.create_ticket_with_binding(&binding, title, change_id, intake)
+        self.create_ticket_with_binding(&binding, title, change_id, intake, None)
             .await
     }
 
     /// Creates a ticket inside the caller-captured project binding. The
     /// proposal lookup, derived change-id reservation, project stamp, and
     /// ready-input derivation all address the same directory even if the live
-    /// project binding changes mid-flight.
+    /// project binding changes mid-flight. `ticket_id` overrides the newly
+    /// generated aggregate id (used by PRD promotion's stable identity so a
+    /// retry recovers the same ticket instead of creating a duplicate).
+    /// Callers own binding serialization (`create_ticket` and PRD promotion
+    /// hold [`Self::binding_lock`]), so this helper must not re-lock it.
     async fn create_ticket_with_binding(
         &self,
         binding: &Path,
         title: &str,
         change_id: Option<&str>,
         intake: Option<Intake>,
+        ticket_id: Option<TicketId>,
     ) -> Result<TicketSummary, MutationError> {
         let title = title.trim();
         if title.is_empty() {
@@ -1189,6 +1199,12 @@ impl AppServices {
         // create_project swaps the live binding mid-flight.
         ticket.project = Some(binding.to_string_lossy().into_owned());
         ticket.intake = intake;
+        if let Some(id) = ticket_id {
+            ticket.id = id;
+            for event in &mut ticket.events {
+                event.ticket_id = id;
+            }
+        }
 
         // Derive the Definition-of-Ready inputs from the linked change at
         // creation (resolved ambiguity R1): the board reads the change's
@@ -1203,10 +1219,10 @@ impl AppServices {
         }
         // Automatic proposal approval (design D2): a ticket created with its
         // proposal already on disk records approval when the setting is on.
-        // Hold the binding lock across the setting read, approval decision,
-        // and save so a concurrent disable cannot complete in between and
-        // leave an automatic approval persisted after the setting is off.
-        let _guard = self.lock_binding().await;
+        // The caller holds the binding lock across the setting read, approval
+        // decision, and save so a concurrent disable cannot complete in
+        // between and leave an automatic approval persisted after the setting
+        // is off.
         if ticket.approval.is_none()
             && ticket
                 .openspec
@@ -1221,7 +1237,6 @@ impl AppServices {
             .save(&mut ticket)
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?;
-        drop(_guard);
         self.fanout.publish(BoardEvent::TicketCreated {
             ticket_id: ticket.id.to_string(),
             status: ticket.status.to_string(),
@@ -2758,6 +2773,14 @@ impl AppServices {
         discovery_id: &str,
         idea_ids: Vec<String>,
     ) -> Result<crate::dto::PrdDiscoveryRecordDto, MutationError> {
+        // Promotion reads the manifest, creates tickets (reserving change
+        // directories and publishing triggers), and writes the promotion
+        // markers back to the same manifest. Serializing the whole operation
+        // on the shared binding lock keeps the live project binding stable
+        // and prevents concurrent promotions from loading the same snapshot,
+        // creating duplicate tickets, or overwriting each other's recorded
+        // promotions.
+        let _guard = self.lock_binding().await;
         let binding = self.project.get().ok_or_else(|| {
             MutationError::new(
                 "no_project",
@@ -2772,16 +2795,17 @@ impl AppServices {
         }
         let id = discovery_id.to_string();
         let load_binding = binding.clone();
+        let load_id = id.clone();
         let mut manifest =
             tokio::task::spawn_blocking(move || -> Result<PrdDiscoveryManifest, MutationError> {
-                let dir = discovery_dir(&load_binding, &id).map_err(map_prd_error)?;
+                let dir = discovery_dir(&load_binding, &load_id).map_err(map_prd_error)?;
                 if !dir.join(unicron_core::PRD_DISCOVERY_MANIFEST).is_file() {
                     return Err(MutationError::new(
                         "not_found",
-                        format!("PRD discovery `{id}` not found"),
+                        format!("PRD discovery `{load_id}` not found"),
                     ));
                 }
-                load_manifest(&load_binding, &id)
+                load_manifest(&load_binding, &load_id)
                     .map_err(|error| MutationError::new("storage", error))
             })
             .await
@@ -2798,6 +2822,55 @@ impl AppServices {
                 .unwrap_or_else(|| {
                     "PRD discovery coverage proof has not been verified".to_string()
                 });
+            if !unmet.contains(&message) {
+                unmet.push(message.clone());
+            }
+            return Err(MutationError::new("gate_refused", message)
+                .with_gate("prd_discovery")
+                .with_unmet_criteria(unmet));
+        }
+
+        // The stored `verified` flag alone is not evidence about the current
+        // manifest or stored source bytes: reject a proof whose declared
+        // metadata no longer matches the manifest, then reverify the current
+        // inputs with the configured verifier (or the structural verifier
+        // when none is configured). Fail closed with a gate refusal before
+        // any ticket or trigger is created.
+        let stale_proof = stale_proof_failures(&manifest);
+        if !stale_proof.is_empty() {
+            let message = stale_proof[0].clone();
+            let mut unmet = coverage_gaps(&manifest);
+            for failure in stale_proof {
+                if !unmet.contains(&failure) {
+                    unmet.push(failure);
+                }
+            }
+            return Err(MutationError::new("gate_refused", message)
+                .with_gate("prd_discovery")
+                .with_unmet_criteria(unmet));
+        }
+        let verify_root = binding.clone();
+        let verify_id = id.clone();
+        let verifier = self.prd_proof_verifier.clone();
+        let reverified = tokio::task::spawn_blocking(move || match verifier {
+            Some(verifier) => verifier.verify(&verify_root, &verify_id),
+            None => unicron_core::verify_prd_discovery_structure(&verify_root, &verify_id),
+        })
+        .await
+        .map_err(|error| {
+            MutationError::internal(format!("PRD discovery verification panicked: {error}"))
+        })?;
+        if !reverified.verified {
+            let mut unmet = coverage_gaps(&manifest);
+            if let Some(error) = &reverified.error
+                && !unmet.contains(error)
+            {
+                unmet.push(error.clone());
+            }
+            let message = reverified.error.clone().unwrap_or_else(|| {
+                "PRD discovery coverage proof no longer verifies against the stored sources"
+                    .to_string()
+            });
             if !unmet.contains(&message) {
                 unmet.push(message.clone());
             }
@@ -2900,27 +2973,46 @@ impl AppServices {
                     })
                 }),
             };
-            let summary = match self
-                .create_ticket_with_binding(&binding, &idea.title, None, intake)
-                .await
-            {
-                Ok(summary) => summary,
-                Err(error) => {
-                    if !manifest.created_tickets.is_empty() {
-                        let root = binding.clone();
-                        let partial = manifest.clone();
-                        let _ =
-                            tokio::task::spawn_blocking(move || write_manifest(&root, &partial))
-                                .await;
-                    }
-                    return Err(error);
-                }
+            let stable_id = promotion_ticket_id(&binding, discovery_id, &idea.id);
+            let existing_ticket = match self.tickets.get(stable_id).await {
+                Ok(existing) => existing,
+                Err(error) => return Err(MutationError::new("storage", error.to_string())),
             };
-            manifest.created_tickets.push(CreatedDiscoveryTicket {
-                id: summary.id,
-                title: summary.title,
-                idea_id: idea.id.clone(),
-            });
+            let created = match existing_ticket {
+                Some(existing) => CreatedDiscoveryTicket {
+                    id: existing.id.to_string(),
+                    title: existing.title,
+                    idea_id: idea.id.clone(),
+                },
+                None => match self
+                    .create_ticket_with_binding(
+                        &binding,
+                        &idea.title,
+                        None,
+                        intake,
+                        Some(stable_id),
+                    )
+                    .await
+                {
+                    Ok(summary) => CreatedDiscoveryTicket {
+                        id: summary.id,
+                        title: summary.title,
+                        idea_id: idea.id.clone(),
+                    },
+                    Err(error) => {
+                        if !manifest.created_tickets.is_empty() {
+                            let root = binding.clone();
+                            let partial = manifest.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                write_manifest(&root, &partial)
+                            })
+                            .await;
+                        }
+                        return Err(error);
+                    }
+                },
+            };
+            manifest.created_tickets.push(created);
             promoted.insert(idea.id);
             let root = binding.clone();
             let snapshot = manifest.clone();
@@ -2979,6 +3071,82 @@ impl AppServices {
             content,
         })
     }
+}
+
+/// Stable ticket identity for one promoted PRD discovery idea. A versioned
+/// SHA-256 digest over the canonical project path, discovery id, and idea id
+/// is encoded into UUID bytes with fixed version/variant bits, so a retry
+/// after a lost manifest promotion marker converges on the same ticket id
+/// instead of creating a duplicate ticket/change/trigger.
+fn promotion_ticket_id(project: &Path, discovery_id: &str, idea_id: &str) -> TicketId {
+    const DOMAIN: &str = "unicron.prd-discovery.promoted-ticket.v1";
+    let canonical = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let canonical = canonical.to_string_lossy();
+    let mut material = String::from(DOMAIN);
+    for field in [canonical.as_ref(), discovery_id, idea_id] {
+        material.push('\n');
+        material.push_str(&field.len().to_string());
+        material.push(':');
+        material.push_str(field);
+    }
+    let digest = unicron_core::sha256_bytes(material.as_bytes());
+    let mut bytes = [0u8; 16];
+    for (index, slot) in bytes.iter_mut().enumerate() {
+        let pair = &digest[index * 2..index * 2 + 2];
+        *slot = u8::from_str_radix(pair, 16).expect("sha256_bytes returns hex digits");
+    }
+    // RFC 4122 variant + fixed version 5 bits: the id is deterministic, not
+    // a time-ordered UUID, so retries reproduce it byte-for-byte.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    TicketId::from_bytes(bytes)
+}
+
+/// Declared proof metadata that no longer matches the manifest currently on
+/// disk (discovery id, source bindings/digests, and intent/idea counts).
+fn stale_proof_failures(manifest: &PrdDiscoveryManifest) -> Vec<String> {
+    let Some(proof) = manifest.proof.as_ref() else {
+        return vec!["PRD discovery coverage proof has not been verified".to_string()];
+    };
+    let mut failures = Vec::new();
+    if proof.discovery_id != manifest.discovery_id {
+        failures.push(format!(
+            "stored proof discovery id `{}` does not match manifest discovery id `{}`",
+            proof.discovery_id, manifest.discovery_id
+        ));
+    }
+    let expected_sources: Vec<PrdSourceBinding> = manifest
+        .sources
+        .iter()
+        .map(|source| PrdSourceBinding {
+            id: source.id.clone(),
+            filename: source.filename.clone(),
+            format: source.format,
+            sha256: source.sha256.clone(),
+        })
+        .collect();
+    if proof.sources != expected_sources {
+        failures
+            .push("stored proof source bindings no longer match the manifest sources".to_string());
+    }
+    if proof.document_intents != manifest.document_intents.len() {
+        failures.push(format!(
+            "stored proof covers {} document intents but the manifest now declares {}",
+            proof.document_intents,
+            manifest.document_intents.len()
+        ));
+    }
+    if proof.ideas != manifest.ideas.len() {
+        failures.push(format!(
+            "stored proof covers {} idea candidates but the manifest now declares {}",
+            proof.ideas,
+            manifest.ideas.len()
+        ));
+    }
+    if !proof.verified {
+        failures.push("PRD discovery coverage proof has not been verified".to_string());
+    }
+    failures
 }
 
 /// Maps a named PRD discovery failure into the API's structured refusal.
