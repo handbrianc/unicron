@@ -18,9 +18,10 @@ server is not one: `unicron serve` brings up OpenCode itself when nothing is
 reachable at the configured endpoint (the Compose image ships the OpenCode v2
 CLI), and reuses an already-running one otherwise.
 
-1. Record your host UID/GID in `.env` (Compose reads it automatically; unset
-   defaults to `1000:1000`) and start the stack (Postgres + NATS + the unicron
-   app) through the host-side startup wrapper:
+1. Record your host UID/GID in `.env` (Compose reads it automatically; plain
+   Compose defaults to `1000:1000` when unset, while `unicron up` uses your
+   invoking host account with a non-root fallback) and start the stack
+   (Postgres + NATS + the unicron app) through the host-side startup wrapper:
 
    ```bash
    printf 'UNICRON_UID=%s\nUNICRON_GID=%s\n' "$(id -u)" "$(id -g)" >> .env
@@ -29,8 +30,9 @@ CLI), and reuses an already-running one otherwise.
 
    `unicron up` is a host-side precondition around `docker compose up`: it
    creates a missing host projects directory (`UNICRON_PROJECTS_HOST_PATH`,
-   default `~/projects`) with the configured runtime ownership, checks the
-   configured host tool bridge, starts a detached `unicron host-bridge` when it
+   default `~/projects`) with the configured runtime ownership, passes the same
+   resolved `UNICRON_UID`/`UNICRON_GID` to Compose, checks the configured host
+   tool bridge, starts a detached `unicron host-bridge` when it
    is not answering, waits for a real bridge probe, then forwards its arguments
    to `docker compose up` and preserves its exit status. A reachable bridge is
    reused. Plain `docker compose up -d` remains available when you manage the
@@ -487,12 +489,12 @@ host-owned. `postgres-entrypoint` and `nats-entrypoint` refuse a zero UID
 passes a zero UID/GID. The host-run e2e stub
 runs directly under the test runner identity (falling back to `1000:1000` when
 the runner or override is root). `unicron up` creates a missing host projects
-directory with the configured runtime ownership before Compose starts, so
-first-start dashboard project creation works without a manual `chown`; plain
-`docker compose up` still needs the host directory pre-created as yourself
-(Docker creates a missing bind source root-owned). Existing host directories
-and contents are never chowned; `chown` existing project trees created by an
-older root-running container once.
+directory with the configured runtime ownership before Compose starts and
+passes that resolved identity to Compose, so first-start dashboard project
+creation works without a manual `chown`; plain `docker compose up` still needs
+the host directory pre-created as yourself (Docker creates a missing bind
+source root-owned). Existing host directories and contents are never chowned;
+`chown` existing project trees created by an older root-running container once.
 
 `UNICRON_PROJECTS_HOST_PATH` is the host-side bind source; unset or empty
 defaults to `~/projects` on the host running Compose (Compose expands `~` to
@@ -501,8 +503,9 @@ the host's home directory). Use an absolute path, a `./` relative path, or
 source, `unicron up` creates the directory only when it is missing, owned by
 the configured `UNICRON_UID`/`UNICRON_GID` when set (or the invoking host
 account's UID/GID when unset, falling back to non-root `1000:1000` for root
-invocations), and fails with actionable guidance if that ownership cannot be
-applied. Existing host bind directories and contents are left untouched; set
+invocations), passes the same resolved values to Compose, and fails with
+actionable guidance if that ownership cannot be applied (reserved maximum IDs
+are rejected). Existing host bind directories and contents are left untouched; set
 `UNICRON_PROJECTS_HOST_PATH=projects` only for the named volume path, which
 skips host directory creation. There is no separate `projects-init` service or
 init image: the `app` entrypoint starts as root only long enough to set

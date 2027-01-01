@@ -276,8 +276,10 @@ context: |
     never chown host bind mounts. The `unicron up` host wrapper creates a
     missing host projects bind source before Compose starts, owned by the
     configured runtime `UNICRON_UID`/`UNICRON_GID` (or the invoking host
-    account when unset, with a non-root `1000:1000` fallback for root), while
-    existing host directories and contents remain untouched. `README.md`
+    account when unset, with a non-root `1000:1000` fallback for root) and
+    passes those resolved values to Compose so the app runtime matches the
+    directory owner, while existing host directories and contents remain
+    untouched. `README.md`
     documents setting `UNICRON_UID`/`UNICRON_GID` from `id -u`/`id -g`,
     automatic creation of a missing `~/projects` user-owned through
     `unicron up`, and chowning legacy root-owned project trees and named
@@ -758,9 +760,11 @@ context: |
     host; `projects` named volume skips the map with a warning; for a missing
     host bind path the wrapper creates it before the bridge with ownership
     from configured `UNICRON_UID`/`UNICRON_GID` or the invoking account,
-    falling back to non-root `1000:1000` for root, leaving existing host
-    directories and contents untouched and failing actionably with rollback
-    of the fresh empty directory if ownership cannot be applied), Unix socket
+    falling back to non-root `1000:1000` for root, rejects the reserved
+    maximum 32-bit ID, forwards the resolved UID/GID to Compose, leaves
+    existing host directories and contents untouched, and fails actionably
+    with identity-checked rollback of the fresh empty directory if ownership
+    cannot be applied), Unix socket
     host path from `UNICRON_HOST_TOOLS_HOST_SOCKET` or
     `${UNICRON_HOST_TOOLS_HOST_DIR}/<UNICRON_HOST_TOOLS_SOCKET path relative to /run/unicron-host-tools>`
     (preserving subdirectories and refusing paths that escape the mount

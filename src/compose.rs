@@ -86,8 +86,9 @@ struct UpPlan {
     /// Host bind source for the projects mount; `None` when the named volume
     /// `projects` is selected.
     projects_host: Option<PathBuf>,
-    /// Owner/group for a newly created host projects directory on Unix.
-    projects_owner: Option<(u32, u32)>,
+    /// Resolved host runtime identity (`UNICRON_UID`, `UNICRON_GID`) on Unix,
+    /// applied to a newly created host projects directory and passed to Compose.
+    runtime_identity: Option<(u32, u32)>,
 }
 
 impl UpPlan {
@@ -582,9 +583,15 @@ fn parse_runtime_id(key: &str, value: Option<&str>, default: u32) -> anyhow::Res
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         bail!("invalid {key} `{value}`: expected a non-negative integer user/group ID");
     }
-    value
+    let parsed = value
         .parse::<u32>()
-        .with_context(|| format!("invalid {key} `{value}`: user/group ID is out of range"))
+        .with_context(|| format!("invalid {key} `{value}`: user/group ID is out of range"))?;
+    if parsed == u32::MAX {
+        bail!(
+            "invalid {key} `{value}`: 4294967295 is reserved and cannot be assigned as a user/group ID"
+        );
+    }
+    Ok(parsed)
 }
 
 #[cfg(unix)]
@@ -621,35 +628,34 @@ where
     }
     let projects_host =
         non_empty(ENV_PROJECTS_HOST_PATH).unwrap_or_else(|| DEFAULT_PROJECTS_HOST_PATH.to_string());
-    let (maps, projects_host_path, projects_owner) = if projects_host.trim() == "projects" {
+    #[cfg(unix)]
+    let runtime_identity = {
+        let (default_uid, default_gid) = current_nonzero_identity();
+        let uid = parse_runtime_id(
+            ENV_UNICRON_UID,
+            non_empty(ENV_UNICRON_UID).as_deref(),
+            default_uid,
+        )?;
+        let gid = parse_runtime_id(
+            ENV_UNICRON_GID,
+            non_empty(ENV_UNICRON_GID).as_deref(),
+            default_gid,
+        )?;
+        Some((uid, gid))
+    };
+    #[cfg(not(unix))]
+    let runtime_identity = None;
+    let (maps, projects_host_path) = if projects_host.trim() == "projects" {
         warnings.push(format!(
             "{ENV_PROJECTS_HOST_PATH}=projects uses a named Docker volume; the host tool bridge gets no host path map, so host tools cannot access project files"
         ));
-        (Vec::new(), None, None)
+        (Vec::new(), None)
     } else {
         let host_path = expand_host_path(cwd, &projects_host, home)
             .with_context(|| format!("resolving {ENV_PROJECTS_HOST_PATH}"))?;
-        #[cfg(unix)]
-        let owner = {
-            let (default_uid, default_gid) = current_nonzero_identity();
-            let uid = parse_runtime_id(
-                ENV_UNICRON_UID,
-                non_empty(ENV_UNICRON_UID).as_deref(),
-                default_uid,
-            )?;
-            let gid = parse_runtime_id(
-                ENV_UNICRON_GID,
-                non_empty(ENV_UNICRON_GID).as_deref(),
-                default_gid,
-            )?;
-            Some((uid, gid))
-        };
-        #[cfg(not(unix))]
-        let owner = None;
         (
             vec![format!("{}={}", projects_root, host_path.display())],
             Some(host_path),
-            owner,
         )
     };
 
@@ -730,7 +736,7 @@ where
         docker_bin,
         warnings,
         projects_host: projects_host_path,
-        projects_owner,
+        runtime_identity,
     })
 }
 
@@ -962,28 +968,91 @@ fn status_code(status: ExitStatus) -> i32 {
 }
 
 #[cfg(unix)]
-fn set_directory_owner(path: &Path, uid: u32, gid: u32) -> anyhow::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectoryIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn directory_identity(path: &Path, action: &str) -> anyhow::Result<DirectoryIdentity> {
     use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::metadata(path).with_context(|| {
-        format!(
-            "reading host projects directory `{}` ownership",
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("{action} host projects directory `{}`", path.display()))?;
+    if !metadata.is_dir() {
+        bail!(
+            "host projects path `{}` changed from a directory while {action}",
             path.display()
-        )
-    })?;
-    if metadata.uid() == uid && metadata.gid() == gid {
-        return Ok(());
+        );
     }
+    Ok(DirectoryIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+#[cfg(unix)]
+fn path_has_identity(path: &Path, identity: DirectoryIdentity) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_dir() && metadata.dev() == identity.dev && metadata.ino() == identity.ino
+    })
+}
+
+#[cfg(unix)]
+fn set_directory_owner(
+    path: &Path,
+    identity: DirectoryIdentity,
+    uid: u32,
+    gid: u32,
+) -> anyhow::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
     let path_bytes = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         anyhow!(
             "host projects path contains a NUL byte: `{}`",
             path.display()
         )
     })?;
-    // SAFETY: `path_bytes` is a valid NUL-terminated path, and only the
-    // directory this startup just created is modified.
-    let result = unsafe { libc::chown(path_bytes.as_ptr(), uid, gid) };
-    if result != 0 {
+    // SAFETY: `path_bytes` is a valid NUL-terminated path; O_NOFOLLOW and
+    // O_DIRECTORY open only the directory that was just created.
+    let fd = unsafe {
+        libc::open(
+            path_bytes.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        bail!(
+            "failed to open newly created host projects directory `{}` before setting ownership ({error}); refusing to change or remove a directory this startup did not create",
+            path.display()
+        );
+    }
+    // SAFETY: `fd` was just returned by `open` and is exclusively owned here.
+    let file = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: zeroed `stat` storage is valid for `fstat` to initialize.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` holds an open descriptor and `stat` is valid writable memory.
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut stat) } != 0 {
+        let error = std::io::Error::last_os_error();
+        bail!(
+            "failed to inspect newly created host projects directory `{}` before setting ownership ({error})",
+            path.display()
+        );
+    }
+    if stat.st_dev as u64 != identity.dev || stat.st_ino as u64 != identity.ino {
+        bail!(
+            "newly created host projects directory `{}` was replaced before ownership could be set; refusing to change or remove a directory this startup did not create",
+            path.display()
+        );
+    }
+    if stat.st_uid == uid && stat.st_gid == gid {
+        return Ok(());
+    }
+    // SAFETY: `file` is open on the verified directory; `fchown` changes only
+    // that directory inode, not a concurrently replaced path.
+    if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
         let error = std::io::Error::last_os_error();
         bail!(
             "failed to set ownership of newly created host projects directory `{}` to {uid}:{gid} ({error}); set UNICRON_UID/UNICRON_GID to the host account invoking `unicron up` or create the directory with matching ownership",
@@ -1014,20 +1083,54 @@ fn ensure_projects_host_dir(plan: &UpPlan) -> anyhow::Result<()> {
             });
         }
     }
-    std::fs::create_dir_all(path).with_context(|| {
-        format!(
-            "failed to create host projects directory `{}`",
-            path.display()
-        )
-    })?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create parent directory `{}` for host projects directory `{}`",
+                parent.display(),
+                path.display()
+            )
+        })?;
+    }
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Another process created the path after our initial check: treat
+            // it as existing and never chown or remove it.
+            let metadata = std::fs::metadata(path).with_context(|| {
+                format!("inspecting host projects directory `{}`", path.display())
+            })?;
+            if metadata.is_dir() {
+                return Ok(());
+            }
+            bail!(
+                "projects host path `{}` exists but is not a directory",
+                path.display()
+            );
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to create host projects directory `{}`",
+                    path.display()
+                )
+            });
+        }
+    }
     #[cfg(unix)]
-    if let Some((uid, gid)) = plan.projects_owner
-        && let Err(error) = set_directory_owner(path, uid, gid)
     {
-        // Roll back the fresh empty directory so a corrected retry sees it as
-        // missing and applies the intended ownership.
-        let _ = std::fs::remove_dir(path);
-        return Err(error);
+        let identity = directory_identity(path, "verifying newly created")?;
+        if let Some((uid, gid)) = plan.runtime_identity
+            && let Err(error) = set_directory_owner(path, identity, uid, gid)
+        {
+            // Roll back only the fresh empty directory this startup created so
+            // a corrected retry sees it as missing and applies the intended
+            // ownership. If another process replaced the path, leave it alone.
+            if path_has_identity(path, identity) {
+                let _ = std::fs::remove_dir(path);
+            }
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -1049,10 +1152,17 @@ pub(crate) async fn compose_up(args: Vec<String>) -> anyhow::Result<i32> {
             plan.endpoint.display()
         ),
     }
-    let status = Command::new(&plan.docker_bin)
-        .arg("compose")
-        .arg("up")
-        .args(&args)
+    let mut command = Command::new(&plan.docker_bin);
+    command.arg("compose").arg("up").args(&args);
+    // Ensure Compose runs the app as the same resolved host identity that owns
+    // a newly created host projects directory when UID/GID configuration is
+    // unset or empty; explicit configuration resolves to the same values.
+    #[cfg(unix)]
+    if let Some((uid, gid)) = plan.runtime_identity {
+        command.env(ENV_UNICRON_UID, uid.to_string());
+        command.env(ENV_UNICRON_GID, gid.to_string());
+    }
+    let status = command
         .status()
         .with_context(|| format!("failed to run `{} compose up`", plan.docker_bin))?;
     Ok(status_code(status))
@@ -1334,7 +1444,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn host_projects_dir_and_owner_resolve_from_env_or_current_account() {
+    fn host_projects_dir_and_runtime_identity_resolve_from_env_or_current_account() {
         let home = Path::new("/home/operator");
         let env = lookup(&[
             ("UNICRON_PROJECTS_HOST_PATH", "/srv/projects"),
@@ -1344,12 +1454,12 @@ mod tests {
         let plan = resolve_plan_with(Path::new("/repo"), &env, Some(home), true)
             .expect("configured host projects dir");
         assert_eq!(plan.projects_host, Some(PathBuf::from("/srv/projects")));
-        assert_eq!(plan.projects_owner, Some((23456, 34567)));
+        assert_eq!(plan.runtime_identity, Some((23456, 34567)));
 
         let env = lookup(&[("UNICRON_PROJECTS_HOST_PATH", "/srv/projects")]);
         let plan = resolve_plan_with(Path::new("/repo"), &env, Some(home), true)
-            .expect("default owner from current account");
-        assert_eq!(plan.projects_owner, Some(current_nonzero_identity()));
+            .expect("default identity from current account");
+        assert_eq!(plan.runtime_identity, Some(current_nonzero_identity()));
 
         let env = lookup(&[
             ("UNICRON_HOST_TOOLS_TCP", "host.docker.internal:7890"),
@@ -1359,7 +1469,7 @@ mod tests {
         let plan =
             resolve_plan_with(Path::new("/repo"), &env, Some(home), true).expect("named volume");
         assert_eq!(plan.projects_host, None);
-        assert_eq!(plan.projects_owner, None);
+        assert_eq!(plan.runtime_identity, Some(current_nonzero_identity()));
 
         let env = lookup(&[
             ("UNICRON_PROJECTS_HOST_PATH", "/srv/projects"),
@@ -1368,6 +1478,17 @@ mod tests {
         let error = resolve_plan_with(Path::new("/repo"), &env, Some(home), true)
             .expect_err("invalid runtime UID must refuse");
         assert!(error.to_string().contains(ENV_UNICRON_UID), "{error}");
+
+        for key in [ENV_UNICRON_UID, ENV_UNICRON_GID] {
+            let env = lookup(&[
+                ("UNICRON_PROJECTS_HOST_PATH", "/srv/projects"),
+                (key, "4294967295"),
+            ]);
+            let error = resolve_plan_with(Path::new("/repo"), &env, Some(home), true)
+                .expect_err("reserved maximum ID must refuse");
+            assert!(error.to_string().contains(key), "{key}: {error}");
+            assert!(error.to_string().contains("reserved"), "{key}: {error}");
+        }
     }
 
     #[cfg(unix)]
@@ -1384,7 +1505,7 @@ mod tests {
         let missing = dir.path().join("nested").join("projects");
         let plan = UpPlan {
             projects_host: Some(missing.clone()),
-            projects_owner: Some(target_owner),
+            runtime_identity: Some(target_owner),
             ..tcp_plan_with_map("/projects=/tmp/projects")
         };
         ensure_projects_host_dir(&plan).expect("create missing host projects directory");
@@ -1400,7 +1521,7 @@ mod tests {
         let before_owner = (before.uid(), before.gid());
         let existing_plan = UpPlan {
             projects_host: Some(existing.clone()),
-            projects_owner: Some(target_owner),
+            runtime_identity: Some(target_owner),
             ..tcp_plan_with_map("/projects=/tmp/projects")
         };
         ensure_projects_host_dir(&existing_plan).expect("existing directory untouched");
@@ -1416,12 +1537,33 @@ mod tests {
         std::fs::write(&file, "x").expect("file");
         let file_plan = UpPlan {
             projects_host: Some(file),
-            projects_owner: Some(target_owner),
+            runtime_identity: Some(target_owner),
             ..tcp_plan_with_map("/projects=/tmp/projects")
         };
         let error =
             ensure_projects_host_dir(&file_plan).expect_err("non-directory must be refused");
         assert!(error.to_string().contains("not a directory"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ownership_change_refuses_a_replaced_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("projects");
+        std::fs::create_dir(&path).expect("original directory");
+        let original_identity = directory_identity(&path, "testing").expect("identity");
+
+        // Keep the replacement alive before removing the original so the two
+        // directories cannot share an inode.
+        let replacement = dir.path().join("replacement");
+        std::fs::create_dir(&replacement).expect("replacement directory");
+        std::fs::remove_dir(&path).expect("remove original");
+        std::fs::rename(&replacement, &path).expect("move replacement into place");
+
+        let (uid, gid) = current_nonzero_identity();
+        let error = set_directory_owner(&path, original_identity, uid, gid)
+            .expect_err("replaced directory must not be chowned");
+        assert!(error.to_string().contains("replaced"), "{error}");
     }
 
     #[test]
@@ -1571,7 +1713,7 @@ mod tests {
             docker_bin: "docker".to_string(),
             warnings: Vec::new(),
             projects_host: None,
-            projects_owner: None,
+            runtime_identity: None,
         }
     }
 

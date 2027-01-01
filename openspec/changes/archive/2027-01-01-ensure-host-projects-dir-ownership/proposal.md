@@ -17,15 +17,19 @@ identity's ownership before Docker starts containers.
   bridge and invoking `docker compose up`, owned by the configured
   `UNICRON_UID`/`UNICRON_GID` (or the invoking host account when unset, with a
   non-root `1000:1000` fallback for root identities).
+- Pass the resolved `UNICRON_UID`/`UNICRON_GID` to the Compose subprocess when
+  they were unset or empty so the app runtime matches the host directory owner,
+  while preserving explicit configuration.
 - Leave existing host bind-mount directories and their contents untouched, and
   skip host directory creation when `UNICRON_PROJECTS_HOST_PATH=projects`
   selects the named volume.
 - Fail startup with actionable guidance if a newly created directory cannot be
-  assigned to the configured runtime identity, rolling back the fresh empty
-  directory so a corrected retry recreates it with the right ownership.
+  assigned to the configured runtime identity (including rejecting the reserved
+  maximum 32-bit UID/GID), rolling back the fresh empty directory so a
+  corrected retry recreates it with the right ownership.
 - Add unit and integration coverage for missing-directory creation, ownership,
-  preservation of existing directories, named-volume bypass, and invalid UID/GID
-  configuration.
+  Compose identity propagation, preservation of existing directories,
+  named-volume bypass, and invalid UID/GID configuration.
 - Update `README.md`, `docker-compose.yml` comments, `openspec/config.yaml`
   context, and the `factory-configuration` specs to document the startup
   behavior.

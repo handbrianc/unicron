@@ -54,29 +54,38 @@ Rejected alternatives:
 
 ### D2 — Ownership target follows configured runtime identity with host fallback
 
-For host bind paths, resolve `UNICRON_UID` and `UNICRON_GID` (process
-environment over `.env`, empty values falling through to defaults) with
-validation as non-negative integer IDs. When unset, default to the invoking
-process's effective UID/GID, falling back to the non-root `1000:1000`/resolved
-UID identity when the invoking identity is root (matching the e2e identity
-rules and Compose's non-root runtime expectation). This makes a normal host
-invocation create a directory owned by that host account while honoring
-explicit UID/GID configuration.
+Resolve `UNICRON_UID` and `UNICRON_GID` (process environment over `.env`,
+empty values falling through to defaults) with validation as non-negative
+integer IDs below the reserved 32-bit maximum. When unset, default to the
+invoking process's effective UID/GID, falling back to the non-root
+`1000:1000`/resolved UID identity when the invoking identity is root (matching
+the e2e identity rules and Compose's non-root runtime expectation). This makes
+a normal host invocation create a directory owned by that host account while
+honoring explicit UID/GID configuration. The wrapper also passes those resolved
+`UNICRON_UID`/`UNICRON_GID` values to the `docker compose` subprocess, so when
+the variables were unset or empty the app runs as the same host identity that
+owns the new directory instead of Compose's `1000:1000` fallback; explicit
+configuration resolves to the same values and is preserved.
 
-After creating only a missing directory, read its owner/group and call `chown`
-only when it differs from the target. If the invoking account cannot perform
-that change, remove the fresh empty directory and fail with actionable guidance
-naming `UNICRON_UID`/`UNICRON_GID`; a corrected retry then sees the path as
-missing and creates it correctly. Existing paths are never chowned, and only
-the new top-level projects directory is modified (not parents or contents).
+Create parents separately, then use `create_dir` for the final directory and
+treat `AlreadyExists` as an existing path without changing ownership or
+removing it. After creating only a missing directory, capture the directory's
+device/inode identity, verify it again while opening the directory without
+following symlinks, and apply `fchown` only to that verified directory when its
+owner/group differs from the target. If the invoking account cannot perform
+that change, remove the fresh empty directory (only while it still has the
+captured identity) and fail with actionable guidance naming
+`UNICRON_UID`/`UNICRON_GID`; a corrected retry then sees the path as missing
+and creates it correctly. Existing paths are never chowned, and only the new
+top-level projects directory is modified (not parents or contents).
 
 ### D3 — Preserve existing path semantics
 
 An existing directory (or symlink resolving to a directory) is returned
 untouched. A non-directory path is refused with a clear error. Named-volume
-selection short-circuits before owner parsing and never creates a host
-directory. `UNICRON_PROJECTS_ROOT` continues to control only the in-container
-mount target and verifier allowlist.
+selection skips host directory creation while still resolving and forwarding
+the runtime identity to Compose. `UNICRON_PROJECTS_ROOT` continues to control
+only the in-container mount target and verifier allowlist.
 
 ## Risks / Trade-offs
 

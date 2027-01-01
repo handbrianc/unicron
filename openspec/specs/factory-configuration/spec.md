@@ -1073,7 +1073,11 @@ before starting the host tool bridge and running `docker compose up`. The
 newly created directory SHALL be owned by the host runtime identity: the
 configured `UNICRON_UID`/`UNICRON_GID` when set and non-empty, otherwise the
 invoking host account's effective UID/GID, falling back to a non-root
-`1000:1000` identity when the invoking account is root. Existing host
+`1000:1000` identity when the invoking account is root; the reserved maximum
+32-bit value SHALL be rejected for either ID. The wrapper SHALL pass the
+resolved `UNICRON_UID`/`UNICRON_GID` values to the `docker compose`
+subprocess so the app runtime matches the host identity when those variables
+were unset or empty, while preserving explicit configuration. Existing host
 bind-mount directories SHALL NOT be chowned and their existing contents SHALL
 keep their ownership. Selecting the Docker-managed named volume
 (`UNICRON_PROJECTS_HOST_PATH=projects`) SHALL NOT trigger host directory
@@ -1088,7 +1092,7 @@ directory.
 #### Scenario: Missing default host projects directory is created with host ownership
 
 - **WHEN** `unicron up` starts and the resolved host projects directory (default `~/projects`) does not exist
-- **THEN** the wrapper creates the directory before Compose runs, owned by the configured runtime UID/GID or the invoking host account, so first-start dashboard project creation succeeds without a manual `chown`
+- **THEN** the wrapper creates the directory before Compose runs, owned by the configured runtime UID/GID or the invoking host account, and passes the resolved UID/GID to Compose so first-start dashboard project creation succeeds without a manual `chown`
 
 #### Scenario: Existing host bind-mount directory is preserved
 

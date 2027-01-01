@@ -201,12 +201,13 @@ mod unix {
         let home = dir.path().join("home");
         let host_tools = dir.path().join("host-tools");
         let docker_log = dir.path().join("docker.log");
+        let docker_env_log = dir.path().join("docker-env.log");
         std::fs::create_dir_all(&home).expect("home");
 
         let fake_docker = dir.path().join("fake-docker");
         std::fs::write(
             &fake_docker,
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${FAKE_DOCKER_LOG:?}\"\nexit 0\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${FAKE_DOCKER_LOG:?}\"\nprintf '%s:%s\\n' \"${UNICRON_UID:-}\" \"${UNICRON_GID:-}\" >> \"${FAKE_DOCKER_ENV_LOG:?}\"\nexit 0\n",
         )
         .expect("fake docker");
         let mut permissions = std::fs::metadata(&fake_docker)
@@ -215,13 +216,19 @@ mod unix {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&fake_docker, permissions).expect("chmod fake docker");
 
-        // The wrapper creates a missing default host projects directory owned
-        // by the configured runtime identity (or the invoking account).
-        let (expected_uid, expected_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-        let (target_uid, target_gid) = if expected_uid == 0 {
-            (23456, 34567)
+        // With UID/GID unset, the wrapper creates a missing default host
+        // projects directory and passes the same resolved host identity to
+        // Compose so the app runs as the directory owner.
+        let (effective_uid, effective_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let expected_uid = if effective_uid == 0 {
+            1000
         } else {
-            (expected_uid, expected_gid)
+            effective_uid
+        };
+        let expected_gid = if effective_gid == 0 {
+            expected_uid
+        } else {
+            effective_gid
         };
 
         let up = Command::new(env!("CARGO_BIN_EXE_unicron"))
@@ -230,11 +237,10 @@ mod unix {
             .env_clear()
             .env("HOME", &home)
             .env("PATH", "/usr/bin:/bin")
-            .env("UNICRON_UID", target_uid.to_string())
-            .env("UNICRON_GID", target_gid.to_string())
             .env("UNICRON_HOST_TOOLS_HOST_DIR", &host_tools)
             .env("UNICRON_DOCKER_BIN", &fake_docker)
             .env("FAKE_DOCKER_LOG", &docker_log)
+            .env("FAKE_DOCKER_ENV_LOG", &docker_env_log)
             .output()
             .expect("run unicron up");
         let pid_path = host_tools.join("bridge.pid");
@@ -251,7 +257,7 @@ mod unix {
         assert!(metadata.is_dir());
         assert_eq!(
             (metadata.uid(), metadata.gid()),
-            (target_uid, target_gid),
+            (expected_uid, expected_gid),
             "missing host projects directory must be owned by the runtime identity"
         );
         assert_eq!(
@@ -259,6 +265,13 @@ mod unix {
                 .expect("docker log")
                 .trim(),
             "compose up -d"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&docker_env_log)
+                .expect("docker env log")
+                .trim(),
+            format!("{expected_uid}:{expected_gid}"),
+            "Compose must receive the resolved host identity"
         );
     }
 
