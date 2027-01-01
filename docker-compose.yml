@@ -103,6 +103,13 @@ services:
       # app`).
       OPENCODE_PASSWORD: ${OPENCODE_PASSWORD:-}
       OPENCODE_USERNAME: ${OPENCODE_USERNAME:-}
+      # Human-only browser-verification sign-off/waiver credentials, comma-
+      # separated `actor=credential` entries (credential at least 16 chars).
+      # Read by the unicron server only; spawned OpenCode/agent processes have
+      # this variable stripped from their environment. Unset/empty leaves
+      # human actions unauthorized (fail closed). See README "Human browser
+      # verification credentials".
+      UNICRON_HUMAN_CREDENTIALS: ${UNICRON_HUMAN_CREDENTIALS:-}
       # Set UNICRON_DEFAULT_MODEL in a .env file to override the baked
       # unicron.toml without rebuilding. Unset or empty keeps the file value.
       # A gateway model (e.g. litellm/...) also requires the container's

@@ -2,6 +2,22 @@
 //! Compose starts containers, reuse it on the next run, and preserve the
 //! Compose command's exit status.
 
+#[test]
+fn compose_app_forwards_human_browser_verification_credentials() {
+    let compose = include_str!("../docker-compose.yml");
+    let app_start = compose.find("\n  app:\n").expect("app service");
+    let lean_start = compose[app_start..]
+        .find("\n  lean-verifier:\n")
+        .map(|offset| app_start + offset)
+        .expect("lean-verifier service after app");
+    let app = &compose[app_start..lean_start];
+    assert!(
+        app.lines()
+            .any(|line| line.trim() == "UNICRON_HUMAN_CREDENTIALS: ${UNICRON_HUMAN_CREDENTIALS:-}"),
+        "app service must forward UNICRON_HUMAN_CREDENTIALS from host/.env:\n{app}"
+    );
+}
+
 #[cfg(unix)]
 mod unix {
     use std::os::unix::fs::PermissionsExt;

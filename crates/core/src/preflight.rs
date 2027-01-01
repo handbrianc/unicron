@@ -131,10 +131,21 @@ pub fn project_preflight_path(project_root: &std::path::Path) -> std::path::Path
 }
 
 /// Reads and validates the shared project-level preflight cache. Missing,
-/// malformed, or invalid artifacts return `None` so callers fall back to
-/// on-demand probing.
+/// malformed, invalid, or symlinked artifacts return `None` so callers fall
+/// back to on-demand probing, matching the writer's confinement checks for
+/// `.unicron` and `environment-preflight.json`.
 pub fn read_project_preflight(project_root: &std::path::Path) -> Option<EnvironmentPreflight> {
-    let raw = std::fs::read_to_string(project_preflight_path(project_root)).ok()?;
+    let dir = project_root.join(".unicron");
+    let dir_metadata = std::fs::symlink_metadata(&dir).ok()?;
+    if dir_metadata.file_type().is_symlink() || !dir_metadata.is_dir() {
+        return None;
+    }
+    let path = project_preflight_path(project_root);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
     EnvironmentPreflight::parse(&raw).ok()
 }
 
@@ -316,37 +327,96 @@ impl EnvironmentPreflight {
     }
 
     /// A bounded prompt summary naming the probed environment and tools.
+    ///
+    /// Each field is bounded and the whole summary stays within
+    /// [`PROMPT_SUMMARY_MAX_CHARS`] characters, with an explicit truncation
+    /// marker when anything is omitted or cut. The missing-required list is
+    /// emitted before tool lines so it survives tool-line capping.
     pub fn prompt_summary(&self) -> String {
+        let marker_chars = PROMPT_SUMMARY_TRUNCATION_MARKER.chars().count();
+        let body_budget = PROMPT_SUMMARY_MAX_CHARS.saturating_sub(marker_chars + 1);
+        let mut truncated = false;
+        let (schema, schema_truncated) = bound_summary_field(&self.schema, 80);
+        truncated |= schema_truncated;
+        let (environment, environment_truncated) = bound_summary_field(&self.environment, 600);
+        truncated |= environment_truncated;
         let mut lines = vec![
-            format!("environment preflight schema {}", self.schema.trim()),
-            format!("environment: {}", self.environment.trim()),
+            format!("environment preflight schema {schema}"),
+            format!("environment: {environment}"),
         ];
+        if !self.missing_required.is_empty() {
+            let joined = self.missing_required.join(", ");
+            let (missing, missing_truncated) = bound_summary_field(&joined, 400);
+            truncated |= missing_truncated;
+            lines.push(format!("missing required executables: {missing}"));
+        }
+        let mut used_chars = lines.iter().map(|line| line.chars().count()).sum::<usize>()
+            + lines.len().saturating_sub(1);
+        let mut included_tools = 0usize;
         for tool in &self.tools {
+            if included_tools >= PROMPT_SUMMARY_MAX_TOOLS {
+                truncated = true;
+                break;
+            }
+            let (name, name_truncated) = bound_summary_field(&tool.name, 80);
+            truncated |= name_truncated;
+            let (path, path_truncated) =
+                bound_summary_field(tool.path.as_deref().unwrap_or("-"), 200);
+            truncated |= path_truncated;
+            let raw_version = tool
+                .version
+                .as_deref()
+                .or(tool.probe_output.as_deref())
+                .unwrap_or("-");
+            let (version, version_truncated) = bound_summary_field(raw_version, 120);
+            truncated |= version_truncated;
+            let (probe, probe_truncated) = bound_summary_field(&tool.probe_command, 200);
+            truncated |= probe_truncated;
             let state = if tool.available && tool.exit_code == Some(0) {
                 "available"
             } else {
                 "unavailable"
             };
-            let path = tool.path.as_deref().unwrap_or("-");
-            let version = tool
-                .version
-                .as_deref()
-                .or(tool.probe_output.as_deref())
-                .unwrap_or("-");
-            let version: String = version.chars().take(120).collect();
-            lines.push(format!(
-                "- {}: {state} path={path} version={version} exit={:?} probe=`{}`",
-                tool.name, tool.exit_code, tool.probe_command
-            ));
+            let line = format!(
+                "- {name}: {state} path={path} version={version} exit={:?} probe=`{probe}`",
+                tool.exit_code
+            );
+            let line_chars = line.chars().count();
+            if used_chars + 1 + line_chars > body_budget {
+                truncated = true;
+                break;
+            }
+            used_chars += 1 + line_chars;
+            lines.push(line);
+            included_tools += 1;
         }
-        if !self.missing_required.is_empty() {
-            lines.push(format!(
-                "missing required executables: {}",
-                self.missing_required.join(", ")
-            ));
+        let mut summary = lines.join("\n");
+        if truncated {
+            summary.push('\n');
+            summary.push_str(PROMPT_SUMMARY_TRUNCATION_MARKER);
         }
-        lines.join("\n")
+        debug_assert!(summary.chars().count() <= PROMPT_SUMMARY_MAX_CHARS);
+        summary
     }
+}
+
+const PROMPT_SUMMARY_MAX_CHARS: usize = 4000;
+const PROMPT_SUMMARY_TRUNCATION_MARKER: &str = "… (summary truncated)";
+const PROMPT_SUMMARY_MAX_TOOLS: usize = 32;
+
+/// Truncates to at most `max_chars` Unicode scalar values, appending an
+/// ellipsis when any content was dropped.
+fn bound_summary_field(value: &str, max_chars: usize) -> (String, bool) {
+    let trimmed = value.trim();
+    if trimmed.chars().count() <= max_chars {
+        return (trimmed.to_string(), false);
+    }
+    if max_chars == 0 {
+        return (String::new(), true);
+    }
+    let mut bounded: String = trimmed.chars().take(max_chars - 1).collect();
+    bounded.push('…');
+    (bounded, true)
 }
 
 /// Extracts the executable basename from a planned suite command.
@@ -898,6 +968,52 @@ mod tests {
     }
 
     #[test]
+    fn prompt_summary_enforces_total_budget_with_marker_and_retains_missing() {
+        let mut tools = Vec::new();
+        for index in 0..80 {
+            tools.push(ProbedExecutable {
+                name: format!("tool{index}-{}", "n".repeat(300)),
+                available: index % 2 == 0,
+                path: Some(format!("/very/long/path/{}", "p".repeat(1000))),
+                version: Some("v".repeat(1000)),
+                probe_command: format!("probe {} {}", "c".repeat(1000), "x".repeat(1000)),
+                exit_code: Some(if index % 2 == 0 { 0 } else { 127 }),
+                probe_output: Some("o".repeat(1000)),
+            });
+        }
+        let preflight = EnvironmentPreflight {
+            schema: "s".repeat(1000),
+            environment: "environment-detail ".repeat(1000),
+            tools,
+            missing_required: vec!["zip".to_string()],
+        };
+        let summary = preflight.prompt_summary();
+        assert!(
+            summary.chars().count() <= PROMPT_SUMMARY_MAX_CHARS,
+            "summary must stay within the total character budget: {} chars",
+            summary.chars().count()
+        );
+        assert!(
+            summary.contains(PROMPT_SUMMARY_TRUNCATION_MARKER),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("missing required executables: zip"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("environment: environment-detail"),
+            "{summary}"
+        );
+        assert!(!summary.contains(&"p".repeat(201)), "path must be bounded");
+        assert!(!summary.contains(&"c".repeat(201)), "probe must be bounded");
+        assert!(
+            !summary.contains(&"v".repeat(121)),
+            "version must be bounded"
+        );
+    }
+
+    #[test]
     fn project_preflight_cache_round_trips_atomically_and_rejects_corruption() {
         let dir = tempfile::tempdir().expect("tempdir");
         let preflight = EnvironmentPreflight {
@@ -955,5 +1071,64 @@ mod tests {
             "{error}"
         );
         assert!(!real.join("environment-preflight.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_preflight_reader_refuses_symlinked_cache_and_accepts_regular_file() {
+        let preflight = EnvironmentPreflight {
+            schema: "1".to_string(),
+            environment: "probed".to_string(),
+            tools: vec![ProbedExecutable {
+                name: "cargo".to_string(),
+                available: true,
+                path: Some("/usr/bin/cargo".to_string()),
+                version: Some("1.97".to_string()),
+                probe_command: "cargo --version".to_string(),
+                exit_code: Some(0),
+                probe_output: None,
+            }],
+            missing_required: Vec::new(),
+        };
+        let serialized = serde_json::to_string_pretty(&preflight).expect("serialize preflight");
+
+        // A symlinked `.unicron` directory pointing at a valid external cache
+        // must not be followed on read.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let external = dir.path().join("external");
+        std::fs::create_dir_all(&external).expect("external dir");
+        std::fs::write(external.join("environment-preflight.json"), &serialized)
+            .expect("external cache");
+        std::os::unix::fs::symlink(&external, dir.path().join(".unicron")).expect("dir symlink");
+        assert!(
+            read_project_preflight(dir.path()).is_none(),
+            "symlinked .unicron directory must be refused"
+        );
+
+        // A symlinked cache file inside a real `.unicron` directory pointing
+        // at a valid external file must not be followed on read.
+        let second = tempfile::tempdir().expect("tempdir");
+        let external_file = second.path().join("outside-cache.json");
+        std::fs::write(&external_file, &serialized).expect("external cache file");
+        std::fs::create_dir_all(second.path().join(".unicron")).expect("unicron dir");
+        std::os::unix::fs::symlink(
+            &external_file,
+            second.path().join(".unicron/environment-preflight.json"),
+        )
+        .expect("file symlink");
+        assert!(
+            read_project_preflight(second.path()).is_none(),
+            "symlinked cache file must be refused"
+        );
+
+        // A normal regular file still reads.
+        let normal = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(normal.path().join(".unicron")).expect("unicron dir");
+        std::fs::write(
+            normal.path().join(".unicron/environment-preflight.json"),
+            &serialized,
+        )
+        .expect("normal cache file");
+        assert_eq!(read_project_preflight(normal.path()), Some(preflight));
     }
 }

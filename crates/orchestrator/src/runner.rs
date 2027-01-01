@@ -80,9 +80,9 @@ use unicron_config::{
 };
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, AttestationWarning, AttestationWarningKind,
-    BestPracticesAudit, CompactAttestation, DEFAULT_FAILURE_THRESHOLD, DomainEvent,
-    EnvironmentPreflight, EventKind, GateKind, HostToolInstallItem, Intake, IntentProofResult,
-    KeptPieceAudit, LifecycleReport, OmittedPieceAudit, PracticeAttestation,
+    BestPracticesAudit, BrowserVerification, CompactAttestation, DEFAULT_FAILURE_THRESHOLD,
+    DomainEvent, EnvironmentPreflight, EventKind, GateKind, HostToolInstallItem, Intake,
+    IntentProofResult, KeptPieceAudit, LifecycleReport, OmittedPieceAudit, PracticeAttestation,
     PracticeAttestationStatus, QaAdherence, RuleBasedGateDecider, SessionGateway, SessionHandle,
     SessionRequest, Status, StepOutcome, StorageError, Ticket, TicketId, TicketRepository,
     TranscriptEntry, TransitionError, TurnLatencySummary, WorkQueue, WorkTrigger,
@@ -1245,6 +1245,83 @@ fn push_ticket_details(prompt: &mut String, ticket: &Ticket) {
     }
 }
 
+const MAX_BROWSER_VERIFICATION_FIELD_CHARS: usize = 600;
+const MAX_BROWSER_VERIFICATION_SHORT_CHARS: usize = 160;
+
+fn bounded_prompt_field(value: &str, max_chars: usize) -> String {
+    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut bounded: String = normalized.chars().take(max_chars - 1).collect();
+    bounded.push('…');
+    bounded
+}
+
+/// Renders the ticket's recorded human browser-verification decision for the
+/// verifier's needfulness and task prompts. Fields are flattened and bounded so
+/// a verbose human note cannot flood the prompt.
+fn push_browser_verification_context(prompt: &mut String, ticket: &Ticket) {
+    let Some(verification) = ticket.browser_verification.as_ref() else {
+        return;
+    };
+    let valid = verification.is_valid();
+    prompt.push_str(
+        "\n## Recorded human browser verification\n\
+         A human recorded this browser-verification decision; agents cannot self-record or alter it.\n",
+    );
+    prompt.push_str(&format!("- status: {}\n", verification.status.as_str()));
+    prompt.push_str(&format!(
+        "- actor: {}\n",
+        bounded_prompt_field(&verification.actor, MAX_BROWSER_VERIFICATION_SHORT_CHARS)
+    ));
+    prompt.push_str(&format!(
+        "- recorded_at: {}\n",
+        verification.recorded_at.to_rfc3339()
+    ));
+    prompt.push_str(&format!(
+        "- summary: {}\n",
+        bounded_prompt_field(&verification.summary, MAX_BROWSER_VERIFICATION_FIELD_CHARS)
+    ));
+    if let Some(path) = verification
+        .evidence_path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+    {
+        prompt.push_str(&format!(
+            "- evidence_path: {}\n",
+            bounded_prompt_field(path, MAX_BROWSER_VERIFICATION_SHORT_CHARS)
+        ));
+    }
+    if let Some(reason) = verification
+        .waiver_reason
+        .as_deref()
+        .filter(|reason| !reason.trim().is_empty())
+    {
+        prompt.push_str(&format!(
+            "- waiver_reason (residual risk): {}\n",
+            bounded_prompt_field(reason, MAX_BROWSER_VERIFICATION_FIELD_CHARS)
+        ));
+    }
+    prompt.push_str(&format!(
+        "- valid for the Definition of Done gate: {}\n",
+        if valid {
+            "yes"
+        } else {
+            "no (incomplete or invalid; browser E2E is still required)"
+        }
+    ));
+    if ticket.is_browser_facing() && valid {
+        prompt.push_str(
+            "This valid human decision satisfies browser verification for this browser-facing \
+             ticket: unavailable browser E2E does not require a failed verdict.\n",
+        );
+    }
+}
+
 /// The tool-free needfulness determination prompt delivered immediately after
 /// the session opens, before any memory evaluation or task work: full
 /// deduplicated ticket context plus the role step ask.
@@ -1255,6 +1332,9 @@ fn build_needfulness_prompt(ticket: &Ticket, role: ActorRole) -> String {
         ticket.id, ticket.title, ticket.status
     ));
     push_ticket_details(&mut prompt, ticket);
+    if role == ActorRole::Verifier {
+        push_browser_verification_context(&mut prompt, ticket);
+    }
     prompt.push_str(&format!(
         "\n## Needfulness determination\n\
          Your step would be: {}\n\n\
@@ -1622,6 +1702,27 @@ fn push_verifier_instructions(prompt: &mut String, ticket: &Ticket) {
             "`evidence/` inside the OpenSpec change directory".to_string(),
         ),
     };
+    let browser_facing = ticket.is_browser_facing();
+    let valid_human_browser = browser_facing
+        && ticket
+            .browser_verification
+            .as_ref()
+            .is_some_and(BrowserVerification::is_valid);
+    let browser_failure_exception = if valid_human_browser {
+        " A valid recorded human browser verification decision satisfies the browser-verification \
+         gate (see \"Recorded human browser verification\" above): if browser E2E is unavailable, \
+         record browser E2E as `not_run` or `manual` with honest evidence as appropriate and do \
+         NOT report `unicron-verdict: failed` solely because browser E2E could not run; the \
+         recorded human sign-off/waiver satisfies Done. Other applicable suites that cannot run \
+         still require `not_run` and a failed verdict naming the blocker."
+    } else if browser_facing {
+        " This browser-facing ticket has no valid recorded human browser sign-off or waiver, so an \
+         unavailable browser E2E suite remains an applicable suite failure: record `not_run` and \
+         report `unicron-verdict: failed` naming the blocker."
+    } else {
+        ""
+    };
+    push_browser_verification_context(prompt, ticket);
     prompt.push_str(&format!(
         "\nAs the verifier, record what actually ran: write {results_target} in the test-results \
          shape \
@@ -1642,7 +1743,7 @@ fn push_verifier_instructions(prompt: &mut String, ticket: &Ticket) {
          satisfy Done. A browser-facing ticket needs executed browser E2E or a recorded human \
          manual-smoke sign-off/waiver; agents cannot self-record that human decision. Run every applicable \
          suite; when an applicable suite cannot run, record `not_run` and report \
-         `{VERDICT_PREFIX} failed: <summary>` naming the blocker. Keep repeatable tests and \
+         `{VERDICT_PREFIX} failed: <summary>` naming the blocker.{browser_failure_exception} Keep repeatable tests and \
          evidence logs inside the repository (for example under `{evidence_dir}`); never \
          use `/tmp`, absolute, URL-like, or `tmp/` paths. Report \
          `{VERDICT_PREFIX} failing-tests: <summary>` when suites fail. Unicron runs the \
@@ -1680,12 +1781,12 @@ fn push_verifier_instructions(prompt: &mut String, ticket: &Ticket) {
          toolchain — they are not project dependencies. Do not search the project or host \
          toolchain for `lean`, `lake`, `Unicron.Intent`, or `UnicronGenerated`, and do not \
          try to run Lean yourself; Unicron runs Lean after your step.\n",
-        if ticket.is_browser_facing() {
+        if browser_facing {
             " (this ticket is browser-facing)"
         } else {
             ""
         },
-        if ticket.is_browser_facing() {
+        if browser_facing {
             "; browser verification must be an executed browser E2E pass or a recorded human manual-smoke sign-off/waiver, and agents cannot self-record that human decision"
         } else {
             ""
@@ -8961,6 +9062,117 @@ mod tests {
                 browser_facing
             );
         }
+    }
+
+    #[test]
+    fn verifier_prompt_includes_recorded_browser_decision_and_exemption() {
+        use unicron_core::BrowserVerificationStatus;
+
+        let mut waived = ticket_in(Status::Verifying);
+        waived.dashboard_facing = true;
+        waived.verification_plan =
+            Some(unicron_core::test_support::passing_verification_plan(true));
+        waived.record_browser_verification(
+            "alice",
+            BrowserVerification {
+                status: BrowserVerificationStatus::Waived,
+                actor: "alice".to_string(),
+                recorded_at: chrono::Utc::now(),
+                summary: "browser runtime unavailable during verification".to_string(),
+                evidence_path: None,
+                waiver_reason: Some(
+                    "Playwright browsers unavailable in the execution environment".to_string(),
+                ),
+            },
+        );
+        let prompt = build_prompt(&waived, ActorRole::Verifier);
+        assert!(
+            prompt.contains("## Recorded human browser verification"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("- status: waived"), "{prompt}");
+        assert!(
+            prompt.contains("Playwright browsers unavailable"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("valid for the Definition of Done gate: yes"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "do NOT report `unicron-verdict: failed` solely because browser E2E could not run"
+            ),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("satisfies browser verification for this browser-facing ticket"),
+            "{prompt}"
+        );
+        let needfulness = build_needfulness_prompt(&waived, ActorRole::Verifier);
+        assert!(
+            needfulness.contains("## Recorded human browser verification"),
+            "{needfulness}"
+        );
+        assert!(needfulness.contains("- status: waived"), "{needfulness}");
+
+        let mut signed = ticket_in(Status::Verifying);
+        signed.dashboard_facing = true;
+        signed.verification_plan =
+            Some(unicron_core::test_support::passing_verification_plan(true));
+        signed.record_browser_verification(
+            "alice",
+            BrowserVerification {
+                status: BrowserVerificationStatus::ManualSmokePassed,
+                actor: "alice".to_string(),
+                recorded_at: chrono::Utc::now(),
+                summary: "clicked through the checkout flow".to_string(),
+                evidence_path: Some(
+                    "openspec/changes/add-login/evidence/manual-smoke.md".to_string(),
+                ),
+                waiver_reason: None,
+            },
+        );
+        let prompt = build_prompt(&signed, ActorRole::Verifier);
+        assert!(prompt.contains("- status: manual_smoke_passed"), "{prompt}");
+        assert!(
+            prompt.contains("- evidence_path: openspec/changes/add-login/evidence/manual-smoke.md"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "A valid recorded human browser verification decision satisfies the browser-verification gate"
+            ),
+            "{prompt}"
+        );
+
+        // Without a valid human decision, an unavailable applicable browser
+        // E2E suite still requires recording `not_run` and reporting failed.
+        let mut unwaived = ticket_in(Status::Verifying);
+        unwaived.dashboard_facing = true;
+        unwaived.verification_plan =
+            Some(unicron_core::test_support::passing_verification_plan(true));
+        let prompt = build_prompt(&unwaived, ActorRole::Verifier);
+        assert!(
+            !prompt.contains("## Recorded human browser verification"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("when an applicable suite cannot run"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("report `unicron-verdict: failed: <summary>` naming the blocker"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("has no valid recorded human browser sign-off or waiver"),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("do NOT report `unicron-verdict: failed` solely because browser E2E"),
+            "{prompt}"
+        );
     }
 
     #[test]

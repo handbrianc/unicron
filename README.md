@@ -658,9 +658,48 @@ is recorded only through the dashboard/human action (`POST
 repository-relative evidence path or `waived` with a non-empty reason), never
 from agent-authored test results or verdict text. Missing decisions and
 outstanding manual smoke refuse Done naming browser verification unmet, while
-non-browser tickets skip that requirement. The verifier prompt directs
-repeatable tests and evidence logs into repository paths (for example
+non-browser tickets skip that requirement. The verifier prompt includes the
+ticket's recorded human browser-verification decision and exempts unavailable
+browser E2E from its required failed verdict when a valid human sign-off or
+waiver satisfies the gate. The verifier prompt directs repeatable tests and
+evidence logs into repository paths (for example
 `openspec/changes/<id>/evidence/`), never `/tmp`.
+
+### Human browser verification credentials
+
+Human browser-verification sign-off/waiver actions require an authorization
+credential configured through `UNICRON_HUMAN_CREDENTIALS`: one or more
+comma-separated `actor=credential` grants, with a non-empty actor and a
+credential of at least 16 characters. Missing, blank, or malformed values leave
+human actions unauthorized (fail closed, returning 401). Under Compose, set it
+in the host shell or the Compose `.env` file; the `app` service forwards it
+into the unicron server container:
+
+```bash
+# .env (or host environment) — choose a long random secret:
+UNICRON_HUMAN_CREDENTIALS=alice=<at-least-16-character-secret>
+# Multiple grantors: UNICRON_HUMAN_CREDENTIALS=alice=<secret1>,bob=<secret2>
+```
+
+Only the unicron server reads the variable; spawned OpenCode and agent
+processes have it stripped from their environment, so agent sessions never
+receive the credential values. Record a decision by sending the matched
+credential as an HTTP bearer token in the `Authorization` header to
+`POST /api/tickets/{id}/browser-verification`:
+
+```bash
+curl -X POST http://localhost:8080/api/tickets/<ticket-id>/browser-verification \
+  -H 'Authorization: Bearer <credential>' \
+  -H 'Content-Type: application/json' \
+  -d '{"status":"waived","summary":"browser runtime unavailable","waiver_reason":"no browsers in this environment"}'
+```
+
+Use `status: "manual_smoke_passed"` with a repository-relative `evidence_path`
+(for example `openspec/changes/<change-id>/evidence/manual-smoke.md`) for a
+manual smoke sign-off, or `status: "waived"` with a non-empty `waiver_reason`
+for a waiver. The actor bound to the credential is recorded in the ticket
+audit trail; requests without a matching `Authorization: Bearer <credential>`
+header are refused with 401.
 
 Every non-terminal, non-blocked status has a governing agent role, and tickets
 advance left to right through the board's full lifecycle chain:
