@@ -540,7 +540,9 @@ context: |
     `Classical.choice`) prove every retained document intent is covered
     exactly once, every idea covers only declared intents, every idea is
     non-empty, and each idea statement matches its covered document
-    statements; the checker emits `UNICRON_PRD_DISCOVERY_VERIFIED <id>` or
+    statements, comparing exact canonical statement keys through an
+    injective numeric (`Nat` hex literal) encoding so kernel reduction stays
+    linear within the heartbeat budget; the checker emits `UNICRON_PRD_DISCOVERY_VERIFIED <id>` or
     verification fails closed. The
     verifier worker socket protocol accepts `kind: "prd_discovery"` requests
     alongside change intent proofs. Verified ideas become `idea` tickets with
