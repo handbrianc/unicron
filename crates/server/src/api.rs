@@ -18,8 +18,8 @@ use unicron_core::{
 };
 
 use crate::dto::{
-    BoardData, MutationError, PrdDiscoveryRecordDto, ProjectData, RuntimeMetricsDto, SessionInfo,
-    SettingsDto, TicketDetail, TicketSummary, TranscriptData,
+    BoardData, MutationError, PrdDiscoveryPromoteRequest, PrdDiscoveryRecordDto, ProjectData,
+    RuntimeMetricsDto, SessionInfo, SettingsDto, TicketDetail, TicketSummary, TranscriptData,
 };
 use crate::state::{self, AppServices, DASHBOARD_ACTOR};
 
@@ -619,10 +619,11 @@ async fn read_upload_field(
     Ok(bytes)
 }
 
-/// Upload PRD documents, extract requirement intents, draft atomic ideas,
-/// verify the Lean coverage proof, and promote verified candidates into
-/// `idea` tickets. Verified responses are `201 Created` with the stored
-/// discovery record; refusals carry the structured error payload.
+/// Upload PRD documents as a discovery preview: extract requirement intents,
+/// draft atomic ideas, verify the Lean coverage proof, and store the verified
+/// record without creating tickets. Verified responses are `201 Created` with
+/// the stored discovery record; refused proofs carry the structured error
+/// payload. Callers promote selected candidates via the promotion endpoint.
 pub async fn prd_discovery(
     State(services): State<AppServices>,
     mut multipart: Multipart,
@@ -671,6 +672,20 @@ pub async fn prd_discovery(
         .await
         .map_err(ApiError::from_action)?;
     Ok((StatusCode::CREATED, Json(record)))
+}
+
+/// Promote explicitly selected idea candidates from a verified PRD discovery
+/// into `idea` tickets, returning the updated discovery record.
+pub async fn prd_discovery_promote(
+    State(services): State<AppServices>,
+    Path(id): Path<String>,
+    Json(request): Json<PrdDiscoveryPromoteRequest>,
+) -> ApiResult<PrdDiscoveryRecordDto> {
+    let record = services
+        .prd_discovery_promote(&id, request.idea_ids)
+        .await
+        .map_err(ApiError::from_action)?;
+    Ok(Json(record))
 }
 
 /// Retrieve a previously stored PRD discovery result by id.

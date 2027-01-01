@@ -557,15 +557,28 @@ against the directory where `unicron serve` starts. An already-running
 OpenCode is reused as-is.
 
 More knobs tune the running factory without a rebuild:
-`UNICRON_PG_MAX_CONNECTIONS` (Postgres connection-pool size, default 5),
-`UNICRON_RUNNER_POLL_MS` (how often role runners poll for work, in
-milliseconds, default 250), and `UNICRON_PLANNER_WORKERS` (bounded planner
-worker count, default 3, accepted range 1..=4). Each expects a positive
-integer; an unparsable or zero value (or a planner worker count above 4)
-refuses startup with an error naming the variable. `UNICRON_PLANNER_MODEL`
-optionally overrides only the planner role's model reference (for example
-`litellm/deepseek-ai/DeepSeek-V4-Flash#low`); other roles keep the instance
-default `UNICRON_DEFAULT_MODEL` or their own `[roles.<role>]` model.
+`UNICRON_PG_MAX_CONNECTIONS` (Postgres connection-pool size, default 5; size
+it for expanded worker pools), `UNICRON_RUNNER_POLL_MS` (how often role runners
+poll for work, in milliseconds, default 250), and `UNICRON_ROLE_WORKERS`
+(comma-separated bounded per-role worker counts, for example
+`planner=4,product_designer=4,gatekeeper=4,implementer=2,ux_researcher=2`).
+Roles not named keep their defaults: planner 3, every other role 1. Planner
+entries are bounded to 1..=4; every other role to 1..=8. Empty entries are
+ignored; malformed entries, unknown roles, duplicates, missing/non-integer/zero
+counts, and out-of-range values refuse startup with an error naming
+`UNICRON_ROLE_WORKERS` and the offending role or value. The legacy
+`UNICRON_PLANNER_WORKERS` (planner only, default 3, range 1..=4) remains
+accepted for compatibility and, when set, takes precedence for the planner
+role; its existing error messages still name that variable. Every role runner
+over one role's durable consumer shares the same project step locks, so a
+raised pool overlaps artifact steps safely while mutating steps still serialize
+per project.
+`UNICRON_PLANNER_MODEL` optionally overrides only the planner role's model
+reference (for example `litellm/deepseek-ai/DeepSeek-V4-Flash#low`); other
+roles keep the instance default `UNICRON_DEFAULT_MODEL` or their own
+`[roles.<role>]` model. `UNICRON_DEFAULT_MODEL` accepts the same `#low`
+variant suffix; setting it to the low variant lowers turn latency for every
+role that does not have its own override.
 `UNICRON_TERMINAL=1` (also `true`, `yes`, or `on`; any other value refuses
 startup naming the variable) opts into the dashboard's **Host shell** terminal:
 the topbar terminal control opens an interactive `bash` PTY in the environment
@@ -980,9 +993,16 @@ requirement documents in Markdown (`.md`, `.markdown`), PDF (`.pdf`), Word
 including compressed diagram pages), web (`.html`, `.htm`, `.xhtml`), and XML
 (`.xml`) formats. The browser uploads the files to `POST /api/prd/discovery`
 as multipart form data with file parts named `files`; `GET
-/api/prd/discovery/{id}` returns a stored discovery. Uploads are bounded
-(at most 20 files, 20 MiB per file, 64 MiB total, 2000 extracted document
-intents) and fail closed with a named reason for unsupported or legacy
+/api/prd/discovery/{id}` returns a stored discovery. Upload is a preview:
+it verifies the proof and stores the manifest without creating any tickets or
+planner triggers. The operator then selects candidates in the board panel and
+`POST /api/prd/discovery/{id}/promote` with a JSON body
+`{"idea_ids":["…"]}` promotes only the selected candidates and returns the
+updated discovery record (at most 32 selected candidates per request; empty,
+unknown, or unverified selections are refused, and re-promoting already
+promoted ids is idempotent). Uploads are bounded (at most 20 files, 20 MiB per
+file, 64 MiB total, 2000 extracted document intents, and 512 drafted idea
+candidates) and fail closed with a named reason for unsupported or legacy
 formats (`.doc`/`.ppt`/`.xls`), empty files, corrupt archives or XML, and
 oversized inputs; rejected uploads create no manifest or tickets.
 
@@ -993,9 +1013,13 @@ artifacts, explicitly requested documentation, application assets
 (sprites/images/audio/fonts/textures/media/copy), configuration/build
 scripts, schemas, APIs/endpoints/CLI, UI screens/layouts, or data/log/report
 artifacts. Metadata and navigation rows, table headers, document-meta prose,
-narrative/lore descriptions, and purely aspirational or experiential
-statements (for example "The game MUST be fun" or "Players SHOULD feel
-immersed") are excluded. Markdown and extracted office/web/PDF text are
+narrative/lore descriptions, definitions/glossary rows, test-case (`TC-…`)
+rows, acceptance-test scenario fragments (`Scenario:`, `Given …`, `When …`,
+`Then …`), and purely aspirational or experiential statements (for example
+"The game MUST be fun" or "Players SHOULD feel immersed") are excluded;
+Markdown table rows are retained only when they carry an uppercase normative
+modal (`MUST`, `MUST NOT`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`,
+`MAY`). Markdown and extracted office/web/PDF text are
 reconstructed into logical blocks before atomization: wrapped paragraphs and
 list continuations join, blank lines keep paragraphs separate, common bullet
 markers (including Unicode bullets) are recognised, and fenced code blocks,
@@ -1006,9 +1030,10 @@ paragraph fallback apply. If no uploaded document yields a tangible intent,
 discovery refuses with a named reason before creating any manifest or idea
 ticket. Under the bestpractices requirements-to-epics
 (`vol-16-requirements-to-epics`) and story-mapping (`vol-17-story-mapping`)
-guidance, it drafts one atomic idea candidate per unique normalised retained
-requirement statement (equivalent duplicate source intents share one idea),
-so every retained document intent is covered by exactly one idea and each
+guidance, it drafts one atomic idea candidate per unique retained requirement
+statement (equivalent case/punctuation/whitespace variants deduplicate to one
+idea whose `covers` lists every matching source intent), so every retained
+document intent is covered by exactly one idea and each
 idea's intent statement equals the document statements it covers. Each idea receives
 a deterministic summarized title: Markdown table/link/emphasis/code noise,
 ID/priority columns, and normative boilerplate are stripped to a concise
@@ -1039,13 +1064,15 @@ missing/refused proof, unavailable Lean verifier, or timeout fails closed.
 The proof result (with theorem names, source bindings, and any failure
 reason) is persisted in the manifest.
 
-Only verified candidates are promoted to `idea` tickets. Each promoted ticket
-carries the idea intent as its intake goal, the covered source references
-(file, locator, intent id) as constraints, and the idea acceptance criteria
-as acceptance; it receives a reserved OpenSpec change id and triggers the
-existing planner flow so an OpenSpec proposal is drafted from it. A refused
-proof creates no tickets and returns a `prd_discovery` gate refusal with the
-unmet criteria. In the production stack the proof runs through the isolated
+Only human-selected, verified candidates are promoted to `idea` tickets (the
+upload itself creates none). Promotion iterates the selected candidates in
+manifest implementation order, skips ids already recorded as promoted, and
+creates at most 32 tickets per request. Each promoted ticket carries the idea
+intent as its intake goal, the covered source references (file, locator,
+intent id) as constraints, and the idea acceptance criteria as acceptance; it
+receives a reserved OpenSpec change id and triggers the existing planner flow
+so an OpenSpec proposal is drafted from it. A refused proof creates no tickets
+and returns a `prd_discovery` gate refusal with the unmet criteria. In the production stack the proof runs through the isolated
 Lean verifier worker socket (`UNICRON_LEAN_VERIFIER_SOCKET`, protocol kind
 `prd_discovery`) and refuses when that socket is not configured; the
 in-memory test harness injects the structural predicate verifier instead.
@@ -1057,11 +1084,14 @@ roles (`planner`, `ux_researcher`, `product_designer`, `gatekeeper`) hold a
 shared lock and may overlap on separate tickets, while mutating roles take an
 exclusive lock for the step and its apply/lifecycle/commit work; a busy
 project queues the trigger in a fair lock order instead of acknowledging and
-dropping it, rechecking ticket status after the wait. Planner work runs with
-bounded concurrency: the server starts `UNICRON_PLANNER_WORKERS` planner
-runners (default 3, maximum 4) over the planner durable consumer, all sharing
-the same project step locks and per-project `.unicron` memory mutex, while
-every other role keeps one runner. Reconcile re-derivation applies
+dropping it, rechecking ticket status after the wait. Role work runs with
+bounded per-role concurrency: the server starts `UNICRON_ROLE_WORKERS` runners
+per role over that role's durable consumer (comma-separated `role=count`
+entries; defaults are planner 3 and every other role 1, planner capped at 4
+and other roles at 8), and the legacy `UNICRON_PLANNER_WORKERS` still
+overrides only the planner. Every worker of a role shares the same project step
+locks and per-project `.unicron` memory mutex, so batched tickets no longer
+serialize behind a single runner per role. Reconcile re-derivation applies
 per-ticket/status exponential backoff (15 s base, doubling to a 6-hour cap,
 deterministic jitter, reset on status or `updated_at` change); a
 pending-queued marker suppresses immediate republishing of an unchanged ticket

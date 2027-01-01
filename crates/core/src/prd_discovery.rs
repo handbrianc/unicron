@@ -44,6 +44,9 @@ pub const MAX_PRD_FILES: usize = 20;
 pub const MAX_PRD_FILE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_PRD_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PRD_DOCUMENT_INTENTS: usize = 2000;
+pub const MAX_PRD_IDEA_CANDIDATES: usize = 512;
+/// Maximum number of idea candidates a single promotion request may select.
+pub const MAX_PRD_PROMOTE_IDEAS: usize = 32;
 const MAX_EXTRACTED_PART_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EXTRACTED_TOTAL_BYTES: usize = MAX_EXTRACTED_PART_BYTES;
 const MAX_EXTRACTED_PARTS: usize = 1024;
@@ -142,6 +145,10 @@ pub enum PrdError {
         "PRD discovery extracted too many document intents: {count} exceeds the limit of {MAX_PRD_DOCUMENT_INTENTS}"
     )]
     TooManyIntents { count: usize },
+    #[error(
+        "PRD discovery drafted too many idea candidates: {count} exceeds the limit of {MAX_PRD_IDEA_CANDIDATES}"
+    )]
+    TooManyIdeas { count: usize },
     #[error(
         "PRD discovery extracted no tangible-outcome requirement intents from the uploaded documents; requirements must request a concrete deliverable such as code behavior, tests, documentation, assets, configuration, schemas/APIs/CLI/UI, or data/log/report artifacts"
     )]
@@ -2169,6 +2176,12 @@ fn normalized_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Canonical case/punctuation/whitespace-insensitive token sequence used to
+/// group near-identical requirement statements.
+fn canonical_statement_key(text: &str) -> String {
+    normalized_words(text).join(" ")
+}
+
 fn word_has_root(word: &str, root: &str) -> bool {
     word == root || (root.len() >= 4 && word.starts_with(root))
 }
@@ -2306,6 +2319,56 @@ fn table_row_is_metadata(statement: &str) -> bool {
     meaningful
         .first()
         .is_some_and(|first| is_metadata_key(first))
+}
+
+fn table_raw_cells(statement: &str) -> Vec<&str> {
+    statement
+        .split('|')
+        .map(str::trim)
+        .filter(|cell| !cell.is_empty())
+        .collect()
+}
+
+fn is_markdown_table_row(statement: &str) -> bool {
+    statement.contains('|') && table_raw_cells(statement).len() >= 2
+}
+
+fn has_table_normative_modal(statement: &str) -> bool {
+    let cleaned = clean_inline_markdown(statement);
+    cleaned
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| matches!(token, "MUST" | "SHALL" | "SHOULD" | "MAY"))
+}
+
+/// Rejects non-deliverable Markdown table rows: test-case rows (`TC-…` in the
+/// first raw cell) and definition/fact/glossary rows that carry no uppercase
+/// normative modal (`MUST`, `MUST NOT`, `SHALL`, `SHALL NOT`, `SHOULD`,
+/// `SHOULD NOT`, `MAY`).
+fn is_non_deliverable_table_row(statement: &str) -> bool {
+    if !is_markdown_table_row(statement) {
+        return false;
+    }
+    if let Some(first) = table_raw_cells(statement).first() {
+        let first = first
+            .trim()
+            .trim_matches(|c: char| matches!(c, '*' | '_' | '`'))
+            .trim();
+        if first.to_ascii_uppercase().starts_with("TC-") {
+            return true;
+        }
+    }
+    !has_table_normative_modal(statement)
+}
+
+/// Rejects acceptance-test scenario/spec fragments outright.
+fn is_scenario_fragment(statement: &str) -> bool {
+    let cleaned = clean_inline_markdown(statement);
+    let lower = cleaned.to_ascii_lowercase();
+    lower == "scenario"
+        || lower.starts_with("scenario:")
+        || lower.starts_with("given ")
+        || lower.starts_with("when ")
+        || lower.starts_with("then ")
 }
 
 fn is_navigation_or_metadata_statement(statement: &str, cleaned: &str, words: &[String]) -> bool {
@@ -2782,6 +2845,9 @@ pub fn is_tangible_outcome(statement: &str) -> bool {
     }
     let words = normalized_words(&cleaned);
     if words.is_empty() {
+        return false;
+    }
+    if is_non_deliverable_table_row(trimmed) || is_scenario_fragment(trimmed) {
         return false;
     }
     if is_navigation_or_metadata_statement(trimmed, &cleaned, &words) {
@@ -3776,17 +3842,18 @@ fn implementation_band(statement: &str) -> u8 {
 /// Drafts atomic idea candidates partitioning the document intents.
 pub fn draft_atomic_ideas(intents: &[DocumentIntent]) -> Vec<IdeaCandidate> {
     let mut groups: Vec<(String, Vec<String>, usize)> = Vec::new();
-    let mut index_by_statement: HashMap<String, usize> = HashMap::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
     for intent in intents {
         let statement = normalize_ws(&intent.statement);
         if statement.is_empty() || !is_tangible_outcome(&statement) {
             continue;
         }
-        match index_by_statement.get(&statement).copied() {
+        let key = canonical_statement_key(&statement);
+        match index_by_key.get(&key).copied() {
             Some(index) => groups[index].1.push(intent.id.clone()),
             None => {
                 let source_order = groups.len();
-                index_by_statement.insert(statement.clone(), source_order);
+                index_by_key.insert(key, source_order);
                 groups.push((statement, vec![intent.id.clone()], source_order));
             }
         }
@@ -4015,6 +4082,9 @@ pub fn prepare_discovery(
         return Err(PrdError::NoTangibleIntents);
     }
     let ideas = draft_atomic_ideas(&document_intents);
+    if ideas.len() > MAX_PRD_IDEA_CANDIDATES {
+        return Err(PrdError::TooManyIdeas { count: ideas.len() });
+    }
     let guideline_documents = if guideline_documents.is_empty() {
         resolve_guideline_documents(None)
     } else {
@@ -4051,6 +4121,12 @@ pub fn coverage_gaps(manifest: &PrdDiscoveryManifest) -> Vec<String> {
     }
     if manifest.ideas.is_empty() {
         gaps.push("no idea candidates were drafted from the document intents".to_string());
+    }
+    if manifest.ideas.len() > MAX_PRD_IDEA_CANDIDATES {
+        gaps.push(format!(
+            "the discovery manifest declares {} idea candidates, exceeding the limit of {MAX_PRD_IDEA_CANDIDATES}",
+            manifest.ideas.len()
+        ));
     }
     let mut intent_ids = HashSet::new();
     for intent in &manifest.document_intents {
@@ -4091,7 +4167,9 @@ pub fn coverage_gaps(manifest: &PrdDiscoveryManifest) -> Vec<String> {
                     idea.id
                 )),
                 Some(intent) => {
-                    if intent.statement != idea.intent {
+                    if canonical_statement_key(&intent.statement)
+                        != canonical_statement_key(&idea.intent)
+                    {
                         gaps.push(format!(
                             "idea `{}` intent statement does not match covered document intent `{covered}`",
                             idea.id
@@ -4493,6 +4571,12 @@ pub fn validate_sources_and_intents(
     if manifest.sources.is_empty() {
         return Err("manifest records no source documents".to_string());
     }
+    if manifest.ideas.len() > MAX_PRD_IDEA_CANDIDATES {
+        return Err(format!(
+            "manifest declares {} idea candidates, exceeding the limit of {MAX_PRD_IDEA_CANDIDATES}",
+            manifest.ideas.len()
+        ));
+    }
     let dir = resolve_existing_discovery_dir(project_root, discovery_id)?;
     let mut source_ids = HashSet::new();
     let mut recomputed_intents = Vec::new();
@@ -4594,28 +4678,31 @@ fn generate_prd_evidence_module(
     );
     // Resolve each distinct non-empty statement string to a numeric statement
     // id once in the trusted generator. The kernel proof also checks the
-    // covered document statement string against the idea intent string, so the
-    // statement-id comparison is an indexed binding rather than a substitute
-    // for statement equality.
-    let mut statement_ids: HashMap<&str, usize> = HashMap::new();
+    // covered document canonical statement string against the idea intent
+    // canonical string, so the statement-id comparison is an indexed binding
+    // rather than a substitute for statement equality.
+    let mut statement_ids: HashMap<String, usize> = HashMap::new();
     let mut next_statement_id = 1usize;
     for intent in intents {
-        if !intent.statement.is_empty() && !statement_ids.contains_key(intent.statement.as_str()) {
-            statement_ids.insert(intent.statement.as_str(), next_statement_id);
+        let key = canonical_statement_key(&intent.statement);
+        if !key.is_empty() && !statement_ids.contains_key(&key) {
+            statement_ids.insert(key, next_statement_id);
             next_statement_id += 1;
         }
     }
     for idea in ideas {
-        if !idea.intent.is_empty() && !statement_ids.contains_key(idea.intent.as_str()) {
-            statement_ids.insert(idea.intent.as_str(), next_statement_id);
+        let key = canonical_statement_key(&idea.intent);
+        if !key.is_empty() && !statement_ids.contains_key(&key) {
+            statement_ids.insert(key, next_statement_id);
             next_statement_id += 1;
         }
     }
     let statement_id_of = |statement: &str| -> usize {
-        if statement.is_empty() {
+        let key = canonical_statement_key(statement);
+        if key.is_empty() {
             0
         } else {
-            statement_ids.get(statement).copied().unwrap_or(0)
+            statement_ids.get(&key).copied().unwrap_or(0)
         }
     };
     let index_by_old_id: HashMap<&str, (usize, usize)> = intents
@@ -5272,6 +5359,92 @@ mod tests {
                 "expected non-tangible rejection for: {statement}"
             );
         }
+    }
+
+    #[test]
+    fn tangible_outcome_classifier_filters_table_scenario_and_glossary_fragments() {
+        for statement in [
+            "| INP-01 | The input API MUST accept directional events. | MUST |",
+            "| G-01 | **Collect ghost behaviors** in a table | MUST |",
+            "| INP-02 | The input API SHALL accept directional events. | SHALL |",
+            "| INP-03 | The input API SHOULD accept directional events. | SHOULD |",
+            "| INP-04 | The input API MAY accept directional events. | MAY |",
+            "| INP-05 | The input API MUST NOT drop directional events. | MUST NOT |",
+            "- The QA suite MUST verify every requirement with deterministic tests.",
+            "The system SHALL ingest XML requirements.",
+        ] {
+            assert!(
+                is_tangible_outcome(statement),
+                "expected deliverable requirement: {statement}"
+            );
+        }
+
+        for statement in [
+            "| Step (half-tick gameplay step) | A single game update advances movement and timers. |",
+            "| waka-core | Rust library implementing the core simulation engine. |",
+            "| Energizer | P |",
+            "| TC-GHO-15 | [V1] | 0xFF | The system SHALL chase the player |",
+            "| TC-001 | Verify the system MUST render the screen |",
+            "Scenario: player moves right",
+            "Scenario: The system MUST render a screen",
+            "scenario: lowercase scenario fragment",
+            "Given a verified discovery",
+            "given a verified discovery",
+            "When the user clicks start",
+            "when the user clicks start",
+            "Then the screen updates",
+            "then the screen updates",
+            "- Scenario: bulleted acceptance fragment",
+        ] {
+            assert!(
+                !is_tangible_outcome(statement),
+                "expected rejection for: {statement}"
+            );
+        }
+    }
+
+    #[test]
+    fn drafting_deduplicates_case_punctuation_and_whitespace_variants() {
+        let intents = vec![
+            intent("i-a", "The system MUST persist session state."),
+            intent("i-b", "the system must persist session state"),
+            intent("i-c", "The system MUST persist session-state!"),
+            intent("i-d", "The system SHALL log audit events."),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        assert_eq!(ideas.len(), 2, "{ideas:?}");
+        let merged = ideas
+            .iter()
+            .find(|idea| idea.covers.iter().any(|cover| cover == "i-a"))
+            .expect("merged idea");
+        assert_eq!(merged.intent, "The system MUST persist session state.");
+        assert_eq!(merged.covers, vec!["i-a", "i-b", "i-c"]);
+        let other = ideas
+            .iter()
+            .find(|idea| idea.covers.iter().any(|cover| cover == "i-d"))
+            .expect("other idea");
+        assert_eq!(other.covers, vec!["i-d"]);
+        let manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-dedupe".to_string(),
+            sources: vec![SourceDocument {
+                id: "src-01".to_string(),
+                filename: "prd.md".to_string(),
+                stored_path: "sources/01-prd.md".to_string(),
+                format: SourceFormat::Markdown,
+                sha256: "x".to_string(),
+                byte_len: 1,
+            }],
+            guideline_documents: resolve_guideline_documents(None),
+            document_intents: intents,
+            ideas,
+            proof: None,
+            created_tickets: Vec::new(),
+        };
+        assert!(
+            coverage_gaps(&manifest).is_empty(),
+            "{:?}",
+            coverage_gaps(&manifest)
+        );
     }
 
     #[test]
@@ -6515,7 +6688,7 @@ mod tests {
         };
         let root = tempfile::tempdir().unwrap();
         let bytes: Vec<u8> = (1..=600)
-            .map(|i| format!("- Requirement {i} SHALL be verified.\n"))
+            .map(|i| format!("- Requirement {} SHALL be verified.\n", i % 60))
             .collect::<String>()
             .into_bytes();
         let files = vec![PrdFile {
@@ -6524,6 +6697,7 @@ mod tests {
         }];
         let prepared = prepare_discovery("prd-600", files, Vec::new()).unwrap();
         assert_eq!(prepared.manifest.document_intents.len(), 600);
+        assert_eq!(prepared.manifest.ideas.len(), 60);
         for stored in &prepared.source_files {
             write_discovery_source(root.path(), "prd-600", &stored.stored_path, &stored.bytes)
                 .unwrap();
@@ -6536,7 +6710,7 @@ mod tests {
             result.error, result.output
         );
         assert_eq!(result.document_intents, 600);
-        assert_eq!(result.ideas, 600);
+        assert_eq!(result.ideas, 60);
     }
 
     #[test]
@@ -6620,7 +6794,7 @@ mod tests {
     }
 
     #[test]
-    fn raised_intent_limit_accepts_large_discovery_and_refuses_beyond_bound() {
+    fn candidate_cap_accepts_at_limit_and_refuses_above_it() {
         let markdown = |count: usize| -> Vec<u8> {
             (1..=count)
                 .map(|i| {
@@ -6631,23 +6805,51 @@ mod tests {
                 .collect::<String>()
                 .into_bytes()
         };
-        let prepared = prepare_discovery(
-            "prd-1809",
+        let at_limit = prepare_discovery(
+            "prd-at-cap",
             vec![PrdFile {
                 filename: "prd.md".to_string(),
-                bytes: markdown(1809),
+                bytes: markdown(MAX_PRD_IDEA_CANDIDATES),
             }],
             Vec::new(),
         )
         .unwrap();
-        assert_eq!(prepared.manifest.document_intents.len(), 1809);
-        assert_eq!(prepared.manifest.ideas.len(), 1809);
+        assert_eq!(
+            at_limit.manifest.document_intents.len(),
+            MAX_PRD_IDEA_CANDIDATES
+        );
+        assert_eq!(at_limit.manifest.ideas.len(), MAX_PRD_IDEA_CANDIDATES);
 
         let err = prepare_discovery(
-            "prd-too-many",
+            "prd-over-cap",
             vec![PrdFile {
                 filename: "prd.md".to_string(),
-                bytes: markdown(MAX_PRD_DOCUMENT_INTENTS + 1),
+                bytes: markdown(MAX_PRD_IDEA_CANDIDATES + 1),
+            }],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, PrdError::TooManyIdeas { count } if *count == MAX_PRD_IDEA_CANDIDATES + 1),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains(&format!("limit of {MAX_PRD_IDEA_CANDIDATES}")),
+            "{err}"
+        );
+
+        // The intent bound still refuses an upload before drafting ideas, even
+        // when the repeated statements would collapse below the idea cap.
+        let repeated: Vec<u8> = (0..=MAX_PRD_DOCUMENT_INTENTS)
+            .map(|_| "- Requirement SHALL be verified with deterministic tests.\n")
+            .collect::<String>()
+            .into_bytes();
+        let err = prepare_discovery(
+            "prd-too-many-intents",
+            vec![PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: repeated,
             }],
             Vec::new(),
         )

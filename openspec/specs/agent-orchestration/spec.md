@@ -1171,10 +1171,12 @@ lifecycle, and commit work. A role runner whose trigger needs a busy lock SHALL
 wait in the fair lock queue without acknowledging-and-dropping the trigger,
 rechecking the ticket status after acquiring the lock. Project memory/lookup
 materialization writes are serialized per project across concurrent artifact
-steps. The server SHALL run a bounded number of planner workers over the
-planner durable queue consumer (default 3, configurable via
-`UNICRON_PLANNER_WORKERS`, hard maximum 4) sharing the same project step
-locks; every other role runs one worker.
+steps. The server SHALL run a bounded, configurable number of workers per role over
+each role's durable queue consumer: defaults are planner 3 and every other role
+1, overridable with `UNICRON_ROLE_WORKERS` (`role=count` entries; planner hard
+maximum 4, other roles hard maximum 8). The legacy `UNICRON_PLANNER_WORKERS`
+remains accepted and takes precedence for the planner role. Every worker of a
+role shares the same project step locks and per-project memory mutex.
 
 #### Scenario: Concurrent ticket waits instead of mutating a project mid-step
 
@@ -1212,18 +1214,23 @@ locks; every other role runs one worker.
 - **THEN** the runner rechecks the ticket, skips the stale trigger, and records
   no step events
 
-#### Scenario: Bounded planner workers share the artifact lane
+#### Scenario: Bounded per-role workers share the artifact lane
 
-- **WHEN** the server starts with `UNICRON_PLANNER_WORKERS` set within 1..=4
-- **THEN** it starts that many planner runners over the planner durable
-  consumer sharing one project step lock set, so planner sessions overlap
-  under shared read locks while mutating roles still wait for an exclusive
-  lock
+- **WHEN** the server starts with `UNICRON_ROLE_WORKERS` naming counts within
+  bounds (planner 1..=4, other roles 1..=8), or with the legacy
+  `UNICRON_PLANNER_WORKERS` set within 1..=4
+- **THEN** it starts the resolved number of runners per role over that role's
+  durable consumer sharing one project step lock set, so artifact sessions
+  overlap under shared read locks up to the configured pool while mutating
+  roles still wait for an exclusive lock
 
-#### Scenario: Planner worker bound refused
+#### Scenario: Role worker bound refused
 
-- **WHEN** `UNICRON_PLANNER_WORKERS` is unparsable, zero, or greater than 4
-- **THEN** startup refuses with an error naming `UNICRON_PLANNER_WORKERS`
+- **WHEN** `UNICRON_ROLE_WORKERS` is malformed, unknown, duplicated, or names a
+  count outside the role's bound, or the legacy `UNICRON_PLANNER_WORKERS` is
+  unparsable, zero, or greater than 4
+- **THEN** startup refuses with an error naming the violating variable and the
+  offending role or value
 
 ### Requirement: Archived change inputs resolve past residual active directories
 

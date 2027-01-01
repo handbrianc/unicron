@@ -14,18 +14,20 @@
 //!
 //! Deployment knobs are environment-only and resolved before any backing
 //! service is touched: `UNICRON_PG_MAX_CONNECTIONS`,
-//! `UNICRON_RUNNER_POLL_MS`, `UNICRON_PLANNER_WORKERS` (bounded planner
-//! worker count), and `UNICRON_TERMINAL` (opt-in host terminal, disabled
-//! unless explicitly enabled). An unparsable or zero value refuses startup
-//! naming the variable.
+//! `UNICRON_RUNNER_POLL_MS`, `UNICRON_ROLE_WORKERS` (per-role `role=count`
+//! worker overrides), the legacy `UNICRON_PLANNER_WORKERS` (bounded planner
+//! worker count, applied last and winning for the planner), and
+//! `UNICRON_TERMINAL` (opt-in host terminal, disabled unless explicitly
+//! enabled). An unparsable or zero value refuses startup naming the variable.
 //!
 //! What runs beside the board:
 //!
 //! - the transcript mirror (binds runner sessions by title into the session
 //!   store and persists their transcripts),
-//! - one [`RoleRunner`] per role over its durable NATS consumer
-//!   (`factory.ticket.*.trigger.<role>`); the planner role spawns its bounded
-//!   worker count over the same consumer, every other role one worker,
+//! - one [`RoleRunner`] per role worker over its role's durable NATS consumer
+//!   (`factory.ticket.*.trigger.<role>`); each role spawns its resolved worker
+//!   count (planner default 3 bounded to 4, other roles default 1 bounded to
+//!   8) over the same per-role consumer,
 //! - the NATS → board bridge (the orchestrator's domain events on
 //!   `factory.ticket.<id>.<event>` become board refetch hints),
 //! - the reconcile loop: failed steps are never re-published by the runner
@@ -50,8 +52,8 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use tracing::{debug, error, info, warn};
 use unicron_config::{
-    BestPracticesProvider, Config, ProcessEnv, ROLES, Role, SidecarSourceProvider, ValueSource,
-    load_sidecar, pg_max_connections, planner_workers, runner_poll_ms,
+    BestPracticesProvider, Config, ProcessEnv, ROLES, SidecarSourceProvider, ValueSource,
+    load_sidecar, pg_max_connections, role_workers, runner_poll_ms,
     terminal_enabled as resolve_terminal_enabled,
 };
 use unicron_core::gate::{
@@ -298,7 +300,7 @@ pub async fn start(
     // error naming the variable.
     let max_connections = pg_max_connections(&ProcessEnv)?;
     let poll_interval = runner_poll_ms(&ProcessEnv, DEFAULT_RUNNER_POLL_MS)?;
-    let planner_worker_count = planner_workers(&ProcessEnv)?;
+    let role_worker_counts = role_workers(&ProcessEnv)?;
     let terminal_enabled = resolve_terminal_enabled(&ProcessEnv)?;
     let terminal_allowed_hosts = crate::state::terminal_host_allowlist(config);
     let sidecar = load_sidecar(config.sidecar_source())
@@ -535,18 +537,14 @@ pub async fn start(
         .await
         .map_err(|error| anyhow::anyhow!("connecting the event fan-out: {error}"))?;
     for role in ROLES {
-        let workers = if role == Role::Planner {
-            planner_worker_count
-        } else {
-            1
-        };
+        let workers = role_worker_counts.for_role(role);
         let queue = NatsWorkQueue::connect(nats_url, role)
             .await
             .map_err(|error| anyhow::anyhow!("connecting the {role} work queue: {error}"))?;
         for _ in 0..workers {
             // Each worker clones the same durable consumer handle (concurrent
-            // pull batches) and the shared `RunnerOptions`, so every planner
-            // worker shares the same `Arc<ProjectStepLocks>`.
+            // pull batches) and the shared `RunnerOptions`, so every worker of
+            // the role shares the same `Arc<ProjectStepLocks>`.
             let repo = PgTicketRepository::new(pool.clone());
             let gateway =
                 OpenCodeSessionGateway::new((*services.client).clone(), gateway_fallback.clone());

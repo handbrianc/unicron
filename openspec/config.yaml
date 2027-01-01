@@ -134,8 +134,12 @@ context: |
   - Runtime tuning knobs are environment-only (no file sections), following
     the `UNICRON_RECONCILE_MS` idiom: `UNICRON_PG_MAX_CONNECTIONS` (Postgres
     connection-pool size, default 5), `UNICRON_RUNNER_POLL_MS` (role-runner
-    poll interval in ms, default 250), and `UNICRON_PLANNER_WORKERS` (bounded
-    planner worker count, default 3, accepted 1..=4). Unlike the reconcile
+    poll interval in ms, default 250), `UNICRON_ROLE_WORKERS` (comma-separated
+    `role=count` per-role worker pools; defaults planner 3, other roles 1;
+    planner bounded 1..=4, other roles 1..=8; malformed/unknown/duplicate/
+    out-of-range entries refuse startup naming the variable and role/value),
+    and legacy `UNICRON_PLANNER_WORKERS` (planner-only, default 3, accepted
+    1..=4; when set it takes precedence for the planner). Unlike the reconcile
     knob, an unparsable value (or zero for the positive-integer knobs, or
     planner workers > 4) refuses startup naming the variable.
     `UNICRON_PLANNER_MODEL` is a role-scoped model env override that beats
@@ -960,6 +964,26 @@ context: |
     intents; retained intents are renumbered per source, drafted, and Lean-
     verified consistently over stored bytes, with a named refusal when an
     upload has no tangible intents.
+
+  - PRD preview promotion and per-role worker pools
+    (prd-preview-and-role-workers): `UNICRON_ROLE_WORKERS` generalizes the
+    planner-only knob to per-role worker pools resolved by `RoleWorkers`
+    (planner capped 4, other roles capped 8, defaults planner 3/rest 1,
+    legacy `UNICRON_PLANNER_WORKERS` still wins for planner) and the server
+    spawns each role's resolved worker count over its durable consumer sharing
+    project step locks. PRD discovery filters non-deliverable table rows
+    (non-normative/definition/glossary/`TC-` rows) and scenario fragments
+    (`Scenario:`/`Given`/`When`/`Then`), deduplicates candidates by canonical
+    case/punctuation/whitespace-insensitive statement tokens (merging
+    `covers`), caps candidates at `MAX_PRD_IDEA_CANDIDATES=512` (fail-closed
+    `TooManyIdeas`), and upload is preview-only (`POST /api/prd/discovery`
+    stores a verified manifest with no tickets/triggers). Human-selected ids
+    are promoted via `POST /api/prd/discovery/{id}/promote` with JSON
+    `{ "idea_ids": [...] }` (non-empty, known, at most
+    `MAX_PRD_PROMOTE_IDEAS=32` per request, manifest order, idempotent skip
+    of already promoted candidates, verified-proof gate). The board PRD panel
+    lists selectable candidate checkboxes with promoted state and a
+    promote-selected action.
 
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.

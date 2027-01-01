@@ -122,6 +122,16 @@ services:
       # reasoning effort; other roles keep UNICRON_DEFAULT_MODEL / the baked
       # default. Unset or empty keeps the baked [roles.planner] model.
       UNICRON_PLANNER_MODEL: ${UNICRON_PLANNER_MODEL:-}
+      # Generic per-role worker concurrency: comma-separated role=count pairs
+      # (for example planner=4,product_designer=4,gatekeeper=4,implementer=2).
+      # Unset keeps the built-in defaults (planner 3, other roles 1).
+      UNICRON_ROLE_WORKERS: ${UNICRON_ROLE_WORKERS:-}
+      # Legacy planner-only knob kept for compatibility; when set it wins for
+      # the planner role (bounded 1..=4).
+      UNICRON_PLANNER_WORKERS: ${UNICRON_PLANNER_WORKERS:-}
+      # Postgres connection-pool size; size it for the role worker pools so
+      # concurrent role runners do not queue on a tiny pool.
+      UNICRON_PG_MAX_CONNECTIONS: ${UNICRON_PG_MAX_CONNECTIONS:-}
       # Opt-in host terminal (`/api/terminal` + dashboard panel): disabled
       # unless set to 1/true/yes/on. When enabled the terminal runs bash
       # inside this app container as the configured host user and grants

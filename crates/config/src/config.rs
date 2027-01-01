@@ -11,11 +11,15 @@
 //! Deployment knobs that are environment-only (there is no file section for
 //! them, like `UNICRON_RECONCILE_MS`): `UNICRON_PG_MAX_CONNECTIONS` (Postgres
 //! pool size), `UNICRON_RUNNER_POLL_MS` (role-runner poll interval),
-//! `UNICRON_PLANNER_WORKERS` (bounded planner concurrency, default 3, range
-//! 1..=4), `UNICRON_TERMINAL` (opt-in host terminal, disabled
-//! by default), and `UNICRON_TERMINAL_ALLOWED_HOSTS` (extra trusted Host/Origin
-//! hosts beyond loopback defaults); an unparsable value for any is a startup
-//! error naming the variable.
+//! `UNICRON_PLANNER_WORKERS` (legacy bounded planner concurrency, default 3,
+//! range 1..=4), `UNICRON_ROLE_WORKERS` (comma-separated `role=count`
+//! per-role concurrency overrides; non-planner roles default to 1 and are
+//! bounded to 1..=8, the planner stays bounded to 1..=4, and the legacy
+//! planner variable wins for the planner when both are set), `UNICRON_TERMINAL`
+//! (opt-in host terminal, disabled by default), and
+//! `UNICRON_TERMINAL_ALLOWED_HOSTS` (extra trusted Host/Origin hosts beyond
+//! loopback defaults); an unparsable value for any is a startup error naming
+//! the variable.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -65,15 +69,32 @@ pub const ENV_DEFAULT_MODEL: &str = "UNICRON_DEFAULT_MODEL";
 /// Empty means unset.
 pub const ENV_PLANNER_MODEL: &str = "UNICRON_PLANNER_MODEL";
 
-/// Environment knob for bounded planner concurrency (number of planner
+/// Legacy environment knob for bounded planner concurrency (number of planner
 /// role-runner workers over the planner durable consumer). Environment-only;
-/// default [`DEFAULT_PLANNER_WORKERS`], accepted range 1..=[`MAX_PLANNER_WORKERS`].
-/// Unparsable, zero, or over-limit values refuse startup naming the variable.
+/// default [`DEFAULT_PLANNER_WORKERS`], accepted range
+/// 1..=[`MAX_PLANNER_WORKERS`]. Unparsable, zero, or over-limit values refuse
+/// startup naming the variable. When [`ENV_ROLE_WORKERS`] also sets the
+/// planner, this legacy variable is applied last and wins for the planner.
 pub const ENV_PLANNER_WORKERS: &str = "UNICRON_PLANNER_WORKERS";
 /// Default number of planner role-runner workers.
 pub const DEFAULT_PLANNER_WORKERS: usize = 3;
 /// Hard maximum number of planner role-runner workers.
 pub const MAX_PLANNER_WORKERS: usize = 4;
+
+/// Environment knob for per-role runner concurrency: comma-separated
+/// `role=count` pairs (for example
+/// `planner=4,product_designer=4,gatekeeper=3,implementer=2,ux_researcher=2`).
+/// Whitespace around entries, roles, and counts is trimmed; empty/unset means
+/// no overrides. Unknown roles, malformed entries, missing counts,
+/// non-integer or zero counts, duplicate roles, and out-of-range counts refuse
+/// startup naming the variable and the offending role/value. Planner entries
+/// are bounded to `1..=MAX_PLANNER_WORKERS`; every other role to
+/// `1..=MAX_ROLE_WORKERS`.
+pub const ENV_ROLE_WORKERS: &str = "UNICRON_ROLE_WORKERS";
+/// Hard maximum worker count for any non-planner role.
+pub const MAX_ROLE_WORKERS: usize = 8;
+/// Default worker count for every role other than the planner.
+const DEFAULT_ROLE_WORKERS: usize = 1;
 
 /// Environment knob for the Postgres connection-pool size. Environment-only
 /// (there is no `unicron.toml` section for it); the built-in default is
@@ -894,6 +915,119 @@ pub fn pg_max_connections(env: &dyn EnvSource) -> Result<u32, ConfigError> {
     Ok(parsed)
 }
 
+/// Resolved per-role worker counts for the orchestrator's role runners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleWorkers {
+    counts: [usize; ROLES.len()],
+}
+
+impl Default for RoleWorkers {
+    fn default() -> Self {
+        let mut counts = [DEFAULT_ROLE_WORKERS; ROLES.len()];
+        counts[role_index(Role::Planner)] = DEFAULT_PLANNER_WORKERS;
+        Self { counts }
+    }
+}
+
+impl RoleWorkers {
+    /// Worker count resolved for `role`.
+    pub fn for_role(&self, role: Role) -> usize {
+        self.counts[role_index(role)]
+    }
+
+    fn set(&mut self, role: Role, count: usize) {
+        self.counts[role_index(role)] = count;
+    }
+}
+
+fn role_index(role: Role) -> usize {
+    ROLES
+        .iter()
+        .position(|candidate| *candidate == role)
+        .expect("ROLES lists every role")
+}
+
+fn max_workers_for_role(role: Role) -> usize {
+    if matches!(role, Role::Planner) {
+        MAX_PLANNER_WORKERS
+    } else {
+        MAX_ROLE_WORKERS
+    }
+}
+
+fn apply_role_worker_overrides(env: &dyn EnvSource) -> Result<RoleWorkers, ConfigError> {
+    let mut workers = RoleWorkers::default();
+    let Some(raw) = env.get(ENV_ROLE_WORKERS) else {
+        return Ok(workers);
+    };
+    if raw.trim().is_empty() {
+        return Ok(workers);
+    }
+    let mut seen = [false; ROLES.len()];
+    for entry in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let Some((role_name, count_raw)) = entry.split_once('=') else {
+            return Err(ConfigError::Invalid(format!(
+                "`{ENV_ROLE_WORKERS}` entry `{entry}` is malformed: expected `role=count`"
+            )));
+        };
+        let role_name = role_name.trim();
+        let count_raw = count_raw.trim();
+        let Some(role) = Role::parse(role_name) else {
+            return Err(ConfigError::Invalid(format!(
+                "`{ENV_ROLE_WORKERS}` names unknown role `{role_name}` in entry `{entry}`"
+            )));
+        };
+        let index = role_index(role);
+        if seen[index] {
+            return Err(ConfigError::Invalid(format!(
+                "`{ENV_ROLE_WORKERS}` duplicates role `{role_name}` in entry `{entry}`"
+            )));
+        }
+        seen[index] = true;
+        if count_raw.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "`{ENV_ROLE_WORKERS}` entry `{entry}` is missing a worker count: expected \
+                 `{role_name}=<count>`"
+            )));
+        }
+        let count = count_raw.parse::<usize>().map_err(|_| {
+            ConfigError::Invalid(format!(
+                "`{ENV_ROLE_WORKERS}` value `{count_raw}` for role `{role_name}` is not an integer"
+            ))
+        })?;
+        let max = max_workers_for_role(role);
+        if count == 0 || count > max {
+            return Err(ConfigError::Invalid(format!(
+                "`{ENV_ROLE_WORKERS}` value `{count_raw}` for role `{role_name}` is outside the \
+                 accepted range 1..={max}"
+            )));
+        }
+        workers.set(role, count);
+    }
+    Ok(workers)
+}
+
+/// Resolves every role's worker count from the environment.
+///
+/// Starts from the defaults (planner [`DEFAULT_PLANNER_WORKERS`], every other
+/// role 1), applies [`ENV_ROLE_WORKERS`] `role=count` overrides, then applies
+/// the legacy [`ENV_PLANNER_WORKERS`] knob for the planner last so existing
+/// deployments keep exact precedence and validation/error messages. Planner
+/// entries in either variable are bounded to `1..=MAX_PLANNER_WORKERS`; every
+/// other role to `1..=MAX_ROLE_WORKERS`.
+pub fn role_workers(env: &dyn EnvSource) -> Result<RoleWorkers, ConfigError> {
+    let mut workers = apply_role_worker_overrides(env)?;
+    if env.get(ENV_PLANNER_WORKERS).is_some() {
+        let planner = planner_workers(env)?;
+        workers.set(Role::Planner, planner);
+    }
+    Ok(workers)
+}
+
 /// The bounded planner worker count: `UNICRON_PLANNER_WORKERS` when set (and
 /// non-empty), else [`DEFAULT_PLANNER_WORKERS`]. The accepted range is
 /// `1..=MAX_PLANNER_WORKERS`; an unparsable, zero, or over-limit value is a
@@ -1469,6 +1603,191 @@ source = \"/tmp/bestpractices\"
         }
     }
 
+    #[test]
+    fn role_workers_defaults_and_empty_knobs() {
+        let defaults = role_workers(&StaticEnv(&[])).expect("unset");
+        assert_eq!(defaults.for_role(Role::Planner), DEFAULT_PLANNER_WORKERS);
+        for role in ROLES {
+            if role != Role::Planner {
+                assert_eq!(defaults.for_role(role), 1, "{role}");
+            }
+        }
+        assert_eq!(defaults, RoleWorkers::default());
+
+        // Empty or whitespace-only values mean no overrides.
+        for env in [
+            StaticEnv(&[(ENV_ROLE_WORKERS, "")]),
+            StaticEnv(&[(ENV_ROLE_WORKERS, ""), (ENV_PLANNER_WORKERS, "")]),
+        ] {
+            assert_eq!(
+                role_workers(&env).expect("empty role workers"),
+                RoleWorkers::default()
+            );
+        }
+        assert_eq!(
+            role_workers(&OneEnv(ENV_ROLE_WORKERS, "   ")).expect("whitespace"),
+            RoleWorkers::default()
+        );
+    }
+
+    #[test]
+    fn role_workers_accepts_valid_overrides_including_all_roles() {
+        let resolved = role_workers(&StaticEnv(&[(
+            ENV_ROLE_WORKERS,
+            "planner=4,product_designer=4,gatekeeper=3,implementer=2,ux_researcher=2",
+        )]))
+        .expect("example override");
+        assert_eq!(resolved.for_role(Role::Planner), 4);
+        assert_eq!(resolved.for_role(Role::ProductDesigner), 4);
+        assert_eq!(resolved.for_role(Role::Gatekeeper), 3);
+        assert_eq!(resolved.for_role(Role::Implementer), 2);
+        assert_eq!(resolved.for_role(Role::UxResearcher), 2);
+        assert_eq!(resolved.for_role(Role::FrontendEngineer), 1);
+
+        // Every role can be overridden, up to each role's accepted maximum.
+        let mut entries = Vec::new();
+        let mut expected = Vec::new();
+        for (position, role) in ROLES.into_iter().enumerate() {
+            let count = if role == Role::Planner {
+                MAX_PLANNER_WORKERS
+            } else {
+                (position % MAX_ROLE_WORKERS) + 1
+            };
+            entries.push(format!("{role}={count}"));
+            expected.push((role, count));
+        }
+        let raw = entries.join(",");
+        let resolved = role_workers(&OneEnv(ENV_ROLE_WORKERS, &raw)).expect("all roles");
+        for (role, count) in expected {
+            assert_eq!(resolved.for_role(role), count, "{role}");
+        }
+
+        // Whitespace around entries, role names, and counts is trimmed.
+        let resolved = role_workers(&StaticEnv(&[(
+            ENV_ROLE_WORKERS,
+            " planner = 2 , ux_researcher = 5 , implementer = 8 ",
+        )]))
+        .expect("whitespace");
+        assert_eq!(resolved.for_role(Role::Planner), 2);
+        assert_eq!(resolved.for_role(Role::UxResearcher), 5);
+        assert_eq!(resolved.for_role(Role::Implementer), 8);
+        assert_eq!(resolved.for_role(Role::Gatekeeper), 1);
+    }
+
+    #[test]
+    fn role_workers_refuses_duplicates_unknown_malformed_and_out_of_range() {
+        // Duplicate entries (including with surrounding whitespace) refuse
+        // startup naming the variable and offending role/value.
+        for raw in [
+            "implementer=2,implementer=3",
+            " implementer = 2 , implementer = 3 ",
+        ] {
+            let error = role_workers(&OneEnv(ENV_ROLE_WORKERS, raw)).expect_err("duplicate");
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(ENV_ROLE_WORKERS), "{message}");
+            assert!(message.contains("implementer"), "{message}");
+            assert!(message.contains('3'), "{message}");
+        }
+
+        // Unknown role and malformed entries name the variable and the
+        // offending text.
+        for (raw, offending) in [
+            ("reviewer=2", "reviewer"),
+            ("implementer=2,reviewer=2", "reviewer"),
+            ("planner", "planner"),
+            ("planner=2=3", "2=3"),
+            ("=2", "=2"),
+        ] {
+            let error = role_workers(&OneEnv(ENV_ROLE_WORKERS, raw)).expect_err(offending);
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(ENV_ROLE_WORKERS), "{message}");
+            assert!(message.contains(offending), "{message}");
+        }
+
+        // Missing count and non-integer counts name the variable, role, and
+        // offending value.
+        for (raw, role, value) in [
+            ("planner=", "planner", "planner="),
+            ("planner=abc", "planner", "abc"),
+            ("implementer=two", "implementer", "two"),
+        ] {
+            let error = role_workers(&OneEnv(ENV_ROLE_WORKERS, raw)).expect_err(value);
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(ENV_ROLE_WORKERS), "{message}");
+            assert!(message.contains(role), "{message}");
+            assert!(message.contains(value), "{message}");
+        }
+
+        // Zero, planner above 4, and non-planner above 8 refuse startup naming
+        // the variable, role, value, and accepted range.
+        for (raw, role, value, range) in [
+            ("planner=0", "planner", "0", "1..=4"),
+            ("planner=5", "planner", "5", "1..=4"),
+            ("implementer=0", "implementer", "0", "1..=8"),
+            ("implementer=9", "implementer", "9", "1..=8"),
+            (
+                "privacy_compliance_engineer=9",
+                "privacy_compliance_engineer",
+                "9",
+                "1..=8",
+            ),
+        ] {
+            let error = role_workers(&OneEnv(ENV_ROLE_WORKERS, raw)).expect_err(value);
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(ENV_ROLE_WORKERS), "{message}");
+            assert!(message.contains(role), "{message}");
+            assert!(message.contains(value), "{message}");
+            assert!(message.contains(range), "{message}");
+        }
+    }
+
+    #[test]
+    fn role_workers_honours_legacy_planner_knob_last() {
+        // Legacy planner knob alone still resolves and validates.
+        let resolved =
+            role_workers(&StaticEnv(&[(ENV_PLANNER_WORKERS, "2")])).expect("legacy planner");
+        assert_eq!(resolved.for_role(Role::Planner), 2);
+        assert_eq!(resolved.for_role(Role::Implementer), 1);
+
+        // Without the legacy knob, the planner override from the generic knob
+        // is preserved rather than reset to the default.
+        let resolved = role_workers(&StaticEnv(&[(ENV_ROLE_WORKERS, "planner=2,implementer=4")]))
+            .expect("generic planner");
+        assert_eq!(resolved.for_role(Role::Planner), 2);
+        assert_eq!(resolved.for_role(Role::Implementer), 4);
+
+        // When both are set, the legacy variable is applied last and wins for
+        // the planner while other roles keep their generic overrides.
+        let resolved = role_workers(&StaticEnv(&[
+            (ENV_ROLE_WORKERS, "planner=2,implementer=4"),
+            (ENV_PLANNER_WORKERS, "4"),
+        ]))
+        .expect("legacy precedence");
+        assert_eq!(resolved.for_role(Role::Planner), 4);
+        assert_eq!(resolved.for_role(Role::Implementer), 4);
+        assert_eq!(resolved.for_role(Role::Gatekeeper), 1);
+
+        // Legacy validation still applies and errors name the legacy variable.
+        for value in ["0", "5", "abc"] {
+            let error = role_workers(&PairEnv(
+                ENV_ROLE_WORKERS,
+                "planner=2,implementer=4",
+                ENV_PLANNER_WORKERS,
+                value,
+            ))
+            .expect_err("invalid legacy planner");
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(ENV_PLANNER_WORKERS), "{message}");
+            assert!(message.contains(value), "{message}");
+            assert!(message.contains("1..=4"), "{message}");
+        }
+    }
+
     /// A single environment value backed by a runtime string, so table-driven
     /// tests can vary the value without needing a `'static` slice.
     struct OneEnv<'a>(&'a str, &'a str);
@@ -1476,6 +1795,18 @@ source = \"/tmp/bestpractices\"
     impl EnvSource for OneEnv<'_> {
         fn get(&self, key: &str) -> Option<String> {
             (key == self.0 && !self.1.is_empty()).then(|| self.1.to_string())
+        }
+    }
+
+    /// Two environment values backed by runtime strings.
+    struct PairEnv<'a>(&'a str, &'a str, &'a str, &'a str);
+
+    impl EnvSource for PairEnv<'_> {
+        fn get(&self, key: &str) -> Option<String> {
+            [(self.0, self.1), (self.2, self.3)]
+                .into_iter()
+                .find(|(name, value)| *name == key && !value.is_empty())
+                .map(|(_, value)| value.to_string())
         }
     }
 

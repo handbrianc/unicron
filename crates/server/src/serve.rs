@@ -171,6 +171,10 @@ pub fn build_router(services: AppServices) -> Router {
             "/api/prd/discovery/{id}",
             get(crate::api::prd_discovery_detail),
         )
+        .route(
+            "/api/prd/discovery/{id}/promote",
+            post(crate::api::prd_discovery_promote),
+        )
         .route("/api/tickets/{id}", get(crate::api::ticket_detail))
         .route("/api/tickets/{id}/advance", post(crate::api::advance))
         .route("/api/tickets/{id}/approve", post(crate::api::approve))

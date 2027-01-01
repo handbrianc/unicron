@@ -2,9 +2,10 @@
 
 ## Purpose
 Turn provided PRD documents in common office, web, Markdown, draw.io, PDF, and
-XML formats into atomic idea tickets whose intent coverage is deterministically
-proven in Lean 4 before the ideas can enter `idea` status and become OpenSpec
-proposals.
+XML formats into a verified preview of atomic idea candidates, from which a
+human selects candidates to promote into idea tickets whose intent coverage is
+deterministically proven in Lean 4 before the ideas can enter `idea` status and
+become OpenSpec proposals.
 
 ## Requirements
 
@@ -17,9 +18,10 @@ SHALL extract normalised text from each accepted document, and SHALL record
 the original filename, detected format, and SHA-256 digest of the actual
 uploaded bytes. The system SHALL reject an empty upload, an unsupported
 extension, an empty file, an over-limit file set (more than 20 files, more
-than 20 MiB per file, more than 64 MiB total, or more than 2000 extracted
-intents), or a corrupt/unreadable document with a named refusal, before
-creating any idea ticket.
+than 20 MiB per file, more than 64 MiB total, more than 2000 extracted
+intents, or more than 512 drafted idea candidates), or a corrupt/unreadable
+document with a named refusal, before storing any manifest or creating any
+idea ticket.
 
 #### Scenario: Accepted formats are ingested and recorded
 - **WHEN** a user uploads a Markdown, PDF, DOCX, PPTX, XLSX, draw.io, HTML, and XML PRD document
@@ -38,9 +40,13 @@ creating any idea ticket.
 - **WHEN** an upload exceeds the file count, per-file size, total size, or extracted-intent limit
 - **THEN** discovery refuses with a named bounded-input reason before promoting any idea
 
-#### Scenario: Large discovery under the raised bound is accepted
-- **WHEN** an upload extracts 1809 document intents (within the 2000-intent limit)
-- **THEN** discovery accepts the upload, verifies the coverage proof, and promotes the drafted ideas
+#### Scenario: Large discovery within bounds previews
+- **WHEN** an upload extracts 1809 document intents (within the 2000-intent limit) and drafts at most 512 distinct idea candidates
+- **THEN** discovery accepts the upload as a preview and verifies the coverage proof without creating any tickets
+
+#### Scenario: Too many idea candidates refused
+- **WHEN** an upload drafts more than 512 distinct idea candidates
+- **THEN** discovery refuses with a named limit reason and stores no manifest, proof, or tickets
 
 ### Requirement: Document requirement intents are extracted deterministically
 
@@ -51,8 +57,13 @@ and SHALL retain only intents that would result in a tangible outcome
 configuration/schema/API/UI/data artifacts). Metadata, navigation, table
 headers, document-meta prose, narrative/descriptive statements, and purely
 aspirational or experiential statements with no concrete deliverable SHALL be
-excluded. XML requirement/intent/story/feature/capability elements SHALL drive
-the XML intent set when present; draw.io node labels SHALL be intents.
+excluded. Non-deliverable Markdown table rows — definitions, glossary rows,
+test-case rows (`TC-…` in the first cell), and rows without an uppercase
+normative modal (`MUST`, `MUST NOT`, `SHALL`, `SHALL NOT`, `SHOULD`,
+`SHOULD NOT`, `MAY`) — and acceptance-test scenario fragments beginning
+`Scenario:`, `Given `, `When `, or `Then ` SHALL be excluded. XML
+requirement/intent/story/feature/capability elements SHALL drive the XML
+intent set when present; draw.io node labels SHALL be intents.
 Markdown and extracted office/web/PDF text SHALL be reconstructed into logical
 blocks before atomization: wrapped paragraph and list-continuation lines SHALL
 join into one statement, blank lines SHALL keep paragraphs separate, Markdown
@@ -88,6 +99,12 @@ manifest or idea ticket.
   idea tickets, while tangible requirements such as code behavior, tests,
   documentation, assets, configuration, APIs, or UI deliverables are retained
 
+#### Scenario: Non-deliverable table and scenario fragments are excluded
+- **WHEN** a Markdown PRD contains glossary/definition rows, test-case `TC-…`
+  rows, or `Scenario:`/`Given`/`When`/`Then` fragments
+- **THEN** those fragments are excluded from document intents while normative
+  requirement rows carrying uppercase modal tokens are retained
+
 #### Scenario: No tangible outcome in the upload refuses
 - **WHEN** every extracted statement in the uploaded PRD documents is
   non-tangible
@@ -101,9 +118,12 @@ story-mapping guidance and SHALL build atomic idea candidates that cover the
 retained tangible document intents: each candidate SHALL represent one
 independently deliverable outcome with non-empty intent text, SHALL map only
 to declared document intent ids, SHALL have a non-empty covered intent set, and
-SHALL carry an intent statement equal to every covered document intent
-statement. Every retained document intent SHALL be covered by exactly one idea
-candidate. The manifest SHALL record the applied bestpractices guideline
+SHALL carry an intent statement canonically equal to every covered document
+intent statement (case, punctuation, and whitespace variants deduplicate to one
+candidate while its covered intent set lists every matching intent id). Every
+retained document intent SHALL be covered by exactly one idea candidate, and a
+discovery SHALL draft at most 512 idea candidates. The manifest SHALL record
+the applied bestpractices guideline
 document ids. Each idea candidate SHALL have a deterministic summarized title
 derived from its statement: Markdown table syntax, links, emphasis, code
 ticks, ID/priority columns, and normative boilerplate SHALL NOT make the title
@@ -119,8 +139,11 @@ band.
 - **THEN** every retained tangible document intent is covered by exactly one atomic idea candidate whose intent equals that document intent's statement
 
 #### Scenario: Equivalent duplicate intents share one idea
-- **WHEN** two source documents state the same normalised requirement intent
-- **THEN** one idea candidate covers both intent ids and its intent statement matches both
+- **WHEN** two source documents state the same requirement intent, including
+  case/punctuation/whitespace variants such as `The system MUST X.` and
+  `the system must x`
+- **THEN** one idea candidate covers both intent ids and its canonical intent
+  statement matches both
 
 #### Scenario: PRD idea titles summarize their statements
 - **WHEN** a requirement statement is a Markdown table row containing an ID column and a priority column or a long normative sentence
@@ -141,7 +164,9 @@ evidence module binding those actual digests, retained tangible document
 intents, and idea candidates, and SHALL kernel-check theorems over that
 evidence proving: every retained document intent is covered exactly once,
 every idea covers only declared document intents, every idea is non-empty, and
-every idea's intent statement matches all document intents it covers.
+every idea's intent statement canonically matches all document intents it
+covers (case/punctuation/whitespace-insensitive token sequence). Verification
+SHALL also fail closed when a manifest declares more than 512 idea candidates.
 Verification SHALL accept success only when the checker emits the discovery
 verification marker and every checked theorem depends only on Lean's standard
 axioms (`propext`, `Quot.sound`, `Classical.choice`); `sorry`, custom axioms,
@@ -170,35 +195,71 @@ verifier deadline.
 - **WHEN** the configured Lean binary or verifier service is unavailable or exceeds the verification deadline
 - **THEN** verification fails closed with a named reason and no idea tickets are created
 
-### Requirement: Verified proof gates promotion into idea status
+### Requirement: Verified proof gates human-selected promotion into idea status
 
-The system SHALL promote idea candidates to tickets in `idea` status only when
-the discovery proof verifies. Each promoted ticket SHALL carry the idea intent
-as its intake goal, the covered document intent references as intake
-constraints, a bounded source excerpt containing the exact covered intents and
-nearby source context as intake source excerpt, and the idea acceptance
-criteria as intake acceptance, SHALL reserve a unique OpenSpec change id, and
-SHALL trigger the existing planner so an OpenSpec proposal can be created from
-it. The source excerpt SHALL be built deterministically from the verified
-manifest without per-ticket source-file reads, bounded to a prompt-sized
-excerpt. When the proof is refused, the system SHALL create no idea tickets and
-SHALL expose the unmet criteria as a `prd_discovery` gate refusal. The
-discovery manifest, stored sources, proof result, and created ticket
-references SHALL persist under the project's
-`openspec/prd-discovery/<discovery-id>/` directory.
+The system SHALL store a verified PRD discovery upload as a preview that creates
+no idea tickets and no planner triggers. The system SHALL promote idea
+candidates to tickets in `idea` status only through an explicit promotion
+request from a verified discovery, selecting only the requested candidate ids:
+the selection SHALL be non-empty after trimming and deduplicating, every
+selected id SHALL exist in the manifest, and a single request SHALL select at
+most 32 candidates. Selected candidates SHALL be promoted in manifest
+implementation order, and candidates already recorded as promoted SHALL be
+skipped idempotently without creating duplicate tickets or triggers. Each
+promoted ticket SHALL carry the idea intent as its intake goal, the covered
+document intent references as intake constraints, a bounded source excerpt
+containing the exact covered intents and nearby source context as intake
+source excerpt, and the idea acceptance criteria as intake acceptance, SHALL
+reserve a unique OpenSpec change id, and SHALL trigger the existing planner so
+an OpenSpec proposal can be created from it. The source excerpt SHALL be built
+deterministically from the verified manifest without per-ticket source-file
+reads, bounded to a prompt-sized excerpt. When the proof is unverified or
+refused, promotion SHALL create no idea tickets and SHALL return a
+`prd_discovery` gate refusal with the unmet criteria. The discovery manifest,
+stored sources, proof result, and created ticket references SHALL persist under
+the project's `openspec/prd-discovery/<discovery-id>/` directory.
 
-#### Scenario: Verified discovery creates idea tickets
+#### Scenario: Verified discovery preview creates no tickets
 
-- **WHEN** discovery proof verifies for a set of idea candidates
-- **THEN** one `idea` ticket is created per candidate with the intent goal,
-  covered intent constraints, bounded source excerpt, acceptance criteria,
-  reserved change id, and planner trigger, and the manifest records the created
-  tickets
+- **WHEN** a PRD upload verifies the coverage proof
+- **THEN** discovery stores the verified manifest and proof with no `idea`
+  tickets or planner triggers created and returns an empty created-tickets list
+
+#### Scenario: Verified discovery promotes selected ideas
+
+- **WHEN** a client promotes a non-empty selection of at most 32 candidate ids
+  from a verified discovery
+- **THEN** one `idea` ticket is created per selected candidate in manifest
+  order with the intent goal, covered intent constraints, bounded source
+  excerpt, acceptance criteria, reserved change id, and planner trigger, and
+  the manifest records the created tickets
+
+#### Scenario: Subset promotion leaves unselected candidates unpromoted
+
+- **WHEN** a client selects only a subset of a verified discovery's candidates
+- **THEN** only the selected candidates become `idea` tickets and unselected
+  candidates remain unpromoted with no tickets or triggers
+
+#### Scenario: Invalid promotion selection refused
+
+- **WHEN** a promotion request selects no candidates, names an unknown idea id,
+  or selects more than 32 candidates
+- **THEN** the server refuses with an invalid-input error, creates no tickets
+  or triggers, and leaves the manifest promoted set unchanged
+
+#### Scenario: Re-promoting is idempotent
+
+- **WHEN** a client re-promotes candidates that are already recorded as
+  promoted
+- **THEN** no duplicate tickets or triggers are created and the updated record
+  returns the existing created tickets
 
 #### Scenario: Refused proof creates no tickets
 
-- **WHEN** the Lean proof fails or the verifier is unavailable
-- **THEN** no `idea` ticket is created and the API returns a gate refusal naming the unmet coverage criteria
+- **WHEN** the Lean proof fails, the verifier is unavailable, or a promotion
+  targets a discovery whose proof is not verified
+- **THEN** no `idea` ticket is created and the API returns a gate refusal naming
+  the unmet coverage criteria
 
 #### Scenario: Ticket carries bounded source excerpt
 
@@ -211,15 +272,23 @@ references SHALL persist under the project's
 ### Requirement: PRD discovery API stores and returns discovery results
 
 The server SHALL expose a multipart upload endpoint `POST /api/prd/discovery`
-accepting one or more document files and returning the discovery record with
-sources, document intents, idea candidates, proof result, and created idea
-tickets, and a retrieval endpoint `GET /api/prd/discovery/{id}` for a stored
-discovery. Both endpoints SHALL require a bound factory project and SHALL
-reject identifiers or filenames that escape the project discovery directory.
+accepting one or more document files and returning a preview discovery record
+with sources, document intents, idea candidates, proof result, and an empty
+created-tickets list, a retrieval endpoint `GET /api/prd/discovery/{id}` for a
+stored discovery, and a JSON promotion endpoint
+`POST /api/prd/discovery/{id}/promote` accepting `{ "idea_ids": […] }` and
+returning the updated discovery record with created ticket summaries for the
+selected verified candidates. All three endpoints SHALL require a bound factory
+project and SHALL reject identifiers or filenames that escape the project
+discovery directory.
 
-#### Scenario: Upload returns verified discovery
+#### Scenario: Upload returns verified preview discovery
 - **WHEN** a client posts valid PRD files to the discovery endpoint
-- **THEN** the response contains the verified proof and created idea ticket summaries
+- **THEN** the response contains the verified proof and idea candidates with no created tickets
+
+#### Scenario: Promotion endpoint creates selected tickets
+- **WHEN** a client posts a non-empty `idea_ids` selection to the promotion endpoint for a verified discovery
+- **THEN** the response is the updated discovery record with created ticket summaries for the selected candidates
 
 #### Scenario: Stored discovery can be retrieved
 - **WHEN** a client requests a previously stored discovery id

@@ -9,6 +9,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::{
     cmp::Ordering,
+    collections::{HashMap, HashSet},
     future::Future,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -18,9 +19,9 @@ use crate::dto::{
     COLUMNS, CompactAttestationInfo, EnvironmentPreflightDto, GateRefusalDto,
     HostToolInstallItemInfo, IntakeInfo, IntentClaimDto, IntentProofDto, KeptPieceInfo,
     LifecycleDto, MutationError, OmittedPieceInfo, PIPELINE, PlannedSuiteDto,
-    PrdDiscoveryRecordDto, ProofArtifactDto, QaAdherenceInfo, SuiteResultDto, TestResultsDto,
-    TicketDetail, TicketSummary, TranscriptData, TranscriptMessage, TranscriptModel,
-    TranscriptPart, VerificationPlanDto, parse_session_model,
+    PrdDiscoveryRecordDto, PrdDiscoveryTicketDto, ProofArtifactDto, QaAdherenceInfo,
+    SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary, TranscriptData, TranscriptMessage,
+    TranscriptModel, TranscriptPart, VerificationPlanDto, parse_session_model,
 };
 
 /// Accessible theme toggle in the topbar. Its first render is deterministic on
@@ -754,6 +755,11 @@ fn toggle_auto_approve_action(
 const PRD_DISCOVERY_ACCEPT: &str =
     ".md,.markdown,.pdf,.docx,.pptx,.xlsx,.drawio,.html,.htm,.xhtml,.xml";
 
+/// Mirrors `unicron_core::prd_discovery::MAX_PRD_PROMOTE_IDEAS`: the server
+/// rejects promotion requests over 32 candidates, so the UI prevents selecting
+/// more than this many at once.
+const PRD_PROMOTE_SELECTION_LIMIT: usize = 32;
+
 /// The bound-board PRD discovery panel: a native multi-file input, a submit
 /// button disabled while the upload/proof is in flight, a polite status
 /// region, and result/error sections. The caller gates it on a bound project.
@@ -777,8 +783,9 @@ fn prd_discovery_panel(
                     "PRD discovery"
                 </h2>
                 <p class="prd-discovery-hint muted">
-                    "Upload PRD documents to extract requirements, draft atomic ideas, \
-                     and prove coverage before idea tickets are created."
+                    "Upload PRD documents to preview and verify extracted requirements \
+                     and idea candidates before any tickets exist; then select candidates \
+                     below to promote into idea tickets."
                 </p>
             </div>
             <div class="prd-discovery-controls">
@@ -800,15 +807,9 @@ fn prd_discovery_panel(
                     class="button primary prd-discovery-submit"
                     data-testid="prd-discovery-submit"
                     disabled=move || pending.get()
-                    on:click=move |_| run_prd_discovery(
-                        file_input,
-                        pending,
-                        status,
-                        result,
-                        error,
-                        board,
-                        board_refresh.clone(),
-                    )
+                    on:click=move |_| {
+                        run_prd_discovery(file_input, pending, status, result, error)
+                    }
                 >
                     "Run PRD discovery"
                 </button>
@@ -825,21 +826,30 @@ fn prd_discovery_panel(
                     })
                 }}
             </div>
-            {move || result.get().map(prd_discovery_result_view)}
+            {move || {
+                result.get().map(|record| {
+                    prd_discovery_result_view(
+                        record,
+                        pending,
+                        status,
+                        result,
+                        error,
+                        board,
+                        board_refresh.clone(),
+                    )
+                })
+            }}
             {move || error.get().map(prd_discovery_error_view)}
         </section>
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_prd_discovery(
     file_input: NodeRef<leptos::html::Input>,
     pending: RwSignal<bool>,
     status: RwSignal<Option<String>>,
     result: RwSignal<Option<PrdDiscoveryRecordDto>>,
     error: RwSignal<Option<MutationError>>,
-    board: RwSignal<BoardData>,
-    board_refresh: Arc<BoardRefreshState>,
 ) {
     spawn_local(async move {
         if pending.get_untracked() {
@@ -849,17 +859,23 @@ fn run_prd_discovery(
         result.set(None);
         pending.set(true);
         status.set(Some(
-            "Uploading PRD documents and running the coverage proof…".to_string(),
+            "Uploading PRD documents and verifying the discovery preview…".to_string(),
         ));
         match submit_prd_files(file_input).await {
             Ok(record) => {
                 pending.set(false);
-                status.set(Some("PRD discovery verified.".to_string()));
+                let verified = record.proof.as_ref().is_some_and(|proof| proof.verified);
+                status.set(Some(if verified {
+                    "Proof verified. Select idea candidates below and promote them to create idea tickets."
+                        .to_string()
+                } else {
+                    "PRD discovery finished, but the proof is not verified; promotion is disabled."
+                        .to_string()
+                }));
                 result.set(Some(record));
-                // The promoted idea tickets also publish SSE events, but the
-                // panel refetches immediately from this response so the new
-                // cards appear even if the stream reconnects or lags.
-                refetch_board(board, board_refresh);
+                // Upload only stores/verifies the preview and creates no
+                // tickets, so the board does not change here. Promotion below
+                // refetches it after idea tickets are created.
             }
             Err(failure) => {
                 pending.set(false);
@@ -876,8 +892,6 @@ fn run_prd_discovery(
 async fn submit_prd_files(
     file_input: NodeRef<leptos::html::Input>,
 ) -> Result<PrdDiscoveryRecordDto, MutationError> {
-    use wasm_bindgen::JsCast;
-
     let input = file_input
         .get()
         .ok_or_else(|| MutationError::new("invalid_input", "PRD file input is not available"))?;
@@ -919,23 +933,35 @@ async fn submit_prd_files(
                 js_error_text(&error)
             ))
         })?;
+    fetch_prd_record(request, "PRD discovery").await
+}
+
+/// Send a PRD discovery request and parse either the updated discovery record
+/// or the structured `MutationError` body from the hydrated island.
+#[cfg(feature = "hydrate")]
+async fn fetch_prd_record(
+    request: web_sys::Request,
+    context: &str,
+) -> Result<PrdDiscoveryRecordDto, MutationError> {
+    use wasm_bindgen::JsCast;
+
     let window = web_sys::window()
         .ok_or_else(|| MutationError::internal("browser window is not available"))?;
     let response_value = wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&request))
         .await
         .map_err(|error| {
             MutationError::internal(format!(
-                "PRD discovery request failed: {}",
+                "{context} request failed: {}",
                 js_error_text(&error)
             ))
         })?;
     let response: web_sys::Response = response_value
         .dyn_into()
-        .map_err(|_| MutationError::internal("unexpected PRD discovery response"))?;
+        .map_err(|_| MutationError::internal(format!("unexpected {context} response")))?;
     let status = response.status();
     let body_promise = response.text().map_err(|error| {
         MutationError::internal(format!(
-            "could not read PRD discovery response: {}",
+            "could not read {context} response: {}",
             js_error_text(&error)
         ))
     })?;
@@ -943,18 +969,55 @@ async fn submit_prd_files(
         .await
         .map_err(|error| {
             MutationError::internal(format!(
-                "could not read PRD discovery response: {}",
+                "could not read {context} response: {}",
                 js_error_text(&error)
             ))
         })?;
     let body = body_value.as_string().unwrap_or_default();
     if (200..300).contains(&status) {
         serde_json::from_str::<PrdDiscoveryRecordDto>(&body).map_err(|error| {
-            MutationError::internal(format!("invalid PRD discovery response: {error}"))
+            MutationError::internal(format!("invalid {context} response: {error}"))
         })
     } else {
         Err(parse_prd_error_body(status, &body))
     }
+}
+
+/// Promote selected idea candidates from a verified PRD discovery preview into
+/// idea tickets from the hydrated island.
+#[cfg(feature = "hydrate")]
+async fn promote_prd_ideas(
+    discovery_id: &str,
+    idea_ids: Vec<String>,
+) -> Result<PrdDiscoveryRecordDto, MutationError> {
+    let body = serde_json::to_string(&crate::dto::PrdDiscoveryPromoteRequest { idea_ids })
+        .map_err(|error| {
+            MutationError::internal(format!("could not encode PRD promotion request: {error}"))
+        })?;
+    let headers = web_sys::js_sys::Object::new();
+    web_sys::js_sys::Reflect::set(
+        &headers,
+        &wasm_bindgen::JsValue::from_str("Content-Type"),
+        &wasm_bindgen::JsValue::from_str("application/json"),
+    )
+    .map_err(|error| {
+        MutationError::internal(format!(
+            "could not set PRD promotion headers: {}",
+            js_error_text(&error)
+        ))
+    })?;
+    let init = web_sys::RequestInit::new();
+    init.set_method("POST");
+    init.set_headers_record_from_str_to_str(&headers);
+    init.set_body(&wasm_bindgen::JsValue::from_str(&body));
+    let url = format!("/api/prd/discovery/{discovery_id}/promote");
+    let request = web_sys::Request::new_with_str_and_init(&url, &init).map_err(|error| {
+        MutationError::internal(format!(
+            "could not create PRD promotion request: {}",
+            js_error_text(&error)
+        ))
+    })?;
+    fetch_prd_record(request, "PRD idea promotion").await
 }
 
 #[cfg(feature = "hydrate")]
@@ -989,8 +1052,66 @@ async fn submit_prd_files(
     ))
 }
 
-fn prd_discovery_result_view(record: PrdDiscoveryRecordDto) -> impl IntoView {
+/// The SSR twin: promotion requires the hydrated island.
+#[cfg(not(feature = "hydrate"))]
+async fn promote_prd_ideas(
+    _discovery_id: &str,
+    _idea_ids: Vec<String>,
+) -> Result<PrdDiscoveryRecordDto, MutationError> {
+    Err(MutationError::internal(
+        "PRD idea promotion requires the hydrated dashboard",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_promote_prd_ideas(
+    discovery_id: String,
+    idea_ids: Vec<String>,
+    pending: RwSignal<bool>,
+    status: RwSignal<Option<String>>,
+    result: RwSignal<Option<PrdDiscoveryRecordDto>>,
+    error: RwSignal<Option<MutationError>>,
+    board: RwSignal<BoardData>,
+    board_refresh: Arc<BoardRefreshState>,
+) {
+    spawn_local(async move {
+        if pending.get_untracked() {
+            return;
+        }
+        let promoted_count = idea_ids.len();
+        error.set(None);
+        pending.set(true);
+        status.set(Some("Promoting selected idea candidates…".to_string()));
+        match promote_prd_ideas(&discovery_id, idea_ids).await {
+            Ok(record) => {
+                pending.set(false);
+                status.set(Some(format!("Promoted {promoted_count} selected idea(s).")));
+                result.set(Some(record));
+                // Promoted tickets publish SSE events, but refetch immediately
+                // from the response so the new cards appear even if the stream
+                // reconnects or lags.
+                refetch_board(board, board_refresh);
+            }
+            Err(failure) => {
+                pending.set(false);
+                status.set(None);
+                error.set(Some(failure));
+            }
+        }
+    });
+}
+
+fn prd_discovery_result_view(
+    record: PrdDiscoveryRecordDto,
+    pending: RwSignal<bool>,
+    status: RwSignal<Option<String>>,
+    result: RwSignal<Option<PrdDiscoveryRecordDto>>,
+    error: RwSignal<Option<MutationError>>,
+    board: RwSignal<BoardData>,
+    board_refresh: Arc<BoardRefreshState>,
+) -> impl IntoView {
     let discovery_id = record.discovery_id;
+    let discovery_id_for_promote = discovery_id.clone();
     let verified = record.proof.as_ref().is_some_and(|proof| proof.verified);
     let proof_attr = if verified { "true" } else { "false" };
     let source_count = record.sources.len();
@@ -1000,7 +1121,8 @@ fn prd_discovery_result_view(record: PrdDiscoveryRecordDto) -> impl IntoView {
         .map(|source| source.filename)
         .collect();
     let intent_count = record.document_intents.len();
-    let idea_count = record.ideas.len();
+    let ideas = record.ideas;
+    let idea_count = ideas.len();
     let proof = record.proof;
     let theorems = proof
         .as_ref()
@@ -1009,6 +1131,99 @@ fn prd_discovery_result_view(record: PrdDiscoveryRecordDto) -> impl IntoView {
     let proof_error = proof.as_ref().and_then(|proof| proof.error.clone());
     let lean_version = proof.as_ref().and_then(|proof| proof.lean_version.clone());
     let created_tickets = record.created_tickets;
+    let promoted_by_idea: HashMap<String, PrdDiscoveryTicketDto> = created_tickets
+        .iter()
+        .map(|ticket| (ticket.idea_id.clone(), ticket.clone()))
+        .collect();
+    let manifest_idea_ids: Vec<String> = ideas.iter().map(|idea| idea.id.clone()).collect();
+    let selected = RwSignal::new(HashSet::<String>::new());
+    let board_refresh_for_promote = board_refresh;
+    let candidate_rows = ideas
+        .into_iter()
+        .map(|idea| {
+            let id_text = idea.id.clone();
+            let id_attr = idea.id.clone();
+            let checkbox_id_attr = idea.id.clone();
+            let checked_id = idea.id.clone();
+            let disabled_id = idea.id.clone();
+            let change_id = idea.id;
+            let title = idea.title;
+            let intent = idea.intent;
+            let promoted_ticket = promoted_by_idea.get(&id_text).cloned();
+            let promoted = promoted_ticket.is_some();
+            let promoted_attr = if promoted { "true" } else { "false" };
+            let candidate_class = if promoted {
+                "prd-discovery-candidate prd-discovery-candidate-promoted"
+            } else {
+                "prd-discovery-candidate"
+            };
+            view! {
+                <li
+                    class=candidate_class
+                    data-testid="prd-discovery-candidate"
+                    data-idea-id=id_attr
+                    data-promoted=promoted_attr
+                >
+                    <label class="prd-discovery-candidate-select">
+                        <input
+                            type="checkbox"
+                            class="prd-discovery-candidate-checkbox"
+                            data-testid="prd-discovery-candidate-checkbox"
+                            data-idea-id=checkbox_id_attr
+                            prop:checked=move || selected.with(|set| set.contains(&checked_id))
+                            disabled=move || {
+                                pending.get()
+                                    || !verified
+                                    || promoted
+                                    || (!selected.with(|set| set.contains(&disabled_id))
+                                        && selected
+                                            .with(|set| set.len() >= PRD_PROMOTE_SELECTION_LIMIT))
+                            }
+                            on:change=move |event| {
+                                let checked = event_target_checked(&event);
+                                if !verified || pending.get_untracked() || promoted {
+                                    return;
+                                }
+                                selected.update(|set| {
+                                    if checked {
+                                        if set.contains(&change_id)
+                                            || set.len() >= PRD_PROMOTE_SELECTION_LIMIT
+                                        {
+                                            return;
+                                        }
+                                        set.insert(change_id.clone());
+                                    } else {
+                                        set.remove(&change_id);
+                                    }
+                                });
+                            }
+                        />
+                        <span class="prd-discovery-candidate-title">{title}</span>
+                    </label>
+                    <code class="prd-discovery-candidate-id">{id_text}</code>
+                    {(!intent.is_empty()).then(|| {
+                        view! {
+                            <span class="prd-discovery-candidate-intent muted">
+                                {intent}
+                            </span>
+                        }
+                    })}
+                    {promoted_ticket.map(|ticket| {
+                        let ticket_id = ticket.id;
+                        view! {
+                            <span
+                                class="prd-discovery-candidate-badge"
+                                data-testid="prd-discovery-candidate-promoted"
+                            >
+                                "Promoted"
+                            </span>
+                            <code class="prd-discovery-ticket-id">{ticket_id}</code>
+                        }
+                    })}
+                </li>
+            }
+        })
+        .collect::<Vec<_>>();
     view! {
         <section
             class="prd-discovery-result"
@@ -1075,6 +1290,78 @@ fn prd_discovery_result_view(record: PrdDiscoveryRecordDto) -> impl IntoView {
                 {lean_version.map(|version| {
                     view! { <p class="prd-discovery-meta muted">{format!("Lean {version}")}</p> }
                 })}
+            </div>
+            <div class="prd-discovery-group prd-discovery-promote-group">
+                <h4 class="prd-discovery-group-title">
+                    {format!("Idea candidates ({idea_count})")}
+                </h4>
+                <p
+                    class="prd-discovery-selection-hint muted"
+                    data-testid="prd-discovery-selection-hint"
+                >
+                    {move || {
+                        format!(
+                            "Select candidates to promote ({} selected, max {})",
+                            selected.with(|set| set.len()),
+                            PRD_PROMOTE_SELECTION_LIMIT,
+                        )
+                    }}
+                </p>
+                <ul class="prd-discovery-candidates" data-testid="prd-discovery-candidates">
+                    {candidate_rows}
+                </ul>
+                <div class="prd-discovery-actions" data-testid="prd-discovery-promote-actions">
+                    <button
+                        type="button"
+                        class="button primary prd-discovery-promote"
+                        data-testid="prd-discovery-promote"
+                        disabled=move || {
+                            pending.get()
+                                || !verified
+                                || idea_count == 0
+                                || selected.with(|set| set.is_empty())
+                        }
+                        on:click=move |_| {
+                            if !verified {
+                                return;
+                            }
+                            let idea_ids: Vec<String> = manifest_idea_ids
+                                .iter()
+                                .filter(|idea_id| selected.with(|set| set.contains(*idea_id)))
+                                .cloned()
+                                .collect();
+                            if idea_ids.is_empty() {
+                                return;
+                            }
+                            run_promote_prd_ideas(
+                                discovery_id_for_promote.clone(),
+                                idea_ids,
+                                pending,
+                                status,
+                                result,
+                                error,
+                                board,
+                                board_refresh_for_promote.clone(),
+                            );
+                        }
+                    >
+                        "Promote selected ideas"
+                    </button>
+                    {(!verified).then(|| {
+                        view! {
+                            <span class="prd-discovery-selection-hint muted">
+                                "Promotion is disabled until the proof is verified."
+                            </span>
+                        }
+                    })}
+                    {(verified && idea_count == 0).then(|| {
+                        view! {
+                            <span class="prd-discovery-selection-hint muted">
+                                "No idea candidates can be promoted yet."
+                            </span>
+                        }
+                    })}
+                </div>
             </div>
             <div class="prd-discovery-group">
                 <h4 class="prd-discovery-group-title">
@@ -4155,9 +4442,10 @@ mod tests {
         BrowserVerificationDto, CompactAttestationInfo, EnvironmentPreflightDto, GateRefusalDto,
         HostToolInstallInfo, HostToolInstallItemInfo, IntentClaimDto, IntentProofDto,
         KeptPieceInfo, MutationError, OmittedPieceInfo, PlannedSuiteDto, PracticeAttestationInfo,
-        PrdDiscoveryIntentDto, PrdDiscoveryProofDto, PrdDiscoveryRecordDto, PrdDiscoverySourceDto,
-        PrdDiscoveryTicketDto, ProbedExecutableDto, ProofArtifactDto, QaAdherenceInfo,
-        SuiteResultDto, TestResultsDto, TranscriptMessage, TranscriptModel, VerificationPlanDto,
+        PrdDiscoveryIdeaDto, PrdDiscoveryIntentDto, PrdDiscoveryProofDto, PrdDiscoveryRecordDto,
+        PrdDiscoverySourceDto, PrdDiscoveryTicketDto, ProbedExecutableDto, ProofArtifactDto,
+        QaAdherenceInfo, SuiteResultDto, TestResultsDto, TranscriptMessage, TranscriptModel,
+        VerificationPlanDto,
     };
     use leptos::prelude::*;
 
@@ -4828,6 +5116,38 @@ mod tests {
         })
     }
 
+    fn render_prd_result(record: PrdDiscoveryRecordDto) -> String {
+        Owner::new().with(|| {
+            let board = RwSignal::new(BoardData {
+                project: Some("/tmp/project".to_string()),
+                ..Default::default()
+            });
+            let pending = RwSignal::new(false);
+            let status = RwSignal::new(None::<String>);
+            let result = RwSignal::new(None::<PrdDiscoveryRecordDto>);
+            let error = RwSignal::new(None::<MutationError>);
+            prd_discovery_result_view(
+                record,
+                pending,
+                status,
+                result,
+                error,
+                board,
+                Arc::new(BoardRefreshState::default()),
+            )
+            .to_html()
+        })
+    }
+
+    fn opening_tag<'a>(html: &'a str, marker: &str) -> &'a str {
+        let at = html
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing {marker:?} in {html}"));
+        let start = html[..at].rfind('<').unwrap();
+        let end = at + html[at..].find('>').unwrap();
+        &html[start..=end]
+    }
+
     #[test]
     fn prd_discovery_panel_ssr_markup_has_accept_list_label_and_controls() {
         let html = render_prd_panel();
@@ -4872,6 +5192,9 @@ mod tests {
         assert!(html.contains("Run PRD discovery"), "{html}");
         assert!(html.contains("role=\"status\""), "{html}");
         assert!(html.contains("aria-live=\"polite\""), "{html}");
+        assert!(html.contains("preview and verify"), "{html}");
+        assert!(html.contains("before any tickets exist"), "{html}");
+        assert!(html.contains("promote into idea tickets"), "{html}");
     }
 
     #[test]
@@ -4991,7 +5314,7 @@ mod tests {
                 idea_id: "idea-1".to_string(),
             }],
         };
-        let html = Owner::new().with(|| prd_discovery_result_view(record).to_html());
+        let html = render_prd_result(record);
         assert!(
             html.contains("data-testid=\"prd-discovery-result\""),
             "{html}"
@@ -5007,6 +5330,124 @@ mod tests {
         assert!(html.contains("coverage_complete"), "{html}");
         assert!(html.contains("Search requirements"), "{html}");
         assert!(html.contains("tkt-9"), "{html}");
+        let promote = opening_tag(&html, "data-testid=\"prd-discovery-promote\"");
+        assert!(promote.contains("disabled"), "{promote}");
+    }
+
+    #[test]
+    fn prd_discovery_result_shows_selectable_candidates_and_promoted_state() {
+        let record = PrdDiscoveryRecordDto {
+            discovery_id: "disc-2".to_string(),
+            ideas: vec![
+                PrdDiscoveryIdeaDto {
+                    id: "idea-1".to_string(),
+                    title: "Search requirements".to_string(),
+                    intent: "Search the catalog".to_string(),
+                    covers: vec!["src-1-i0".to_string()],
+                    acceptance: vec![],
+                },
+                PrdDiscoveryIdeaDto {
+                    id: "idea-2".to_string(),
+                    title: "Filter results".to_string(),
+                    intent: "Filter the catalog".to_string(),
+                    covers: vec!["src-1-i1".to_string()],
+                    acceptance: vec![],
+                },
+                PrdDiscoveryIdeaDto {
+                    id: "idea-3".to_string(),
+                    title: "Export CSV".to_string(),
+                    intent: "Export filtered rows".to_string(),
+                    covers: vec!["src-1-i2".to_string()],
+                    acceptance: vec![],
+                },
+            ],
+            proof: Some(PrdDiscoveryProofDto {
+                verified: true,
+                discovery_id: "disc-2".to_string(),
+                ..Default::default()
+            }),
+            created_tickets: vec![PrdDiscoveryTicketDto {
+                id: "tkt-9".to_string(),
+                title: "Search requirements".to_string(),
+                idea_id: "idea-1".to_string(),
+            }],
+            ..Default::default()
+        };
+        let html = render_prd_result(record);
+        assert!(
+            html.contains("data-testid=\"prd-discovery-candidates\""),
+            "{html}"
+        );
+        assert!(html.contains("Idea candidates (3)"), "{html}");
+        assert!(
+            html.contains("Select candidates to promote (0 selected, max 32)"),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-testid=\"prd-discovery-candidate-checkbox\""),
+            "{html}"
+        );
+        assert!(html.contains("Filter results"), "{html}");
+        assert!(html.contains("idea-2"), "{html}");
+        assert!(html.contains("Promote selected ideas"), "{html}");
+        let promote = opening_tag(&html, "data-testid=\"prd-discovery-promote\"");
+        assert!(promote.contains("disabled"), "{promote}");
+
+        let candidate_blocks: Vec<&str> = html
+            .split("<li")
+            .filter(|block| block.contains("data-testid=\"prd-discovery-candidate\""))
+            .collect();
+        let promoted = candidate_blocks
+            .iter()
+            .find(|block| block.contains("data-idea-id=\"idea-1\""))
+            .unwrap_or_else(|| panic!("missing promoted candidate in {html}"));
+        assert!(promoted.contains("data-promoted=\"true\""), "{promoted}");
+        assert!(promoted.contains("Promoted"), "{promoted}");
+        assert!(promoted.contains("tkt-9"), "{promoted}");
+        assert!(promoted.contains("disabled"), "{promoted}");
+
+        let selectable = candidate_blocks
+            .iter()
+            .find(|block| block.contains("data-idea-id=\"idea-2\""))
+            .unwrap_or_else(|| panic!("missing selectable candidate in {html}"));
+        assert!(
+            selectable.contains("data-promoted=\"false\""),
+            "{selectable}"
+        );
+        assert!(!selectable.contains("disabled"), "{selectable}");
+    }
+
+    #[test]
+    fn prd_discovery_unverified_proof_disables_promotion_controls() {
+        let record = PrdDiscoveryRecordDto {
+            discovery_id: "disc-3".to_string(),
+            ideas: vec![PrdDiscoveryIdeaDto {
+                id: "idea-1".to_string(),
+                title: "Search requirements".to_string(),
+                intent: "Search the catalog".to_string(),
+                covers: vec!["src-1-i0".to_string()],
+                acceptance: vec![],
+            }],
+            proof: Some(PrdDiscoveryProofDto {
+                verified: false,
+                discovery_id: "disc-3".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let html = render_prd_result(record);
+        assert!(html.contains("Proof not verified"), "{html}");
+        let promote = opening_tag(&html, "data-testid=\"prd-discovery-promote\"");
+        assert!(promote.contains("disabled"), "{promote}");
+        let candidate = html
+            .split("<li")
+            .find(|block| block.contains("data-testid=\"prd-discovery-candidate\""))
+            .unwrap_or_else(|| panic!("missing candidate in {html}"));
+        assert!(candidate.contains("disabled"), "{candidate}");
+        assert!(
+            html.contains("Promotion is disabled until the proof is verified."),
+            "{html}"
+        );
     }
 
     #[test]

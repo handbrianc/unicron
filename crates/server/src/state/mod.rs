@@ -37,12 +37,12 @@ use unicron_core::memory::{
 use unicron_core::ports::StoredSession;
 use unicron_core::{
     Actor, ActorRole, CreatedDiscoveryTicket, DocumentIntent, Escalation, EscalationCase, GateKind,
-    GatewayError, HostToolInstallItem, Intake, PRD_SOURCE_EXCERPT_MAX_CHARS, PrdDiscoveryManifest,
-    PrdDiscoveryProofResult, PrdError, PrdFile, RuleBasedGateDecider, SessionHandle,
-    SessionRequest, SourceDocument, Status, StorageError, Ticket, TicketId, TranscriptEntry,
-    WorkTrigger, advance, coverage_gaps, discovery_dir, escalate, load_manifest, new_discovery_id,
-    prepare_discovery, resolve_guideline_documents, resume, source_excerpt_for_idea,
-    valid_discovery_id, write_discovery_source, write_manifest,
+    GatewayError, HostToolInstallItem, Intake, MAX_PRD_PROMOTE_IDEAS, PRD_SOURCE_EXCERPT_MAX_CHARS,
+    PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile, RuleBasedGateDecider,
+    SessionHandle, SessionRequest, SourceDocument, Status, StorageError, Ticket, TicketId,
+    TranscriptEntry, WorkTrigger, advance, coverage_gaps, discovery_dir, escalate, load_manifest,
+    new_discovery_id, prepare_discovery, resolve_guideline_documents, resume,
+    source_excerpt_for_idea, valid_discovery_id, write_discovery_source, write_manifest,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
@@ -2644,11 +2644,13 @@ impl AppServices {
         }
     }
 
-    /// Runs PRD discovery over uploaded documents: deterministic extraction,
-    /// bestpractices-guided atomic idea drafting, Lean proof verification
-    /// against the actual stored source bytes, and proof-gated promotion of
-    /// verified idea candidates into `idea` tickets. A refused proof creates
-    /// no tickets and returns a `prd_discovery` gate refusal.
+    /// Runs PRD discovery over uploaded documents as a preview: deterministic
+    /// extraction, bestpractices-guided atomic idea drafting, and Lean proof
+    /// verification against the actual stored source bytes. Verified results
+    /// are stored with no tickets or triggers created; callers explicitly
+    /// promote selected idea candidates with [`Self::prd_discovery_promote`].
+    /// A refused proof creates no tickets and returns a `prd_discovery` gate
+    /// refusal.
     pub async fn prd_discovery(
         &self,
         files: Vec<PrdFile>,
@@ -2685,7 +2687,7 @@ impl AppServices {
 
         let project_root = binding.clone();
         let verifier = self.prd_proof_verifier.clone();
-        let (mut manifest, proof) = tokio::task::spawn_blocking(
+        let (manifest, proof) = tokio::task::spawn_blocking(
             move || -> Result<(PrdDiscoveryManifest, PrdDiscoveryProofResult), PrdError> {
                 let prepared_manifest = prepared.manifest;
                 let dir = discovery_dir(&project_root, &prepared_manifest.discovery_id)?;
@@ -2743,6 +2745,113 @@ impl AppServices {
                 .with_unmet_criteria(unmet));
         }
 
+        Ok(crate::prd::record_dto(&manifest))
+    }
+
+    /// Promotes explicitly selected idea candidates from a verified PRD
+    /// discovery into `idea` tickets. Only selected candidates are created,
+    /// iterating in manifest implementation order; already-promoted candidates
+    /// are skipped idempotently. At most [`MAX_PRD_PROMOTE_IDEAS`] candidates
+    /// may be selected per request.
+    pub async fn prd_discovery_promote(
+        &self,
+        discovery_id: &str,
+        idea_ids: Vec<String>,
+    ) -> Result<crate::dto::PrdDiscoveryRecordDto, MutationError> {
+        let binding = self.project.get().ok_or_else(|| {
+            MutationError::new(
+                "no_project",
+                "no factory project bound — create a project first",
+            )
+        })?;
+        if !valid_discovery_id(discovery_id) {
+            return Err(MutationError::new(
+                "invalid_input",
+                format!("invalid PRD discovery id `{discovery_id}`"),
+            ));
+        }
+        let id = discovery_id.to_string();
+        let load_binding = binding.clone();
+        let mut manifest =
+            tokio::task::spawn_blocking(move || -> Result<PrdDiscoveryManifest, MutationError> {
+                let dir = discovery_dir(&load_binding, &id).map_err(map_prd_error)?;
+                if !dir.join(unicron_core::PRD_DISCOVERY_MANIFEST).is_file() {
+                    return Err(MutationError::new(
+                        "not_found",
+                        format!("PRD discovery `{id}` not found"),
+                    ));
+                }
+                load_manifest(&load_binding, &id)
+                    .map_err(|error| MutationError::new("storage", error))
+            })
+            .await
+            .map_err(|error| {
+                MutationError::internal(format!("PRD discovery load panicked: {error}"))
+            })??;
+
+        if !manifest.proof.as_ref().is_some_and(|proof| proof.verified) {
+            let mut unmet = coverage_gaps(&manifest);
+            let message = manifest
+                .proof
+                .as_ref()
+                .and_then(|proof| proof.error.clone())
+                .unwrap_or_else(|| {
+                    "PRD discovery coverage proof has not been verified".to_string()
+                });
+            if !unmet.contains(&message) {
+                unmet.push(message.clone());
+            }
+            return Err(MutationError::new("gate_refused", message)
+                .with_gate("prd_discovery")
+                .with_unmet_criteria(unmet));
+        }
+
+        let mut selected: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in idea_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_string()) {
+                selected.push(trimmed.to_string());
+            }
+        }
+        if selected.is_empty() {
+            return Err(MutationError::new(
+                "invalid_input",
+                "select at least one idea candidate to promote",
+            ));
+        }
+        if selected.len() > MAX_PRD_PROMOTE_IDEAS {
+            return Err(MutationError::new(
+                "invalid_input",
+                format!(
+                    "selected {} idea candidates exceeds the promotion limit of {MAX_PRD_PROMOTE_IDEAS} per request; select at most {MAX_PRD_PROMOTE_IDEAS} candidates at a time",
+                    selected.len()
+                ),
+            ));
+        }
+        let known_ideas: HashSet<&str> =
+            manifest.ideas.iter().map(|idea| idea.id.as_str()).collect();
+        let unknown: Vec<&str> = selected
+            .iter()
+            .map(String::as_str)
+            .filter(|idea_id| !known_ideas.contains(idea_id))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(MutationError::new(
+                "invalid_input",
+                format!("unknown idea candidate(s): {}", unknown.join(", ")),
+            ));
+        }
+
+        let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
+        let mut promoted: HashSet<String> = manifest
+            .created_tickets
+            .iter()
+            .map(|ticket| ticket.idea_id.clone())
+            .collect();
         let source_by_id: HashMap<&str, &SourceDocument> = manifest
             .sources
             .iter()
@@ -2755,6 +2864,9 @@ impl AppServices {
             .collect();
         let ideas = manifest.ideas.clone();
         for idea in ideas {
+            if !selected_set.contains(idea.id.as_str()) || promoted.contains(&idea.id) {
+                continue;
+            }
             let constraints: Vec<String> = idea
                 .covers
                 .iter()
@@ -2807,8 +2919,9 @@ impl AppServices {
             manifest.created_tickets.push(CreatedDiscoveryTicket {
                 id: summary.id,
                 title: summary.title,
-                idea_id: idea.id,
+                idea_id: idea.id.clone(),
             });
+            promoted.insert(idea.id);
             let root = binding.clone();
             let snapshot = manifest.clone();
             tokio::task::spawn_blocking(move || write_manifest(&root, &snapshot))
@@ -2882,6 +2995,7 @@ fn map_prd_error(error: PrdError) -> MutationError {
         | PrdError::FileTooLarge { .. }
         | PrdError::TotalTooLarge { .. }
         | PrdError::TooManyIntents { .. }
+        | PrdError::TooManyIdeas { .. }
         | PrdError::NoTangibleIntents
         | PrdError::Extraction { .. }
         | PrdError::InvalidDiscoveryId { .. } => {

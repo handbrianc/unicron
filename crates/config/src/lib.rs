@@ -25,12 +25,12 @@ pub use config::{
     DEFAULT_OPENCODE_BASE_URL, DEFAULT_PG_MAX_CONNECTIONS, DEFAULT_PLANNER_WORKERS,
     DEFAULT_POSTGRES_URL, DefaultsConfig, ENV_BIND, ENV_DATABASE_URL, ENV_DEFAULT_MODEL,
     ENV_NATS_URL, ENV_OPENCODE_BASE_URL, ENV_PG_MAX_CONNECTIONS, ENV_PLANNER_MODEL,
-    ENV_PLANNER_WORKERS, ENV_PROJECT_PATH, ENV_PROJECTS_ROOT, ENV_RUNNER_POLL_MS, ENV_TERMINAL,
-    ENV_TERMINAL_ALLOWED_HOSTS, EndpointsConfig, EnvSource, IgnoredSelectionModel,
-    MAX_PLANNER_WORKERS, ModelSource, OrchestrationConfig, ProcessEnv, ProjectConfig,
-    ProjectsConfig, RoleConfig, RolesConfig, SelectionModelSource, ServerConfig, SidecarConfig,
-    StaticEnv, ValueSource, pg_max_connections, planner_workers, runner_poll_ms,
-    terminal_allowed_hosts, terminal_enabled,
+    ENV_PLANNER_WORKERS, ENV_PROJECT_PATH, ENV_PROJECTS_ROOT, ENV_ROLE_WORKERS, ENV_RUNNER_POLL_MS,
+    ENV_TERMINAL, ENV_TERMINAL_ALLOWED_HOSTS, EndpointsConfig, EnvSource, IgnoredSelectionModel,
+    MAX_PLANNER_WORKERS, MAX_ROLE_WORKERS, ModelSource, OrchestrationConfig, ProcessEnv,
+    ProjectConfig, ProjectsConfig, RoleConfig, RoleWorkers, RolesConfig, SelectionModelSource,
+    ServerConfig, SidecarConfig, StaticEnv, ValueSource, pg_max_connections, planner_workers,
+    role_workers, runner_poll_ms, terminal_allowed_hosts, terminal_enabled,
 };
 pub use error::ConfigError;
 pub use library::{SidecarDocument, SidecarLibrary, SidecarPiece, SidecarSection};
