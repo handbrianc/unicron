@@ -4366,6 +4366,52 @@ fn is_short_key(cell: &str) -> bool {
         && !is_priority_keyword(trimmed)
 }
 
+/// Selects the requirement subject cell from a Markdown table row. Id, data,
+/// separator, priority, and acceptance-labelled cells are excluded. When the
+/// priority/modal lives in its own cell, the earlier substantive requirement
+/// cell wins so a trailing acceptance column (even normative test text) cannot
+/// override the subject. Without a separate priority cell, the first
+/// normative requirement cell wins, falling back to the first substantive cell.
+fn select_requirement_subject_cell<'a>(raw_cells: &[&'a str]) -> Option<&'a str> {
+    let has_separate_priority = raw_cells.iter().any(|cell| {
+        let trimmed = cell.trim();
+        !trimmed.is_empty() && (is_priority_cell(trimmed) || is_priority_keyword(trimmed))
+    });
+    let candidates: Vec<&'a str> = raw_cells
+        .iter()
+        .copied()
+        .filter(|cell| {
+            let trimmed = cell.trim();
+            !trimmed.is_empty()
+                && !is_separator_cell(trimmed)
+                && !is_table_separator(trimmed)
+                && !is_id_cell(trimmed)
+                && !is_id_or_data_cell(trimmed)
+                && !is_priority_cell(trimmed)
+                && !is_priority_keyword(trimmed)
+                && !is_acceptance_cell(trimmed)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    if has_separate_priority {
+        return candidates
+            .into_iter()
+            .find(|cell| is_meaningful_title(cell));
+    }
+    if let Some(modal_subject) = candidates
+        .iter()
+        .copied()
+        .find(|cell| cell_has_modal(cell) && is_meaningful_title(cell))
+    {
+        return Some(modal_subject);
+    }
+    candidates
+        .into_iter()
+        .find(|cell| is_meaningful_title(cell))
+}
+
 fn table_row_title(statement: &str) -> Option<String> {
     if !is_markdown_table_row(statement) {
         return None;
@@ -4388,25 +4434,8 @@ fn table_row_title(statement: &str) -> Option<String> {
             is_priority_cell(cell) || is_priority_keyword(cell) || cell_has_modal(cell)
         });
     if requirement_row {
-        let subject_cells: Vec<&str> = raw_cells
-            .iter()
-            .map(String::as_str)
-            .filter(|cell| {
-                !is_separator_cell(cell)
-                    && !is_table_separator(cell)
-                    && !is_id_cell(cell)
-                    && !is_id_or_data_cell(cell)
-                    && !is_priority_cell(cell)
-                    && !is_priority_keyword(cell)
-                    && !is_acceptance_cell(cell)
-            })
-            .collect();
-        let subject = subject_cells
-            .iter()
-            .find(|cell| cell_has_modal(cell))
-            .or_else(|| subject_cells.iter().find(|cell| is_meaningful_title(cell)))
-            .copied();
-        if let Some(subject) = subject {
+        let raw_refs: Vec<&str> = raw_cells.iter().map(String::as_str).collect();
+        if let Some(subject) = select_requirement_subject_cell(&raw_refs) {
             let cleaned = remove_normative_prefix(subject);
             if is_meaningful_title(&cleaned) {
                 return Some(cut_clause(&cleaned, true));
@@ -4596,7 +4625,19 @@ const STAGE_LEXICONS: [(u8, &str, StageLexicon); 6] = [
             ("repository", 3),
             ("bootstrap", 4),
             ("build system", 4),
+            ("build systems", 4),
             ("build pipeline", 4),
+            ("build toolchain", 4),
+            ("build toolchains", 4),
+            ("build configuration", 4),
+            ("build configurations", 4),
+            ("build environment", 4),
+            ("build environments", 4),
+            ("build script", 4),
+            ("build scripts", 4),
+            ("build tooling", 4),
+            ("build setup", 4),
+            ("build infrastructure", 4),
             ("asset pipeline", 4),
             ("data model", 4),
             ("canonical data tables", 4),
@@ -4745,6 +4786,9 @@ const STAGE_LEXICONS: [(u8, &str, StageLexicon); 6] = [
             ("shader", 4),
             ("canvas", 4),
             ("presentation", 4),
+            ("ui", 3),
+            ("user interface", 4),
+            ("dashboard", 3),
             ("theme", 3),
             ("tileset", 4),
             ("tile art", 4),
@@ -4965,30 +5009,16 @@ fn requirement_body(statement: &str) -> String {
     if !trimmed.contains('|') {
         return trimmed.to_string();
     }
-    let cells: Vec<&str> = trimmed
-        .split('|')
-        .map(str::trim)
-        .filter(|cell| {
-            !cell.is_empty()
-                && !is_table_separator(cell)
-                && !is_id_cell(cell)
-                && !is_priority_cell(cell)
-                && !is_acceptance_cell(cell)
-        })
+    let raw_cells: Vec<String> = split_table_pipe_segments(trimmed)
+        .into_iter()
+        .map(clean_inline_markdown)
+        .filter(|cell| !cell.is_empty())
         .collect();
-    if let Some(cell) = cells.iter().find(|cell| cell_has_modal(cell)) {
-        return (*cell).to_string();
+    let raw_refs: Vec<&str> = raw_cells.iter().map(String::as_str).collect();
+    match select_requirement_subject_cell(&raw_refs) {
+        Some(subject) => subject.to_string(),
+        None => trimmed.to_string(),
     }
-    // When the modal lives in a separate priority column, preserve the
-    // requirement cell's identity by taking the first substantive cell rather
-    // than the longest metadata or acceptance cell.
-    if let Some(cell) = cells.iter().find(|cell| is_meaningful_title(cell)) {
-        return (*cell).to_string();
-    }
-    cells
-        .first()
-        .map(|cell| (*cell).to_string())
-        .unwrap_or_else(|| trimmed.to_string())
 }
 
 /// Acceptance-artifact phrases that label an acceptance column even without an
@@ -5097,11 +5127,143 @@ fn title_classification_subject(title: &str) -> String {
     }
 }
 
+fn ascii_word_tokens(cleaned: &str) -> Vec<(usize, usize, String)> {
+    let chars: Vec<(usize, char)> = cleaned.char_indices().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index].1.is_ascii_alphanumeric() {
+            let start = chars[index].0;
+            let mut word = String::new();
+            let mut end_index = index;
+            while end_index < chars.len() && chars[end_index].1.is_ascii_alphanumeric() {
+                word.push(chars[end_index].1.to_ascii_lowercase());
+                end_index += 1;
+            }
+            let end = chars
+                .get(end_index)
+                .map(|(byte, _)| *byte)
+                .unwrap_or(cleaned.len());
+            tokens.push((start, end, word));
+            index = end_index;
+        } else {
+            index += 1;
+        }
+    }
+    tokens
+}
+
+/// Returns true when the text from `label_end` onward contains only the
+/// trailing acceptance clause (allowing a closing parenthesis and trailing
+/// punctuation), not another substantive requirement clause.
+fn tail_is_only_acceptance_clause(cleaned: &str, label_end: usize) -> bool {
+    let tail = &cleaned[label_end..];
+    let chars: Vec<(usize, char)> = tail.char_indices().collect();
+    for (position, &(_, ch)) in chars.iter().enumerate() {
+        if matches!(ch, ';' | '.' | '!' | '?' | '\n') {
+            let mut next = position + 1;
+            while next < chars.len()
+                && (chars[next].1.is_whitespace() || matches!(chars[next].1, ')' | ']'))
+            {
+                next += 1;
+            }
+            if next < chars.len() && chars[next].1.is_alphabetic() {
+                return false;
+            }
+        }
+        if matches!(ch, ')' | ']') {
+            let mut next = position + 1;
+            while next < chars.len() && chars[next].1.is_whitespace() {
+                next += 1;
+            }
+            if next < chars.len() && chars[next].1.is_alphanumeric() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Finds the start of a trailing labelled acceptance clause such as
+/// `; Acceptance: ...`, `Acceptance criteria: ...`, or a parenthetical
+/// `(acceptance: ...)` equivalent.
+fn trailing_labelled_acceptance_start(cleaned: &str) -> Option<usize> {
+    let tokens = ascii_word_tokens(cleaned);
+    let words: Vec<&str> = tokens.iter().map(|(_, _, word)| word.as_str()).collect();
+    for index in 0..words.len() {
+        let word = words[index];
+        if !matches!(word, "acceptance" | "criteria") {
+            continue;
+        }
+        let mut label_end_index = index;
+        if word == "acceptance"
+            && let Some(next) = words.get(index + 1)
+            && matches!(
+                *next,
+                "criteria" | "criterion" | "test" | "tests" | "scenario" | "scenarios"
+            )
+        {
+            let between = &cleaned[tokens[index].1..tokens[index + 1].0];
+            if between.trim().is_empty() {
+                label_end_index = index + 1;
+            }
+        }
+        let label_end = tokens[label_end_index].1;
+        let next_start = tokens
+            .get(label_end_index + 1)
+            .map(|(start, _, _)| *start)
+            .unwrap_or(cleaned.len());
+        let between = &cleaned[label_end..next_start];
+        let labelled = between
+            .chars()
+            .any(|ch| matches!(ch, ':' | '-' | '—' | '–'))
+            || tokens.get(label_end_index + 1).is_none();
+        if !labelled {
+            continue;
+        }
+        let start = tokens[index].0;
+        let prefix = cleaned[..start].trim_end();
+        let boundary_ok = prefix.is_empty()
+            || prefix.chars().last().is_some_and(|ch| {
+                matches!(ch, ';' | '.' | ',' | '(' | '[' | ':' | '—' | '–' | '-')
+            });
+        if !boundary_ok {
+            continue;
+        }
+        if !tail_is_only_acceptance_clause(cleaned, label_end) {
+            continue;
+        }
+        return Some(start);
+    }
+    None
+}
+
+/// Excludes trailing labelled acceptance clauses from classification body
+/// evidence before tokenization. Stored titles, ids, manifests, and proof
+/// inputs are never rewritten.
+fn strip_trailing_acceptance_clauses(text: &str) -> String {
+    let mut current = clean_inline_markdown(text);
+    loop {
+        let trimmed = current.trim().to_string();
+        let Some(start) = trailing_labelled_acceptance_start(&trimmed) else {
+            return trimmed;
+        };
+        let head = trimmed[..start].trim_end_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, ';' | ',' | '.' | ':' | '(' | '[' | '-' | '—' | '–')
+        });
+        let head = head.trim().to_string();
+        if head.is_empty() {
+            return String::new();
+        }
+        current = head;
+    }
+}
+
 fn classify_work_stage(title: &str, statement: &str) -> (u8, &'static str, Vec<&'static str>, u32) {
     let title_subject = title_classification_subject(title);
     let title_norm = classification_text(&title_subject);
     let title_tokens: Vec<&str> = title_norm.split_whitespace().collect();
-    let body = requirement_body(statement);
+    let body = strip_trailing_acceptance_clauses(&requirement_body(statement));
     let body_norm = classification_text(&body);
     let body_tokens: Vec<&str> = body_norm.split_whitespace().take(16).collect();
     let mut best_rank = 1u8;
@@ -8236,17 +8398,13 @@ The service SHALL provide a simple health endpoint.\n";
     fn generic_build_verb_does_not_promote_presentation_before_core() {
         let dashboard = "The system SHALL build the dashboard UI.";
         let core = "The system SHALL implement core domain logic.";
+        let core_rank = stage_rank_for_intent("", core);
+        let dashboard_rank = stage_rank_for_intent("", dashboard);
         assert!(
-            implementation_band(core) < implementation_band(dashboard),
-            "core ({}) must sort before presentation UI ({})",
-            implementation_band(core),
-            implementation_band(dashboard)
+            core_rank < dashboard_rank,
+            "core ({core_rank}) must sort before presentation UI ({dashboard_rank})"
         );
-        assert_ne!(
-            implementation_band(dashboard),
-            0,
-            "generic build is not foundation work"
-        );
+        assert_ne!(dashboard_rank, 0, "generic build is not foundation work");
 
         let intents = vec![intent("i-dashboard", dashboard), intent("i-core", core)];
         let ideas = draft_atomic_ideas(&intents);
@@ -8255,15 +8413,24 @@ The service SHALL provide a simple health endpoint.\n";
 
         // Infrastructure build concepts remain foundation band 0.
         assert_eq!(
-            implementation_band("The system SHALL provide a build pipeline and toolchain."),
+            stage_rank_for_intent(
+                "",
+                "The system SHALL provide a build pipeline and toolchain."
+            ),
             0
         );
         assert_eq!(
-            implementation_band("The system SHALL provide a build configuration environment."),
+            stage_rank_for_intent(
+                "",
+                "The system SHALL provide a build configuration environment."
+            ),
             0
         );
         assert_eq!(
-            implementation_band("The system SHALL define build scripts and build systems."),
+            stage_rank_for_intent(
+                "",
+                "The system SHALL define build scripts and build systems."
+            ),
             0
         );
     }
@@ -10037,5 +10204,174 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
         assert!(!order[0].rationale.contains("experience"));
         assert!(!order[0].rationale.contains("test plan"));
         assert!(!order[0].rationale.contains("traceability"));
+    }
+
+    #[test]
+    fn callout_modal_first_trailing_acceptance_column_preserves_requirement_subject() {
+        let statement = "| SIM-01 | Pause game | MUST | The test suite SHALL verify rendering. |";
+        assert_eq!(table_row_title(statement), Some("Pause game".to_string()));
+        let title = make_title(statement, 0);
+        assert_eq!(title, "Pause game");
+        assert_eq!(requirement_body(statement), "Pause game");
+        let (_, stage, matches, score) = classify_work_stage(&title, statement);
+        assert_eq!(stage, WORK_STAGE_CORE);
+        assert_eq!(score, 2);
+        assert_eq!(matches, vec!["pause"]);
+        let rationale = work_order_rationale(None, stage, &matches, score);
+        assert!(rationale.contains("core"));
+        assert!(!rationale.contains("verification"));
+        assert!(!rationale.contains("experience"));
+        assert!(!rationale.contains("test suite"));
+        assert!(!rationale.contains("verify"));
+
+        let variants = [
+            "| SIM-02 | Pause game | MUST | Acceptance criteria: The test suite SHALL verify rendering. |",
+            "| SIM-03 | Pause game | MUST | The acceptance test SHALL verify rendering. |",
+            "| Pause game | MUST | The test suite SHALL verify rendering. |",
+        ];
+        for variant in variants {
+            assert_eq!(
+                table_row_title(variant),
+                Some("Pause game".to_string()),
+                "{variant}"
+            );
+            assert_eq!(make_title(variant, 0), "Pause game", "{variant}");
+            let (_, variant_stage, variant_matches, _) = classify_work_stage("Pause game", variant);
+            assert_eq!(variant_stage, WORK_STAGE_CORE, "{variant}");
+            assert!(!variant_matches.contains(&"verify"), "{variant}");
+        }
+
+        // Without a separate priority cell, the normative requirement cell still
+        // wins over metadata columns.
+        let modal_row = "| TC-GHO-15 | [V1] | 0xFF | The system SHALL chase the player |";
+        assert_eq!(
+            table_row_title(modal_row),
+            Some("chase the player".to_string())
+        );
+        assert_eq!(make_title(modal_row, 0), "Chase the player");
+        assert_eq!(
+            requirement_body(modal_row),
+            "The system SHALL chase the player"
+        );
+    }
+
+    #[test]
+    fn callout_prose_trailing_acceptance_clause_does_not_override_core_stage() {
+        let statement = "The system SHALL implement collision rules; Acceptance: test plan and traceability matrix";
+        let title = make_title(statement, 0);
+        assert_eq!(title, "Implement collision rules");
+        let (_, stage, matches, score) = classify_work_stage(&title, statement);
+        assert_eq!(stage, WORK_STAGE_CORE);
+        assert!(matches.contains(&"collision"));
+        assert!(matches.contains(&"rules"));
+        assert!(!matches.contains(&"acceptance"));
+        assert!(!matches.contains(&"test plan"));
+        assert!(!matches.contains(&"traceability"));
+        let rationale = work_order_rationale(None, stage, &matches, score);
+        assert!(rationale.contains("core"));
+        assert!(!rationale.contains("verification"));
+        assert!(!rationale.contains("experience"));
+        assert!(!rationale.contains("test plan"));
+        assert!(!rationale.contains("traceability"));
+
+        for variant in [
+            "The system SHALL implement collision rules. Acceptance criteria: test plan and traceability matrix",
+            "The system SHALL implement collision rules; Acceptance criteria: test plan and traceability matrix",
+            "The system SHALL implement collision rules (acceptance: test plan and traceability matrix)",
+        ] {
+            let variant_title = make_title(variant, 0);
+            let (_, variant_stage, variant_matches, _) =
+                classify_work_stage(&variant_title, variant);
+            assert_eq!(variant_stage, WORK_STAGE_CORE, "{variant}");
+            assert!(!variant_matches.contains(&"traceability"), "{variant}");
+            assert!(!variant_matches.contains(&"test plan"), "{variant}");
+        }
+
+        let intents = vec![
+            intent(
+                "i-experience",
+                "The system SHALL render visual sprite presentation and audio cues.",
+            ),
+            intent(
+                "i-delivery",
+                "The system SHALL compile the browser runtime to WebAssembly and serve it over LAN HTTP.",
+            ),
+            intent("i-core", statement),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        let core_idea = ideas
+            .iter()
+            .find(|idea| idea.covers == vec!["i-core".to_string()])
+            .unwrap();
+        assert_eq!(core_idea.title, "Implement collision rules");
+        let manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-order-collision-acceptance".to_string(),
+            sources: vec![SourceDocument {
+                id: "src-01".to_string(),
+                filename: "a.md".to_string(),
+                stored_path: "sources/01-a.md".to_string(),
+                format: SourceFormat::Markdown,
+                sha256: "x".to_string(),
+                byte_len: 1,
+            }],
+            guideline_documents: resolve_guideline_documents(None),
+            document_intents: intents,
+            ideas,
+            proof: None,
+            created_tickets: Vec::new(),
+        };
+        let before = manifest.clone();
+        let order = evaluate_work_order(&manifest);
+        assert_eq!(manifest, before);
+        let covered_by_id: HashMap<&str, &str> = manifest
+            .ideas
+            .iter()
+            .map(|idea| (idea.id.as_str(), idea.covers[0].as_str()))
+            .collect();
+        let ordered_covered: Vec<&str> = order
+            .iter()
+            .map(|entry| covered_by_id[entry.idea_id.as_str()])
+            .collect();
+        assert_eq!(
+            ordered_covered,
+            vec!["i-core", "i-experience", "i-delivery"]
+        );
+        let core_entry = order
+            .iter()
+            .find(|entry| covered_by_id[entry.idea_id.as_str()] == "i-core")
+            .unwrap();
+        assert_eq!(core_entry.stage, "core");
+        assert!(core_entry.rationale.contains("core"));
+        assert!(!core_entry.rationale.contains("verification"));
+        assert!(!core_entry.rationale.contains("test plan"));
+        assert!(!core_entry.rationale.contains("traceability"));
+    }
+
+    #[test]
+    fn callout_prose_genuine_verification_artifact_still_classifies_verification() {
+        let statement = "The system SHALL create a test plan and traceability matrix";
+        let title = make_title(statement, 0);
+        let (_, stage, matches, score) = classify_work_stage(&title, statement);
+        assert_eq!(stage, WORK_STAGE_VERIFICATION);
+        assert!(matches.contains(&"test plan") || matches.contains(&"traceability matrix"));
+        assert!(score >= 5);
+
+        let table_statement =
+            "| SIM-05 | The system SHALL create a test plan and traceability matrix | MUST |";
+        assert_eq!(
+            table_row_title(table_statement),
+            Some("create a test plan and traceability matrix".to_string())
+        );
+        assert_eq!(
+            make_title(table_statement, 0),
+            "Create a test plan and traceability matrix"
+        );
+        assert_eq!(
+            requirement_body(table_statement),
+            "The system SHALL create a test plan and traceability matrix"
+        );
+        let table_title = make_title(table_statement, 0);
+        let (_, table_stage, _, _) = classify_work_stage(&table_title, table_statement);
+        assert_eq!(table_stage, WORK_STAGE_VERIFICATION);
     }
 }

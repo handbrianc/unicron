@@ -49,6 +49,29 @@ pub trait BoardTickets: Send + Sync {
         })
     }
 
+    /// Lightweight project-scoped earliest unfinished ticket in deterministic
+    /// execution order (rank with legacy rows first, creation time, id).
+    /// Defaults to a full list for direct test doubles; the blanket
+    /// implementation below forwards to the core repository's optimized
+    /// `LIMIT 1` query, which loads only the selected aggregate.
+    fn earliest_unfinished_ticket_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+    ) -> BoxFuture<'a, Result<Option<Ticket>, unicron_core::StorageError>> {
+        Box::pin(async move {
+            let tickets = self.list().await?;
+            Ok(tickets
+                .into_iter()
+                .filter(|ticket| {
+                    (ticket.project.as_deref() == Some(project)
+                        || (include_unstamped && ticket.project.is_none()))
+                        && ticket.status != unicron_core::Status::Done
+                })
+                .min_by_key(Ticket::execution_order_key))
+        })
+    }
+
     /// Lightweight project-scoped linked change ids. Defaults to a full list
     /// for direct test doubles; the blanket implementation below forwards to
     /// the core repository's optimized query.
@@ -97,6 +120,21 @@ impl<R: unicron_core::TicketRepository> BoardTickets for R {
     ) -> BoxFuture<'a, Result<u64, unicron_core::StorageError>> {
         Box::pin(async move {
             unicron_core::TicketRepository::max_work_order_in_project(
+                self,
+                project,
+                include_unstamped,
+            )
+            .await
+        })
+    }
+
+    fn earliest_unfinished_ticket_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+    ) -> BoxFuture<'a, Result<Option<Ticket>, unicron_core::StorageError>> {
+        Box::pin(async move {
+            unicron_core::TicketRepository::earliest_unfinished_ticket_in_project(
                 self,
                 project,
                 include_unstamped,

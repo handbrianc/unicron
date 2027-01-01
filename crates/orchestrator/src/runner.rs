@@ -6186,6 +6186,7 @@ mod tests {
                 self.0.store(false, Ordering::SeqCst);
             }
         }
+        impl WorkAdmission for AdmissionGuard {}
 
         struct HoldingGate {
             live: Arc<AtomicBool>,
@@ -6291,6 +6292,7 @@ mod tests {
                 self.0.store(false, Ordering::SeqCst);
             }
         }
+        impl WorkAdmission for AdmissionGuard {}
 
         struct HoldingGate {
             live: Arc<AtomicBool>,

@@ -589,17 +589,18 @@ impl AppServices {
     /// The earliest unfinished ticket of a project in deterministic execution
     /// order (persisted work order, then legacy creation order). `Done` is the
     /// only finished status; `Blocked` stays unfinished so a blocked earlier
-    /// ticket pauses all later tickets until a human resumes it.
+    /// ticket pauses all later tickets until a human resumes it. Delegates to
+    /// the repository's project-scoped `LIMIT 1` query so admission and status
+    /// publication never load the whole board and its event histories.
     pub(crate) async fn earliest_unfinished_ticket_in_project(
         &self,
         project: &Path,
     ) -> Result<Option<Ticket>, StorageError> {
-        let mut tickets = self.tickets.list().await?;
-        tickets.retain(|ticket| {
-            self.ticket_in_project(ticket, project) && ticket.status != Status::Done
-        });
-        tickets.sort_by_key(|ticket| ticket.execution_order_key());
-        Ok(tickets.into_iter().next())
+        let project_key = project.to_string_lossy();
+        let include_unstamped = self.boot_binding.as_deref() == Some(project);
+        self.tickets
+            .earliest_unfinished_ticket_in_project(&project_key, include_unstamped)
+            .await
     }
 
     /// Refuses a ticket that is not the earliest unfinished ticket of its
@@ -3135,19 +3136,35 @@ impl AppServices {
             .await
     }
 
-    /// The body of [`Self::prd_discovery_promote`] for callers already holding
-    /// [`Self::binding_lock`]: loads and revalidates the manifest, creates
-    /// tickets, and writes promotion markers while that lock stays held.
+    /// Shared manual/automatic promotion wrapper. Serializes promotions per
+    /// `(project, discovery)`, verifies outside the global binding lock, then
+    /// briefly acquires [`Self::binding_lock`] to recheck the active binding
+    /// and manifest/proof inputs before creating tickets and writing markers.
     async fn prd_discovery_promote_locked(
         &self,
         binding: &Path,
         discovery_id: &str,
         idea_ids: Vec<String>,
     ) -> Result<crate::dto::PrdDiscoveryRecordDto, MutationError> {
+        let promotion_lock = self.binding_lock.promotion_lock(binding, discovery_id);
+        let promotion_guard = promotion_lock.lock_owned().await;
+        self.prd_discovery_promote_guarded(binding, discovery_id, idea_ids, promotion_guard)
+            .await
+    }
+
+    /// Promotion body for callers already holding the per-`(project,
+    /// discovery)` promotion guard. Keeps that guard alive for the whole
+    /// load/verify/commit sequence while releasing the global binding lock
+    /// during verification.
+    async fn prd_discovery_promote_guarded(
+        &self,
+        binding: &Path,
+        discovery_id: &str,
+        idea_ids: Vec<String>,
+        _promotion_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<crate::dto::PrdDiscoveryRecordDto, MutationError> {
         let binding = binding.to_path_buf();
         let id = discovery_id.to_string();
-        let promotion_lock = self.binding_lock.promotion_lock(&binding, &id);
-        let _promotion_guard = promotion_lock.lock_owned().await;
 
         let load_binding = binding.clone();
         let load_id = id.clone();
@@ -3512,13 +3529,18 @@ impl AppServices {
     /// broker role queues are not backlogged. Returns the number of tickets
     /// created in this pass (0 when admission control defers).
     pub async fn auto_promote_prd_discoveries(&self) -> Result<usize, MutationError> {
-        // Hold the project binding lock across the whole automatic promotion
-        // pass (discovery scan, admission reads, manifest load/selection, and
-        // the locked promotion's load/create/write) so it serializes with
-        // manual promotion and never operates on a stale manifest snapshot.
-        let _guard = self.lock_binding().await;
-        let Some(binding) = self.project.get() else {
-            return Ok(0);
+        // Snapshot the active binding under a brief global lock, then scan and
+        // select candidates outside it. Each discovery promotion acquires its
+        // own per-`(project, discovery)` guard and rechecks the binding and
+        // proof inputs under the global lock only for its commit phase, so a
+        // slow Lean re-verification never blocks unrelated binding-sensitive
+        // operations.
+        let binding = {
+            let _guard = self.lock_binding().await;
+            let Some(binding) = self.project.get() else {
+                return Ok(0);
+            };
+            binding
         };
         // Discover stored manifests first: projects without PRD discoveries
         // need no ticket-list pass or queue-metrics lookup.
@@ -3581,6 +3603,20 @@ impl AppServices {
             return Ok(0);
         }
         for discovery_id in discovery_ids {
+            // Automatic promotion is best-effort background work: never wait
+            // behind an in-progress manual or earlier automatic promotion for
+            // the same discovery, which may be blocked in slow verification
+            // while holding the per-discovery guard. Skipping keeps reconcile
+            // and unrelated binding operations responsive; the next pass
+            // retries after the guard is released.
+            let promotion_lock = self.binding_lock.promotion_lock(&binding, &discovery_id);
+            let Ok(promotion_guard) = promotion_lock.try_lock_owned() else {
+                tracing::debug!(
+                    discovery = %discovery_id,
+                    "skipping automatic PRD promotion: promotion already in progress"
+                );
+                continue;
+            };
             let root = binding.clone();
             let id = discovery_id.clone();
             let manifest =
@@ -3626,7 +3662,7 @@ impl AppServices {
             }
             let promoted_before = manifest.created_tickets.len();
             let record = match self
-                .prd_discovery_promote_locked(&binding, &discovery_id, batch)
+                .prd_discovery_promote_guarded(&binding, &discovery_id, batch, promotion_guard)
                 .await
             {
                 Ok(record) => record,

@@ -73,6 +73,34 @@ pub trait TicketRepository: Send + Sync {
         }
     }
 
+    /// The earliest unfinished ticket of `project` in deterministic execution
+    /// order — persisted work-order rank (legacy rows with no rank sort first,
+    /// matching [`Ticket::execution_order_key`]), creation time, then id.
+    /// `Done` is the only finished status; `Blocked` stays unfinished so an
+    /// earlier blocked ticket holds back later work. `include_unstamped`
+    /// includes legacy rows whose project stamp is `NULL` (they belong to the
+    /// boot binding). The default falls back to [`Self::list`] so existing
+    /// test repositories keep compiling; Postgres overrides it with a
+    /// project-scoped `LIMIT 1` id query followed by loading only that
+    /// aggregate and its events.
+    fn earliest_unfinished_ticket_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+    ) -> impl Future<Output = Result<Option<Ticket>, StorageError>> + Send {
+        async move {
+            let tickets = self.list().await?;
+            Ok(tickets
+                .into_iter()
+                .filter(|ticket| {
+                    (ticket.project.as_deref() == Some(project)
+                        || (include_unstamped && ticket.project.is_none()))
+                        && ticket.status != Status::Done
+                })
+                .min_by_key(Ticket::execution_order_key))
+        }
+    }
+
     /// The OpenSpec change ids already linked by tickets in `project`, used
     /// to de-collide newly derived change ids without loading full ticket
     /// aggregates and event histories. The default falls back to

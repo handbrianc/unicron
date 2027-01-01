@@ -50,12 +50,13 @@ impl TriggerSink for RecordingSink {
 }
 
 /// Wraps the in-memory ticket store to count full-list loads separately from
-/// the lightweight project-scoped rank/link reads.
+/// the lightweight project-scoped rank/link/earliest-unfinished reads.
 struct CountingBoardTickets {
     inner: InMemoryTicketRepository,
     list_calls: Arc<AtomicUsize>,
     max_rank_calls: Arc<AtomicUsize>,
     linked_ids_calls: Arc<AtomicUsize>,
+    earliest_unfinished_calls: Arc<AtomicUsize>,
 }
 
 impl CountingBoardTickets {
@@ -63,12 +64,14 @@ impl CountingBoardTickets {
         list_calls: Arc<AtomicUsize>,
         max_rank_calls: Arc<AtomicUsize>,
         linked_ids_calls: Arc<AtomicUsize>,
+        earliest_unfinished_calls: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             inner: InMemoryTicketRepository::new(),
             list_calls,
             max_rank_calls,
             linked_ids_calls,
+            earliest_unfinished_calls,
         }
     }
 }
@@ -114,6 +117,22 @@ impl unicron_server::state::BoardTickets for CountingBoardTickets {
         self.linked_ids_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(
             unicron_core::TicketRepository::linked_change_ids_in_project(
+                &self.inner,
+                project,
+                include_unstamped,
+            ),
+        )
+    }
+
+    fn earliest_unfinished_ticket_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+    ) -> BoxFuture<'a, Result<Option<unicron_core::Ticket>, unicron_core::StorageError>> {
+        self.earliest_unfinished_calls
+            .fetch_add(1, Ordering::SeqCst);
+        Box::pin(
+            unicron_core::TicketRepository::earliest_unfinished_ticket_in_project(
                 &self.inner,
                 project,
                 include_unstamped,
@@ -1970,11 +1989,13 @@ async fn batch_promotion_uses_scoped_rank_and_link_reads_instead_of_per_ticket_l
     let list_calls = Arc::new(AtomicUsize::new(0));
     let max_rank_calls = Arc::new(AtomicUsize::new(0));
     let linked_ids_calls = Arc::new(AtomicUsize::new(0));
+    let earliest_unfinished_calls = Arc::new(AtomicUsize::new(0));
     let mut services = app.services.clone();
     services.tickets = Arc::new(CountingBoardTickets::new(
         list_calls.clone(),
         max_rank_calls.clone(),
         linked_ids_calls.clone(),
+        earliest_unfinished_calls.clone(),
     ));
 
     assert_eq!(services.auto_promote_prd_discoveries().await.unwrap(), 10);
@@ -1989,9 +2010,14 @@ async fn batch_promotion_uses_scoped_rank_and_link_reads_instead_of_per_ticket_l
         "the batch derives change ids from one scoped linked-id read"
     );
     assert_eq!(
+        earliest_unfinished_calls.load(Ordering::SeqCst),
+        1,
+        "the first new ticket's status publication uses the scoped earliest query"
+    );
+    assert_eq!(
         list_calls.load(Ordering::SeqCst),
-        2,
-        "only the unfinished admission count and the first new ticket's order check load tickets"
+        1,
+        "only the unfinished admission count loads the full board; the order check does not"
     );
 
     let mut tickets = services.tickets.list().await.unwrap();

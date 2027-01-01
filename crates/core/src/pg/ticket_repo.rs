@@ -30,6 +30,7 @@ use crate::pg::{
 };
 use crate::ports::{StorageError, TicketRepository};
 use crate::preflight::EnvironmentPreflight;
+use crate::status::Status;
 use crate::ticket::{
     AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, Intake, OpenSpecLink, TestResults,
     Ticket, TicketId, check_event_sequences,
@@ -382,6 +383,35 @@ impl TicketRepository for PgTicketRepository {
             Some(rank) => u64::try_from(rank).map_err(|_| {
                 StorageError::Backend(format!("stored max work_order {rank} does not fit u64"))
             }),
+        }
+    }
+
+    async fn earliest_unfinished_ticket_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+    ) -> Result<Option<Ticket>, StorageError> {
+        // Project-scoped, unfinished-only `LIMIT 1` id lookup: only the one
+        // selected aggregate's row and events are loaded, never the board or
+        // historical event trails. `COALESCE(work_order, 0)` mirrors
+        // `Ticket::execution_order_key`, so legacy NULL ranks sort before
+        // ranked work, then creation time and id break ties.
+        let id = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM tickets
+             WHERE status <> $3
+               AND (project = $1 OR ($2::bool AND project IS NULL))
+             ORDER BY COALESCE(work_order, 0) ASC, created_at ASC, id ASC
+             LIMIT 1",
+        )
+        .bind(project)
+        .bind(include_unstamped)
+        .bind(status_name(Status::Done))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        match id {
+            None => Ok(None),
+            Some(id) => self.get(id).await,
         }
     }
 

@@ -182,6 +182,15 @@ impl unicron_server::state::BoardTickets for BlockingListTickets {
             self.inner.list().await
         })
     }
+
+    fn earliest_unfinished_ticket_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+    ) -> BoxFuture<'a, Result<Option<unicron_core::Ticket>, unicron_core::StorageError>> {
+        self.inner
+            .earliest_unfinished_ticket_in_project(project, include_unstamped)
+    }
 }
 
 #[derive(Clone)]
@@ -7347,6 +7356,110 @@ async fn strict_work_order_admission_refuses_later_and_duplicate_in_flight_steps
         .await
         .expect_err("duplicate in-flight trigger must be refused");
     assert!(refusal.contains("step_in_flight"), "{refusal}");
+}
+
+/// Admission and status publication check work order through the repository's
+/// project-scoped earliest-unfinished query, never by loading the full board
+/// and every ticket's event history.
+#[tokio::test]
+async fn admission_and_status_publication_use_scoped_earliest_query_without_listing() {
+    struct CountingEarliestTickets {
+        inner: Arc<dyn unicron_server::state::BoardTickets>,
+        list_calls: Arc<AtomicUsize>,
+        earliest_calls: Arc<AtomicUsize>,
+    }
+
+    impl unicron_server::state::BoardTickets for CountingEarliestTickets {
+        fn save<'a>(
+            &'a self,
+            ticket: &'a mut unicron_core::Ticket,
+        ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+            self.inner.save(ticket)
+        }
+
+        fn get(
+            &self,
+            id: unicron_core::TicketId,
+        ) -> BoxFuture<'_, Result<Option<unicron_core::Ticket>, unicron_core::StorageError>>
+        {
+            self.inner.get(id)
+        }
+
+        fn list(
+            &self,
+        ) -> BoxFuture<'_, Result<Vec<unicron_core::Ticket>, unicron_core::StorageError>> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.list()
+        }
+
+        fn earliest_unfinished_ticket_in_project<'a>(
+            &'a self,
+            project: &'a str,
+            include_unstamped: bool,
+        ) -> BoxFuture<'a, Result<Option<unicron_core::Ticket>, unicron_core::StorageError>>
+        {
+            self.earliest_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .earliest_unfinished_ticket_in_project(project, include_unstamped)
+        }
+    }
+
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (status, first) = post(&app, "/api/tickets", json!({"title": "first scoped work"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let (status, second) = post(&app, "/api/tickets", json!({"title": "second scoped work"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let first_id: unicron_core::TicketId = first["id"].as_str().unwrap().parse().unwrap();
+    let second_id: unicron_core::TicketId = second["id"].as_str().unwrap().parse().unwrap();
+    let first_ticket = app.services.tickets.get(first_id).await.unwrap().unwrap();
+    let second_ticket = app.services.tickets.get(second_id).await.unwrap().unwrap();
+
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let earliest_calls = Arc::new(AtomicUsize::new(0));
+    let mut services = app.services.clone();
+    let inner = services.tickets.clone();
+    services.tickets = Arc::new(CountingEarliestTickets {
+        inner,
+        list_calls: list_calls.clone(),
+        earliest_calls: earliest_calls.clone(),
+    });
+    let sink = Arc::new(RecordingTriggerSink::default());
+    services.triggers = Some(sink.clone());
+
+    WorkGate::ensure_ready(&services, &first_ticket)
+        .await
+        .expect("earliest ticket is admissible");
+    assert_eq!(earliest_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        list_calls.load(Ordering::SeqCst),
+        0,
+        "admission must not load the full board"
+    );
+
+    services.publish_status_trigger(&first_ticket).await;
+    assert_eq!(earliest_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        list_calls.load(Ordering::SeqCst),
+        0,
+        "status publication must not load the full board"
+    );
+    assert_eq!(
+        sink.triggers().len(),
+        1,
+        "earliest ticket trigger published"
+    );
+
+    let refusal = WorkGate::ensure_ready(&services, &second_ticket)
+        .await
+        .expect_err("later ticket must be refused");
+    assert!(refusal.contains("out_of_order"), "{refusal}");
+    assert_eq!(earliest_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        list_calls.load(Ordering::SeqCst),
+        0,
+        "order refusal must not load the full board"
+    );
 }
 
 #[tokio::test]

@@ -830,3 +830,169 @@ async fn project_scoped_rank_and_link_queries_filter_correctly() {
 
     db.dispose(_pool).await;
 }
+
+/// The earliest-unfinished query filters by project and unfinished status
+/// (`Done` excluded, `Blocked` included), orders legacy NULL ranks before
+/// ranked work and breaks ties by creation time then id, and loads the one
+/// selected aggregate with its own events.
+#[tokio::test]
+async fn earliest_unfinished_ticket_in_project_orders_and_scopes_legacy_rows() {
+    let Some((db, _pool, repo)) = setup("ticket_earliest_unfinished").await else {
+        return;
+    };
+    let base = chrono::Utc::now().trunc_subsecs(6);
+    let at = |seconds: i64| base - chrono::Duration::seconds(seconds);
+
+    let save = |title: &str,
+                project: Option<&str>,
+                work_order: Option<u64>,
+                status: Status,
+                created_at: chrono::DateTime<chrono::Utc>|
+     -> Ticket {
+        let mut ticket = Ticket::new(title);
+        ticket.project = project.map(str::to_string);
+        ticket.work_order = work_order;
+        ticket.status = status;
+        ticket.created_at = created_at;
+        ticket.updated_at = created_at;
+        microsecond_precision(&mut ticket);
+        ticket
+    };
+
+    // Project A: an older Done legacy row must not win; the blocked legacy row
+    // stays unfinished; the newer legacy row loses to the earlier legacy row;
+    // the earlier-created ranked row still follows both legacy rows.
+    let mut done_legacy = save(
+        "project a done legacy",
+        Some("/projects/a"),
+        None,
+        Status::Done,
+        at(30),
+    );
+    let mut legacy_earlier = save(
+        "project a legacy earlier",
+        Some("/projects/a"),
+        None,
+        Status::Idea,
+        at(20),
+    );
+    let mut blocked_legacy = save(
+        "project a blocked legacy",
+        Some("/projects/a"),
+        None,
+        Status::Blocked,
+        at(15),
+    );
+    let mut legacy_newer = save(
+        "project a legacy newer",
+        Some("/projects/a"),
+        None,
+        Status::Idea,
+        at(10),
+    );
+    let mut ranked = save(
+        "project a ranked",
+        Some("/projects/a"),
+        Some(2),
+        Status::Idea,
+        at(50),
+    );
+    let mut other_project = save(
+        "project b legacy",
+        Some("/projects/b"),
+        None,
+        Status::Idea,
+        at(100),
+    );
+    let mut unstamped = save("unstamped legacy", None, None, Status::Idea, at(200));
+    // Same project, same rank, same creation time: id ascending breaks the tie.
+    let mut tie_a = save("tie a", Some("/projects/tie"), None, Status::Idea, at(5));
+    let mut tie_b = save("tie b", Some("/projects/tie"), None, Status::Idea, at(5));
+    let expected_tie = if tie_a.id < tie_b.id {
+        tie_a.id
+    } else {
+        tie_b.id
+    };
+
+    for ticket in [
+        &mut done_legacy,
+        &mut legacy_earlier,
+        &mut blocked_legacy,
+        &mut legacy_newer,
+        &mut ranked,
+        &mut other_project,
+        &mut unstamped,
+        &mut tie_a,
+        &mut tie_b,
+    ] {
+        repo.save(ticket).await.unwrap();
+    }
+
+    let earliest = repo
+        .earliest_unfinished_ticket_in_project("/projects/a", false)
+        .await
+        .unwrap()
+        .expect("project a has unfinished work");
+    assert_eq!(
+        earliest, legacy_earlier,
+        "the selected aggregate round-trips with its own events only"
+    );
+    assert_eq!(
+        repo.earliest_unfinished_ticket_in_project("/projects/a", true)
+            .await
+            .unwrap()
+            .expect("unstamped legacy row belongs to the boot project")
+            .id,
+        unstamped.id
+    );
+    assert_eq!(
+        repo.earliest_unfinished_ticket_in_project("/projects/b", false)
+            .await
+            .unwrap()
+            .expect("project b has unfinished work")
+            .id,
+        other_project.id
+    );
+    assert_eq!(
+        repo.earliest_unfinished_ticket_in_project("/projects/tie", false)
+            .await
+            .unwrap()
+            .expect("tie project has unfinished work")
+            .id,
+        expected_tie
+    );
+
+    // Completing the earliest row advances to the next unfinished row, first
+    // the Blocked legacy ticket and then the remaining legacy row.
+    for (completed, expected_next) in [
+        (legacy_earlier.id, blocked_legacy.id),
+        (blocked_legacy.id, legacy_newer.id),
+        (legacy_newer.id, ranked.id),
+    ] {
+        let mut ticket = repo.get(completed).await.unwrap().unwrap();
+        ticket.status = Status::Done;
+        repo.save(&mut ticket).await.unwrap();
+        assert_eq!(
+            repo.earliest_unfinished_ticket_in_project("/projects/a", false)
+                .await
+                .unwrap()
+                .expect("next unfinished ticket remains")
+                .id,
+            expected_next
+        );
+    }
+
+    // Once every ticket in the project is Done the query returns none.
+    let mut ticket = repo.get(ranked.id).await.unwrap().unwrap();
+    ticket.status = Status::Done;
+    repo.save(&mut ticket).await.unwrap();
+    assert!(
+        repo.earliest_unfinished_ticket_in_project("/projects/a", false)
+            .await
+            .unwrap()
+            .is_none(),
+        "Done tickets are not unfinished"
+    );
+
+    db.dispose(_pool).await;
+}
