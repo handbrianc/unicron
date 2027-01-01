@@ -502,6 +502,7 @@ fn html_to_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     let mut skip_until: Option<&'static str> = None;
+    let mut heading_level: Option<usize> = None;
     while i < bytes.len() {
         if let Some(tag) = skip_until {
             let needle = format!("</{tag}");
@@ -569,6 +570,7 @@ fn html_to_text(input: &str) -> String {
                     }
                 } else if matches!(tag_name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
                     if closing {
+                        heading_level = None;
                         out.push('\n');
                     } else {
                         let level = tag_name[1..].parse::<usize>().unwrap_or(1);
@@ -577,6 +579,7 @@ fn html_to_text(input: &str) -> String {
                             out.push('#');
                         }
                         out.push(' ');
+                        heading_level = Some(level);
                     }
                 } else if matches!(
                     tag_name.as_str(),
@@ -595,7 +598,13 @@ fn html_to_text(input: &str) -> String {
                         | "td"
                         | "th"
                 ) {
-                    out.push('\n');
+                    if heading_level.is_some() {
+                        if tag_name == "br" && !out.ends_with(' ') {
+                            out.push(' ');
+                        }
+                    } else {
+                        out.push('\n');
+                    }
                 }
                 i += end + 1;
                 continue;
@@ -612,16 +621,40 @@ fn html_to_text(input: &str) -> String {
             continue;
         }
         let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
+        if heading_level.is_some() && ch.is_whitespace() {
+            if !out.ends_with(' ') && !out.ends_with('\n') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
         i += ch.len_utf8();
     }
     let lines: Vec<&str> = out.lines().map(str::trim).collect();
     lines.join("\n").trim().to_string()
 }
 
-fn is_fence_line(line: &str) -> bool {
+fn fence_open(line: &str) -> Option<(char, usize)> {
     let trimmed = line.trim_start();
-    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+    let marker = trimmed.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|&ch| ch == marker).count();
+    if len < 3 {
+        return None;
+    }
+    let rest = &trimmed[len..];
+    if marker == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((marker, len))
+}
+
+fn fence_closes(line: &str, marker: char, min_len: usize) -> bool {
+    let trimmed = line.trim_start();
+    let run = trimmed.chars().take_while(|&ch| ch == marker).count();
+    run >= min_len && trimmed[run..].trim().is_empty()
 }
 
 fn is_horizontal_rule(line: &str) -> bool {
@@ -688,19 +721,23 @@ fn starts_new_block(line: &str) -> bool {
 fn line_blocks(text: &str, locator_prefix: &str, markdown_syntax: bool) -> Vec<ExtractedBlock> {
     let mut blocks: Vec<ExtractedBlock> = Vec::new();
     let mut open: Option<usize> = None;
-    let mut in_fence = false;
+    let mut fence: Option<(char, usize)> = None;
     for (line_index, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() {
             open = None;
             continue;
         }
-        if markdown_syntax && is_fence_line(line) {
-            in_fence = !in_fence;
-            open = None;
+        if markdown_syntax && let Some((marker, len)) = fence {
+            if fence_closes(line, marker, len) {
+                fence = None;
+                open = None;
+            }
             continue;
         }
-        if in_fence {
+        if markdown_syntax && let Some(open_fence) = fence_open(line) {
+            fence = Some(open_fence);
+            open = None;
             continue;
         }
         if markdown_syntax && is_table_separator_row(line) {
@@ -2710,11 +2747,12 @@ fn generate_prd_evidence_module(
         let comma = if index + 1 == intents.len() { "" } else { "," };
         let _ = writeln!(
             module,
-            "    {{ id := {}, sourceId := {}, locator := {}, statement := {} }}{comma}",
+            "    {{ id := {}, sourceId := {}, locator := {}, statement := {}, statementId := {} }}{comma}",
             lean_string(&intent.id),
             lean_string(&intent.source_id),
             lean_string(&intent.locator),
-            lean_string(&intent.statement)
+            lean_string(&intent.statement),
+            statement_id_of(&intent.statement)
         );
     }
     module.push_str("  ],\n  ideas := [\n");
@@ -3539,6 +3577,11 @@ mod tests {
         assert!(evidence.contains("The system SHALL accept Markdown."));
         assert!(evidence.contains("coverIndexes := [0]"), "{evidence}");
         assert!(evidence.contains("coverStatementIds := [1]"), "{evidence}");
+        assert!(
+            evidence
+                .contains("statement := \"The system SHALL accept Markdown.\", statementId := 1"),
+            "{evidence}"
+        );
         assert!(evidence.contains("statementId := 1"), "{evidence}");
         assert!(check.contains("theorem check_coverage_complete"));
         assert!(!check.contains("#print axioms"));
@@ -4021,5 +4064,55 @@ mod tests {
         let result = verify_prd_discovery_structure(root.path(), "prd-4");
         assert!(!result.verified);
         assert!(result.error.unwrap().contains("symlink"));
+    }
+    #[test]
+    fn multiline_html_headings_are_excluded_from_intents() {
+        let html = br#"<html><body><h1>
+Overview
+</h1><p>Plain description.</p><h2>Long
+heading</h2><p>Second plain sentence.</p></body></html>"#;
+        let doc = extract_document_text("prd.html", html).unwrap();
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|block| block.heading && block.text.contains("Overview")),
+            "{:?}",
+            doc.blocks
+        );
+        assert!(
+            doc.blocks.iter().all(|block| !block
+                .text
+                .split_whitespace()
+                .any(|word| word == "Overview")
+                || block.heading),
+            "{:?}",
+            doc.blocks
+        );
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Plain description.", "Second plain sentence."]
+        );
+    }
+
+    #[test]
+    fn markdown_fence_closes_only_on_matching_marker_and_sufficient_length() {
+        let md = b"# PRD\n\n````markdown\n```\nThe system SHALL not extract example code.\n```\n````\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L8"),
+            "{}",
+            intents[0].locator
+        );
     }
 }

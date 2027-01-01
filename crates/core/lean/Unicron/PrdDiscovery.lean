@@ -23,6 +23,7 @@ structure DocumentIntent where
   sourceId : String
   locator : String
   statement : String
+  statementId : Nat
   deriving DecidableEq
 
 structure IdeaIntent where
@@ -65,7 +66,7 @@ def scanCoverMask (n : Nat) (duplicates : Bool) (mask : Nat) (idx : Nat) : Nat �
     (mask, false)
   else
     let already := testBit mask idx
-    (addCoverBit mask idx, duplicates || already)
+    (addCoverBit mask idx, duplicates && !already)
 
 def scanIdeaCovers (n : Nat) (acc : Nat × Bool) (idea : IdeaIntent) : Nat × Bool :=
   idea.coverIndexes.foldl
@@ -100,12 +101,37 @@ def Evidence.allIdeasAtomicNonempty (e : Evidence) : Bool :=
     idea.intent != "" &&
     idea.title != "")
 
+def getDocumentIntent? (docs : List DocumentIntent) : Nat → Option DocumentIntent
+  | 0 =>
+      match docs with
+      | [] => none
+      | doc :: _ => some doc
+  | idx + 1 =>
+      match docs with
+      | [] => none
+      | _ :: rest => getDocumentIntent? rest idx
+
+def coversMatchDocuments
+    (docs : List DocumentIntent) (intent : String) (statementId : Nat) :
+    List Nat → List String → List Nat → Bool
+  | [], [], [] => true
+  | idx :: idxs, cover :: covers, coverStatementId :: coverStatementIds =>
+      match getDocumentIntent? docs idx with
+      | some doc =>
+          doc.id == cover &&
+          doc.statement == intent &&
+          doc.statementId == coverStatementId &&
+          coverStatementId == statementId &&
+          coversMatchDocuments docs intent statementId idxs covers coverStatementIds
+      | none => false
+  | _, _, _ => false
+
 def Evidence.allIdeaIntentsMatchDocuments (e : Evidence) : Bool :=
   e.ideas.all (fun idea =>
-    idea.coverIndexes.length == idea.covers.length &&
-    idea.coverIndexes.length == idea.coverStatementIds.length &&
+    !idea.coverIndexes.isEmpty &&
     idea.statementId != 0 &&
-    idea.coverStatementIds.all (fun id => id == idea.statementId))
+    coversMatchDocuments e.documentIntents idea.intent idea.statementId
+      idea.coverIndexes idea.covers idea.coverStatementIds)
 
 def Evidence.proofHolds (e : Evidence) : Bool :=
   e.allDocumentIntentsCovered &&
