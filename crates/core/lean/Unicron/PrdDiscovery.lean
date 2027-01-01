@@ -47,7 +47,7 @@ structure Evidence where
 -- The evidence generator resolves cover ids to document-intent indexes, groups
 -- document intents by idea cover order, and records statement ids once. A
 -- single traversal over documents and resolved covers therefore checks the
--- cover-id and statement bindings linearly without full string comparisons.
+-- cover-id, statement-string, and statement-id bindings linearly.
 def pow2 (idx : Nat) : Nat := Nat.pow 2 idx
 
 def testBit (mask idx : Nat) : Bool :=
@@ -108,7 +108,7 @@ structure CoverScan where
   ok : Bool
 
 def scanCoverBindings
-    (statementId startIndex : Nat) :
+    (statementId : Nat) (ideaIntent : String) (startIndex : Nat) :
     List DocumentIntent → List Nat → List String → List Nat → CoverScan
   | docs, [], [], [] =>
       { rest := docs, nextIndex := startIndex, ok := true }
@@ -116,10 +116,11 @@ def scanCoverBindings
       if idx != startIndex then
         { rest := doc :: restDocs, nextIndex := startIndex, ok := false }
       else
-        let next := scanCoverBindings statementId (startIndex + 1) restDocs
+        let next := scanCoverBindings statementId ideaIntent (startIndex + 1) restDocs
           idxs covers coverStatementIds
         let matches :=
           doc.id == cover &&
+          doc.statement == ideaIntent &&
           doc.statementId == coverStatementId &&
           coverStatementId == statementId
         { next with ok := matches && next.ok }
@@ -131,7 +132,7 @@ def checkIdeaCovers
   if idea.coverIndexes.isEmpty || idea.statementId == 0 then
     { rest := docs, nextIndex := startIndex, ok := false }
   else
-    scanCoverBindings idea.statementId startIndex docs
+    scanCoverBindings idea.statementId idea.intent startIndex docs
       idea.coverIndexes idea.covers idea.coverStatementIds
 
 def ideasMatchDocuments

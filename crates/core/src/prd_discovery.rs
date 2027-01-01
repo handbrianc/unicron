@@ -731,6 +731,41 @@ struct OpenFence {
     container: Vec<FenceContainerToken>,
 }
 
+const FENCE_TAB_WIDTH: usize = 4;
+
+fn advance_columns(column: usize, ch: char) -> usize {
+    if ch == '\t' {
+        column + (FENCE_TAB_WIDTH - column % FENCE_TAB_WIDTH)
+    } else {
+        column + 1
+    }
+}
+
+fn prefix_columns(prefix: &str) -> usize {
+    prefix.chars().fold(0, advance_columns)
+}
+
+/// Consumes leading whitespace up to a column indentation without slicing
+/// inside a UTF-8 character. A tab or wide whitespace character that crosses
+/// the target column is consumed whole, then the remaining content is checked
+/// by the caller.
+fn strip_indent_columns(rest: &str, required: usize) -> Option<&str> {
+    if required == 0 {
+        return Some(rest);
+    }
+    let mut column = 0usize;
+    for (offset, ch) in rest.char_indices() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        column = advance_columns(column, ch);
+        if column >= required {
+            return Some(&rest[offset + ch.len_utf8()..]);
+        }
+    }
+    None
+}
+
 impl OpenFence {
     fn open(raw_line: &str) -> Option<Self> {
         let (container, content) = split_fence_container_prefix(raw_line);
@@ -752,11 +787,7 @@ impl OpenFence {
                     rest = rest.trim_start().strip_prefix('>')?;
                 }
                 FenceContainerToken::List { content_indent } => {
-                    let leading_ws = rest.len() - rest.trim_start().len();
-                    if leading_ws < content_indent {
-                        return None;
-                    }
-                    rest = &rest[content_indent..];
+                    rest = strip_indent_columns(rest, content_indent)?;
                 }
             }
         }
@@ -773,13 +804,14 @@ fn split_fence_container_prefix(mut raw_line: &str) -> (Vec<FenceContainerToken>
             raw_line = rest;
             continue;
         }
-        let leading_ws = raw_line.len() - trimmed.len();
         let (stripped, list_like) = strip_list_prefix(trimmed);
         if list_like {
+            let leading_bytes = trimmed.as_ptr() as usize - raw_line.as_ptr() as usize;
             let marker_bytes = stripped.as_ptr() as usize - trimmed.as_ptr() as usize;
-            let content_indent = leading_ws + marker_bytes;
+            let consumed_bytes = leading_bytes + marker_bytes;
+            let content_indent = prefix_columns(&raw_line[..consumed_bytes]);
             container.push(FenceContainerToken::List { content_indent });
-            raw_line = &raw_line[content_indent..];
+            raw_line = &raw_line[consumed_bytes..];
             continue;
         }
         return (container, trimmed);
@@ -2365,7 +2397,7 @@ pub fn coverage_gaps(manifest: &PrdDiscoveryManifest) -> Vec<String> {
                     idea.id
                 )),
                 Some(intent) => {
-                    if intent.statement.trim() != idea.intent.trim() {
+                    if intent.statement != idea.intent {
                         gaps.push(format!(
                             "idea `{}` intent statement does not match covered document intent `{covered}`",
                             idea.id
@@ -2866,8 +2898,10 @@ fn generate_prd_evidence_module(
          @[expose] public section\n\nnamespace UnicronPrdGenerated\nopen Unicron.PrdDiscovery\n\n",
     );
     // Resolve each distinct non-empty statement string to a numeric statement
-    // id once in the trusted generator. The kernel proof can then compare ids
-    // linearly instead of reducing full string equality over every cover.
+    // id once in the trusted generator. The kernel proof also checks the
+    // covered document statement string against the idea intent string, so the
+    // statement-id comparison is an indexed binding rather than a substitute
+    // for statement equality.
     let mut statement_ids: HashMap<&str, usize> = HashMap::new();
     let mut next_statement_id = 1usize;
     for intent in intents {
@@ -4372,6 +4406,22 @@ heading</h2><p>Second plain sentence.</p></body></html>"#;
             "{evidence}"
         );
         assert!(evidence.contains("coverStatementIds := [2]"), "{evidence}");
+        assert!(
+            evidence.contains("statement := \"The system SHALL accept A.\""),
+            "{evidence}"
+        );
+        assert!(
+            evidence.contains("statement := \"Users MUST see B.\""),
+            "{evidence}"
+        );
+        assert!(
+            evidence.contains("intent := \"The system SHALL accept A.\""),
+            "{evidence}"
+        );
+        assert!(
+            evidence.contains("intent := \"Users MUST see B.\""),
+            "{evidence}"
+        );
         let doc_section = evidence
             .split("documentIntents := [")
             .nth(1)
@@ -4596,6 +4646,128 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
             intents[0].locator.starts_with("prd.md:L1"),
             "{}",
             intents[0].locator
+        );
+    }
+
+    #[test]
+    fn tab_indented_body_stays_inside_list_fence() {
+        let md = b"- ```text\n\tThe system SHALL not extract sample code.\n  ```\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L4"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn unicode_bullet_opener_measures_indentation_in_columns() {
+        let md = "\u{2022} ```text\n  The system SHALL not extract bullet sample code.\n  ```\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md.as_bytes()).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L4"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn unicode_whitespace_body_stays_in_list_fence_and_slices_at_char_boundaries() {
+        let md = "- ```text\n\u{2003} The system SHALL not extract em-space sample code.\n  ```\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md.as_bytes()).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L4"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn structural_verification_rejects_mismatched_idea_statement() {
+        let root = tempfile::tempdir().unwrap();
+        let files = vec![PrdFile {
+            filename: "prd.md".to_string(),
+            bytes: b"The system SHALL accept Markdown.".to_vec(),
+        }];
+        let mut prepared = prepare_discovery("prd-mismatch", files, Vec::new()).unwrap();
+        assert_eq!(prepared.manifest.ideas.len(), 1);
+        prepared.manifest.ideas[0].intent = "A different statement.".to_string();
+        for stored in &prepared.source_files {
+            write_discovery_source(
+                root.path(),
+                "prd-mismatch",
+                &stored.stored_path,
+                &stored.bytes,
+            )
+            .unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let result = verify_prd_discovery_structure(root.path(), "prd-mismatch");
+        assert!(!result.verified);
+        assert!(
+            result.error.unwrap().contains("does not match"),
+            "expected statement mismatch failure"
+        );
+    }
+
+    fn fabricated_mismatched_prd_evidence_module(discovery_id: &str) -> String {
+        format!(
+            "module\nprelude\npublic import Init.Data.List.Basic\npublic import Unicron.PrdDiscovery\n\
+             set_option maxRecDepth 1000000\n@[expose] public section\n\n\
+             namespace UnicronPrdGenerated\nopen Unicron.PrdDiscovery\n\n\
+             def evidence : Evidence := {{\n\
+             \x20 discoveryId := {},\n\
+             \x20 sources := [\n\
+             \x20   {{ id := \"src-01\", filename := \"prd.md\", format := .markdown, sha256 := \"x\" }}\n\
+             \x20 ],\n\
+             \x20 documentIntents := [\n\
+             \x20   {{ id := \"src-01-i1\", sourceId := \"src-01\", locator := \"prd.md:L1\", statement := \"The system SHALL accept A.\", statementId := 1 }}\n\
+             \x20 ],\n\
+             \x20 ideas := [\n\
+             \x20   {{ id := \"idea-1\", title := \"Idea\", intent := \"A different statement.\", covers := [\"src-01-i1\"], coverIndexes := [0], coverStatementIds := [1], statementId := 1, acceptance := [] }}\n\
+             \x20 ]\n\
+             }}\n\nend UnicronPrdGenerated\n\nend\n",
+            lean_string(discovery_id)
+        )
+    }
+
+    #[test]
+    fn real_lean_rejects_fabricated_mismatched_statement_with_matching_ids() {
+        let Some(lean) = prd_lean_bin() else {
+            eprintln!(
+                "skipping fabricated-evidence real-Lean PRD discovery test: no Lean binary available"
+            );
+            return;
+        };
+        let discovery_id = "prd-mismatch";
+        let evidence = fabricated_mismatched_prd_evidence_module(discovery_id);
+        let proof = generate_prd_proof_module();
+        let check = generate_prd_check_module(discovery_id);
+        let result = execute_prd_lean_check(&lean, discovery_id, &proof, &evidence, &check);
+        assert!(
+            result.is_err(),
+            "fabricated mismatched statement evidence unexpectedly verified"
         );
     }
 }
