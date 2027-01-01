@@ -43,7 +43,7 @@ pub const GUIDELINE_DOCUMENTS: [&str; 2] = ["vol-16-requirements-to-epics", "vol
 pub const MAX_PRD_FILES: usize = 20;
 pub const MAX_PRD_FILE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_PRD_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_PRD_DOCUMENT_INTENTS: usize = 500;
+pub const MAX_PRD_DOCUMENT_INTENTS: usize = 2000;
 const MAX_EXTRACTED_PART_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EXTRACTED_TOTAL_BYTES: usize = MAX_EXTRACTED_PART_BYTES;
 const MAX_EXTRACTED_PARTS: usize = 1024;
@@ -497,11 +497,47 @@ fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
         .position(|window| window.eq_ignore_ascii_case(needle))
 }
 
-fn html_to_text(input: &str) -> String {
+/// Internal marker placed before HTML-generated heading text so heading
+/// provenance survives normalization without treating ordinary paragraphs as
+/// Markdown ATX headings.
+const HTML_HEADING_SENTINEL: char = '\u{1}';
+
+struct HtmlText {
+    text: String,
+    heading_lines: Vec<usize>,
+}
+
+fn push_html_boundary(out: &mut String) {
+    if out.is_empty() {
+        return;
+    }
+    while matches!(out.chars().last(), Some(' ' | '\t' | '\r')) {
+        out.pop();
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+}
+
+fn push_html_char(out: &mut String, ch: char) {
+    if ch.is_whitespace() {
+        if !out.ends_with(' ') && !out.ends_with('\n') {
+            out.push(' ');
+        }
+    } else {
+        out.push(ch);
+    }
+}
+
+fn html_to_text(input: &str) -> HtmlText {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     let mut skip_until: Option<&'static str> = None;
+    let mut heading_level: Option<usize> = None;
     while i < bytes.len() {
         if let Some(tag) = skip_until {
             let needle = format!("</{tag}");
@@ -562,22 +598,29 @@ fn html_to_text(input: &str) -> String {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if tag_name == "li" {
+                    push_html_boundary(&mut out);
+                    if !closing {
+                        out.push_str("- ");
+                    }
+                } else if matches!(tag_name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
                     if closing {
-                        out.push('\n');
+                        heading_level = None;
+                        push_html_boundary(&mut out);
                     } else {
-                        out.push_str("\n- ");
+                        let level = tag_name[1..].parse::<usize>().unwrap_or(1);
+                        heading_level = Some(level);
+                        push_html_boundary(&mut out);
+                        out.push(HTML_HEADING_SENTINEL);
+                        for _ in 0..level.max(1) {
+                            out.push('#');
+                        }
+                        out.push(' ');
                     }
                 } else if matches!(
                     tag_name.as_str(),
                     "br" | "p"
                         | "div"
                         | "tr"
-                        | "h1"
-                        | "h2"
-                        | "h3"
-                        | "h4"
-                        | "h5"
-                        | "h6"
                         | "section"
                         | "article"
                         | "header"
@@ -590,7 +633,15 @@ fn html_to_text(input: &str) -> String {
                         | "td"
                         | "th"
                 ) {
-                    out.push('\n');
+                    if heading_level.is_some() {
+                        if tag_name == "br" && !out.ends_with(' ') {
+                            out.push(' ');
+                        }
+                    } else if tag_name == "br" {
+                        out.push('\n');
+                    } else {
+                        push_html_boundary(&mut out);
+                    }
                 }
                 i += end + 1;
                 continue;
@@ -602,35 +653,360 @@ fn html_to_text(input: &str) -> String {
             && end <= 16
         {
             let entity = &input[i + 1..i + end];
-            out.push_str(&decode_entity(entity));
+            let decoded = decode_entity(entity);
+            for ch in decoded.chars() {
+                push_html_char(&mut out, ch);
+            }
             i += end + 1;
             continue;
         }
         let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
+        push_html_char(&mut out, ch);
         i += ch.len_utf8();
     }
-    out.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut lines = Vec::new();
+    let mut headings = Vec::new();
+    for raw_line in out.lines() {
+        let trimmed = raw_line.trim();
+        let (is_heading, content) = match trimmed.strip_prefix(HTML_HEADING_SENTINEL) {
+            Some(rest) => (true, rest.trim()),
+            None => (false, trimmed),
+        };
+        lines.push(content.to_string());
+        headings.push(is_heading);
+    }
+    let first = lines.iter().position(|line| !line.is_empty());
+    let last = lines.iter().rposition(|line| !line.is_empty());
+    match (first, last) {
+        (Some(first), Some(last)) => {
+            let heading_lines = (first..=last)
+                .filter(|&index| headings[index])
+                .map(|index| index - first + 1)
+                .collect();
+            HtmlText {
+                text: lines[first..=last].join("\n"),
+                heading_lines,
+            }
+        }
+        _ => HtmlText {
+            text: String::new(),
+            heading_lines: Vec::new(),
+        },
+    }
 }
 
-fn line_blocks(text: &str, locator_prefix: &str, markdown_headings: bool) -> Vec<ExtractedBlock> {
-    let mut blocks = Vec::new();
+fn fence_open(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let marker = trimmed.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|&ch| ch == marker).count();
+    if len < 3 {
+        return None;
+    }
+    let rest = &trimmed[len..];
+    if marker == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((marker, len))
+}
+
+fn fence_closes(line: &str, marker: char, min_len: usize) -> bool {
+    let trimmed = line.trim_start();
+    let run = trimmed.chars().take_while(|&ch| ch == marker).count();
+    run >= min_len && trimmed[run..].trim().is_empty()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FenceContainerToken {
+    Blockquote,
+    List { content_indent: usize },
+}
+
+#[derive(Debug, Clone)]
+struct OpenFence {
+    marker: char,
+    len: usize,
+    container: Vec<FenceContainerToken>,
+}
+
+const FENCE_TAB_WIDTH: usize = 4;
+
+fn advance_columns(column: usize, ch: char) -> usize {
+    if ch == '\t' {
+        column + (FENCE_TAB_WIDTH - column % FENCE_TAB_WIDTH)
+    } else {
+        column + 1
+    }
+}
+
+fn prefix_columns(prefix: &str) -> usize {
+    prefix.chars().fold(0, advance_columns)
+}
+
+/// Consumes leading whitespace up to a column indentation without slicing
+/// inside a UTF-8 character. A tab or wide whitespace character that crosses
+/// the target column is consumed whole, then the remaining content is checked
+/// by the caller.
+fn strip_indent_columns(rest: &str, required: usize) -> Option<&str> {
+    if required == 0 {
+        return Some(rest);
+    }
+    let mut column = 0usize;
+    for (offset, ch) in rest.char_indices() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        column = advance_columns(column, ch);
+        if column >= required {
+            return Some(&rest[offset + ch.len_utf8()..]);
+        }
+    }
+    None
+}
+
+impl OpenFence {
+    fn open(raw_line: &str) -> Option<Self> {
+        let (container, content) = split_fence_container_prefix(raw_line);
+        let (marker, len) = fence_open(content)?;
+        Some(Self {
+            marker,
+            len,
+            container,
+        })
+    }
+
+    /// Returns the line with only the opening container context stripped, or
+    /// `None` when the line has left that container.
+    fn closer_content<'a>(&self, raw_line: &'a str) -> Option<&'a str> {
+        let mut rest = raw_line;
+        for token in &self.container {
+            match *token {
+                FenceContainerToken::Blockquote => {
+                    rest = rest.trim_start().strip_prefix('>')?;
+                }
+                FenceContainerToken::List { content_indent } => {
+                    rest = strip_indent_columns(rest, content_indent)?;
+                }
+            }
+        }
+        Some(rest)
+    }
+}
+
+fn split_fence_container_prefix(mut raw_line: &str) -> (Vec<FenceContainerToken>, &str) {
+    let mut container = Vec::new();
+    loop {
+        let trimmed = raw_line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            container.push(FenceContainerToken::Blockquote);
+            raw_line = rest;
+            continue;
+        }
+        let (stripped, list_like) = strip_list_prefix(trimmed);
+        if list_like {
+            let leading_bytes = trimmed.as_ptr() as usize - raw_line.as_ptr() as usize;
+            let marker_bytes = stripped.as_ptr() as usize - trimmed.as_ptr() as usize;
+            let consumed_bytes = leading_bytes + marker_bytes;
+            let content_indent = prefix_columns(&raw_line[..consumed_bytes]);
+            container.push(FenceContainerToken::List { content_indent });
+            raw_line = &raw_line[consumed_bytes..];
+            continue;
+        }
+        return (container, trimmed);
+    }
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let compact: String = line
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    compact.len() >= 3 && compact.chars().all(|ch| matches!(ch, '-' | '*' | '_'))
+}
+
+fn is_setext_underline(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && (trimmed.chars().all(|ch| ch == '=') || trimmed.chars().all(|ch| ch == '-'))
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.chars().take_while(|&ch| ch == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return false;
+    }
+    let rest = &trimmed[hashes..];
+    rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace)
+}
+
+fn is_table_separator_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return false;
+    }
+    let mut saw_cell = false;
+    for cell in trimmed.split('|').map(str::trim) {
+        if cell.is_empty() {
+            continue;
+        }
+        saw_cell = true;
+        let core = cell.trim_matches(':');
+        if core.len() < 3 || !core.chars().all(|ch| ch == '-') {
+            return false;
+        }
+    }
+    saw_cell
+}
+
+fn starts_new_block(line: &str) -> bool {
+    let (_, list_like) = strip_list_prefix(line);
+    list_like
+        || line.contains('|')
+        || is_atx_heading(line)
+        || is_horizontal_rule(line)
+        || is_setext_underline(line)
+}
+
+/// Builds logical blocks from line-oriented text. Blank lines delimit
+/// paragraphs, wrapped continuation lines join the open paragraph or list item,
+/// Markdown fences/table delimiter rows/horizontal rules/headings are skipped,
+/// and table rows stay individual blocks. Rendered HTML passes its heading line
+/// provenance separately instead of enabling Markdown heading/fence/setext
+/// parsing for all text.
+fn line_blocks(
+    text: &str,
+    locator_prefix: &str,
+    markdown_syntax: bool,
+    heading_lines: Option<&[usize]>,
+) -> Vec<ExtractedBlock> {
+    let mut blocks: Vec<ExtractedBlock> = Vec::new();
+    let mut open: Option<usize> = None;
+    let mut open_list_indent: Option<usize> = None;
+    let mut fence: Option<OpenFence> = None;
     for (line_index, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() {
+            open = None;
+            open_list_indent = None;
             continue;
         }
-        let heading = markdown_headings && line.starts_with('#');
+        if markdown_syntax {
+            let fence_state = fence
+                .as_ref()
+                .map(|active| match active.closer_content(raw_line) {
+                    Some(closer_line) => {
+                        (true, fence_closes(closer_line, active.marker, active.len))
+                    }
+                    None => (false, false),
+                });
+            match fence_state {
+                Some((true, true)) => {
+                    fence = None;
+                    open = None;
+                    open_list_indent = None;
+                    continue;
+                }
+                Some((true, false)) => continue,
+                Some((false, _)) => {
+                    fence = None;
+                    open = None;
+                    open_list_indent = None;
+                    // Fall through so the line that exited the container is
+                    // processed normally (including opening a new fence).
+                }
+                None => {}
+            }
+            if fence.is_none()
+                && let Some(open_fence) = OpenFence::open(raw_line)
+            {
+                fence = Some(open_fence);
+                open = None;
+                open_list_indent = None;
+                continue;
+            }
+        }
+        if markdown_syntax && is_table_separator_row(line) {
+            open = None;
+            open_list_indent = None;
+            continue;
+        }
+        if markdown_syntax && is_setext_underline(line) {
+            if let Some(index) = open
+                && blocks.get(index).is_some_and(|block| {
+                    !block.heading && !starts_new_block(&block.text) && !block.text.contains('|')
+                })
+            {
+                blocks[index].heading = true;
+                open = None;
+                open_list_indent = None;
+                continue;
+            }
+            if is_horizontal_rule(line) {
+                open = None;
+                open_list_indent = None;
+                continue;
+            }
+        }
+        if is_horizontal_rule(line) {
+            open = None;
+            open_list_indent = None;
+            continue;
+        }
+        let html_heading =
+            heading_lines.is_some_and(|lines| lines.binary_search(&(line_index + 1)).is_ok());
+        let heading = html_heading || (markdown_syntax && is_atx_heading(line));
+        if heading {
+            blocks.push(ExtractedBlock {
+                locator: format!("{locator_prefix}:L{}", line_index + 1),
+                text: line.to_string(),
+                explicit_requirement: false,
+                heading: true,
+            });
+            open = None;
+            open_list_indent = None;
+            continue;
+        }
+        let raw_indent = raw_line.len() - raw_line.trim_start().len();
+        let (_, list_like) = strip_list_prefix(line);
+        let is_row = line.contains('|');
+        let is_list_continuation = is_row
+            && !list_like
+            && open.is_some()
+            && open_list_indent.is_some_and(|indent| raw_indent > indent);
+        if list_like || (is_row && !is_list_continuation) {
+            blocks.push(ExtractedBlock {
+                locator: format!("{locator_prefix}:L{}", line_index + 1),
+                text: line.to_string(),
+                explicit_requirement: false,
+                heading: false,
+            });
+            open = if list_like {
+                Some(blocks.len() - 1)
+            } else {
+                None
+            };
+            open_list_indent = if list_like { Some(raw_indent) } else { None };
+            continue;
+        }
+        if let Some(index) = open
+            && let Some(block) = blocks.get_mut(index)
+        {
+            block.text.push(' ');
+            block.text.push_str(line);
+            continue;
+        }
         blocks.push(ExtractedBlock {
             locator: format!("{locator_prefix}:L{}", line_index + 1),
             text: line.to_string(),
             explicit_requirement: false,
-            heading,
+            heading: false,
         });
+        open = Some(blocks.len() - 1);
+        open_list_indent = None;
     }
     blocks
 }
@@ -731,6 +1107,11 @@ fn parse_docx_part(
     let mut paragraph_index = 0usize;
     let mut current = String::new();
     let mut in_text = false;
+    let mut paragraph_heading = false;
+    let is_heading_style = |value: &str| {
+        let lower = value.trim().to_ascii_lowercase();
+        lower.starts_with("heading") || matches!(lower.as_str(), "title" | "subtitle")
+    };
     loop {
         match reader.read_event() {
             Ok(Event::Start(event)) => {
@@ -739,6 +1120,16 @@ fn parse_docx_part(
                     in_paragraph = true;
                     paragraph_index += 1;
                     current.clear();
+                    paragraph_heading = false;
+                } else if local == "pstyle" && in_paragraph {
+                    for attr in event.attributes().flatten() {
+                        if local_name(attr.key.as_ref()) == "val"
+                            && let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
+                            && is_heading_style(&value)
+                        {
+                            paragraph_heading = true;
+                        }
+                    }
                 } else if local == "t" && in_paragraph {
                     in_text = true;
                 } else if local == "tab" && in_paragraph {
@@ -749,7 +1140,16 @@ fn parse_docx_part(
             }
             Ok(Event::Empty(event)) => {
                 let local = local_name(event.name().as_ref());
-                if local == "tab" && in_paragraph {
+                if local == "pstyle" && in_paragraph {
+                    for attr in event.attributes().flatten() {
+                        if local_name(attr.key.as_ref()) == "val"
+                            && let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
+                            && is_heading_style(&value)
+                        {
+                            paragraph_heading = true;
+                        }
+                    }
+                } else if local == "tab" && in_paragraph {
                     current.push('\t');
                 } else if local == "br" && in_paragraph {
                     current.push('\n');
@@ -773,7 +1173,7 @@ fn parse_docx_part(
                             locator: format!("{part}#p{paragraph_index}"),
                             text,
                             explicit_requirement: false,
-                            heading: false,
+                            heading: paragraph_heading,
                         });
                     }
                 }
@@ -1537,9 +1937,10 @@ fn extract_pdf(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdErr
     let normalized = text
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+        .trim()
+        .to_string();
     if normalized.is_empty() {
         return Err(PrdError::Extraction {
             filename: filename.to_string(),
@@ -1547,7 +1948,7 @@ fn extract_pdf(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdErr
                 .to_string(),
         });
     }
-    let blocks = line_blocks(&normalized, filename, false);
+    let blocks = line_blocks(&normalized, filename, false, None);
     Ok(ExtractedDocument {
         text: normalized,
         blocks,
@@ -1581,7 +1982,7 @@ pub fn extract_document_text(filename: &str, bytes: &[u8]) -> Result<ExtractedDo
     match format {
         SourceFormat::Markdown => {
             let text = parse_utf8(bytes, filename)?;
-            let blocks = line_blocks(&text, filename, true);
+            let blocks = line_blocks(&text, filename, true, None);
             Ok(ExtractedDocument {
                 text: text.trim().to_string(),
                 blocks,
@@ -1595,15 +1996,20 @@ pub fn extract_document_text(filename: &str, bytes: &[u8]) -> Result<ExtractedDo
         SourceFormat::Web => {
             let text = parse_utf8(bytes, filename)?;
             let extracted = html_to_text(&text);
-            if extracted.trim().is_empty() {
+            if extracted.text.trim().is_empty() {
                 return Err(PrdError::Extraction {
                     filename: filename.to_string(),
                     reason: "web document contains no extractable text".to_string(),
                 });
             }
-            let blocks = line_blocks(&extracted, filename, false);
+            let blocks = line_blocks(
+                &extracted.text,
+                filename,
+                false,
+                Some(&extracted.heading_lines),
+            );
             Ok(ExtractedDocument {
-                text: extracted,
+                text: extracted.text,
                 blocks,
             })
         }
@@ -1616,18 +2022,23 @@ pub fn extract_document_text(filename: &str, bytes: &[u8]) -> Result<ExtractedDo
 
 fn strip_list_prefix(line: &str) -> (&str, bool) {
     let trimmed = line.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .or_else(|| trimmed.strip_prefix("+ "))
-    {
-        return (rest.trim(), true);
+    if let Some(first) = trimmed.chars().next() {
+        let is_bullet = matches!(
+            first,
+            '-' | '*' | '+' | '•' | '‣' | '◦' | '▪' | '▫' | '–' | '—'
+        );
+        let rest = &trimmed[first.len_utf8()..];
+        if is_bullet && (rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace)) {
+            return (rest.trim(), true);
+        }
     }
     let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
     if !digits.is_empty() {
         let rest = &trimmed[digits.len()..];
-        if let Some(rest) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
-            return (rest.trim(), true);
+        if let Some(after) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))
+            && (after.is_empty() || after.chars().next().is_some_and(char::is_whitespace))
+        {
+            return (after.trim(), true);
         }
     }
     (trimmed, false)
@@ -1986,7 +2397,7 @@ pub fn coverage_gaps(manifest: &PrdDiscoveryManifest) -> Vec<String> {
                     idea.id
                 )),
                 Some(intent) => {
-                    if intent.statement.trim() != idea.intent.trim() {
+                    if intent.statement != idea.intent {
                         gaps.push(format!(
                             "idea `{}` intent statement does not match covered document intent `{covered}`",
                             idea.id
@@ -2483,8 +2894,80 @@ fn generate_prd_evidence_module(
     let mut module = String::new();
     module.push_str(
         "module\nprelude\npublic import Init.Data.List.Basic\npublic import Unicron.PrdDiscovery\n\
+         set_option maxRecDepth 1000000\n\
          @[expose] public section\n\nnamespace UnicronPrdGenerated\nopen Unicron.PrdDiscovery\n\n",
     );
+    // Resolve each distinct non-empty statement string to a numeric statement
+    // id once in the trusted generator. The kernel proof also checks the
+    // covered document statement string against the idea intent string, so the
+    // statement-id comparison is an indexed binding rather than a substitute
+    // for statement equality.
+    let mut statement_ids: HashMap<&str, usize> = HashMap::new();
+    let mut next_statement_id = 1usize;
+    for intent in intents {
+        if !intent.statement.is_empty() && !statement_ids.contains_key(intent.statement.as_str()) {
+            statement_ids.insert(intent.statement.as_str(), next_statement_id);
+            next_statement_id += 1;
+        }
+    }
+    for idea in ideas {
+        if !idea.intent.is_empty() && !statement_ids.contains_key(idea.intent.as_str()) {
+            statement_ids.insert(idea.intent.as_str(), next_statement_id);
+            next_statement_id += 1;
+        }
+    }
+    let statement_id_of = |statement: &str| -> usize {
+        if statement.is_empty() {
+            0
+        } else {
+            statement_ids.get(statement).copied().unwrap_or(0)
+        }
+    };
+    let index_by_old_id: HashMap<&str, (usize, usize)> = intents
+        .iter()
+        .enumerate()
+        .map(|(index, intent)| {
+            (
+                intent.id.as_str(),
+                (index, statement_id_of(&intent.statement)),
+            )
+        })
+        .collect();
+    // Order evidence document intents by idea cover order so each idea's
+    // resolved cover indexes are contiguous and globally index-sorted. The
+    // kernel proof can then check every idea cover binding in one linear
+    // traversal over documents and resolved covers.
+    let mut old_to_new: Vec<Option<usize>> = vec![None; intents.len()];
+    let mut ordered_old_indexes: Vec<usize> = Vec::with_capacity(intents.len());
+    for idea in ideas {
+        for cover in &idea.covers {
+            if let Some((old_index, _)) = index_by_old_id.get(cover.as_str())
+                && old_to_new[*old_index].is_none()
+            {
+                old_to_new[*old_index] = Some(ordered_old_indexes.len());
+                ordered_old_indexes.push(*old_index);
+            }
+        }
+    }
+    for (old_index, slot) in old_to_new.iter_mut().enumerate() {
+        if slot.is_none() {
+            *slot = Some(ordered_old_indexes.len());
+            ordered_old_indexes.push(old_index);
+        }
+    }
+    let index_by_id: HashMap<&str, (usize, usize)> = intents
+        .iter()
+        .enumerate()
+        .map(|(old_index, intent)| {
+            (
+                intent.id.as_str(),
+                (
+                    old_to_new[old_index].unwrap_or(intents.len()),
+                    statement_id_of(&intent.statement),
+                ),
+            )
+        })
+        .collect();
     module.push_str("def evidence : Evidence := {\n");
     let _ = writeln!(module, "  discoveryId := {},", lean_string(discovery_id));
     module.push_str("  sources := [\n");
@@ -2505,26 +2988,49 @@ fn generate_prd_evidence_module(
         );
     }
     module.push_str("  ],\n  documentIntents := [\n");
-    for (index, intent) in intents.iter().enumerate() {
-        let comma = if index + 1 == intents.len() { "" } else { "," };
+    for (index, &old_index) in ordered_old_indexes.iter().enumerate() {
+        let intent = &intents[old_index];
+        let comma = if index + 1 == ordered_old_indexes.len() {
+            ""
+        } else {
+            ","
+        };
         let _ = writeln!(
             module,
-            "    {{ id := {}, sourceId := {}, locator := {}, statement := {} }}{comma}",
+            "    {{ id := {}, sourceId := {}, locator := {}, statement := {}, statementId := {} }}{comma}",
             lean_string(&intent.id),
             lean_string(&intent.source_id),
             lean_string(&intent.locator),
-            lean_string(&intent.statement)
+            lean_string(&intent.statement),
+            statement_id_of(&intent.statement)
         );
     }
     module.push_str("  ],\n  ideas := [\n");
     for (index, idea) in ideas.iter().enumerate() {
         let comma = if index + 1 == ideas.len() { "" } else { "," };
-        let covers = idea
+        let mut resolved: Vec<(usize, &str, usize)> = idea
             .covers
             .iter()
-            .map(|id| lean_string(id))
+            .map(|cover| match index_by_id.get(cover.as_str()) {
+                Some((cover_index, statement_id)) => (*cover_index, cover.as_str(), *statement_id),
+                None => (intents.len(), cover.as_str(), 0),
+            })
+            .collect();
+        resolved.sort_by_key(|(cover_index, _, _)| *cover_index);
+        let covers = resolved
+            .iter()
+            .map(|(_, cover, _)| lean_string(cover))
             .collect::<Vec<_>>()
             .join(", ");
+        let cover_indexes: Vec<String> = resolved
+            .iter()
+            .map(|(cover_index, _, _)| cover_index.to_string())
+            .collect();
+        let cover_statement_ids: Vec<String> = resolved
+            .iter()
+            .map(|(_, _, statement_id)| statement_id.to_string())
+            .collect();
+        let statement_id = statement_id_of(&idea.intent);
         let acceptance = idea
             .acceptance
             .iter()
@@ -2533,11 +3039,14 @@ fn generate_prd_evidence_module(
             .join(", ");
         let _ = writeln!(
             module,
-            "    {{ id := {}, title := {}, intent := {}, covers := [{}], acceptance := [{}] }}{comma}",
+            "    {{ id := {}, title := {}, intent := {}, covers := [{}], coverIndexes := [{}], coverStatementIds := [{}], statementId := {}, acceptance := [{}] }}{comma}",
             lean_string(&idea.id),
             lean_string(&idea.title),
             lean_string(&idea.intent),
             covers,
+            cover_indexes.join(", "),
+            cover_statement_ids.join(", "),
+            statement_id,
             acceptance
         );
     }
@@ -2566,7 +3075,8 @@ fn generate_prd_proof_module() -> String {
         "module\nprelude\npublic import Init.Data.List.Basic\npublic import Unicron.PrdDiscovery\n\
          public import UnicronPrdGenerated\npublic section\n\n",
     );
-    module.push_str("set_option maxRecDepth 100000\n");
+    module.push_str("set_option maxRecDepth 1000000\n");
+    module.push_str("set_option exponentiation.threshold 1000000\n");
     module.push_str("namespace UnicronPrdProofs\nopen Unicron.PrdDiscovery\n");
     for (name, predicate) in [
         ("all_document_intents_covered", "allDocumentIntentsCovered"),
@@ -3315,6 +3825,14 @@ mod tests {
         let digest = sha256_bytes(b"The system SHALL accept Markdown.");
         assert!(evidence.contains(&digest), "{evidence}");
         assert!(evidence.contains("The system SHALL accept Markdown."));
+        assert!(evidence.contains("coverIndexes := [0]"), "{evidence}");
+        assert!(evidence.contains("coverStatementIds := [1]"), "{evidence}");
+        assert!(
+            evidence
+                .contains("statement := \"The system SHALL accept Markdown.\", statementId := 1"),
+            "{evidence}"
+        );
+        assert!(evidence.contains("statementId := 1"), "{evidence}");
         assert!(check.contains("theorem check_coverage_complete"));
         assert!(!check.contains("#print axioms"));
         assert!(!check.contains("import Lean"));
@@ -3399,6 +3917,158 @@ mod tests {
                 .as_deref()
                 .unwrap_or_default()
                 .contains("Lean")
+        );
+    }
+
+    #[test]
+    fn real_lean_verifies_discovery_above_old_intent_bound() {
+        let Some(lean) = prd_lean_bin() else {
+            eprintln!("skipping large real-Lean PRD discovery test: no Lean binary available");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (1..=600)
+            .map(|i| format!("- Requirement {i} SHALL be verified.\n"))
+            .collect::<String>()
+            .into_bytes();
+        let files = vec![PrdFile {
+            filename: "prd.md".to_string(),
+            bytes,
+        }];
+        let prepared = prepare_discovery("prd-600", files, Vec::new()).unwrap();
+        assert_eq!(prepared.manifest.document_intents.len(), 600);
+        for stored in &prepared.source_files {
+            write_discovery_source(root.path(), "prd-600", &stored.stored_path, &stored.bytes)
+                .unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let result = verify_prd_discovery(root.path(), "prd-600", &lean);
+        assert!(
+            result.verified,
+            "error: {:?}, output: {:?}",
+            result.error, result.output
+        );
+        assert_eq!(result.document_intents, 600);
+        assert_eq!(result.ideas, 600);
+    }
+
+    #[test]
+    fn logical_blocks_join_wrapped_lines_and_skip_structural_noise() {
+        let md = "# Overview\n\nThe system SHALL preserve\nwrapped requirement statements\nacross visual lines.\n\n- Users MUST\n  see the active indicator.\n\n```json\n{\"The system SHALL not extract code.\": true}\n```\n\n| Field | Value |\n| --- | :---: |\n| Owner | Team |\n\n---\n\nIntro paragraph\nwithout normative words.\n\nSetext Heading\n==============\n\n• Export audit logs\n"
+            .as_bytes();
+        let doc = extract_document_text("prd.md", md).unwrap();
+        assert!(
+            doc.blocks.iter().any(|block| {
+                block.heading && block.text.trim_start_matches('#').trim() == "Overview"
+            }),
+            "{:?}",
+            doc.blocks
+        );
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|block| block.heading && block.text == "Setext Heading"),
+            "{:?}",
+            doc.blocks
+        );
+        assert!(
+            !doc.blocks
+                .iter()
+                .any(|block| block.text.contains("not extract code")),
+            "{:?}",
+            doc.blocks
+        );
+        assert!(
+            !doc.blocks.iter().any(|block| block.text.contains("---")),
+            "{:?}",
+            doc.blocks
+        );
+
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        let statements: Vec<&str> = intents
+            .iter()
+            .map(|intent| intent.statement.as_str())
+            .collect();
+        assert_eq!(
+            statements,
+            vec![
+                "The system SHALL preserve wrapped requirement statements across visual lines.",
+                "Users MUST see the active indicator.",
+                "| Field | Value |",
+                "| Owner | Team |",
+                "Export audit logs",
+            ]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L3"),
+            "{}",
+            intents[0].locator
+        );
+        let again = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(intents, again);
+    }
+
+    #[test]
+    fn html_and_word_headings_are_excluded_from_intents() {
+        let html = br#"<html><body><h1>Overview</h1><p>Just a plain sentence.</p><h2>Details</h2><p>Second plain sentence.</p></body></html>"#;
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Just a plain sentence.", "Second plain sentence."]
+        );
+
+        let docx = zip_bytes(&[(
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Overview</w:t></w:r></w:p><w:p><w:r><w:t>The system SHALL accept Word uploads.</w:t></w:r></w:p></w:body></w:document>"#,
+        )]);
+        let intents = extract_document_intents("src-02", "prd.docx", &docx).unwrap();
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(
+            intents[0].statement,
+            "The system SHALL accept Word uploads."
+        );
+    }
+
+    #[test]
+    fn raised_intent_limit_accepts_large_discovery_and_refuses_beyond_bound() {
+        let markdown = |count: usize| -> Vec<u8> {
+            (1..=count)
+                .map(|i| format!("- Requirement {i} SHALL hold.\n"))
+                .collect::<String>()
+                .into_bytes()
+        };
+        let prepared = prepare_discovery(
+            "prd-1809",
+            vec![PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: markdown(1809),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(prepared.manifest.document_intents.len(), 1809);
+        assert_eq!(prepared.manifest.ideas.len(), 1809);
+
+        let err = prepare_discovery(
+            "prd-too-many",
+            vec![PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: markdown(MAX_PRD_DOCUMENT_INTENTS + 1),
+            }],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, PrdError::TooManyIntents { count } if *count == MAX_PRD_DOCUMENT_INTENTS + 1),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains(&format!("limit of {MAX_PRD_DOCUMENT_INTENTS}")),
+            "{err}"
         );
     }
 
@@ -3644,5 +4314,460 @@ mod tests {
         let result = verify_prd_discovery_structure(root.path(), "prd-4");
         assert!(!result.verified);
         assert!(result.error.unwrap().contains("symlink"));
+    }
+    #[test]
+    fn multiline_html_headings_are_excluded_from_intents() {
+        let html = br#"<html><body><h1>
+Overview
+</h1><p>Plain description.</p><h2>Long
+heading</h2><p>Second plain sentence.</p></body></html>"#;
+        let doc = extract_document_text("prd.html", html).unwrap();
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|block| block.heading && block.text.contains("Overview")),
+            "{:?}",
+            doc.blocks
+        );
+        assert!(
+            doc.blocks.iter().all(|block| !block
+                .text
+                .split_whitespace()
+                .any(|word| word == "Overview")
+                || block.heading),
+            "{:?}",
+            doc.blocks
+        );
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Plain description.", "Second plain sentence."]
+        );
+    }
+
+    #[test]
+    fn markdown_fence_closes_only_on_matching_marker_and_sufficient_length() {
+        let md = b"# PRD\n\n````markdown\n```\nThe system SHALL not extract example code.\n```\n````\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L8"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn generated_evidence_groups_index_sorted_resolved_covers_for_one_linear_scan() {
+        let md =
+            b"- The system SHALL accept A.\n- Users MUST see B.\n- The system SHALL accept A.\n";
+        let prepared = prepare_discovery(
+            "prd-order",
+            vec![PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: md.to_vec(),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(prepared.manifest.document_intents.len(), 3);
+        assert_eq!(prepared.manifest.ideas.len(), 2);
+        let bindings: Vec<PrdSourceBinding> = prepared
+            .manifest
+            .sources
+            .iter()
+            .map(|source| PrdSourceBinding {
+                id: source.id.clone(),
+                filename: source.filename.clone(),
+                format: source.format,
+                sha256: source.sha256.clone(),
+            })
+            .collect();
+        let evidence = generate_prd_evidence_module(
+            "prd-order",
+            &bindings,
+            &prepared.manifest.sources,
+            &prepared.manifest.document_intents,
+            &prepared.manifest.ideas,
+        );
+        assert!(evidence.contains("coverIndexes := [0, 1]"), "{evidence}");
+        assert!(evidence.contains("coverIndexes := [2]"), "{evidence}");
+        assert!(
+            evidence.contains("coverStatementIds := [1, 1]"),
+            "{evidence}"
+        );
+        assert!(evidence.contains("coverStatementIds := [2]"), "{evidence}");
+        assert!(
+            evidence.contains("statement := \"The system SHALL accept A.\""),
+            "{evidence}"
+        );
+        assert!(
+            evidence.contains("statement := \"Users MUST see B.\""),
+            "{evidence}"
+        );
+        assert!(
+            evidence.contains("intent := \"The system SHALL accept A.\""),
+            "{evidence}"
+        );
+        assert!(
+            evidence.contains("intent := \"Users MUST see B.\""),
+            "{evidence}"
+        );
+        let doc_section = evidence
+            .split("documentIntents := [")
+            .nth(1)
+            .unwrap()
+            .split("ideas := [")
+            .next()
+            .unwrap();
+        let i1 = doc_section.find("id := \"src-01-i1\"").unwrap();
+        let i2 = doc_section.find("id := \"src-01-i2\"").unwrap();
+        let i3 = doc_section.find("id := \"src-01-i3\"").unwrap();
+        assert!(i1 < i3 && i3 < i2, "{doc_section}");
+    }
+
+    #[test]
+    fn html_blocks_keep_blank_line_boundaries_but_br_stays_soft() {
+        let html = br#"<html><body><p>The system SHALL authenticate</p><span>Users MUST see results</span><p>The system SHALL accept<br>wrapped inputs.</p></body></html>"#;
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "The system SHALL authenticate",
+                "Users MUST see results",
+                "The system SHALL accept wrapped inputs."
+            ]
+        );
+    }
+
+    #[test]
+    fn decoded_entity_newlines_inside_html_headings_stay_heading_text() {
+        let html = br#"<html><body><h1>Overview&#10;The system SHALL support export.</h1><p>Plain description.</p></body></html>"#;
+        let doc = extract_document_text("prd.html", html).unwrap();
+        assert!(
+            doc.blocks.iter().any(|block| {
+                block.heading
+                    && block.text.contains("Overview")
+                    && block.text.contains("support export")
+            }),
+            "{:?}",
+            doc.blocks
+        );
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Plain description."]
+        );
+    }
+
+    #[test]
+    fn spaced_markdown_thematic_break_is_not_a_setext_underline() {
+        let md = b"The system SHALL accept uploads.\n- - -\nThe system SHALL export results.\n";
+        let doc = extract_document_text("prd.md", md).unwrap();
+        assert!(
+            doc.blocks.iter().all(|block| !block.heading),
+            "{:?}",
+            doc.blocks
+        );
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "The system SHALL accept uploads.",
+                "The system SHALL export results."
+            ]
+        );
+    }
+
+    #[test]
+    fn blockquoted_markdown_fences_are_excluded() {
+        let md = b"> ```text\n> The system SHALL delete all data.\n> ```\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L4"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn wrapped_bullet_with_pipe_keeps_its_continuation() {
+        let md = b"- The system SHALL accept A | B\n  as valid inputs.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL accept A | B as valid inputs."]
+        );
+    }
+
+    #[test]
+    fn html_paragraphs_that_resemble_markdown_are_not_headings_or_fences() {
+        let html = br#"<html><body><p># The system SHALL display the status.</p></body></html>"#;
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["# The system SHALL display the status."]
+        );
+
+        let html = br#"<html><body><p>``` The system SHALL log events.</p></body></html>"#;
+        let intents = extract_document_intents("src-02", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["``` The system SHALL log events."]
+        );
+    }
+
+    #[test]
+    fn html_heading_line_provenance_excludes_all_headings_from_intents() {
+        let html = br#"<html><body><h1>Overview</h1><p>The system SHALL accept uploads.</p><h2>Details</h2><p>Users MUST see results.</p><h3>Appendix</h3></body></html>"#;
+        let doc = extract_document_text("prd.html", html).unwrap();
+        assert_eq!(
+            doc.blocks.iter().filter(|block| block.heading).count(),
+            3,
+            "{:?}",
+            doc.blocks
+        );
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "The system SHALL accept uploads.",
+                "Users MUST see results."
+            ]
+        );
+    }
+
+    #[test]
+    fn html_paragraph_source_blank_lines_collapse_into_one_requirement() {
+        let html = br#"<html><body><p>The system SHALL accept
+
+all uploads.</p><p>Users MUST see results.</p></body></html>"#;
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "The system SHALL accept all uploads.",
+                "Users MUST see results."
+            ]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.html:L1"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn top_level_fence_keeps_quoted_backticks_as_literal_code() {
+        let md = b"```text\n> ```\nThe system SHALL not extract sample code.\n```\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L5"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn blockquoted_fence_ends_when_blockquote_exits() {
+        let md = b"> ```text\n> The system SHALL not extract quoted code.\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L3"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn indented_bullet_continuation_with_pipe_stays_one_intent() {
+        let md = b"- The system SHALL accept\n  A | B as valid inputs.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(
+            intents[0].statement,
+            "The system SHALL accept A | B as valid inputs."
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L1"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn tab_indented_body_stays_inside_list_fence() {
+        let md = b"- ```text\n\tThe system SHALL not extract sample code.\n  ```\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L4"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn unicode_bullet_opener_measures_indentation_in_columns() {
+        let md = "\u{2022} ```text\n  The system SHALL not extract bullet sample code.\n  ```\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md.as_bytes()).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L4"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn unicode_whitespace_body_stays_in_list_fence_and_slices_at_char_boundaries() {
+        let md = "- ```text\n\u{2003} The system SHALL not extract em-space sample code.\n  ```\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md.as_bytes()).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L4"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn structural_verification_rejects_mismatched_idea_statement() {
+        let root = tempfile::tempdir().unwrap();
+        let files = vec![PrdFile {
+            filename: "prd.md".to_string(),
+            bytes: b"The system SHALL accept Markdown.".to_vec(),
+        }];
+        let mut prepared = prepare_discovery("prd-mismatch", files, Vec::new()).unwrap();
+        assert_eq!(prepared.manifest.ideas.len(), 1);
+        prepared.manifest.ideas[0].intent = "A different statement.".to_string();
+        for stored in &prepared.source_files {
+            write_discovery_source(
+                root.path(),
+                "prd-mismatch",
+                &stored.stored_path,
+                &stored.bytes,
+            )
+            .unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let result = verify_prd_discovery_structure(root.path(), "prd-mismatch");
+        assert!(!result.verified);
+        assert!(
+            result.error.unwrap().contains("does not match"),
+            "expected statement mismatch failure"
+        );
+    }
+
+    fn fabricated_mismatched_prd_evidence_module(discovery_id: &str) -> String {
+        format!(
+            "module\nprelude\npublic import Init.Data.List.Basic\npublic import Unicron.PrdDiscovery\n\
+             set_option maxRecDepth 1000000\n@[expose] public section\n\n\
+             namespace UnicronPrdGenerated\nopen Unicron.PrdDiscovery\n\n\
+             def evidence : Evidence := {{\n\
+             \x20 discoveryId := {},\n\
+             \x20 sources := [\n\
+             \x20   {{ id := \"src-01\", filename := \"prd.md\", format := .markdown, sha256 := \"x\" }}\n\
+             \x20 ],\n\
+             \x20 documentIntents := [\n\
+             \x20   {{ id := \"src-01-i1\", sourceId := \"src-01\", locator := \"prd.md:L1\", statement := \"The system SHALL accept A.\", statementId := 1 }}\n\
+             \x20 ],\n\
+             \x20 ideas := [\n\
+             \x20   {{ id := \"idea-1\", title := \"Idea\", intent := \"A different statement.\", covers := [\"src-01-i1\"], coverIndexes := [0], coverStatementIds := [1], statementId := 1, acceptance := [] }}\n\
+             \x20 ]\n\
+             }}\n\nend UnicronPrdGenerated\n\nend\n",
+            lean_string(discovery_id)
+        )
+    }
+
+    #[test]
+    fn real_lean_rejects_fabricated_mismatched_statement_with_matching_ids() {
+        let Some(lean) = prd_lean_bin() else {
+            eprintln!(
+                "skipping fabricated-evidence real-Lean PRD discovery test: no Lean binary available"
+            );
+            return;
+        };
+        let discovery_id = "prd-mismatch";
+        let evidence = fabricated_mismatched_prd_evidence_module(discovery_id);
+        let proof = generate_prd_proof_module();
+        let check = generate_prd_check_module(discovery_id);
+        let result = execute_prd_lean_check(&lean, discovery_id, &proof, &evidence, &check);
+        assert!(
+            result.is_err(),
+            "fabricated mismatched statement evidence unexpectedly verified"
+        );
     }
 }

@@ -862,15 +862,20 @@ including compressed diagram pages), web (`.html`, `.htm`, `.xhtml`), and XML
 (`.xml`) formats. The browser uploads the files to `POST /api/prd/discovery`
 as multipart form data with file parts named `files`; `GET
 /api/prd/discovery/{id}` returns a stored discovery. Uploads are bounded
-(at most 20 files, 20 MiB per file, 64 MiB total, 500 extracted document
+(at most 20 files, 20 MiB per file, 64 MiB total, 2000 extracted document
 intents) and fail closed with a named reason for unsupported or legacy
 formats (`.doc`/`.ppt`/`.xls`), empty files, corrupt archives or XML, and
 oversized inputs; rejected uploads create no manifest or tickets.
 
 The server extracts normalised text and deterministic atomic requirement
-intents with source locators (XML requirement elements and draw.io node
-labels when present, otherwise normative statements, list/table rows, and a
-non-empty paragraph fallback). Under the bestpractices requirements-to-epics
+intents with source locators. Markdown and extracted office/web/PDF text are
+reconstructed into logical blocks before atomization: wrapped paragraphs and
+list continuations join, blank lines keep paragraphs separate, common bullet
+markers (including Unicode bullets) are recognised, and fenced code blocks,
+table delimiter rows, horizontal rules, and headings are skipped. XML
+requirement elements and draw.io node labels drive explicit intents when
+present; otherwise normative statements, list/table rows, and a non-empty
+paragraph fallback apply. Under the bestpractices requirements-to-epics
 (`vol-16-requirements-to-epics`) and story-mapping (`vol-17-story-mapping`)
 guidance, it drafts one atomic idea candidate per unique normalised
 requirement statement (equivalent duplicate source intents share one idea),
@@ -888,7 +893,11 @@ outside `propext`, `Quot.sound`, and `Classical.choice`. The kernel-checked
 theorems prove that all document intents are covered exactly once, that
 every idea covers only declared intents, that every idea is non-empty, and
 that every idea's intent statement matches every covered document statement.
-The checker must emit `UNICRON_PRD_DISCOVERY_VERIFIED <discovery-id>`; a
+Generated evidence resolves covered intent ids to numeric intent indexes and
+canonical statement ids so the kernel coverage and statement-match checks
+scale linearly with intent and cover count without reducing full string
+equality for every cover. The
+checker must emit `UNICRON_PRD_DISCOVERY_VERIFIED <discovery-id>`; a
 missing/refused proof, unavailable Lean verifier, or timeout fails closed.
 The proof result (with theorem names, source bindings, and any failure
 reason) is persisted in the manifest.

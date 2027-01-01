@@ -17,7 +17,7 @@ SHALL extract normalised text from each accepted document, and SHALL record
 the original filename, detected format, and SHA-256 digest of the actual
 uploaded bytes. The system SHALL reject an empty upload, an unsupported
 extension, an empty file, an over-limit file set (more than 20 files, more
-than 20 MiB per file, more than 64 MiB total, or more than 500 extracted
+than 20 MiB per file, more than 64 MiB total, or more than 2000 extracted
 intents), or a corrupt/unreadable document with a named refusal, before
 creating any idea ticket.
 
@@ -38,15 +38,23 @@ creating any idea ticket.
 - **WHEN** an upload exceeds the file count, per-file size, total size, or extracted-intent limit
 - **THEN** discovery refuses with a named bounded-input reason before promoting any idea
 
+#### Scenario: Large discovery under the raised bound is accepted
+- **WHEN** an upload extracts 1809 document intents (within the 2000-intent limit)
+- **THEN** discovery accepts the upload, verifies the coverage proof, and promotes the drafted ideas
+
 ### Requirement: Document requirement intents are extracted deterministically
 
 The system SHALL extract atomic document intents from each uploaded PRD,
 each carrying a stable id, source document id, source locator, and statement.
 XML requirement/intent/story/feature/capability elements SHALL drive the XML
-intent set when present; draw.io node labels SHALL be intents; Markdown and
-extracted office/web/PDF text SHALL be atomized from normative statements,
-list/table rows, and non-empty paragraphs. The same bytes and filenames SHALL
-produce the same intent ids, locators, and statements.
+intent set when present; draw.io node labels SHALL be intents. Markdown and
+extracted office/web/PDF text SHALL be reconstructed into logical blocks
+before atomization: wrapped paragraph and list-continuation lines SHALL join
+into one statement, blank lines SHALL keep paragraphs separate, Markdown fences,
+table delimiter rows, horizontal rules, and document headings SHALL NOT become
+intents, and atomization SHALL select normative statements, list/table rows,
+and non-empty paragraphs while recognising common bullet markers. The same
+bytes and filenames SHALL produce the same intent ids, locators, and statements.
 
 #### Scenario: Same bytes produce identical intents
 - **WHEN** the same PRD documents are extracted twice
@@ -55,6 +63,14 @@ produce the same intent ids, locators, and statements.
 #### Scenario: XML requirement elements drive intents
 - **WHEN** an XML PRD contains `<requirement>` elements
 - **THEN** each requirement element becomes a document intent with its element locator and statement
+
+#### Scenario: Wrapped prose is one intent
+- **WHEN** a Markdown requirement is hard-wrapped across multiple lines
+- **THEN** the lines join into one atomic document intent rather than one intent per visual line
+
+#### Scenario: Structural noise is excluded
+- **WHEN** a Markdown PRD contains fenced code blocks, table delimiter rows, horizontal rules, and headings
+- **THEN** those structural lines do not become document intents while surrounding requirement text is preserved
 
 ### Requirement: Discovery drafts atomic idea candidates under bestpractices guidance
 
@@ -90,7 +106,9 @@ matches all document intents it covers. Verification SHALL accept success only
 when the checker emits the discovery verification marker and every checked
 theorem depends only on Lean's standard axioms (`propext`, `Quot.sound`,
 `Classical.choice`); `sorry`, custom axioms, mismatches, missing Lean, or
-timeout SHALL fail closed with a named reason.
+timeout SHALL fail closed with a named reason. Coverage checking SHALL scale
+linearly with the number of intents and covered references so discoveries up to
+the supported intent limit verify within the verifier deadline.
 
 #### Scenario: Complete coverage proves
 - **WHEN** the idea candidates exactly partition the re-extracted document intents and every idea intent matches its covered document statements
