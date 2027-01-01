@@ -549,6 +549,7 @@ mod tests {
         assert!(read_project_preflight(dir.path()).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn project_preflight_cache_refuses_symlinked_parent_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
