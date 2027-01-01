@@ -19,19 +19,37 @@ use sha2::{Digest, Sha256};
 
 use crate::library::SidecarLibrary;
 use crate::reachability::{ChildWait, SidecarRef, classify_sidecar, wait_with_deadline};
-use crate::sidecar::load_sidecar;
+use crate::sidecar::{SidecarContext, load_sidecar};
 
-/// Project-relative directory holding per-role memory files.
+/// Project-relative directory holding project memory files.
 pub const PROJECT_MEMORY_DIR: &str = ".unicron/memory";
 /// Anchored git exclude pattern installed for project memory.
 pub const PROJECT_MEMORY_EXCLUDE_ENTRY: &str = "/.unicron/memory/";
+/// Project-relative directory holding the local lookup library.
+pub const LOOKUP_LIBRARY_DIR: &str = ".unicron/bestpractices";
+/// Project-relative path of the local on-demand bestpractices lookup library.
+pub const LOOKUP_LIBRARY_PATH: &str = ".unicron/bestpractices/library.md";
+/// Anchored git exclude pattern installed for the lookup library.
+pub const LOOKUP_LIBRARY_EXCLUDE_ENTRY: &str = "/.unicron/bestpractices/";
+/// Project-relative path of the shared environment-preflight cache.
+pub const PROJECT_PREFLIGHT_CACHE_PATH: &str = ".unicron/environment-preflight.json";
+/// Anchored git exclude pattern installed for the shared preflight cache.
+pub const PROJECT_PREFLIGHT_EXCLUDE_ENTRY: &str = "/.unicron/environment-preflight.json";
 /// Current project-memory metadata schema version.
-pub const PROJECT_MEMORY_SCHEMA: u32 = 1;
+pub const PROJECT_MEMORY_SCHEMA: u32 = 2;
 
 const PROJECT_MEMORY_METADATA_PREFIX: &str = "<!-- unicron:project-memory ";
 const PROJECT_MEMORY_METADATA_SUFFIX: &str = " -->";
+const LOOKUP_METADATA_PREFIX: &str = "<!-- unicron:bestpractices-lookup ";
+const LOOKUP_METADATA_SUFFIX: &str = " -->";
 const UNANCHORED_PROJECT_MEMORY_EXCLUDE_ENTRY: &str = ".unicron/memory/";
+const UNANCHORED_LOOKUP_EXCLUDE_ENTRY: &str = ".unicron/bestpractices/";
+const UNANCHORED_PROJECT_PREFLIGHT_EXCLUDE_ENTRY: &str = ".unicron/environment-preflight.json";
 const REMOTE_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn default_memory_scope() -> String {
+    "role".to_string()
+}
 
 /// One kept bestpractices piece recorded in project-memory metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,12 +63,21 @@ pub struct MemoryPiece {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectMemoryMetadata {
     pub schema: u32,
+    /// Memory scope: `base` for the shared universal base or `role` for a
+    /// role overlay.
+    #[serde(default = "default_memory_scope")]
+    pub scope: String,
     pub role: String,
     pub bestpractices_version: String,
+    #[serde(default)]
     pub documents: Vec<String>,
     pub pieces: Vec<MemoryPiece>,
     /// SHA-256 hex digest of the Markdown body stored after the header.
     pub body_sha256: String,
+    /// SHA-256 hex digest of the base body this role overlay composes with
+    /// (role scope only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_body_sha256: Option<String>,
 }
 
 /// A parsed project memory file: its metadata header and Markdown body.
@@ -63,6 +90,16 @@ pub struct ProjectMemory {
 /// The memory file path for `role` inside `project`.
 pub fn memory_path(project: &Path, role: &str) -> PathBuf {
     project.join(PROJECT_MEMORY_DIR).join(format!("{role}.md"))
+}
+
+/// The shared universal base memory file path inside `project`.
+pub fn base_memory_path(project: &Path) -> PathBuf {
+    project.join(PROJECT_MEMORY_DIR).join("base.md")
+}
+
+/// The local lookup library path inside `project`.
+pub fn lookup_library_path(project: &Path) -> PathBuf {
+    project.join(LOOKUP_LIBRARY_PATH)
 }
 
 /// Deterministic SHA-256 hex digest of a memory body.
@@ -256,7 +293,31 @@ fn validate_metadata(metadata: &ProjectMemoryMetadata) -> Result<(), String> {
             metadata.schema, PROJECT_MEMORY_SCHEMA
         ));
     }
-    validate_role_component(&metadata.role)?;
+    match metadata.scope.as_str() {
+        "base" => {
+            if metadata.role != "base" {
+                return Err("base project memory role must be `base`".to_string());
+            }
+            if metadata.base_body_sha256.is_some() {
+                return Err("base project memory must not carry base_body_sha256".to_string());
+            }
+        }
+        "role" => {
+            validate_role_component(&metadata.role)?;
+            if metadata
+                .base_body_sha256
+                .as_deref()
+                .is_none_or(|digest| digest.trim().is_empty())
+            {
+                return Err("role project memory must record base_body_sha256".to_string());
+            }
+        }
+        other => {
+            return Err(format!(
+                "project memory scope `{other}` must be `base` or `role`"
+            ));
+        }
+    }
     if metadata.bestpractices_version.trim().is_empty() {
         return Err("project memory bestpractices_version must not be empty".to_string());
     }
@@ -302,6 +363,13 @@ pub fn read_project_memory(project: &Path, role: &str) -> Result<Option<ProjectM
     })?;
     validate_metadata(&metadata)
         .map_err(|reason| format!("project memory `{}` is invalid: {reason}", path.display()))?;
+    if metadata.scope != "role" {
+        return Err(format!(
+            "project memory `{}` scope mismatch: expected role overlay, found `{}`",
+            path.display(),
+            metadata.scope
+        ));
+    }
     if metadata.role != role {
         return Err(format!(
             "project memory `{}` role mismatch: file role `{}` does not match `{role}`",
@@ -324,6 +392,76 @@ pub fn read_project_memory(project: &Path, role: &str) -> Result<Option<ProjectM
         return Err(format!(
             "project memory `{}` content digest mismatch: header digest `{}` does not match \
              body digest `{actual_digest}`",
+            path.display(),
+            metadata.body_sha256
+        ));
+    }
+    Ok(Some(ProjectMemory {
+        metadata,
+        body: body.to_string(),
+    }))
+}
+
+/// Reads and validates `<project>/.unicron/memory/base.md`. Returns
+/// `Ok(None)` when the file does not exist; malformed, escaped, symlinked,
+/// wrong-scope, or digest-mismatched files are errors.
+pub fn read_base_project_memory(project: &Path) -> Result<Option<ProjectMemory>, String> {
+    let directory = confine_memory_directory(project, false)?;
+    let path = directory.join("base.md");
+    check_regular_memory_file(&path, "project base memory file")?;
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "reading project base memory `{}`: {error}",
+                path.display()
+            ));
+        }
+    };
+    let (header, body) = match content.split_once('\n') {
+        Some((header, body)) => (header, body),
+        None => (content.as_str(), ""),
+    };
+    let json = parse_header_json(header).map_err(|reason| {
+        format!(
+            "project base memory `{}` is malformed: {reason}",
+            path.display()
+        )
+    })?;
+    let metadata: ProjectMemoryMetadata = serde_json::from_str(json).map_err(|error| {
+        format!(
+            "project base memory `{}` metadata JSON is malformed: {error}",
+            path.display()
+        )
+    })?;
+    validate_metadata(&metadata).map_err(|reason| {
+        format!(
+            "project base memory `{}` is invalid: {reason}",
+            path.display()
+        )
+    })?;
+    if metadata.scope != "base" {
+        return Err(format!(
+            "project base memory `{}` scope mismatch: expected base, found `{}`",
+            path.display(),
+            metadata.scope
+        ));
+    }
+    for piece in &metadata.pieces {
+        let marker = piece_marker(&piece.id, &piece.document_id);
+        if !body.contains(&marker) {
+            return Err(format!(
+                "project base memory `{}` is incomplete: missing marker `{marker}` for piece `{}`",
+                path.display(),
+                piece.id
+            ));
+        }
+    }
+    let actual_digest = body_sha256(body);
+    if metadata.body_sha256 != actual_digest {
+        return Err(format!(
+            "project base memory `{}` content digest mismatch: header digest `{}` does not match body digest `{actual_digest}`",
             path.display(),
             metadata.body_sha256
         ));
@@ -362,13 +500,18 @@ pub fn write_project_memory(
     ensure_no_tracked_project_memory(project)?;
 
     let directory = confine_memory_directory(project, true)?;
-    let path = directory.join(format!("{}.md", stored.role));
+    let file_stem = if stored.scope == "base" {
+        "base"
+    } else {
+        stored.role.as_str()
+    };
+    let path = directory.join(format!("{file_stem}.md"));
     check_regular_memory_file(&path, "project memory file")?;
     let json = serde_json::to_string(&stored)
         .map_err(|error| format!("serializing project memory metadata: {error}"))?;
     let contents =
         format!("{PROJECT_MEMORY_METADATA_PREFIX}{json}{PROJECT_MEMORY_METADATA_SUFFIX}\n{body}");
-    write_atomic(&directory, &path, &stored.role, &contents)?;
+    write_atomic(&directory, &path, file_stem, &contents)?;
     Ok(path)
 }
 
@@ -430,14 +573,21 @@ fn write_temp_and_rename(
 }
 
 fn ensure_no_tracked_project_memory(project: &Path) -> Result<(), String> {
+    ensure_no_tracked_path(project, PROJECT_MEMORY_DIR, "project memory path")
+}
+
+fn ensure_no_tracked_path(project: &Path, path: &str, label: &str) -> Result<(), String> {
     if !project.join(".git").exists() {
         return Ok(());
     }
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(project)
-        .args(["ls-files", "--", PROJECT_MEMORY_DIR])
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["ls-files", "--", path])
+        .env("GIT_TERMINAL_PROMPT", "0");
+    crate::opencode::strip_human_credentials(&mut command);
+    let output = command
         .output()
         .map_err(|error| format!("failed to check tracked project memory with git: {error}"))?;
     if !output.status.success() {
@@ -456,7 +606,7 @@ fn ensure_no_tracked_project_memory(project: &Path) -> Result<(), String> {
         .collect();
     if !tracked.is_empty() {
         return Err(format!(
-            "project memory path is tracked in git and must not be written: {}",
+            "{label} is tracked in git and must not be written: {}",
             tracked.join(", ")
         ));
     }
@@ -483,20 +633,32 @@ pub fn ensure_project_memory_git_exclude(project: &Path) -> Result<(), String> {
             ));
         }
     };
-    let already_present = existing.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed == PROJECT_MEMORY_EXCLUDE_ENTRY
-            || trimmed == UNANCHORED_PROJECT_MEMORY_EXCLUDE_ENTRY
-    });
-    if already_present {
-        return Ok(());
-    }
     let mut updated = existing;
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    updated.push_str(PROJECT_MEMORY_EXCLUDE_ENTRY);
-    updated.push('\n');
+    let mut push_entry = |entry: &str, unanchored: &str| {
+        let present = updated.lines().any(|line| {
+            let trimmed = line.trim();
+            trimmed == entry || trimmed == unanchored
+        });
+        if !present {
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(entry);
+            updated.push('\n');
+        }
+    };
+    push_entry(
+        PROJECT_MEMORY_EXCLUDE_ENTRY,
+        UNANCHORED_PROJECT_MEMORY_EXCLUDE_ENTRY,
+    );
+    push_entry(
+        LOOKUP_LIBRARY_EXCLUDE_ENTRY,
+        UNANCHORED_LOOKUP_EXCLUDE_ENTRY,
+    );
+    push_entry(
+        PROJECT_PREFLIGHT_EXCLUDE_ENTRY,
+        UNANCHORED_PROJECT_PREFLIGHT_EXCLUDE_ENTRY,
+    );
     if let Some(parent) = exclude.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
             format!(
@@ -511,11 +673,13 @@ pub fn ensure_project_memory_git_exclude(project: &Path) -> Result<(), String> {
 }
 
 fn resolve_git_exclude(project: &Path, dot_git: &Path) -> Result<PathBuf, String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .current_dir(project)
         .args(["rev-parse", "--git-path", "info/exclude"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output();
+        .env("GIT_TERMINAL_PROMPT", "0");
+    crate::opencode::strip_human_credentials(&mut command);
+    let output = command.output();
     match output {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -569,14 +733,205 @@ fn fallback_or_worktree_error(
     ))
 }
 
-/// Resolves the current bestpractices library for a role run.
+/// The local on-demand lookup library parsed from disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupLibrary {
+    pub fingerprint: String,
+    pub body: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LookupMetadata {
+    schema: u32,
+    fingerprint: String,
+    body_sha256: String,
+}
+
+fn confine_lookup_directory(project: &Path, create: bool) -> Result<PathBuf, String> {
+    let parent = project.join(".unicron");
+    if check_memory_component(&parent, "lookup parent")? {
+        let metadata = std::fs::symlink_metadata(&parent)
+            .map_err(|error| format!("inspecting lookup parent `{}`: {error}", parent.display()))?;
+        if !metadata.is_dir() {
+            return Err(format!(
+                "lookup parent `{}` is not a directory",
+                parent.display()
+            ));
+        }
+    }
+    let directory = project.join(LOOKUP_LIBRARY_DIR);
+    if check_memory_component(&directory, "lookup directory")? {
+        let metadata = std::fs::symlink_metadata(&directory).map_err(|error| {
+            format!(
+                "inspecting lookup directory `{}`: {error}",
+                directory.display()
+            )
+        })?;
+        if !metadata.is_dir() {
+            return Err(format!(
+                "lookup directory `{}` is not a directory",
+                directory.display()
+            ));
+        }
+    }
+    if create {
+        std::fs::create_dir_all(&directory).map_err(|error| {
+            format!(
+                "creating lookup directory `{}`: {error}",
+                directory.display()
+            )
+        })?;
+        if !check_memory_component(&parent, "lookup parent")?
+            || !check_memory_component(&directory, "lookup directory")?
+        {
+            return Err(format!(
+                "lookup directory `{}` could not be verified inside the project",
+                directory.display()
+            ));
+        }
+        let metadata = std::fs::symlink_metadata(&directory).map_err(|error| {
+            format!(
+                "inspecting lookup directory `{}`: {error}",
+                directory.display()
+            )
+        })?;
+        if !metadata.is_dir() {
+            return Err(format!(
+                "lookup directory `{}` is not a directory",
+                directory.display()
+            ));
+        }
+    }
+    if check_memory_component(&directory, "lookup directory")? {
+        let canonical_project = std::fs::canonicalize(project)
+            .map_err(|error| format!("resolving project root `{}`: {error}", project.display()))?;
+        let canonical_directory = std::fs::canonicalize(&directory).map_err(|error| {
+            format!(
+                "resolving lookup directory `{}`: {error}",
+                directory.display()
+            )
+        })?;
+        if !canonical_directory.starts_with(&canonical_project) {
+            return Err(format!(
+                "lookup directory `{}` escapes project root `{}`",
+                directory.display(),
+                project.display()
+            ));
+        }
+    }
+    Ok(directory)
+}
+
+fn parse_lookup_header(header: &str) -> Result<&str, String> {
+    let line = header.strip_suffix('\r').unwrap_or(header);
+    line.strip_prefix(LOOKUP_METADATA_PREFIX)
+        .and_then(|rest| rest.strip_suffix(LOOKUP_METADATA_SUFFIX))
+        .ok_or_else(|| {
+            "first line must be `<!-- unicron:bestpractices-lookup <json> -->`".to_string()
+        })
+}
+
+/// Reads the on-demand lookup library and validates metadata, body digest,
+/// and the presence of every indexed piece marker. Invalid files return
+/// `Err`; the caller rebuilds or warns.
+pub fn read_lookup_library(project: &Path) -> Result<Option<LookupLibrary>, String> {
+    let directory = confine_lookup_directory(project, false)?;
+    let path = directory.join("library.md");
+    check_regular_memory_file(&path, "lookup library file")?;
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "reading lookup library `{}`: {error}",
+                path.display()
+            ));
+        }
+    };
+    let (header, body) = match content.split_once('\n') {
+        Some((header, body)) => (header, body),
+        None => (content.as_str(), ""),
+    };
+    let json = parse_lookup_header(header)
+        .map_err(|reason| format!("lookup library `{}` is malformed: {reason}", path.display()))?;
+    let metadata: LookupMetadata = serde_json::from_str(json).map_err(|error| {
+        format!(
+            "lookup library `{}` metadata JSON is malformed: {error}",
+            path.display()
+        )
+    })?;
+    if metadata.schema != 1 || metadata.fingerprint.trim().is_empty() {
+        return Err(format!(
+            "lookup library `{}` metadata is invalid",
+            path.display()
+        ));
+    }
+    let digest = body_sha256(body);
+    if metadata.body_sha256 != digest {
+        return Err(format!(
+            "lookup library `{}` content digest mismatch",
+            path.display()
+        ));
+    }
+    Ok(Some(LookupLibrary {
+        fingerprint: metadata.fingerprint,
+        body: body.to_string(),
+    }))
+}
+
+/// Materializes `<project>/.unicron/bestpractices/library.md` with every
+/// indexed piece verbatim, reusing it when the current fingerprint and body
+/// digest match. Writes atomically after git exclusion and tracked-path
+/// refusal.
+pub fn materialize_lookup_library(
+    project: &Path,
+    library: &SidecarLibrary,
+    fingerprint: &str,
+) -> Result<PathBuf, String> {
+    if fingerprint.trim().is_empty() {
+        return Err("lookup library fingerprint must not be empty".to_string());
+    }
+    confine_lookup_directory(project, false)?;
+    let body = render_memory_body(library.sections().iter().map(|piece| {
+        (
+            piece.id.as_str(),
+            piece.document_id.as_str(),
+            piece.text.as_str(),
+        )
+    }));
+    let digest = body_sha256(&body);
+    if let Ok(Some(existing)) = read_lookup_library(project)
+        && existing.fingerprint == fingerprint
+        && existing.body == body
+    {
+        return Ok(lookup_library_path(project));
+    }
+    ensure_project_memory_git_exclude(project)?;
+    ensure_no_tracked_path(project, LOOKUP_LIBRARY_DIR, "lookup library path")?;
+    let directory = confine_lookup_directory(project, true)?;
+    let path = directory.join("library.md");
+    check_regular_memory_file(&path, "lookup library file")?;
+    let metadata = LookupMetadata {
+        schema: 1,
+        fingerprint: fingerprint.to_string(),
+        body_sha256: digest,
+    };
+    let json = serde_json::to_string(&metadata)
+        .map_err(|error| format!("serializing lookup library metadata: {error}"))?;
+    let contents = format!("{LOOKUP_METADATA_PREFIX}{json}{LOOKUP_METADATA_SUFFIX}\n{body}");
+    write_atomic(&directory, &path, "lookup-library", &contents)?;
+    Ok(path)
+}
+
+/// Resolves the current bestpractices library and its validated role-bundle
+/// manifest for a role run.
 pub trait BestPracticesProvider: Send + Sync {
-    fn current(&self) -> Result<Option<SidecarLibrary>, String>;
+    fn current(&self) -> Result<Option<SidecarContext>, String>;
 }
 
 struct RemoteState {
     head: Option<String>,
-    library: Option<SidecarLibrary>,
+    context: Option<SidecarContext>,
 }
 
 /// Production provider over the configured bestpractices sidecar source:
@@ -596,18 +951,18 @@ impl SidecarSourceProvider {
             source: source.into(),
             state: Mutex::new(RemoteState {
                 head: None,
-                library: None,
+                context: None,
             }),
         }
     }
 }
 
 impl BestPracticesProvider for SidecarSourceProvider {
-    fn current(&self) -> Result<Option<SidecarLibrary>, String> {
+    fn current(&self) -> Result<Option<SidecarContext>, String> {
         match classify_sidecar(&self.source) {
             SidecarRef::Local(_) => {
                 let context = load_sidecar(&self.source)?;
-                Ok(Some(context.library))
+                Ok(Some(context))
             }
             SidecarRef::Remote(url) => {
                 let head = git_ls_remote_head_hash(&url)?;
@@ -616,15 +971,14 @@ impl BestPracticesProvider for SidecarSourceProvider {
                     .lock()
                     .map_err(|_| "project memory provider state lock poisoned".to_string())?;
                 if state.head.as_deref() == Some(head.as_str())
-                    && let Some(library) = state.library.as_ref()
+                    && let Some(context) = state.context.as_ref()
                 {
-                    return Ok(Some(library.clone()));
+                    return Ok(Some(context.clone()));
                 }
                 let context = load_sidecar(&self.source)?;
-                let library = context.library;
                 state.head = Some(head);
-                state.library = Some(library.clone());
-                Ok(Some(library))
+                state.context = Some(context.clone());
+                Ok(Some(context))
             }
         }
     }
@@ -644,6 +998,7 @@ fn git_ls_remote_head_hash(url: &str) -> Result<String, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::opencode::strip_human_credentials(&mut command);
     let child = command
         .spawn()
         .map_err(|error| format!("failed to run git ls-remote `{url}`: {error}"))?;
@@ -714,11 +1069,13 @@ mod tests {
     fn metadata(role: &str, version: &str, pieces: Vec<MemoryPiece>) -> ProjectMemoryMetadata {
         ProjectMemoryMetadata {
             schema: PROJECT_MEMORY_SCHEMA,
+            scope: if role == "base" { "base" } else { "role" }.to_string(),
             role: role.to_string(),
             bestpractices_version: version.to_string(),
             documents: vec!["vol-01-code".to_string()],
             pieces,
             body_sha256: String::new(),
+            base_body_sha256: (role != "base").then(|| "shared-base-body-digest".to_string()),
         }
     }
 
@@ -787,7 +1144,7 @@ mod tests {
             "{contents}"
         );
         assert!(contents.contains("\"role\":\"implementer\""), "{contents}");
-        assert!(contents.contains("\"schema\":1"), "{contents}");
+        assert!(contents.contains("\"schema\":2"), "{contents}");
         assert!(contents.ends_with(&body), "{contents}");
 
         let loaded = read_project_memory(project.path(), "implementer")
@@ -1092,7 +1449,10 @@ mod tests {
         std::fs::write(&exclude, "# existing\n*.log").unwrap();
         ensure_project_memory_git_exclude(project.path()).expect("first ensure");
         let first = std::fs::read_to_string(&exclude).unwrap();
-        assert_eq!(first, "# existing\n*.log\n/.unicron/memory/\n");
+        assert_eq!(
+            first,
+            "# existing\n*.log\n/.unicron/memory/\n/.unicron/bestpractices/\n/.unicron/environment-preflight.json\n"
+        );
         assert_eq!(first.matches(PROJECT_MEMORY_EXCLUDE_ENTRY).count(), 1);
 
         ensure_project_memory_git_exclude(project.path()).expect("second ensure");
@@ -1102,7 +1462,7 @@ mod tests {
         ensure_project_memory_git_exclude(project.path()).expect("alternate entry");
         assert_eq!(
             std::fs::read_to_string(&exclude).unwrap(),
-            ".unicron/memory/\n"
+            ".unicron/memory/\n/.unicron/bestpractices/\n/.unicron/environment-preflight.json\n"
         );
     }
 
@@ -1210,17 +1570,232 @@ mod tests {
     }
 
     #[test]
+    fn schema_2_base_and_role_memory_use_distinct_files_and_reject_schema_1() {
+        let project = TempDir::new("schema2");
+        let root_body = render_memory_body([("vol-01#root", "src/vol-01.md", "Root.")]);
+        let mut base = metadata(
+            "base",
+            "fp-1",
+            vec![MemoryPiece {
+                id: "vol-01#root".to_string(),
+                document_id: "src/vol-01.md".to_string(),
+                chars: 4,
+            }],
+        );
+        base.body_sha256 = body_sha256(&root_body);
+        let base_path =
+            write_project_memory(project.path(), &base, &root_body).expect("write base memory");
+        assert_eq!(base_path, base_memory_path(project.path()));
+        assert!(base_path.ends_with(".unicron/memory/base.md"));
+
+        let role_body = render_memory_body([("vol-01#role", "src/vol-01.md", "Role.")]);
+        let mut role = metadata(
+            "implementer",
+            "fp-1",
+            vec![MemoryPiece {
+                id: "vol-01#role".to_string(),
+                document_id: "src/vol-01.md".to_string(),
+                chars: 4,
+            }],
+        );
+        role.base_body_sha256 = Some(body_sha256(&root_body));
+        role.body_sha256 = body_sha256(&role_body);
+        let role_path =
+            write_project_memory(project.path(), &role, &role_body).expect("write role memory");
+        assert_eq!(role_path, memory_path(project.path(), "implementer"));
+        assert_ne!(base_path, role_path);
+
+        let loaded_base = read_base_project_memory(project.path())
+            .expect("read base")
+            .expect("base present");
+        assert_eq!(loaded_base.metadata, base);
+        assert_eq!(loaded_base.body, root_body);
+        let loaded_role = read_project_memory(project.path(), "implementer")
+            .expect("read role")
+            .expect("role present");
+        assert_eq!(
+            loaded_role.metadata.base_body_sha256,
+            Some(body_sha256(&root_body))
+        );
+        assert_eq!(loaded_role.body, role_body);
+
+        // Schema 1 memory files from the old selection system are invalid and
+        // treated as stale by callers.
+        let mut legacy = role.clone();
+        legacy.schema = 1;
+        write_raw_memory(
+            project.path(),
+            "implementer",
+            &encoded_header(&legacy, &role_body),
+        );
+        let error = read_project_memory(project.path(), "implementer")
+            .expect_err("schema 1 memory must be invalid");
+        assert!(
+            error.contains("schema 1") && error.contains("schema 2"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_failure_preserves_existing_memory_and_cleans_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = TempDir::new("atomic-failure");
+        let body = render_memory_body([("vol-01#root", "src/vol-01.md", "Root.")]);
+        let mut metadata = metadata(
+            "implementer",
+            "fp-old",
+            vec![MemoryPiece {
+                id: "vol-01#root".to_string(),
+                document_id: "src/vol-01.md".to_string(),
+                chars: 4,
+            }],
+        );
+        metadata.body_sha256 = body_sha256(&body);
+        let path = write_project_memory(project.path(), &metadata, &body).expect("write valid");
+        let original = std::fs::read_to_string(&path).unwrap();
+
+        let directory = project.path().join(PROJECT_MEMORY_DIR);
+        let permissions = std::fs::metadata(&directory).unwrap().permissions();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let new_body = render_memory_body([("vol-01#root", "src/vol-01.md", "Changed.")]);
+        let mut new_metadata = metadata.clone();
+        new_metadata.bestpractices_version = "fp-new".to_string();
+        new_metadata.body_sha256 = body_sha256(&new_body);
+        let result = write_project_memory(project.path(), &new_metadata, &new_body);
+        std::fs::set_permissions(&directory, permissions).unwrap();
+
+        // Root can bypass directory permissions; skip the failure assertion
+        // then, but every unprivileged run exercises the failure path.
+        if !result.is_ok() {
+            let error = result.expect_err("read-only memory directory must fail write");
+            assert!(!error.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                original,
+                "valid existing memory is preserved"
+            );
+            let leftovers: Vec<_> = std::fs::read_dir(&directory)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tmp-"))
+                .collect();
+            assert!(leftovers.is_empty(), "temporary files must be cleaned up");
+        }
+    }
+
+    #[test]
+    fn lookup_library_materializes_reuses_rebuilds_and_refuses_tracked_or_escaped_paths() {
+        let project = TempDir::new("lookup");
+        let library = SidecarLibrary::from_documents([(
+            "src/vol-01.md".to_string(),
+            "# 1. Scope\n\nLookup guidance.\n".to_string(),
+        )]);
+        let path = materialize_lookup_library(project.path(), &library, "fp-1")
+            .expect("materialize lookup");
+        assert_eq!(path, lookup_library_path(project.path()));
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.starts_with(LOOKUP_METADATA_PREFIX), "{contents}");
+        assert!(contents.contains("\"schema\":1"), "{contents}");
+        assert!(contents.contains("\"fingerprint\":\"fp-1\""), "{contents}");
+        assert!(contents.contains("Lookup guidance."), "{contents}");
+        let loaded = read_lookup_library(project.path())
+            .expect("read lookup")
+            .expect("lookup present");
+        assert_eq!(loaded.fingerprint, "fp-1");
+
+        #[cfg(unix)]
+        let first_inode = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&path).unwrap().ino()
+        };
+        materialize_lookup_library(project.path(), &library, "fp-1").expect("reuse lookup");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().ino(),
+                first_inode,
+                "valid matching lookup library is reused rather than rewritten"
+            );
+        }
+
+        let rebuilt =
+            materialize_lookup_library(project.path(), &library, "fp-2").expect("rebuild lookup");
+        assert_eq!(rebuilt, path);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("\"fingerprint\":\"fp-2\""), "{contents}");
+
+        // Corrupt lookup files are rebuilt atomically.
+        std::fs::write(&path, "garbage").unwrap();
+        materialize_lookup_library(project.path(), &library, "fp-2").expect("repair lookup");
+        assert_eq!(
+            read_lookup_library(project.path())
+                .expect("repaired lookup")
+                .expect("present")
+                .fingerprint,
+            "fp-2"
+        );
+
+        let err = materialize_lookup_library(project.path(), &library, " ")
+            .expect_err("empty fingerprint refused");
+        assert!(err.contains("fingerprint"), "{err}");
+
+        // A tracked lookup library is refused without touching the file.
+        let tracked = TempDir::new("lookup-tracked");
+        git(tracked.path(), &["init", "--quiet"]);
+        let tracked_path = tracked.path().join(LOOKUP_LIBRARY_PATH);
+        std::fs::create_dir_all(tracked_path.parent().unwrap()).unwrap();
+        std::fs::write(&tracked_path, "tracked lookup\n").unwrap();
+        git(
+            tracked.path(),
+            &["add", "-f", "--", ".unicron/bestpractices/library.md"],
+        );
+        let error = materialize_lookup_library(tracked.path(), &library, "fp-1")
+            .expect_err("tracked lookup must be refused");
+        assert!(
+            error.contains("tracked") && error.contains("bestpractices"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&tracked_path).unwrap(),
+            "tracked lookup\n"
+        );
+
+        // A symlinked lookup parent escaping the project is refused.
+        let escaped = TempDir::new("lookup-escape");
+        let outside = TempDir::new("lookup-outside");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), escaped.path().join(".unicron")).unwrap();
+            let error = materialize_lookup_library(escaped.path(), &library, "fp-1")
+                .expect_err("escaped lookup path must be refused");
+            assert!(!error.is_empty());
+            assert!(
+                !outside.path().join("bestpractices/library.md").exists(),
+                "nothing is written outside the project"
+            );
+        }
+    }
+
+    #[test]
     fn local_sidecar_provider_reloads_changed_markdown() {
         let root = TempDir::new("local-provider");
         let src = root.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
         let document = src.join("vol-01-code.md");
         std::fs::write(&document, "# 1. Scope\n\nFirst guidance.\n").unwrap();
+        std::fs::write(
+            root.path().join("bundles.json"),
+            r#"{"schema":1,"universal":[],"roles":{}}"#,
+        )
+        .unwrap();
         let source = root.path().to_str().unwrap().to_string();
         let provider = SidecarSourceProvider::new(source);
 
         let first = provider.current().expect("first").expect("library");
-        assert!(first.sections()[0].text.contains("First guidance."));
+        assert!(first.library.sections()[0].text.contains("First guidance."));
         let first_fingerprint = first.fingerprint();
 
         let same = provider.current().expect("same").expect("library");
@@ -1228,7 +1803,11 @@ mod tests {
 
         std::fs::write(&document, "# 1. Scope\n\nSecond guidance.\n").unwrap();
         let second = provider.current().expect("second").expect("library");
-        assert!(second.sections()[0].text.contains("Second guidance."));
+        assert!(
+            second.library.sections()[0]
+                .text
+                .contains("Second guidance.")
+        );
         assert_ne!(second.fingerprint(), first_fingerprint);
 
         let missing = root.path().join("does-not-exist");
@@ -1244,6 +1823,11 @@ mod tests {
         std::fs::write(
             repo.join("src/vol-01-code.md"),
             "# 1. Scope\n\nStartup guidance.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("bundles.json"),
+            r#"{"schema":1,"universal":[],"roles":{}}"#,
         )
         .unwrap();
         git(&repo, &["init", "--quiet"]);
@@ -1267,6 +1851,7 @@ mod tests {
         );
         assert!(
             first
+                .library
                 .sections()
                 .iter()
                 .any(|piece| piece.text.contains("Startup guidance."))
@@ -1284,6 +1869,7 @@ mod tests {
         assert_ne!(second.fingerprint(), first.fingerprint());
         assert!(
             second
+                .library
                 .sections()
                 .iter()
                 .any(|piece| piece.text.contains("Updated guidance."))

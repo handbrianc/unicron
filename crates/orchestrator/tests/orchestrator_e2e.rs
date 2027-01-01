@@ -50,6 +50,7 @@ fn implementing_ticket() -> Ticket {
     );
     ticket.write_current_state_doc("current state: auth is ad hoc");
     ticket.attach_verification_plan(unicron_core::test_support::passing_verification_plan(false));
+    ticket.attach_environment_preflight(unicron_core::test_support::passing_preflight());
     let mut status = ticket.status;
     while status != Status::Implementing {
         let next = status.next_status().expect("fixture pipeline");

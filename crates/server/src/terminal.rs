@@ -1,6 +1,7 @@
 //! The opt-in host shell terminal: a same-origin WebSocket backed by a real
 //! pseudo-terminal running interactive `bash` as the Unicron process user in
-//! the server's working directory and environment.
+//! the server's working directory and environment (with human-only credentials
+//! stripped from the child).
 //!
 //! WebSocket protocol (mirrored by `crates/server/assets/terminal/terminal.js`):
 //! - Client -> server binary frames: raw terminal input bytes (xterm `onData`
@@ -39,6 +40,7 @@ use portable_pty::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+use unicron_config::opencode::HUMAN_CREDENTIAL_ENV_VARS;
 
 use crate::state::AppServices;
 
@@ -130,13 +132,17 @@ impl PtySession {
 
         // `CommandBuilder::new` inherits the server process environment, but
         // its unset cwd defaults to HOME — set the server's current directory
-        // explicitly so the shell starts where Unicron is running.
+        // explicitly so the shell starts where Unicron is running. Human-only
+        // credentials stay server-side and are removed from the shell child.
         let cwd = std::env::current_dir()
             .map_err(|error| format!("failed to resolve the server working directory: {error}"))?;
         let mut command = CommandBuilder::new(program);
         command.cwd(cwd);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        for variable in HUMAN_CREDENTIAL_ENV_VARS {
+            command.env_remove(variable);
+        }
         let child = slave
             .spawn_command(command)
             .map_err(|error| format!("failed to spawn `{program}`: {error}"))?;

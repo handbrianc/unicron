@@ -1729,9 +1729,11 @@ fn verifier_records_results(binding: &SessionBinding, prompt: &str, prior_transc
     if std::fs::create_dir_all(&change_dir).is_err() {
         return;
     }
-    // Browser e2e when the ticket is dashboard-facing (the prompt carries
-    // the parenthetical only then); the gate requires it then.
-    let dashboard_facing = prompt.contains("(this ticket is dashboard-facing)");
+    // Browser e2e when the ticket is browser-facing (the prompt carries the
+    // parenthetical only then); the gate requires it then. Accept the legacy
+    // dashboard-facing marker too for older prompts.
+    let dashboard_facing = prompt.contains("(this ticket is browser-facing)")
+        || prompt.contains("(this ticket is dashboard-facing)");
     let evidence_dir_rel = format!("openspec/changes/{change_id}/evidence");
     let evidence_dir = change_dir.join("evidence");
     if std::fs::create_dir_all(&evidence_dir).is_err() {
@@ -1751,13 +1753,20 @@ fn verifier_records_results(binding: &SessionBinding, prompt: &str, prior_transc
     );
     let e2e = dashboard_facing.then(|| {
         let e2e_log_rel = format!("{evidence_dir_rel}/e2e.log");
+        let runner_evidence_rel = format!("{evidence_dir_rel}/browser-runner.log");
         let _ = std::fs::write(evidence_dir.join("e2e.log"), "stub browser e2e: 6 passed\n");
+        let _ = std::fs::write(
+            evidence_dir.join("browser-runner.log"),
+            "stub browser runner: chromium\n",
+        );
         json!({
             "passed": true,
             "summary": "stub browser e2e: 6 passed",
             "status": "executed",
             "evidence": [e2e_log_rel, test_code_rel],
             "output_ref": format!("{evidence_dir_rel}/e2e.log"),
+            "browser_engine": "chromium",
+            "browser_runner_evidence": runner_evidence_rel,
         })
     });
     let results = json!({

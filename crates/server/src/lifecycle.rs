@@ -33,8 +33,9 @@
 //!    with `- <change-id>: <title>`, preserving human content outside the block
 //!    and existing bullet entries inside it.
 //! 6. Commit: verify the project root is a git work tree, ensure the project
-//!    memory exclusion, refuse any tracked `.unicron/memory` path, stage all
-//!    changes except `.unicron/memory`, commit with the explicit Unicron
+//!    memory exclusion, refuse any tracked `.unicron/memory` or
+//!    `.unicron/bestpractices` path, stage all changes except `.unicron/**`,
+//!    commit with the explicit Unicron
 //!    identity and message `unicron: complete <change-id>`, and capture the
 //!    branch and commit sha. Nothing-to-commit is a successful no-op.
 //!
@@ -255,6 +256,9 @@ impl SystemProjectLifecycle {
             .current_dir(project_root)
             .args(args)
             .kill_on_drop(true);
+        for variable in unicron_config::opencode::HUMAN_CREDENTIAL_ENV_VARS {
+            command.env_remove(variable);
+        }
         let display = format!("`{program} {}`", args.join(" "));
         match tokio::time::timeout(self.command_timeout, command.output()).await {
             Err(_) => Err(format!(
@@ -439,11 +443,15 @@ impl SystemProjectLifecycle {
         unicron_config::ensure_project_memory_git_exclude(project_root)
             .map_err(|error| format!("ensuring project memory git exclusion failed: {error}"))?;
 
-        let tracked_args = ["ls-files", "--", ".unicron/memory"];
+        let tracked_paths = [".unicron/memory", ".unicron/bestpractices"];
+        let mut tracked_args = vec!["ls-files", "--"];
+        tracked_args.extend(tracked_paths);
         let output = self
             .run_command(&self.git_bin, &tracked_args, project_root)
             .await
-            .map_err(|error| format!("checking tracked project memory failed: {error}"))?;
+            .map_err(|error| {
+                format!("checking tracked project memory or lookup library failed: {error}")
+            })?;
         if !output.status.success() {
             return Err(format!(
                 "checking tracked project memory failed: {}",
@@ -458,7 +466,7 @@ impl SystemProjectLifecycle {
             .collect();
         if !tracked.is_empty() {
             return Err(format!(
-                "project memory path is tracked in git and must not be committed: {}",
+                "project memory or bestpractices lookup path is tracked in git and must not be committed: {}",
                 tracked.join(", ")
             ));
         }
@@ -479,11 +487,15 @@ impl SystemProjectLifecycle {
             ));
         }
 
-        let staged_memory_args = ["diff", "--cached", "--name-only", "--", ".unicron/memory"];
+        let staged_paths = [".unicron/memory", ".unicron/bestpractices"];
+        let mut staged_memory_args = vec!["diff", "--cached", "--name-only", "--"];
+        staged_memory_args.extend(staged_paths);
         let output = self
             .run_command(&self.git_bin, &staged_memory_args, project_root)
             .await
-            .map_err(|error| format!("checking staged project memory failed: {error}"))?;
+            .map_err(|error| {
+                format!("checking staged project memory or lookup library failed: {error}")
+            })?;
         if !output.status.success() {
             return Err(format!(
                 "checking staged project memory failed: {}",
@@ -498,7 +510,7 @@ impl SystemProjectLifecycle {
             .collect();
         if !staged_memory.is_empty() {
             return Err(format!(
-                "project memory path was staged for commit: {}",
+                "project memory or bestpractices lookup path was staged for commit: {}",
                 staged_memory.join(", ")
             ));
         }
@@ -3101,6 +3113,12 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
                 .any(|line| line.trim() == unicron_config::PROJECT_MEMORY_EXCLUDE_ENTRY),
             "{exclude}"
         );
+        assert!(
+            exclude
+                .lines()
+                .any(|line| line.trim() == unicron_config::LOOKUP_LIBRARY_EXCLUDE_ENTRY),
+            "lookup library must be excluded too: {exclude}"
+        );
     }
 
     #[tokio::test]
@@ -3151,6 +3169,62 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
             std::fs::read_to_string(&memory).unwrap(),
             "tracked memory\n",
             "tracked memory is left untouched"
+        );
+        assert_eq!(
+            git_output(&project, &["log", "-1", "--pretty=%s"]),
+            "baseline",
+            "no lifecycle commit was created"
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_commit_refuses_tracked_bestpractices_lookup_naming_the_path() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        std::fs::write(project.join("AGENTS.md"), "# Guidance\n").unwrap();
+        let lookup = project.join(".unicron/bestpractices/library.md");
+        std::fs::create_dir_all(lookup.parent().unwrap()).unwrap();
+        std::fs::write(&lookup, "tracked lookup\n").unwrap();
+        init_git(&project);
+        configure_git_identity(&project);
+        for args in [
+            vec!["add", "-f", "--", ".unicron/bestpractices/library.md"],
+            vec!["commit", "--quiet", "-m", "baseline"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&project)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+        let (guidance, _) = recording_guidance(InitBehavior::Leave);
+        let (proofs, _) = fake_proofs(HashMap::new());
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
+
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(!report.completed, "{report:?}");
+        assert!(!report.committed, "{report:?}");
+        let error = report.error.expect("failure reason");
+        assert!(
+            error.contains(".unicron/bestpractices/library.md") && error.contains("tracked"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&lookup).unwrap(),
+            "tracked lookup\n",
+            "tracked lookup is left untouched"
         );
         assert_eq!(
             git_output(&project, &["log", "-1", "--pretty=%s"]),

@@ -14,11 +14,13 @@ use std::{
 };
 
 use crate::dto::{
-    BestPracticesAuditInfo, BoardData, COLUMNS, GateRefusalDto, IntakeInfo, IntentClaimDto,
-    IntentProofDto, KeptPieceInfo, LifecycleDto, MutationError, OmittedPieceInfo, PIPELINE,
-    PlannedSuiteDto, PracticeAttestationInfo, PrdDiscoveryRecordDto, ProofArtifactDto,
-    QaAdherenceInfo, SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary, TranscriptData,
-    TranscriptMessage, TranscriptModel, TranscriptPart, VerificationPlanDto, parse_session_model,
+    AttestationWarningInfo, BestPracticesAuditInfo, BlockedInfo, BoardData, BrowserVerificationDto,
+    COLUMNS, CompactAttestationInfo, EnvironmentPreflightDto, GateRefusalDto,
+    HostToolInstallItemInfo, IntakeInfo, IntentClaimDto, IntentProofDto, KeptPieceInfo,
+    LifecycleDto, MutationError, OmittedPieceInfo, PIPELINE, PlannedSuiteDto,
+    PrdDiscoveryRecordDto, ProofArtifactDto, QaAdherenceInfo, SuiteResultDto, TestResultsDto,
+    TicketDetail, TicketSummary, TranscriptData, TranscriptMessage, TranscriptModel,
+    TranscriptPart, VerificationPlanDto, parse_session_model,
 };
 
 /// Accessible theme toggle in the topbar. Its first render is deterministic on
@@ -1662,6 +1664,15 @@ impl DetailRefreshState {
     }
 }
 
+/// Whether a board SSE event must refresh an open drill-down (and the
+/// board). Every event except a transcript delta can change ticket detail
+/// sections (verification plan, preflight, browser verification, audit
+/// records), so the open drill-down refetches the complete detail on it.
+#[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+fn board_event_refreshes_detail(event: &crate::dto::BoardEvent) -> bool {
+    !matches!(event, crate::dto::BoardEvent::TranscriptUpdated { .. })
+}
+
 /// Subscribe to the board's SSE stream. Client-only: the `hydrate` feature
 /// implies wasm; the SSR build compiles this to a no-op (Effect::new's body
 /// would never run on the server anyway, but the web-sys types do not exist
@@ -1721,6 +1732,7 @@ fn connect_events(
                 let Ok(parsed) = serde_json::from_str::<BoardEvent>(&data) else {
                     return;
                 };
+                let refreshes_detail = board_event_refreshes_detail(&parsed);
                 match parsed {
                     BoardEvent::TranscriptUpdated {
                         ticket_id,
@@ -1741,10 +1753,11 @@ fn connect_events(
                     }
                     // Every other event (including Refresh) refreshes the board
                     // and, when one is open, the drill-down.
-                    _ => {
+                    _ if refreshes_detail => {
                         refetch_board(board, event_board_refresh.clone());
                         refresh_detail(detail, event_detail_refresh.clone());
                     }
+                    _ => {}
                 }
             },
         );
@@ -2211,6 +2224,8 @@ fn suite_row(label: &'static str, suite: SuiteResultDto) -> impl IntoView {
         status,
         evidence,
         residual_risk,
+        browser_engine,
+        browser_runner_evidence,
     } = suite;
     let normalized_status = if status.trim().is_empty() {
         "unspecified".to_string()
@@ -2252,6 +2267,20 @@ fn suite_row(label: &'static str, suite: SuiteResultDto) -> impl IntoView {
     });
     let output_ref_view = output_ref
         .map(|output| view! { <span class="muted suite-output-ref">" — "{output}</span> });
+    let browser_view = (browser_engine.is_some() || browser_runner_evidence.is_some()).then(|| {
+        view! {
+            <div class="suite-browser-evidence muted">
+                {browser_engine
+                    .map(|engine| {
+                        view! { <span class="suite-browser-engine">{format!("Browser engine: {engine}")}</span> }
+                    })}
+                {browser_runner_evidence
+                    .map(|path| {
+                        view! { <span class="suite-browser-runner">{format!("Browser runner evidence: {path}")}</span> }
+                    })}
+            </div>
+        }
+    });
     let status_class = format!("chip suite-status suite-status-{normalized_status}");
     let data_status = normalized_status.clone();
     view! {
@@ -2266,6 +2295,7 @@ fn suite_row(label: &'static str, suite: SuiteResultDto) -> impl IntoView {
             {output_ref_view}
             {evidence_view}
             {residual_view}
+            {browser_view}
         </li>
     }
 }
@@ -2280,13 +2310,19 @@ fn test_results_view(results: TestResultsDto) -> impl IntoView {
     let TestResultsDto {
         unit,
         integration,
+        host_e2e,
         e2e,
         residual_risk,
     } = results;
-    let rows: Vec<_> = [("unit", unit), ("integration", integration), ("e2e", e2e)]
-        .into_iter()
-        .filter_map(|(label, suite)| suite.map(|suite| suite_row(label, suite)))
-        .collect();
+    let rows: Vec<_> = [
+        ("unit", unit),
+        ("integration", integration),
+        ("host E2E", host_e2e),
+        ("browser E2E", e2e),
+    ]
+    .into_iter()
+    .filter_map(|(label, suite)| suite.map(|suite| suite_row(label, suite)))
+    .collect();
     let no_rows = rows.is_empty();
     let residual = residual_risk.map(|risk| {
         view! {
@@ -2342,22 +2378,39 @@ fn planned_suite_row(label: &'static str, suite: PlannedSuiteDto) -> impl IntoVi
 /// capability evidence, repository test paths, and the environment summary.
 fn verification_plan_view(plan: VerificationPlanDto) -> impl IntoView {
     let VerificationPlanDto {
+        browser_facing,
         unit,
         integration,
+        host_e2e,
         e2e,
         environment,
     } = plan;
-    let rows: Vec<_> = [("unit", unit), ("integration", integration), ("e2e", e2e)]
-        .into_iter()
-        .filter_map(|(label, suite)| suite.map(|suite| planned_suite_row(label, suite)))
-        .collect();
+    let rows: Vec<_> = [
+        ("unit", unit),
+        ("integration", integration),
+        ("host E2E", host_e2e),
+        ("browser E2E", e2e),
+    ]
+    .into_iter()
+    .filter_map(|(label, suite)| suite.map(|suite| planned_suite_row(label, suite)))
+    .collect();
     let no_rows = rows.is_empty();
+    let browser_facing_badge = browser_facing.map(|facing| {
+        let label = if facing {
+            "browser-facing"
+        } else {
+            "non-browser"
+        };
+        let class = if facing { "chip" } else { "chip muted" };
+        view! { <p class="plan-browser-facing"><span class=class>{label}</span></p> }
+    });
     let environment_view = (!environment.trim().is_empty()).then(|| {
         view! { <p class="muted plan-environment">"Environment: "{environment}</p> }
     });
     view! {
         <section class="detail-section verification-plan">
             <h3>"Verification plan"</h3>
+            {browser_facing_badge}
             {environment_view}
             <ul class="sessions plan-suites">{rows}</ul>
             {no_rows.then(|| view! { <p class="muted">"No planned suites recorded."</p> })}
@@ -2503,11 +2556,18 @@ fn intent_proof_view(proof: IntentProofDto) -> impl IntoView {
         error,
         lean_version,
         output,
+        proof_kind,
     } = proof;
     let (verdict_class, verdict) = if verified {
         ("chip", "verified")
     } else {
         ("chip warn", "failed")
+    };
+    let proof_label = if proof_kind == "evidence_binding" || proof_kind.trim().is_empty() {
+        "evidence-binding proof (manifest metadata, artifact digests, and suite records only — not a behavioral proof)"
+            .to_string()
+    } else {
+        format!("{proof_kind} proof")
     };
     let claim_rows: Vec<_> = claims.into_iter().map(intent_claim_row).collect();
     let no_claims = claim_rows.is_empty();
@@ -2531,6 +2591,7 @@ fn intent_proof_view(proof: IntentProofDto) -> impl IntoView {
                 " "
                 <span class="muted">{change_id}</span>
             </p>
+            <p class="muted proof-kind" data-proof-kind="evidence_binding">{proof_label}</p>
             {error_line}
             {proposal}
             {lean}
@@ -2546,6 +2607,7 @@ fn attestation_status_label(status: &str) -> &str {
     match status {
         "applied" => "applied",
         "not_applicable" => "not applicable",
+        "waived" => "waived",
         "missing" => "missing attestation",
         other => other,
     }
@@ -2611,34 +2673,86 @@ fn audit_model_line(
     .into_any()
 }
 
-/// One kept bestpractices piece with its attestation status and evidence or
-/// reason; a missing attestation is visibly flagged on the piece itself.
-fn kept_piece_row(piece: KeptPieceInfo) -> impl IntoView {
+/// One kept bestpractices piece. New compact-report records render the piece
+/// with its accepted applied/waived compact attestation when present and no
+/// per-piece missing flag; legacy records keep applied/waived attestations
+/// safely and never render per-piece missing flags.
+fn kept_piece_row(
+    piece: KeptPieceInfo,
+    compact: Option<CompactAttestationInfo>,
+    legacy: bool,
+) -> impl IntoView {
     let KeptPieceInfo {
         id,
         document_id,
         chars,
         attestation,
     } = piece;
-    let PracticeAttestationInfo { status, evidence } = attestation;
-    let missing = status == "missing";
-    let status_class = if missing {
-        format!("chip warn audit-attestation audit-attestation-{status}")
+    let (status, detail) = if let Some(compact) = compact {
+        (compact.status, compact.detail)
+    } else if legacy && attestation.status != "missing" {
+        (attestation.status.clone(), attestation.evidence.clone())
     } else {
-        format!("chip audit-attestation audit-attestation-{status}")
+        (String::new(), None)
     };
+    let has_status = !status.is_empty();
+    let status_class = format!("chip audit-attestation audit-attestation-{status}");
     let status_label = attestation_status_label(&status).to_string();
     view! {
-        <li class="audit-piece audit-kept-piece" data-attestation-status=status.clone()>
+        <li class="audit-piece audit-kept-piece" data-attestation-status=if has_status { status.clone() } else { String::new() }>
             <code class="audit-piece-id">{id}</code>
             {(!document_id.is_empty())
                 .then(|| view! { <span class="muted audit-doc">{document_id}</span> })}
             <span class="muted audit-chars">{format!("{chars} chars")}</span>
-            <span class=status_class>{status_label}</span>
-            {evidence
+            {has_status.then(|| view! { <span class=status_class>{status_label}</span> })}
+            {detail
                 .map(|evidence| {
                     view! { <span class="audit-attestation-detail">{evidence}</span> }
                 })}
+        </li>
+    }
+    .into_any()
+}
+
+/// One accepted compact best-practices attestation line.
+fn compact_attestation_row(attestation: CompactAttestationInfo) -> impl IntoView {
+    let status_label = attestation_status_label(&attestation.status).to_string();
+    let class = format!(
+        "chip audit-attestation audit-attestation-{}",
+        attestation.status
+    );
+    view! {
+        <li class="audit-piece audit-compact-attestation">
+            <code class="audit-piece-id">{attestation.piece_id}</code>
+            <span class=class>{status_label}</span>
+            {attestation
+                .detail
+                .map(|detail| {
+                    view! { <span class="audit-attestation-detail">{detail}</span> }
+                })}
+        </li>
+    }
+}
+
+/// One rejected compact attestation warning.
+fn compact_warning_row(warning: AttestationWarningInfo) -> impl IntoView {
+    let kind = warning.kind.clone();
+    let kind_label = match kind.as_str() {
+        "unknown_id" => "unknown piece id",
+        "duplicate_id" => "duplicate piece id",
+        "malformed" => "malformed line",
+        "over_limit" => "over the eight-line cap",
+        other => other,
+    }
+    .to_string();
+    view! {
+        <li class="audit-warning" data-warning-kind=kind>
+            <span class="chip warn">{kind_label}</span>
+            {warning
+                .piece_id
+                .map(|id| view! { <code class="audit-piece-id">{id}</code> })}
+            <span>{warning.message}</span>
+            {warning.line.map(|line| view! { <code class="audit-warning-line">{line}</code> })}
         </li>
     }
 }
@@ -2707,10 +2821,21 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
         task_effort,
         selection_model,
         selection_effort,
+        bundle_fingerprint,
+        bundle_manifest,
         memory_version,
         memory_path,
         memory_reused,
         memory_rebuilt,
+        base_memory_path,
+        base_memory_reused,
+        base_memory_rebuilt,
+        role_memory_path,
+        role_memory_reused,
+        role_memory_rebuilt,
+        compact_attestations,
+        compact_attestation_warnings,
+        compact_report_missing,
         selected_documents,
         requested_pieces,
         kept_pieces,
@@ -2721,10 +2846,22 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
         failure_stage,
         qa_adherence,
         timestamp,
+        ..
     } = audit;
-    let has_missing = kept_pieces
-        .iter()
-        .any(|piece| piece.attestation.status == "missing");
+    let is_compact_record = bundle_fingerprint.is_some()
+        || bundle_manifest.is_some()
+        || base_memory_path.is_some()
+        || role_memory_path.is_some()
+        || compact_report_missing
+        || !compact_attestations.is_empty()
+        || !compact_attestation_warnings.is_empty();
+    let legacy = !is_compact_record;
+    let compact_by_piece: std::collections::HashMap<String, CompactAttestationInfo> =
+        compact_attestations
+            .iter()
+            .cloned()
+            .map(|attestation| (attestation.piece_id.clone(), attestation))
+            .collect();
     let no_selected = selected_documents.is_empty();
     let selected_rows: Vec<_> = selected_documents
         .into_iter()
@@ -2743,16 +2880,38 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
         }
     });
     let no_kept = kept_pieces.is_empty();
-    let kept_rows: Vec<_> = kept_pieces.into_iter().map(kept_piece_row).collect();
+    let kept_rows: Vec<_> = kept_pieces
+        .into_iter()
+        .map(|piece| {
+            let compact = compact_by_piece.get(&piece.id).cloned();
+            kept_piece_row(piece, compact, legacy)
+        })
+        .collect();
+    let compact_rows: Vec<_> = compact_attestations
+        .into_iter()
+        .map(compact_attestation_row)
+        .collect();
+    let compact_warning_rows: Vec<_> = compact_attestation_warnings
+        .into_iter()
+        .map(compact_warning_row)
+        .collect();
     let no_omitted = omitted_pieces.is_empty();
     let omitted_rows: Vec<_> = omitted_pieces.into_iter().map(omitted_piece_row).collect();
-    let selection_missing = if selection_ran {
-        "Selection model not recorded"
-    } else if memory_reused {
-        "Selection reused from project memory"
-    } else {
-        "Selection not run"
-    };
+    let legacy_selection_line = legacy.then(|| {
+        let missing = if selection_ran {
+            "Selection model not recorded"
+        } else if memory_reused {
+            "Selection reused from project memory"
+        } else {
+            "Selection not run"
+        };
+        audit_model_line(
+            "Selection model",
+            selection_model,
+            selection_effort,
+            missing,
+        )
+    });
     let memory_state = if memory_reused {
         Some("reused")
     } else if memory_rebuilt {
@@ -2760,23 +2919,70 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
     } else {
         None
     };
-    let memory_line = (memory_state.is_some() || memory_version.is_some() || memory_path.is_some())
-        .then(|| {
-            let state = memory_state.unwrap_or("not recorded");
-            let version = memory_version
-                .clone()
-                .unwrap_or_else(|| "not recorded".to_string());
-            let path = memory_path
-                .clone()
-                .unwrap_or_else(|| "not recorded".to_string());
+    let legacy_memory_line = (legacy
+        && (memory_state.is_some() || memory_version.is_some() || memory_path.is_some()))
+    .then(|| {
+        let state = memory_state.unwrap_or("not recorded");
+        let version = memory_version
+            .clone()
+            .unwrap_or_else(|| "not recorded".to_string());
+        let path = memory_path
+            .clone()
+            .unwrap_or_else(|| "not recorded".to_string());
+        view! {
+            <div class="audit-meta audit-memory">
+                {format!("Project memory: {state} (version {version}, {path})")}
+            </div>
+        }
+    });
+    let bundle_line = (bundle_fingerprint.is_some() || bundle_manifest.is_some()).then(|| {
+        view! {
+            <div class="audit-meta audit-bundle">
+                {format!(
+                    "Bundle: manifest {} (fingerprint {})",
+                    bundle_manifest.as_deref().unwrap_or("not recorded"),
+                    bundle_fingerprint.as_deref().unwrap_or("not recorded")
+                )}
+            </div>
+        }
+    });
+    let memory_flags = |reused: bool, rebuilt: bool, path: Option<String>| -> String {
+        let state = if reused {
+            "reused"
+        } else if rebuilt {
+            "rebuilt"
+        } else {
+            "not recorded"
+        };
+        format!(
+            "{state} ({})",
+            path.unwrap_or_else(|| "path not recorded".to_string())
+        )
+    };
+    let base_line =
+        (base_memory_path.is_some() || base_memory_reused || base_memory_rebuilt).then(|| {
             view! {
-                <div class="audit-meta audit-memory">
-                    {format!("Project memory: {state} (version {version}, {path})")}
+                <div class="audit-meta audit-base-memory">
+                    {format!(
+                        "Base memory: {}",
+                        memory_flags(base_memory_reused, base_memory_rebuilt, base_memory_path)
+                    )}
                 </div>
             }
         });
-    let selection_skipped = selection_skipped_reason
-        .map(|reason| view! { <div class="audit-meta">"Selection skipped: "{reason}</div> });
+    let role_line =
+        (role_memory_path.is_some() || role_memory_reused || role_memory_rebuilt).then(|| {
+            view! {
+                <div class="audit-meta audit-role-memory">
+                    {format!(
+                        "Role memory: {}",
+                        memory_flags(role_memory_reused, role_memory_rebuilt, role_memory_path)
+                    )}
+                </div>
+            }
+        });
+    let memory_skip = selection_skipped_reason
+        .map(|reason| view! { <div class="audit-meta audit-memory-skip">"Memory application skipped: "{reason}</div> });
     let failure = failure_stage.map(|stage| {
         view! { <div class="audit-meta audit-failure-stage">"Failure stage: "{stage}</div> }
     });
@@ -2812,10 +3018,10 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
                     .then(|| view! { <span class="chip audit-memory-reused">"memory reused"</span> })}
                 {memory_rebuilt
                     .then(|| view! { <span class="chip audit-memory-rebuilt">"memory rebuilt"</span> })}
-                {has_missing
+                {compact_report_missing
                     .then(|| {
                         view! {
-                            <span class="chip warn audit-missing-flag">"missing attestations"</span>
+                            <span class="chip warn audit-missing-report-flag">"missing compact compliance report"</span>
                         }
                     })}
                 <span class="muted audit-timestamp">{timestamp}</span>
@@ -2827,24 +3033,26 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
                     task_effort,
                     "Task model not recorded",
                 )}
-                {audit_model_line(
-                    "Selection model",
-                    selection_model,
-                    selection_effort,
-                    selection_missing,
-                )}
+                {legacy_selection_line}
             </div>
-            <div class="audit-selected">
-                <span class="audit-label">"Selected documents:"</span>
-                {(!no_selected)
-                    .then(|| {
-                        view! {
-                            <ul class="audit-list audit-selected-documents">{selected_rows}</ul>
-                        }
-                    })}
-                {no_selected
-                    .then(|| view! { <span class="muted audit-selected-empty">"none"</span> })}
-            </div>
+            {bundle_line}
+            {legacy_memory_line}
+            {base_line}
+            {role_line}
+            {memory_skip}
+            {legacy.then(|| view! {
+                <div class="audit-selected">
+                    <span class="audit-label">"Selected documents:"</span>
+                    {(!no_selected)
+                        .then(|| {
+                            view! {
+                                <ul class="audit-list audit-selected-documents">{selected_rows}</ul>
+                            }
+                        })}
+                    {no_selected
+                        .then(|| view! { <span class="muted audit-selected-empty">"none"</span> })}
+                </div>
+            })}
             {requested_details}
             <div class="audit-group">
                 <span class="audit-label">"Kept pieces:"</span>
@@ -2852,6 +3060,18 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
                     .then(|| view! { <ul class="audit-list audit-kept-pieces">{kept_rows}</ul> })}
                 {no_kept.then(|| view! { <span class="muted audit-kept-empty">"none"</span> })}
             </div>
+            {(!compact_rows.is_empty()).then(|| view! {
+                <div class="audit-group audit-compact-attestations">
+                    <span class="audit-label">"Accepted compact attestations:"</span>
+                    <ul class="audit-list">{compact_rows}</ul>
+                </div>
+            })}
+            {(!compact_warning_rows.is_empty()).then(|| view! {
+                <div class="audit-group audit-attestation-warnings">
+                    <span class="audit-label">"Attestation warnings:"</span>
+                    <ul class="audit-list">{compact_warning_rows}</ul>
+                </div>
+            })}
             <div class="audit-group">
                 <span class="audit-label">"Omitted pieces:"</span>
                 {(!no_omitted)
@@ -2866,8 +3086,6 @@ fn best_practices_audit_record(audit: BestPracticesAuditInfo) -> impl IntoView {
             <div class="audit-meta audit-chars-total">
                 {format!("Kept characters: {total_chars}")}
             </div>
-            {memory_line}
-            {selection_skipped}
             {failure}
             {needfulness}
             {qa_row}
@@ -2900,6 +3118,294 @@ fn best_practices_audit_view(audits: Vec<BestPracticesAuditInfo>) -> impl IntoVi
     }
 }
 
+/// Canonical environment preflight summary and blockers in the drill-down.
+fn environment_preflight_view(preflight: EnvironmentPreflightDto) -> impl IntoView {
+    let EnvironmentPreflightDto {
+        schema,
+        environment,
+        tools,
+        missing_required,
+    } = preflight;
+    let tool_rows: Vec<_> = tools
+        .into_iter()
+        .map(|tool| {
+            let state = if tool.available {
+                "available"
+            } else {
+                "unavailable"
+            };
+            let class = if tool.available { "chip" } else { "chip warn" };
+            let detail = tool
+                .version
+                .clone()
+                .or(tool.probe_output.clone())
+                .unwrap_or_default();
+            view! {
+                <li class="preflight-tool" data-available=tool.available.to_string()>
+                    <code>{tool.name}</code>
+                    " "
+                    <span class=class>{state}</span>
+                    " "
+                    <span class="muted">{format!("probe: {}", tool.probe_command)}</span>
+                    {tool
+                        .exit_code
+                        .map(|code| view! { <span class="muted">{format!(" exit {code}")}</span> })}
+                    {(!detail.trim().is_empty())
+                        .then(|| view! { <span class="muted">{format!(" — {detail}")}</span> })}
+                    {tool
+                        .path
+                        .map(|path| view! { <span class="muted">{format!(" ({path})")}</span> })}
+                </li>
+            }
+        })
+        .collect();
+    let missing_view = (!missing_required.is_empty()).then(|| {
+        view! {
+            <p class="chip warn preflight-blockers">
+                {format!("Missing required executables: {}", missing_required.join(", "))}
+            </p>
+        }
+    });
+    view! {
+        <section class="detail-section environment-preflight">
+            <h3>"Environment preflight"</h3>
+            <p class="muted">{format!("Schema {schema} — {environment}")}</p>
+            {missing_view}
+            <ul class="sessions preflight-tools">{tool_rows}</ul>
+        </section>
+    }
+}
+
+/// Whether the ticket is browser-facing for the drill-down: the verification
+/// plan's declaration when present, otherwise the ticket's dashboard-facing
+/// flag (matching `Ticket::is_browser_facing`).
+fn ticket_browser_facing(plan: Option<&VerificationPlanDto>, dashboard_facing: bool) -> bool {
+    plan.and_then(|plan| plan.browser_facing)
+        .unwrap_or(dashboard_facing)
+}
+
+/// Browser-facing verification state: executed browser E2E, recorded human
+/// sign-off/waiver, or outstanding manual smoke.
+#[allow(clippy::unit_arg)] // the empty Leptos fragment view is a unit-shaped view
+fn browser_verification_view(
+    browser_facing: bool,
+    e2e_passed: bool,
+    verification: Option<BrowserVerificationDto>,
+) -> AnyView {
+    if !browser_facing {
+        return view! { <></> }.into_any();
+    }
+    if let Some(verification) = verification {
+        let label = match verification.status.as_str() {
+            "manual_smoke_passed" => "manual smoke passed",
+            "waived" => "waived",
+            other => other,
+        }
+        .to_string();
+        let evidence = verification
+            .evidence_path
+            .clone()
+            .map(|path| format!("Evidence: {path}"))
+            .or_else(|| {
+                verification
+                    .waiver_reason
+                    .clone()
+                    .map(|reason| format!("Waiver reason: {reason}"))
+            });
+        return view! {
+            <section class="detail-section browser-verification" data-state=verification.status.clone()>
+                <h3>"Browser verification"</h3>
+                <p><span class="chip">{label}</span> " by " {verification.actor.clone()} " at " {verification.recorded_at.clone()}</p>
+                <p>{verification.summary.clone()}</p>
+                {evidence.map(|detail| view! { <p class="muted">{detail}</p> })}
+            </section>
+        }
+        .into_any();
+    }
+    if e2e_passed {
+        return view! {
+            <section class="detail-section browser-verification" data-state="executed_browser_e2e">
+                <h3>"Browser verification"</h3>
+                <p><span class="chip">"executed browser E2E passed"</span></p>
+            </section>
+        }
+        .into_any();
+    }
+    view! {
+        <section class="detail-section browser-verification" data-state="outstanding_manual_smoke">
+            <h3>"Browser verification"</h3>
+            <p class="chip warn">"outstanding manual smoke — not satisfied"</p>
+        </section>
+    }
+    .into_any()
+}
+
+/// Resolve the blocked ticket's summarized missing-tool list, falling back to
+/// the legacy single request as one planned item.
+fn host_tool_items(blocked: &BlockedInfo) -> Vec<HostToolInstallItemInfo> {
+    if !blocked.host_tools.is_empty() {
+        blocked.host_tools.clone()
+    } else if let Some(request) = blocked.host_tool.as_ref() {
+        vec![HostToolInstallItemInfo {
+            tool: request.tool.clone(),
+            plan: Some(request.clone()),
+            manual_guidance: None,
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Mirrors `unicron_core::HostToolInstallItem::is_manual`: an item without a
+/// plan or with explicit manual guidance needs a manual host install.
+fn host_tool_item_is_manual(item: &HostToolInstallItemInfo) -> bool {
+    item.manual_guidance.is_some() || item.plan.is_none()
+}
+
+fn host_tool_list_view(items: Vec<HostToolInstallItemInfo>) -> AnyView {
+    view! {
+        <ul class="host-tool-list">
+            {items
+                .into_iter()
+                .map(|item| {
+                    let manual = host_tool_item_is_manual(&item);
+                    let plan = item.plan.clone();
+                    let manual_guidance = item.manual_guidance.clone();
+                    view! {
+                        <li class="host-tool-item" data-testid="host-tool-item">
+                            <p class="host-tool-name"><strong>{item.tool.clone()}</strong></p>
+                            {plan.map(|plan| {
+                                view! {
+                                    <dl class="host-tool-details">
+                                        <dt>"Package manager"</dt>
+                                        <dd>{plan.package_manager.clone()}</dd>
+                                        <dt>"Packages"</dt>
+                                        <dd>{plan.packages.join(", ")}</dd>
+                                        <dt>"Install command"</dt>
+                                        <dd><code>{plan.install_command.clone()}</code></dd>
+                                    </dl>
+                                    {plan.reason.clone().map(|reason| {
+                                        view! { <p class="muted host-tool-reason">{reason}</p> }
+                                    })}
+                                }
+                            })}
+                            {manual_guidance
+                                .or_else(|| {
+                                    manual.then(|| {
+                                        "Install this tool manually on the host.".to_string()
+                                    })
+                                })
+                                .map(|guidance| {
+                                    view! {
+                                        <p
+                                            class="host-tool-manual-guidance"
+                                            data-testid="host-tool-manual-guidance"
+                                        >
+                                            {guidance}
+                                        </p>
+                                    }
+                                })}
+                        </li>
+                    }
+                })
+                .collect::<Vec<_>>()}
+        </ul>
+    }
+    .into_any()
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::unit_arg)] // the empty Leptos fragment view is a unit-shaped view
+fn host_tool_install_view(
+    blocked: &BlockedInfo,
+    host_tool_id: String,
+    board: RwSignal<BoardData>,
+    board_refresh: Arc<BoardRefreshState>,
+    detail: RwSignal<Option<TicketDetail>>,
+    detail_refresh: Arc<DetailRefreshState>,
+    message: RwSignal<Option<String>>,
+) -> AnyView {
+    let items = host_tool_items(blocked);
+    if items.is_empty() {
+        return view! { <></> }.into_any();
+    }
+    let has_planned = items.iter().any(|item| !host_tool_item_is_manual(item));
+    let has_manual = items.iter().any(host_tool_item_is_manual);
+    let sudo_required = items.iter().any(|item| {
+        !host_tool_item_is_manual(item) && item.plan.as_ref().is_some_and(|plan| plan.sudo_required)
+    });
+    let manual_only_note = has_manual && !has_planned;
+    let list = host_tool_list_view(items);
+    let sudo_password = RwSignal::new(String::new());
+    let sudo_fields = sudo_required.then(|| {
+        view! {
+            <div class="host-tool-sudo-fields">
+                <label class="intake-label" for="host-tool-sudo-password">
+                    "Sudo password (used only for this install; never stored)"
+                </label>
+                <input
+                    id="host-tool-sudo-password"
+                    class="input host-tool-sudo"
+                    type="password"
+                    autocomplete="off"
+                    data-testid="host-tool-sudo-password"
+                    bind:value=sudo_password
+                />
+            </div>
+        }
+    });
+    let approve = has_planned.then(|| {
+        let host_tool_id = host_tool_id.clone();
+        let host_tool_board_refresh = board_refresh.clone();
+        let host_tool_detail_refresh = detail_refresh.clone();
+        view! {
+            <div class="card-actions">
+                <button
+                    class="button primary"
+                    data-testid="approve-host-tool"
+                    on:click=move |_| {
+                        let password = sudo_password.get_untracked();
+                        let password = (!password.is_empty()).then_some(password);
+                        sudo_password.set(String::new());
+                        run_action(
+                            crate::app::fns::approve_host_tool_install(
+                                host_tool_id.clone(),
+                                password,
+                            ),
+                            board,
+                            host_tool_board_refresh.clone(),
+                            detail,
+                            host_tool_detail_refresh.clone(),
+                            message,
+                        );
+                    }
+                >
+                    "Approve installation"
+                </button>
+            </div>
+        }
+    });
+    view! {
+        <div class="host-tool-install" data-testid="host-tool-install">
+            <p>
+                <strong>"Permission requested to install missing host tools on the host"</strong>
+            </p>
+            {list}
+            {sudo_fields}
+            {approve}
+            {manual_only_note.then(|| {
+                view! {
+                    <p class="host-tool-manual-note muted">
+                        "No automatic install plan is available: install the missing tools \
+                         manually on the host, then Resume the ticket."
+                    </p>
+                }
+            })}
+        </div>
+    }
+    .into_any()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detail_view(
     data: TicketDetail,
@@ -2929,6 +3435,18 @@ fn detail_view(
     let approve_detail_refresh = detail_refresh.clone();
     let session_board_refresh = board_refresh.clone();
     let session_detail_refresh = detail_refresh.clone();
+    let browser_facing =
+        ticket_browser_facing(data.verification_plan.as_ref(), data.dashboard_facing);
+    let browser_e2e_passed = data
+        .test_results
+        .as_ref()
+        .and_then(|results| results.e2e.as_ref())
+        .is_some_and(SuiteResultDto::is_valid_executed_browser_e2e);
+    let browser_verification_section = browser_verification_view(
+        browser_facing,
+        browser_e2e_passed,
+        data.browser_verification.clone(),
+    );
     // Same-origin deep links: the OpenCode session page is reached through
     // this dashboard's own reverse proxy under `/opencode/?session={id}`, from
     // any browser that can reach the board, with no published OpenCode port
@@ -2983,74 +3501,15 @@ fn detail_view(
                                 .map(|item| view! { <li>{item.clone()}</li> })
                                 .collect::<Vec<_>>()}
                         </ul>
-                        {blocked.host_tool.clone().map(|request| {
-                            let sudo_password = RwSignal::new(String::new());
-                            let host_tool_id = host_tool_id.clone();
-                            let host_tool_board_refresh = host_tool_board_refresh.clone();
-                            let host_tool_detail_refresh = host_tool_detail_refresh.clone();
-                            view! {
-                                <div class="host-tool-install" data-testid="host-tool-install">
-                                    <p><strong>"Host tool installation required"</strong></p>
-                                    <dl class="host-tool-details">
-                                        <dt>"Tool"</dt>
-                                        <dd>{request.tool.clone()}</dd>
-                                        <dt>"Package manager"</dt>
-                                        <dd>{request.package_manager.clone()}</dd>
-                                        <dt>"Packages"</dt>
-                                        <dd>{request.packages.join(", ")}</dd>
-                                        <dt>"Install command"</dt>
-                                        <dd><code>{request.install_command.clone()}</code></dd>
-                                    </dl>
-                                    {request.reason.clone().map(|reason| {
-                                        view! { <p class="muted">{reason}</p> }
-                                    })}
-                                    {request.sudo_required.then(|| {
-                                        view! {
-                                            <div class="host-tool-sudo-fields">
-                                                <label
-                                                    class="intake-label"
-                                                    for="host-tool-sudo-password"
-                                                >
-                                                    "Sudo password (used only for this install; never stored)"
-                                                </label>
-                                                <input
-                                                    id="host-tool-sudo-password"
-                                                    class="input host-tool-sudo"
-                                                    type="password"
-                                                    autocomplete="off"
-                                                    data-testid="host-tool-sudo-password"
-                                                    bind:value=sudo_password
-                                                />
-                                            </div>
-                                        }
-                                    })}
-                                    <div class="card-actions">
-                                        <button
-                                            class="button primary"
-                                            data-testid="approve-host-tool"
-                                            on:click=move |_| {
-                                                let password = sudo_password.get_untracked();
-                                                let password = (!password.is_empty()).then_some(password);
-                                                sudo_password.set(String::new());
-                                                run_action(
-                                                    crate::app::fns::approve_host_tool_install(
-                                                        host_tool_id.clone(),
-                                                        password,
-                                                    ),
-                                                    board,
-                                                    host_tool_board_refresh.clone(),
-                                                    detail,
-                                                    host_tool_detail_refresh.clone(),
-                                                    message,
-                                                );
-                                            }
-                                        >
-                                            "Approve installation"
-                                        </button>
-                                    </div>
-                                </div>
-                            }
-                        })}
+                        {host_tool_install_view(
+                            &blocked,
+                            host_tool_id,
+                            board,
+                            host_tool_board_refresh,
+                            detail,
+                            host_tool_detail_refresh,
+                            message,
+                        )}
                         <div class="card-actions">
                             <button
                                 class="button"
@@ -3216,6 +3675,10 @@ fn detail_view(
                     .is_empty()
                     .then(|| view! { <p class="muted">"No supplemental documents."</p> })}
             </section>
+
+            {data.environment_preflight.clone().map(environment_preflight_view)}
+
+            {browser_verification_section}
 
             {data.test_results.clone().map(test_results_view)}
 
@@ -3679,16 +4142,22 @@ mod tests {
 
     use super::{
         BoardIsland, BoardRefreshState, DetailRefreshState, PRD_DISCOVERY_ACCEPT,
-        TranscriptRefreshState, best_practices_audit_view, column_label, creation_step_label,
-        definition_of_ready_refusal_view, empty_board_hint, message_view, next_column,
-        normalized_messages, opencode_session_link, parse_session_model, prd_discovery_error_view,
-        prd_discovery_panel, prd_discovery_result_view, project_switch_testid,
+        TranscriptRefreshState, best_practices_audit_view, board_event_refreshes_detail,
+        browser_verification_view, column_label, creation_step_label,
+        definition_of_ready_refusal_view, empty_board_hint, environment_preflight_view,
+        host_tool_install_view, intent_proof_view, message_view, next_column, normalized_messages,
+        opencode_session_link, parse_session_model, prd_discovery_error_view, prd_discovery_panel,
+        prd_discovery_result_view, project_switch_testid, test_results_view, ticket_browser_facing,
+        verification_plan_view,
     };
     use crate::dto::{
-        BestPracticesAuditInfo, BoardData, GateRefusalDto, KeptPieceInfo, MutationError,
-        OmittedPieceInfo, PracticeAttestationInfo, PrdDiscoveryIntentDto, PrdDiscoveryProofDto,
-        PrdDiscoveryRecordDto, PrdDiscoverySourceDto, PrdDiscoveryTicketDto, QaAdherenceInfo,
-        TranscriptMessage, TranscriptModel,
+        AttestationWarningInfo, BestPracticesAuditInfo, BlockedInfo, BoardData, BoardEvent,
+        BrowserVerificationDto, CompactAttestationInfo, EnvironmentPreflightDto, GateRefusalDto,
+        HostToolInstallInfo, HostToolInstallItemInfo, IntentClaimDto, IntentProofDto,
+        KeptPieceInfo, MutationError, OmittedPieceInfo, PlannedSuiteDto, PracticeAttestationInfo,
+        PrdDiscoveryIntentDto, PrdDiscoveryProofDto, PrdDiscoveryRecordDto, PrdDiscoverySourceDto,
+        PrdDiscoveryTicketDto, ProbedExecutableDto, ProofArtifactDto, QaAdherenceInfo,
+        SuiteResultDto, TestResultsDto, TranscriptMessage, TranscriptModel, VerificationPlanDto,
     };
     use leptos::prelude::*;
 
@@ -3765,6 +4234,199 @@ mod tests {
         assert_eq!(
             texts,
             vec!["latest", "earlier", "untimed one", "untimed two"]
+        );
+    }
+
+    fn host_tool_plan(
+        tool: &str,
+        package_manager: &str,
+        sudo_required: bool,
+        reason: Option<&str>,
+    ) -> HostToolInstallInfo {
+        HostToolInstallInfo {
+            tool: tool.to_string(),
+            package_manager: package_manager.to_string(),
+            packages: vec![tool.to_string()],
+            install_command: format!(
+                "{}apt-get install -y --no-install-recommends {tool}",
+                if sudo_required { "sudo " } else { "" }
+            ),
+            requires_approval: true,
+            sudo_required,
+            reason: reason.map(str::to_string),
+        }
+    }
+
+    fn blocked_host_tools(
+        host_tools: Vec<HostToolInstallItemInfo>,
+        host_tool: Option<HostToolInstallInfo>,
+    ) -> BlockedInfo {
+        BlockedInfo {
+            case: "host_tool_installation".to_string(),
+            case_label: "host tool installation".to_string(),
+            reason: "missing host tools request permission to install on the host".to_string(),
+            evidence: vec!["host-tool:zip".to_string()],
+            prior_status: "verifying".to_string(),
+            blocked_at: "2026-12-30T00:00:00+00:00".to_string(),
+            host_tool,
+            host_tools,
+        }
+    }
+
+    fn render_host_tool_panel(blocked: BlockedInfo) -> String {
+        Owner::new().with(move || {
+            let board = RwSignal::new(BoardData::default());
+            let detail = RwSignal::new(None);
+            let message = RwSignal::new(None);
+            host_tool_install_view(
+                &blocked,
+                "t1".to_string(),
+                board,
+                Arc::new(BoardRefreshState::default()),
+                detail,
+                Arc::new(DetailRefreshState::default()),
+                message,
+            )
+            .to_html()
+        })
+    }
+
+    #[test]
+    fn host_tool_panel_renders_multiple_planned_and_manual_items() {
+        let blocked = blocked_host_tools(
+            vec![
+                HostToolInstallItemInfo {
+                    tool: "zip".to_string(),
+                    plan: Some(host_tool_plan(
+                        "zip",
+                        "apt-get",
+                        true,
+                        Some("sudo password required"),
+                    )),
+                    manual_guidance: None,
+                },
+                HostToolInstallItemInfo {
+                    tool: "ripgrep".to_string(),
+                    plan: None,
+                    manual_guidance: Some(
+                        "install `ripgrep` manually or provide it on the host PATH".to_string(),
+                    ),
+                },
+            ],
+            None,
+        );
+        let html = render_host_tool_panel(blocked);
+        assert!(html.contains("data-testid=\"host-tool-install\""), "{html}");
+        assert!(
+            html.contains("Permission requested to install missing host tools on the host"),
+            "{html}"
+        );
+        assert!(html.contains("host-tool-list"), "{html}");
+        assert_eq!(
+            html.matches("data-testid=\"host-tool-item\"").count(),
+            2,
+            "{html}"
+        );
+        assert!(html.contains("zip"), "{html}");
+        assert!(html.contains("apt-get"), "{html}");
+        assert!(
+            html.contains("sudo apt-get install -y --no-install-recommends zip"),
+            "{html}"
+        );
+        assert!(html.contains("sudo password required"), "{html}");
+        assert!(html.contains("ripgrep"), "{html}");
+        assert!(html.contains("install `ripgrep` manually"), "{html}");
+        assert!(
+            html.contains("data-testid=\"host-tool-manual-guidance\""),
+            "{html}"
+        );
+        assert!(html.contains("data-testid=\"approve-host-tool\""), "{html}");
+        assert!(
+            html.contains("data-testid=\"host-tool-sudo-password\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn host_tool_panel_manual_only_hides_approve_and_sudo_fields() {
+        let blocked = blocked_host_tools(
+            vec![
+                HostToolInstallItemInfo {
+                    tool: "ripgrep".to_string(),
+                    plan: None,
+                    manual_guidance: Some("install `ripgrep` manually on the host".to_string()),
+                },
+                HostToolInstallItemInfo {
+                    tool: "fd".to_string(),
+                    plan: None,
+                    manual_guidance: Some("install `fd` manually on the host".to_string()),
+                },
+            ],
+            None,
+        );
+        let html = render_host_tool_panel(blocked);
+        assert!(html.contains("data-testid=\"host-tool-install\""), "{html}");
+        assert_eq!(
+            html.matches("data-testid=\"host-tool-item\"").count(),
+            2,
+            "{html}"
+        );
+        assert!(html.contains("ripgrep"), "{html}");
+        assert!(html.contains("install `ripgrep` manually"), "{html}");
+        assert!(html.contains("fd"), "{html}");
+        assert!(html.contains("install `fd` manually"), "{html}");
+        assert!(
+            !html.contains("data-testid=\"approve-host-tool\""),
+            "{html}"
+        );
+        assert!(
+            !html.contains("data-testid=\"host-tool-sudo-password\""),
+            "{html}"
+        );
+        assert!(html.contains("Resume the ticket"), "{html}");
+    }
+
+    #[test]
+    fn host_tool_panel_hides_sudo_when_no_plan_requires_it() {
+        let blocked = blocked_host_tools(
+            vec![HostToolInstallItemInfo {
+                tool: "tar".to_string(),
+                plan: Some(host_tool_plan("tar", "scoop", false, None)),
+                manual_guidance: None,
+            }],
+            None,
+        );
+        let html = render_host_tool_panel(blocked);
+        assert!(html.contains("scoop"), "{html}");
+        assert!(html.contains("data-testid=\"approve-host-tool\""), "{html}");
+        assert!(
+            !html.contains("data-testid=\"host-tool-sudo-password\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn host_tool_panel_legacy_single_request_renders_as_one_planned_item() {
+        let request = host_tool_plan("tar", "apt-get", true, Some("approval required"));
+        let blocked = blocked_host_tools(Vec::new(), Some(request));
+        let html = render_host_tool_panel(blocked);
+        assert!(html.contains("data-testid=\"host-tool-install\""), "{html}");
+        assert_eq!(
+            html.matches("data-testid=\"host-tool-item\"").count(),
+            1,
+            "{html}"
+        );
+        assert!(html.contains("tar"), "{html}");
+        assert!(html.contains("apt-get"), "{html}");
+        assert!(
+            html.contains("sudo apt-get install -y --no-install-recommends tar"),
+            "{html}"
+        );
+        assert!(html.contains("approval required"), "{html}");
+        assert!(html.contains("data-testid=\"approve-host-tool\""), "{html}");
+        assert!(
+            html.contains("data-testid=\"host-tool-sudo-password\""),
+            "{html}"
         );
     }
 
@@ -4046,6 +4708,7 @@ mod tests {
                 failure_stage: None,
                 qa_adherence: None,
                 timestamp: "2026-12-22T00:00:00+00:00".to_string(),
+                ..Default::default()
             },
             BestPracticesAuditInfo {
                 role: "verifier".to_string(),
@@ -4081,8 +4744,6 @@ mod tests {
             "vol-01-code",
             "applied",
             "added focused tests",
-            "missing attestation",
-            "missing attestations",
             "duplicate/subsumed",
             "unknown",
             "Needed for this role",
@@ -4095,7 +4756,10 @@ mod tests {
         ] {
             assert!(html.contains(expected), "missing {expected:?} in {html}");
         }
-        assert!(html.contains("audit-attestation-missing"), "{html}");
+        assert!(!html.contains("audit-attestation-missing"), "{html}");
+        assert!(!html.contains("missing attestation"), "{html}");
+        assert!(!html.contains("missing attestations"), "{html}");
+        assert!(!html.contains("audit-missing-flag"), "{html}");
         assert!(html.contains("audit-memory-reused"), "{html}");
         assert!(html.contains("audit-memory-rebuilt"), "{html}");
         assert!(!html.contains("Budget:"), "{html}");
@@ -4367,5 +5031,593 @@ mod tests {
             "{html}"
         );
         assert!(html.contains("coverage proof failed"), "{html}");
+    }
+    #[test]
+    fn browser_verification_view_renders_outstanding_executed_and_human_states() {
+        let outstanding =
+            Owner::new().with(|| browser_verification_view(true, false, None).to_html());
+        assert!(
+            outstanding.contains("data-state=\"outstanding_manual_smoke\""),
+            "{outstanding}"
+        );
+        assert!(
+            outstanding.contains("outstanding manual smoke"),
+            "{outstanding}"
+        );
+        assert!(outstanding.contains("not satisfied"), "{outstanding}");
+
+        let executed = Owner::new().with(|| browser_verification_view(true, true, None).to_html());
+        assert!(
+            executed.contains("data-state=\"executed_browser_e2e\""),
+            "{executed}"
+        );
+        assert!(
+            executed.contains("executed browser E2E passed"),
+            "{executed}"
+        );
+
+        let manual = Owner::new().with(|| {
+            browser_verification_view(
+                true,
+                false,
+                Some(BrowserVerificationDto {
+                    status: "manual_smoke_passed".to_string(),
+                    actor: "alice".to_string(),
+                    recorded_at: "2026-12-29T00:00:00+00:00".to_string(),
+                    summary: "clicked through the login flow".to_string(),
+                    evidence_path: Some("openspec/changes/x/evidence/manual-smoke.md".to_string()),
+                    waiver_reason: None,
+                }),
+            )
+            .to_html()
+        });
+        for expected in [
+            "data-state=\"manual_smoke_passed\"",
+            "manual smoke passed",
+            "alice",
+            "clicked through the login flow",
+            "Evidence: openspec/changes/x/evidence/manual-smoke.md",
+        ] {
+            assert!(
+                manual.contains(expected),
+                "missing {expected:?} in {manual}"
+            );
+        }
+        assert!(!manual.contains("Waiver reason:"), "{manual}");
+
+        let waived = Owner::new().with(|| {
+            browser_verification_view(
+                true,
+                false,
+                Some(BrowserVerificationDto {
+                    status: "waived".to_string(),
+                    actor: "bob".to_string(),
+                    recorded_at: "2026-12-29T00:00:01+00:00".to_string(),
+                    summary: "approved waiver".to_string(),
+                    evidence_path: None,
+                    waiver_reason: Some("staging-only environment".to_string()),
+                }),
+            )
+            .to_html()
+        });
+        for expected in [
+            "data-state=\"waived\"",
+            "waived",
+            "bob",
+            "approved waiver",
+            "Waiver reason: staging-only environment",
+        ] {
+            assert!(
+                waived.contains(expected),
+                "missing {expected:?} in {waived}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_verification_hidden_for_non_browser_tickets_and_plan_fallback() {
+        let html = Owner::new().with(|| browser_verification_view(false, true, None).to_html());
+        assert!(!html.contains("Browser verification"), "{html}");
+
+        let plan_browser = VerificationPlanDto {
+            browser_facing: Some(true),
+            ..Default::default()
+        };
+        let plan_non_browser = VerificationPlanDto {
+            browser_facing: Some(false),
+            ..Default::default()
+        };
+        let plan_legacy = VerificationPlanDto::default();
+        assert!(ticket_browser_facing(Some(&plan_browser), false));
+        assert!(!ticket_browser_facing(Some(&plan_non_browser), true));
+        assert!(!ticket_browser_facing(Some(&plan_legacy), false));
+        assert!(ticket_browser_facing(Some(&plan_legacy), true));
+        assert!(ticket_browser_facing(None, true));
+        assert!(!ticket_browser_facing(None, false));
+    }
+
+    #[test]
+    fn environment_preflight_view_renders_summary_tools_and_blockers() {
+        let preflight = EnvironmentPreflightDto {
+            schema: "1".to_string(),
+            environment: "linux container with rust and node".to_string(),
+            tools: vec![
+                ProbedExecutableDto {
+                    name: "cargo".to_string(),
+                    available: true,
+                    path: Some("/usr/bin/cargo".to_string()),
+                    version: Some("1.97.0".to_string()),
+                    probe_command: "cargo --version".to_string(),
+                    exit_code: Some(0),
+                    probe_output: None,
+                },
+                ProbedExecutableDto {
+                    name: "playwright".to_string(),
+                    available: false,
+                    path: None,
+                    version: None,
+                    probe_command: "playwright --version".to_string(),
+                    exit_code: Some(127),
+                    probe_output: Some("not found".to_string()),
+                },
+            ],
+            missing_required: vec!["playwright".to_string()],
+        };
+        let html = Owner::new().with(|| environment_preflight_view(preflight).to_html());
+        for expected in [
+            "Environment preflight",
+            "Schema 1",
+            "linux container with rust and node",
+            "cargo",
+            "available",
+            "probe: cargo --version",
+            "exit 0",
+            "1.97.0",
+            "/usr/bin/cargo",
+            "playwright",
+            "unavailable",
+            "not found",
+            "data-available=\"true\"",
+            "data-available=\"false\"",
+            "preflight-blockers",
+            "Missing required executables: playwright",
+        ] {
+            assert!(html.contains(expected), "missing {expected:?} in {html}");
+        }
+
+        let clean = EnvironmentPreflightDto {
+            schema: "1".to_string(),
+            environment: "clean environment".to_string(),
+            tools: vec![ProbedExecutableDto {
+                name: "cargo".to_string(),
+                available: true,
+                path: Some("/usr/bin/cargo".to_string()),
+                version: Some("1.97.0".to_string()),
+                probe_command: "cargo --version".to_string(),
+                exit_code: Some(0),
+                probe_output: None,
+            }],
+            missing_required: Vec::new(),
+        };
+        let clean_html = Owner::new().with(|| environment_preflight_view(clean).to_html());
+        assert!(!clean_html.contains("preflight-blockers"), "{clean_html}");
+        assert!(
+            !clean_html.contains("Missing required executables"),
+            "{clean_html}"
+        );
+    }
+
+    #[test]
+    fn test_results_view_keeps_host_and_browser_e2e_distinct_with_residual_risk() {
+        let results = TestResultsDto {
+            unit: None,
+            integration: None,
+            host_e2e: Some(SuiteResultDto {
+                passed: true,
+                summary: "host harness passed".to_string(),
+                output_ref: Some("evidence/host.log".to_string()),
+                status: "executed".to_string(),
+                evidence: vec!["tests/host.rs".to_string()],
+                residual_risk: None,
+                browser_engine: None,
+                browser_runner_evidence: None,
+            }),
+            e2e: Some(SuiteResultDto {
+                passed: true,
+                summary: "browser scenarios passed".to_string(),
+                output_ref: Some("evidence/browser.log".to_string()),
+                status: "executed".to_string(),
+                evidence: vec!["tests/browser.rs".to_string()],
+                residual_risk: Some("visual check pending".to_string()),
+                browser_engine: Some("chromium".to_string()),
+                browser_runner_evidence: Some("evidence/browser-runner.log".to_string()),
+            }),
+            residual_risk: Some("manual visual check pending".to_string()),
+        };
+        let html = Owner::new().with(|| test_results_view(results).to_html());
+        for expected in [
+            "Test results",
+            "host E2E",
+            "browser E2E",
+            "host harness passed",
+            "browser scenarios passed",
+            "data-status=\"executed\"",
+            "Browser engine: chromium",
+            "Browser runner evidence: evidence/browser-runner.log",
+            "Residual risk: ",
+            "visual check pending",
+            "manual visual check pending",
+        ] {
+            assert!(html.contains(expected), "missing {expected:?} in {html}");
+        }
+        assert!(html.contains("suite-residual-risk"), "{html}");
+        assert!(html.contains("test-results-residual-risk"), "{html}");
+        assert_eq!(html.matches("host E2E").count(), 1, "{html}");
+        assert_eq!(html.matches("browser E2E").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn verification_plan_view_renders_browser_facing_and_distinct_planned_suites() {
+        let plan = VerificationPlanDto {
+            browser_facing: Some(true),
+            unit: None,
+            integration: None,
+            host_e2e: Some(PlannedSuiteDto {
+                command: "cargo test --test host".to_string(),
+                runnable: true,
+                evidence: "host plan cites environment-preflight.json".to_string(),
+                test_paths: vec!["tests/host.rs".to_string()],
+            }),
+            e2e: Some(PlannedSuiteDto {
+                command: "cargo test --test browser".to_string(),
+                runnable: true,
+                evidence: "browser plan cites environment-preflight.json".to_string(),
+                test_paths: vec!["tests/browser.rs".to_string()],
+            }),
+            environment: "linux container with rust".to_string(),
+        };
+        let html = Owner::new().with(|| verification_plan_view(plan).to_html());
+        for expected in [
+            "Verification plan",
+            "browser-facing",
+            "host E2E",
+            "browser E2E",
+            "cargo test --test host",
+            "cargo test --test browser",
+            "runnable",
+            "Environment: ",
+            "linux container with rust",
+        ] {
+            assert!(html.contains(expected), "missing {expected:?} in {html}");
+        }
+
+        let non_browser = VerificationPlanDto {
+            browser_facing: Some(false),
+            ..Default::default()
+        };
+        let non_browser_html = Owner::new().with(|| verification_plan_view(non_browser).to_html());
+        assert!(
+            non_browser_html.contains("non-browser"),
+            "{non_browser_html}"
+        );
+    }
+
+    #[test]
+    fn intent_proof_view_labels_evidence_binding_proof() {
+        let proof = IntentProofDto {
+            verified: true,
+            change_id: "add-dashboard".to_string(),
+            claims: vec![IntentClaimDto {
+                id: "claim-1".to_string(),
+                outcome_id: "outcome-1".to_string(),
+                statement: "The dashboard renders.".to_string(),
+                theorem: "dashboard_holds".to_string(),
+                artifacts: vec![ProofArtifactDto {
+                    path: "openspec/changes/add-dashboard/proposal.md".to_string(),
+                    kind: "proposal".to_string(),
+                    sha256: "aa".repeat(32),
+                }],
+                required_suites: vec!["unit".to_string()],
+            }],
+            proposal_sha256: Some("aa".repeat(32)),
+            error: None,
+            lean_version: Some("Lean 4".to_string()),
+            output: None,
+            proof_kind: "evidence_binding".to_string(),
+        };
+        let html = Owner::new().with(|| intent_proof_view(proof).to_html());
+        for expected in [
+            "Intent proof",
+            "verified",
+            "add-dashboard",
+            "evidence-binding proof",
+            "not a behavioral proof",
+            "manifest metadata, artifact digests, and suite records only",
+            "data-proof-kind=\"evidence_binding\"",
+            "dashboard_holds",
+        ] {
+            assert!(html.contains(expected), "missing {expected:?} in {html}");
+        }
+
+        let legacy = IntentProofDto {
+            verified: false,
+            change_id: "legacy".to_string(),
+            claims: Vec::new(),
+            proposal_sha256: None,
+            error: Some("legacy proof failed".to_string()),
+            lean_version: None,
+            output: None,
+            proof_kind: String::new(),
+        };
+        let legacy_html = Owner::new().with(|| intent_proof_view(legacy).to_html());
+        assert!(
+            legacy_html.contains("evidence-binding proof"),
+            "{legacy_html}"
+        );
+        assert!(legacy_html.contains("legacy proof failed"), "{legacy_html}");
+    }
+
+    #[test]
+    fn compact_audit_renders_bundle_memory_attestations_and_warnings() {
+        let audit = BestPracticesAuditInfo {
+            role: "implementer".to_string(),
+            outcome: "completed".to_string(),
+            needed: Some(true),
+            needfulness_reason: None,
+            task_model: Some("litellm/deepseek-ai/DeepSeek-V4-Flash#high".to_string()),
+            task_effort: Some("high".to_string()),
+            selection_model: None,
+            selection_effort: None,
+            bundle_fingerprint: Some("sha256:manifest-fp".to_string()),
+            bundle_manifest: Some("bundles.json".to_string()),
+            memory_version: Some("sha256:memory-fp".to_string()),
+            memory_path: Some(".unicron/memory/implementer.md".to_string()),
+            memory_reused: false,
+            memory_rebuilt: true,
+            base_memory_path: Some(".unicron/memory/base.md".to_string()),
+            base_memory_reused: true,
+            base_memory_rebuilt: false,
+            role_memory_path: Some(".unicron/memory/implementer.md".to_string()),
+            role_memory_reused: false,
+            role_memory_rebuilt: true,
+            compact_attestations: vec![
+                CompactAttestationInfo {
+                    piece_id: "vol-01-code#1-1-clarity".to_string(),
+                    status: "applied".to_string(),
+                    detail: Some("added focused tests".to_string()),
+                },
+                CompactAttestationInfo {
+                    piece_id: "vol-01-code#2-3-tests".to_string(),
+                    status: "waived".to_string(),
+                    detail: Some("covered by integration harness".to_string()),
+                },
+            ],
+            compact_attestation_warnings: vec![
+                AttestationWarningInfo {
+                    kind: "unknown_id".to_string(),
+                    piece_id: Some("unknown#1".to_string()),
+                    message: "unknown piece id".to_string(),
+                    line: None,
+                },
+                AttestationWarningInfo {
+                    kind: "duplicate_id".to_string(),
+                    piece_id: Some("vol-01-code#1-1-clarity".to_string()),
+                    message: "duplicate line".to_string(),
+                    line: None,
+                },
+                AttestationWarningInfo {
+                    kind: "malformed".to_string(),
+                    piece_id: None,
+                    message: "malformed attestation".to_string(),
+                    line: Some("bad line".to_string()),
+                },
+                AttestationWarningInfo {
+                    kind: "over_limit".to_string(),
+                    piece_id: None,
+                    message: "too many lines".to_string(),
+                    line: None,
+                },
+            ],
+            compact_report_missing: false,
+            selected_documents: vec![],
+            requested_pieces: vec![],
+            kept_pieces: vec![
+                KeptPieceInfo {
+                    id: "vol-01-code#1-1-clarity".to_string(),
+                    document_id: "vol-01-code".to_string(),
+                    chars: 42,
+                    attestation: PracticeAttestationInfo::default(),
+                },
+                KeptPieceInfo {
+                    id: "vol-01-code#2-3-tests".to_string(),
+                    document_id: "vol-01-code".to_string(),
+                    chars: 11,
+                    attestation: PracticeAttestationInfo::default(),
+                },
+            ],
+            omitted_pieces: vec![OmittedPieceInfo {
+                id: "vol-01-code#10-dup".to_string(),
+                document_id: Some("vol-01-code".to_string()),
+                chars: Some(80),
+                reason: "duplicate_subsumed".to_string(),
+            }],
+            total_chars: 53,
+            selection_ran: false,
+            selection_skipped_reason: None,
+            failure_stage: None,
+            qa_adherence: None,
+            step_duration_ms: None,
+            queue_wait_ms: None,
+            turn_latency: None,
+            timestamp: "2026-12-29T00:00:00+00:00".to_string(),
+        };
+        let html =
+            Owner::new().with(|| best_practices_audit_view(vec![audit]).into_any().to_html());
+        for expected in [
+            "Bundle: manifest bundles.json (fingerprint sha256:manifest-fp)",
+            "Base memory: reused (.unicron/memory/base.md)",
+            "Role memory: rebuilt (.unicron/memory/implementer.md)",
+            "memory rebuilt",
+            "applied",
+            "added focused tests",
+            "waived",
+            "covered by integration harness",
+            "unknown piece id",
+            "duplicate piece id",
+            "malformed line",
+            "malformed attestation",
+            "over the eight-line cap",
+            "bad line",
+            "duplicate/subsumed",
+            "Kept characters: 53",
+        ] {
+            assert!(html.contains(expected), "missing {expected:?} in {html}");
+        }
+        assert!(!html.contains("Budget:"), "{html}");
+        assert!(!html.contains("over budget"), "{html}");
+        assert!(!html.contains("over_budget"), "{html}");
+        assert!(!html.contains("Selection model:"), "{html}");
+        assert!(!html.contains("Selected documents:"), "{html}");
+        assert!(!html.contains("Project memory:"), "{html}");
+        assert!(!html.contains("missing attestation"), "{html}");
+        assert!(!html.contains("missing attestations"), "{html}");
+        assert!(!html.contains("audit-attestation-missing"), "{html}");
+        assert!(
+            !html.contains("missing compact compliance report"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn compact_audit_missing_report_is_flagged_once_without_per_piece_missing_flags() {
+        let audit = BestPracticesAuditInfo {
+            role: "implementer".to_string(),
+            outcome: "completed".to_string(),
+            needed: Some(true),
+            task_model: Some("litellm/deepseek-ai/DeepSeek-V4-Flash#high".to_string()),
+            bundle_fingerprint: Some("sha256:manifest-fp".to_string()),
+            bundle_manifest: Some("bundles.json".to_string()),
+            base_memory_path: Some(".unicron/memory/base.md".to_string()),
+            base_memory_reused: true,
+            role_memory_path: Some(".unicron/memory/implementer.md".to_string()),
+            role_memory_reused: true,
+            compact_report_missing: true,
+            kept_pieces: vec![
+                KeptPieceInfo {
+                    id: "vol-01-code#1-1-clarity".to_string(),
+                    document_id: "vol-01-code".to_string(),
+                    chars: 42,
+                    attestation: PracticeAttestationInfo {
+                        status: "missing".to_string(),
+                        evidence: None,
+                    },
+                },
+                KeptPieceInfo {
+                    id: "vol-01-code#2-3-tests".to_string(),
+                    document_id: "vol-01-code".to_string(),
+                    chars: 11,
+                    attestation: PracticeAttestationInfo {
+                        status: "missing".to_string(),
+                        evidence: None,
+                    },
+                },
+            ],
+            total_chars: 53,
+            timestamp: "2026-12-29T00:00:00+00:00".to_string(),
+            ..Default::default()
+        };
+        let html =
+            Owner::new().with(|| best_practices_audit_view(vec![audit]).into_any().to_html());
+        assert_eq!(
+            html.matches("missing compact compliance report").count(),
+            1,
+            "{html}"
+        );
+        assert!(!html.contains("missing attestation"), "{html}");
+        assert!(!html.contains("missing attestations"), "{html}");
+        assert!(!html.contains("audit-attestation-missing"), "{html}");
+        assert!(!html.contains("audit-missing-flag\""), "{html}");
+    }
+
+    #[test]
+    fn legacy_audit_record_with_missing_piece_and_over_budget_renders_safely() {
+        let audit = BestPracticesAuditInfo {
+            role: "implementer".to_string(),
+            outcome: "completed".to_string(),
+            selection_model: Some("provider/selector".to_string()),
+            selection_ran: true,
+            memory_version: Some("sha256:abc".to_string()),
+            memory_path: Some(".unicron/memory/implementer.md".to_string()),
+            memory_rebuilt: true,
+            selected_documents: vec!["vol-01-code".to_string()],
+            kept_pieces: vec![KeptPieceInfo {
+                id: "vol-01-code#1-1-clarity".to_string(),
+                document_id: "vol-01-code".to_string(),
+                chars: 42,
+                attestation: PracticeAttestationInfo {
+                    status: "missing".to_string(),
+                    evidence: None,
+                },
+            }],
+            omitted_pieces: vec![OmittedPieceInfo {
+                id: "vol-01-code#9-big".to_string(),
+                document_id: Some("vol-01-code".to_string()),
+                chars: Some(500),
+                reason: "over_budget".to_string(),
+            }],
+            total_chars: 42,
+            timestamp: "2026-12-22T00:00:00+00:00".to_string(),
+            ..Default::default()
+        };
+        let html =
+            Owner::new().with(|| best_practices_audit_view(vec![audit]).into_any().to_html());
+        for expected in [
+            "Selection model:",
+            "provider/selector",
+            "Project memory: rebuilt (version sha256:abc, .unicron/memory/implementer.md)",
+            "Selected documents:",
+            "unknown",
+            "Kept characters: 42",
+        ] {
+            assert!(html.contains(expected), "missing {expected:?} in {html}");
+        }
+        assert!(!html.contains("missing attestation"), "{html}");
+        assert!(!html.contains("missing attestations"), "{html}");
+        assert!(!html.contains("audit-attestation-missing"), "{html}");
+        assert!(!html.contains("audit-missing-flag"), "{html}");
+        assert!(!html.contains("Budget:"), "{html}");
+        assert!(!html.contains("over budget"), "{html}");
+        assert!(!html.contains("over_budget"), "{html}");
+    }
+
+    #[test]
+    fn board_events_refresh_open_detail_for_audit_browser_and_preflight_updates() {
+        for event in [
+            BoardEvent::TicketUpdated {
+                ticket_id: "t1".to_string(),
+                status: "implementing".to_string(),
+            },
+            BoardEvent::TicketCreated {
+                ticket_id: "t1".to_string(),
+                status: "idea".to_string(),
+            },
+            BoardEvent::SessionActivity {
+                ticket_id: "t1".to_string(),
+                session_id: "s1".to_string(),
+                generating: true,
+            },
+            BoardEvent::Refresh,
+        ] {
+            assert!(
+                board_event_refreshes_detail(&event),
+                "event must refresh open detail: {event:?}"
+            );
+        }
+        assert!(!board_event_refreshes_detail(
+            &BoardEvent::TranscriptUpdated {
+                ticket_id: "t1".to_string(),
+                session_id: "s1".to_string(),
+            }
+        ));
     }
 }

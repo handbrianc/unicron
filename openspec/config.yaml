@@ -79,11 +79,12 @@ context: |
     privacy_compliance_engineer. Per-role models in
     `unicron.toml` (`[roles.<role>] model`) with `[defaults] model` fallback;
     env overrides beat file values. Model references accept an optional
-    `#<variant>` suffix (OpenCode V2 model variants). Optional
-    `selection_model` on `[defaults]` and `[roles.<role>]` configures the
-    tool-free bestpractices selection turns: role override beats instance
-    default, and neither configured falls back to the role task model. The
-    instance default model is also an env override — `UNICRON_DEFAULT_MODEL`
+    `#<variant>` suffix (OpenCode V2 model variants). Legacy `selection_model`
+    keys on `[defaults]` and `[roles.<role>]` remain parseable but are
+    ignored; `config check` warns for each key naming its provenance and
+    reports no effective selection model. Every role step runs on its
+    configured task model. The instance default model is also an env override
+    — `UNICRON_DEFAULT_MODEL`
     beats `[defaults] model` (empty = unset). The built-in default
     (`DEFAULT_MODEL`, and with it the `unicron init` template) is
     `litellm/deepseek-ai/DeepSeek-V4-Flash`, the factory's LiteLLM gateway
@@ -92,8 +93,7 @@ context: |
     (a free-tier model the bundled OpenCode catalog serves without
     credentials), so the Compose stack runs the planner out of the box.
     `config check` reports the model's provenance (environment / file /
-    built-in default) and each role's selection model provenance (role
-    override / instance default / role model fallback).
+    built-in default) and warns for ignored legacy selection_model keys.
   - `serve` wiring: the persisted stack is the only serve stack — Postgres +
     NATS + sixteen role runners + the transcript mirror + a reconcile loop
     (`UNICRON_RECONCILE_MS`); the in-memory services are the test harness.
@@ -235,7 +235,7 @@ context: |
     target a host or project-image OpenCode server; project paths must match
     the app's absolute project root because sessions address projects by path.
     `UNICRON_PROJECTS_HOST_PATH` selects the projects mount host bind source
-    (default `~/project`, the host home directory's `project` folder; setting
+    (default `~/projects`, the host home directory's `projects` folder; setting
     it to `projects` selects the named volume `projects`) and
     `UNICRON_PROJECTS_ROOT` sets the container root (default `/projects`),
     shared by the app and the read-only Lean verifier mount and allowlist, so
@@ -264,7 +264,7 @@ context: |
     `UNICRON_GID` (default `1000:1000`) with `setpriv` so files created in the
     projects mount are host-owned, never root-owned; host bind mounts are
     never chowned. `README.md` documents setting `UNICRON_UID`/`UNICRON_GID`
-    from `id -u`/`id -g`, creating `~/project` user-owned, and chowning legacy
+    from `id -u`/`id -g`, creating `~/projects` user-owned, and chowning legacy
     root-owned project trees and named volumes. The single runtime image
     defaults to UID/GID 1000 with a writable `/home/unicron` home
     (`HOME=/home/unicron`); its entrypoints generate passwd/group entries for
@@ -283,7 +283,7 @@ context: |
     root (`[projects] root`, overridden by `UNICRON_PROJECTS_ROOT`) is where
     dashboard-created projects live; the Compose `app` mounts the projects
     source at `UNICRON_PROJECTS_ROOT` (default `/projects`; host bind mount
-    from `~/project` by default, overridden by `UNICRON_PROJECTS_HOST_PATH`,
+    from `~/projects` by default, overridden by `UNICRON_PROJECTS_HOST_PATH`,
     with `projects` selecting the named volume when set) and no longer mounts the unicron
     checkout, so nothing unicron-specific (markdown, specs, repo files) can
     reach a project. `UNICRON_PROJECTS_ROOT` also sets the Lean verifier's
@@ -539,15 +539,17 @@ context: |
     blanks/reasoning, and the UI collapses system prompts.
   - Structured bestpractices audit: role steps emit
     `EventKind::BestPracticesAudit` ticket events (JSONB, no schema migration)
-    recording role, outcome, needfulness decision/reason, task/selection
-    models, project memory version/path and reused/rebuilt flags, selected
-    document ids, requested/kept/omitted pieces (duplicate_subsumed/unknown;
-    legacy over_budget decodes as unknown), total kept characters,
-    skip/failure stage, and per-piece application/n-a attestations; verifier
-    steps record QA adherence attestations. No budget fields exist; missing or
-    unknown attestations are flagged, never change verdict semantics; the
-    ticket drill-down renders the audit section with memory and kept-character
-    state.
+    recording role, outcome, needfulness decision/reason, task model,
+    library/bundle fingerprint and manifest identity, base/role memory paths
+    and reused/rebuilt flags, kept/omitted pieces (duplicate_subsumed/unknown;
+    legacy over_budget decodes as unknown), total kept characters, skip/
+    failure stage, compact applied/waived attestations with warnings and the
+    single missing-report flag, and verifier QA adherence. Legacy
+    selection_model/budget/per-piece attestation fields remain
+    deserializable and render safely; new compact records omit them and never
+    change verdict semantics. The ticket drill-down renders memory/bundle
+    state, kept pieces with compact attestations, warnings, and total kept
+    characters.
   - Durable OpenCode volumes and deployment provenance: Compose mounts named
     volumes `opencode-data` and `opencode-cache` on `app` at
     `/home/unicron/.local/share/opencode` and `/home/unicron/.cache/opencode`
@@ -770,6 +772,157 @@ context: |
     installs are additive to the human-in-the-loop escalation cases
     (`host_tool_installation` is case 9) and migration 0010 widens the
     blocked/escalation case CHECK constraints.
+
+  ## Streamlined factory runs and verification (streamline-factory-runs-and-verification)
+  - Deterministic sidecar bundles and memory schema 2: the bestpractices
+    sidecar publishes strict JSON `bundles.json` (schema 1, `universal` list,
+    `roles` map role slug -> piece-id list). Unicron validates entries against
+    the indexed library, deduplicates preserving first occurrence, applies
+    ancestor subsumption preserving manifest order, includes manifest bytes and
+    resolved bundles in the deterministic fingerprint, and enforces caps before
+    any memory write (universal ≤ 20 pieces/8,000 chars; role ≤ 25/10,000;
+    combined ≤ 40/18,000; fail closed without truncation). The sidecar owns
+    publishing `bundles.json`; a missing/invalid manifest fails closed as
+    `bestpractices_bundle` until the sidecar publishes it. Project memory is
+    schema 2: shared base `.unicron/memory/base.md` from resolved universal
+    pieces and role overlays `.unicron/memory/<role>.md` from non-base role
+    pieces, with metadata scope/role/fingerprint/markers/body SHA-256 and
+    `base_body_sha256` on overlays, stable markers, verbatim bodies, atomic
+    same-directory temp-then-rename writes after git exclusion, valid-empty
+    empty-body files, and reuse only on matching metadata/markers/digests.
+    Labeled failures: `bestpractices_bundle`, `project_memory_write`,
+    `project_memory_root`, `bestpractices_refresh`. The full indexed library is
+    materialized at `.unicron/bestpractices/library.md` with metadata header and
+    fingerprint (reused when valid, rebuilt atomically otherwise); a
+    materialization failure warns and still delivers the task prompt. Git
+    exclusions include `/.unicron/bestpractices/`; lifecycle commits exclude
+    `.unicron/**` and refuse tracked memory/lookup files; post-verification
+    snapshots/cleanup skip `.unicron` internals.
+  - Deterministic runner memory flow: document-select and piece-select prompt/
+    parse paths, selection markers, and selection-model switching are removed.
+    After the needed decision the runner resolves the library, validates
+    bundles, reuses/builds base + role memory without an LLM turn, and injects
+    base + role bodies and kept piece ids under guardrails plus the lookup
+    library path for bounded on-demand reading in the task prompt. Empty/unset
+    library skips memory application with a recorded reason. No selection/model
+    switch turns remain; the whole step runs on the configured task model.
+    Failures deliver no task prompt and preserve valid memory. Sidecar root
+    `AGENTS.md` and fixed baseline text are never injected.
+  - Compact attestation: role prompts ask for at most eight `unicron-practice:`
+    lines using `applied — <evidence>` or `waived — <reason>` naming kept ids.
+    The parser accepts only ids in the kept set; unknown ids, duplicate ids,
+    malformed lines, and lines over the cap become audit warnings without
+    changing verdicts. A step with kept pieces and no compact report sets one
+    `compact_report_missing` flag (no per-piece missing flags). Verifier QA
+    adherence remains separate and mandatory. `BestPracticesAudit` carries
+    defaulted bundle/manifest, base/role memory paths+flags, kept/omitted
+    pieces, total chars, compact attestations, warnings, and missing-report
+    flag; legacy selection/budget/per-piece fields remain deserializable and
+    new records omit selection/budget fields.
+  - Canonical environment preflight: planner asks require read-only probes in
+    the execution environment and writing
+    `openspec/changes/<id>/environment-preflight.json` (schema, non-empty
+    environment, probed executable entries with availability/path/version or
+    bounded output/probe command/exit code, missing required executables) with
+    no package installs or project mutation, cited by verification-plan
+    capability evidence. `openspec_fs` reads/rebases it alongside plan/results;
+    all ready-input derivation paths attach the parsed preflight to the ticket
+    and reconcile refreshes it. Gatekeeper/implementation prompts carry a
+    bounded preflight summary; gatekeeper targeted read-only revalidation is
+    allowed only when the plan changed, preflight is missing/stale, or a
+    recorded probe mismatches a planned command, recording refreshed evidence.
+    DoR parses/validates the preflight, requires coverage of every planned
+    suite executable, preflight citation in capability evidence, and refuses
+    blocker disagreement naming the suite and recorded blocker.
+  - Executable-scoped host installs: shared core host-tool name validation
+    accepts a single safe executable basename with strict identifier charset
+    (`[a-z][a-z0-9._+-]*`) and rejects path separators, language names,
+    capability/package labels, target triples (for example
+    `wasm32-unknown-unknown`), version strings, and uppercase with named
+    errors. Curated package mapping returns an explicit no-known-mapping error
+    instead of defaulting to the raw tool name; unsupported executables are
+    refused with manual-install guidance and no plan/escalation. Runner
+    `host-tool-missing` requires a valid basename and canonical preflight/probe
+    evidence: preflight available resolves without blocking/provisioning;
+    preflight-confirmed unavailable or targeted probe proceeds to provisioning;
+    unproven or invalid requests fail with `host_tool_validation` and no
+    block/plan. `UNICRON_HOST_TOOL_MISSING: <tool>` and exit 127 remain for
+    preflight-confirmed missing mapped tools.
+  - Honest verification gates and human browser verification:
+    `VerificationPlan` adds optional `browser_facing` (required by DoR) and
+    distinct optional `host_e2e`; `e2e` stays browser E2E. DoR refuses missing
+    `browser_facing`, requires runnable unit/integration, browser E2E when
+    browser-facing (or a valid human waiver manual-smoke plan), distinct
+    host/browser E2E, runnable evidence citing preflight, preflight executable
+    coverage, and repo-relative test paths. `TestResults` adds optional
+    `host_e2e`, and `SuiteResult` adds browser engine/browser-runner evidence
+    fields with serde defaults. DoD distinguishes executed pass/fail from
+    inapplicable/not-run/manual/unspecified, requires repo evidence/output_ref
+    for executed passes, rejects host/fake-DOM harnesses relabelled browser E2E,
+    rejects inapplicable browser E2E on browser-facing tickets, and requires
+    browser verification for browser-facing tickets: an executed passing
+    browser E2E with browser engine/runner evidence, or a recorded human
+    `BrowserVerification` (`manual_smoke_passed` with repo-relative evidence or
+    `waived` with reason, actor/timestamp/summary). Missing decisions and
+    outstanding manual smoke refuse Done naming browser verification; non-
+    browser tickets skip it. Only the human server action endpoint
+    `POST /api/tickets/{id}/browser-verification` (plus server fn) records it
+    with human audit event; agent-authored test/verdict text never counts.
+    Migration 0011 adds nullable JSONB `environment_preflight` and
+    `browser_verification`; ticket repo runtime queries bind them and legacy
+    rows decode `None`; stale offline query cache entries for replaced ticket
+    queries are removed.
+  - Role ownership, prompt economy, and proof labeling: planner asks annotate
+    each `tasks.md` task with one owner and no surface assigned twice;
+    implementer/frontend/technical-writer asks and seeded definitions state
+    non-overlapping ownership boundaries including recorded minimal stubs and
+    skip behavior. Task prompts put verdict protocol + operating rules as
+    stable prefix before guardrails, preflight summary, ticket context, and
+    step asks; operating rules add tool batching, bounded output, no large
+    multi-file dumps/re-reading guardrails, bounded lookup reads only on
+    demand, and repo-only evidence/harness paths; retry prompts carry latest
+    failure summary and reuse compact memory/preflight without re-discovery.
+    `IntentProofResult.proof_kind` fixed to `evidence_binding` (serde default
+    maps legacy results) and verifier prompt scopes Lean claims to manifest
+    metadata/artifact digests/suite records, never behavioral correctness;
+    dashboard labels proof accordingly.
+  - Dashboard drill-down, docs, utilities: ticket detail DTO/mapping/board
+    render `browser_facing`, distinct host/browser E2E, preflight summary/
+    blockers, suite statuses/residual risk, human browser decision or
+    outstanding manual smoke, evidence-binding proof label, and compact audit
+    (models, fingerprint/manifest, base/role memory paths+flags, kept pieces
+    with applied/waived compact attestations, warnings, omitted duplicates,
+    total chars, QA adherence, single missing-report flag; legacy records
+    render safely without budget/selection-specific lines or per-piece missing
+    flags), refreshing on live updates. Dockerfile runtime copy lists include
+    `tee` and `diff` (with image-content test) plus host-tool shims unchanged.
+    README documents deterministic bundles/schema 2 memory, preflight,
+    browser verification, role ownership, proof limits, and runtime utilities.
+
+  - Factory throughput and context reuse (factory-throughput-and-context-reuse):
+    project step coordination uses a fair shared/exclusive `RwLock` — artifact-
+    only roles (planner, ux_researcher, product_designer, gatekeeper) share the
+    project lock while mutating roles take an exclusive lock for the step plus
+    apply/lifecycle/commit; triggers wait instead of ack-dropping and recheck
+    staleness after acquiring the lock, and `.unicron` memory writes are
+    serialized by a per-project mutex. Reconcile re-derivation uses per-ticket/
+    status exponential backoff (15s base doubling to 10min cap, deterministic
+    jitter, reset on status/updated_at change) and the default
+    `UNICRON_RECONCILE_MS` cadence is 5s (Compose sets 5000). NATS stream `unicron`
+    retention is bounded (256 MiB, 500k messages, 24h) at creation and updated
+    in place for older unbounded streams. Role sessions receive the full
+    deduplicated ticket context, PRD source excerpt, and step ask once in the
+    tool-free needfulness prompt; follow-up task prompts reference that turn
+    instead of duplicating context. `Intake` adds serde-defaulted optional
+    `source_excerpt` populated from a bounded deterministic PRD manifest excerpt
+    during verified promotion, and planners consume a shared project
+    `.unicron/environment-preflight.json` cache refreshed after planner
+    completion with rules forbidding sibling-change scans and full PRD dumps.
+    `BestPracticesAudit` adds defaulted `step_duration_ms`, `queue_wait_ms`, and
+    `turn_latency` (assistant turns plus p50/p90/max gap) fields, mapped through
+    the audit DTO and logged; `GET /api/metrics` reports active project, ticket
+    status counts, oldest non-terminal ages, and NATS stream/consumer queue
+    metrics via a defaulted `TriggerSink::queue_metrics` port.
 
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.

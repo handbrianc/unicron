@@ -291,7 +291,7 @@ sockets.
 #### Scenario: Linux Unix-socket default
 
 - **WHEN** `unicron up` runs on Linux with no host-tools variables set in `.env` or the environment
-- **THEN** the bridge starts on `~/.local/share/unicron-host-tools/bridge.sock` with `/projects` mapped to `~/project`
+- **THEN** the bridge starts on `~/.local/share/unicron-host-tools/bridge.sock` with `/projects` mapped to `~/projects`
 
 #### Scenario: Nested container socket path is preserved
 

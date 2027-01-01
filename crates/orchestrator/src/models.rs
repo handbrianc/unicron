@@ -34,14 +34,12 @@ pub fn config_role(role: ActorRole) -> Option<Role> {
     }
 }
 
-/// The resolved models for every factory role: each role's task model plus an
-/// optional explicitly configured selection model (design D2). An absent
-/// selection model means selection turns use the role's task model and no
-/// model switch is needed.
+/// The resolved models for every factory role. Guardrail memory is built
+/// deterministically from sidecar bundles, so every role runs on its task
+/// model with no selection-model switches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleModels {
     models: HashMap<Role, String>,
-    selection_models: HashMap<Role, String>,
 }
 
 impl RoleModels {
@@ -52,18 +50,11 @@ impl RoleModels {
     /// returning `None` for the role-model fallback).
     pub fn from_config(config: &Config) -> Result<Self, OrchestrationError> {
         let mut models = HashMap::new();
-        let mut selection_models = HashMap::new();
         for role in ROLES {
             let model = config.effective_model(role)?.to_string();
             models.insert(role, model);
-            if let Some(selection_model) = config.selection_model(role) {
-                selection_models.insert(role, selection_model.to_string());
-            }
         }
-        Ok(Self {
-            models,
-            selection_models,
-        })
+        Ok(Self { models })
     }
 
     /// The model a configuration role runs with.
@@ -71,11 +62,10 @@ impl RoleModels {
         self.models.get(&role).map(String::as_str)
     }
 
-    /// The explicitly configured model a role uses for bestpractices selection
-    /// turns. `None` means no selection model is configured (selection turns
-    /// use the role's task model, so no switch occurs).
-    pub fn selection_model_for(&self, role: Role) -> Option<&str> {
-        self.selection_models.get(&role).map(String::as_str)
+    /// Retired selection-model lookup: legacy keys are ignored so no role has
+    /// a separate selection model.
+    pub fn selection_model_for(&self, _role: Role) -> Option<&str> {
+        None
     }
 
     /// The model an actor role runs with; humans and the system have none.
@@ -241,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_models_resolve_role_override_then_instance_default() {
+    fn legacy_selection_models_are_ignored_and_roles_keep_their_task_models() {
         let mut config = config_with(
             Some("opencode/task-default"),
             &[("verifier", "other/verifier-task")],
@@ -251,18 +241,11 @@ mod tests {
             Some("opencode/selection-verifier".into());
 
         let models = RoleModels::from_config(&config).expect("all roles resolved");
-        assert_eq!(
-            models.selection_model_for(Role::Verifier),
-            Some("opencode/selection-verifier")
-        );
-        for role in [Role::Planner, Role::Implementer, Role::Gatekeeper] {
-            assert_eq!(
-                models.selection_model_for(role),
-                Some("opencode/selection-default"),
-                "{role} uses the instance default"
-            );
+        // Retired selection_model keys never resolve to an effective model.
+        for role in ROLES {
+            assert_eq!(models.selection_model_for(role), None, "{role}");
         }
-        // Task models stay untouched by the selection-model resolution.
+        // Roles run entirely on their configured task model.
         assert_eq!(
             models.model_for(Role::Verifier),
             Some("other/verifier-task")

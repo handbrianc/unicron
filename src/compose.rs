@@ -32,7 +32,7 @@ const ENV_HOST_BRIDGE_TCP: &str = "UNICRON_HOST_BRIDGE_TCP";
 const ENV_DOCKER_BIN: &str = "UNICRON_DOCKER_BIN";
 
 const DEFAULT_PROJECTS_ROOT: &str = "/projects";
-const DEFAULT_PROJECTS_HOST_PATH: &str = "~/project";
+const DEFAULT_PROJECTS_HOST_PATH: &str = "~/projects";
 const DEFAULT_HOST_TOOLS_DIR: &str = "~/.local/share/unicron-host-tools";
 #[cfg(unix)]
 const CONTAINER_SOCKET_MOUNT: &str = "/run/unicron-host-tools";
@@ -825,6 +825,11 @@ async fn ensure_host_bridge(plan: &UpPlan) -> anyhow::Result<BridgeStart> {
     if let Some(token) = &plan.token {
         command.env(ENV_HOST_TOOLS_TOKEN, token);
     }
+    // The bridge never needs human-only credentials; keep them out of its
+    // environment (and `/proc/<pid>/environ`) from the moment it starts.
+    for variable in unicron_config::opencode::HUMAN_CREDENTIAL_ENV_VARS {
+        command.env_remove(variable);
+    }
     detach_command(&mut command);
     let mut child = command.spawn().with_context(|| {
         format!(
@@ -1054,7 +1059,7 @@ mod tests {
         );
         assert_eq!(
             plan.maps,
-            vec!["/projects=/home/operator/project".to_string()]
+            vec!["/projects=/home/operator/projects".to_string()]
         );
         assert_eq!(plan.token, None);
         assert_eq!(plan.docker_bin, "docker");

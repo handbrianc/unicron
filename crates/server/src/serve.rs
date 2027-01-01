@@ -145,6 +145,7 @@ pub fn build_router(services: AppServices) -> Router {
     let app: Router<AppState> = Router::new()
         .route("/api/health", get(crate::api::health))
         .route("/api/board", get(crate::api::board))
+        .route("/api/metrics", get(crate::api::metrics))
         .route(
             "/api/settings",
             get(crate::api::get_settings).post(crate::api::set_settings),
@@ -173,6 +174,10 @@ pub fn build_router(services: AppServices) -> Router {
         .route("/api/tickets/{id}", get(crate::api::ticket_detail))
         .route("/api/tickets/{id}/advance", post(crate::api::advance))
         .route("/api/tickets/{id}/approve", post(crate::api::approve))
+        .route(
+            "/api/tickets/{id}/browser-verification",
+            post(crate::api::record_browser_verification),
+        )
         .route(
             "/api/tickets/{id}/host-tool/approve",
             post(crate::api::approve_host_tool),
@@ -257,6 +262,13 @@ pub fn build_router(services: AppServices) -> Router {
 
 /// Run the dashboard until the process is stopped.
 pub async fn serve(config: Config) -> anyhow::Result<()> {
+    // Establish the OS-enforced credential boundary before any OpenCode child,
+    // agent process, or host command can be spawned: on Linux this denies
+    // same-UID reads of the server's `/proc/<pid>/environ` for the human-only
+    // credentials loaded below by `real::start`. Environment reads from the
+    // process's own memory keep working after hardening.
+    crate::credential_boundary::harden_process_dumpability()
+        .map_err(|error| anyhow::anyhow!(error))?;
     let bind: SocketAddr = config
         .bind_addr()
         .parse()

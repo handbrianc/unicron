@@ -298,7 +298,7 @@ jobs:
               /usr/local/bin/nats-server /opt/lean/bin/lean \
               /usr/local/bin/node /usr/local/bin/openspec \
               /usr/local/bin/codegraph /usr/local/bin/opencode \
-              /usr/bin/setpriv /bin/busybox \
+              /usr/bin/setpriv /usr/bin/tee /usr/bin/diff /bin/busybox \
               /usr/local/bin/runtime-entrypoint /usr/local/bin/postgres-entrypoint \
               /usr/local/bin/nats-entrypoint; do
               if [ ! -x "$path" ]; then echo "missing executable: $path" >&2; exit 1; fi

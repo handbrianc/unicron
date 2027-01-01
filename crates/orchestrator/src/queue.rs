@@ -38,6 +38,52 @@ use unicron_core::{NATS_SUBJECT_PREFIX, QueueError, WorkQueue, WorkTrigger};
 
 /// Name of the JetStream stream holding all factory ticket traffic.
 pub const STREAM_NAME: &str = "unicron";
+/// Maximum bytes retained by the factory stream (256 MiB).
+pub const STREAM_MAX_BYTES: i64 = 256 * 1024 * 1024;
+/// Maximum messages retained by the factory stream.
+pub const STREAM_MAX_MESSAGES: i64 = 500_000;
+/// Maximum age of retained messages (24 hours).
+pub const STREAM_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn stream_config(stream_name: &str) -> jetstream::stream::Config {
+    jetstream::stream::Config {
+        name: stream_name.to_string(),
+        subjects: stream_subjects(),
+        max_bytes: STREAM_MAX_BYTES,
+        max_messages: STREAM_MAX_MESSAGES,
+        max_age: STREAM_MAX_AGE,
+        ..Default::default()
+    }
+}
+
+/// Whether a retention limit is unbounded (`<= 0`, including JetStream's
+/// `-1` unlimited sentinel) or looser than the factory's cap.
+fn retention_limit_needs_tightening(current: i64, cap: i64) -> bool {
+    current <= 0 || current > cap
+}
+
+/// Whether an existing stream's retention limits are unbounded or looser
+/// than the factory's bounds and should be tightened in place.
+fn stream_needs_bounds_update(config: &jetstream::stream::Config) -> bool {
+    retention_limit_needs_tightening(config.max_bytes, STREAM_MAX_BYTES)
+        || retention_limit_needs_tightening(config.max_messages, STREAM_MAX_MESSAGES)
+        || config.max_age.is_zero()
+        || config.max_age > STREAM_MAX_AGE
+}
+
+/// Tighten each retention limit independently, leaving any stricter
+/// operator-imposed bound untouched.
+fn tighten_stream_bounds(config: &mut jetstream::stream::Config) {
+    if retention_limit_needs_tightening(config.max_bytes, STREAM_MAX_BYTES) {
+        config.max_bytes = STREAM_MAX_BYTES;
+    }
+    if retention_limit_needs_tightening(config.max_messages, STREAM_MAX_MESSAGES) {
+        config.max_messages = STREAM_MAX_MESSAGES;
+    }
+    if config.max_age.is_zero() || config.max_age > STREAM_MAX_AGE {
+        config.max_age = STREAM_MAX_AGE;
+    }
+}
 
 /// Subject wildcard the stream captures: every `factory.ticket.*` subject.
 /// Built from [`unicron_core::NATS_SUBJECT_PREFIX`] so the scheme has one
@@ -114,16 +160,29 @@ impl NatsWorkQueue {
         })?;
         let context = jetstream::new(client);
         let stream_name = stream.to_string();
-        let stream = context
-            .get_or_create_stream(jetstream::stream::Config {
-                name: stream_name.clone(),
-                subjects: stream_subjects(),
-                ..Default::default()
-            })
+        let stream_config = stream_config(&stream_name);
+        let mut stream = context
+            .get_or_create_stream(stream_config.clone())
             .await
             .map_err(|error| {
                 QueueError::Backend(format!("ensuring stream {stream_name}: {error}"))
             })?;
+        // Existing streams created before these bounds keep their old config
+        // under get_or_create_stream; update only unbounded/excessive limits
+        // in place while preserving subjects and retention policy.
+        let current = stream.cached_info().config.clone();
+        if stream_needs_bounds_update(&current) {
+            let mut updated = current;
+            tighten_stream_bounds(&mut updated);
+            context.update_stream(&updated).await.map_err(|error| {
+                QueueError::Backend(format!(
+                    "updating stream {stream_name} retention bounds: {error}"
+                ))
+            })?;
+            stream = context.get_stream(&stream_name).await.map_err(|error| {
+                QueueError::Backend(format!("reloading stream {stream_name}: {error}"))
+            })?;
+        }
         let consumer = stream
             .get_or_create_consumer(
                 durable,
@@ -227,6 +286,82 @@ impl WorkQueue for NatsWorkQueue {
 mod tests {
     use super::*;
     use unicron_core::{ActorRole, Status, Ticket};
+
+    #[test]
+    fn stream_config_carries_bounded_retention_limits() {
+        let config = stream_config("unicron");
+        assert_eq!(config.name, "unicron");
+        assert_eq!(config.max_bytes, STREAM_MAX_BYTES);
+        assert_eq!(config.max_messages, STREAM_MAX_MESSAGES);
+        assert_eq!(config.max_age, STREAM_MAX_AGE);
+        assert!(config.max_bytes > 0 && config.max_messages > 0 && !config.max_age.is_zero());
+        assert!(!stream_needs_bounds_update(&config));
+        let unbounded = jetstream::stream::Config {
+            name: "legacy".to_string(),
+            ..Default::default()
+        };
+        assert!(stream_needs_bounds_update(&unbounded));
+        let negative = jetstream::stream::Config {
+            max_bytes: -1,
+            max_messages: -1,
+            max_age: STREAM_MAX_AGE,
+            ..stream_config("negative")
+        };
+        assert!(
+            stream_needs_bounds_update(&negative),
+            "negative JetStream limits are unlimited, not bounded"
+        );
+        let excessive = jetstream::stream::Config {
+            max_bytes: STREAM_MAX_BYTES + 1,
+            max_messages: STREAM_MAX_MESSAGES + 1,
+            max_age: STREAM_MAX_AGE + Duration::from_secs(1),
+            ..stream_config("excessive")
+        };
+        assert!(stream_needs_bounds_update(&excessive));
+    }
+
+    #[test]
+    fn stream_bounds_update_tightens_each_limit_independently() {
+        // A stricter byte cap and a shorter max_age are preserved while the
+        // unbounded message limit is tightened.
+        let mut mixed = jetstream::stream::Config {
+            max_bytes: 1024 * 1024,
+            max_messages: 0,
+            max_age: Duration::from_secs(60),
+            ..stream_config("mixed")
+        };
+        assert!(stream_needs_bounds_update(&mixed));
+        tighten_stream_bounds(&mut mixed);
+        assert_eq!(mixed.max_bytes, 1024 * 1024, "stricter byte cap kept");
+        assert_eq!(mixed.max_messages, STREAM_MAX_MESSAGES);
+        assert_eq!(mixed.max_age, Duration::from_secs(60), "stricter age kept");
+
+        // JetStream's `-1` unlimited sentinels are tightened on both limits
+        // without touching an already-tight age.
+        let mut unlimited = jetstream::stream::Config {
+            max_bytes: -1,
+            max_messages: -1,
+            max_age: STREAM_MAX_AGE,
+            ..stream_config("unlimited")
+        };
+        assert!(stream_needs_bounds_update(&unlimited));
+        tighten_stream_bounds(&mut unlimited);
+        assert_eq!(unlimited.max_bytes, STREAM_MAX_BYTES);
+        assert_eq!(unlimited.max_messages, STREAM_MAX_MESSAGES);
+        assert_eq!(unlimited.max_age, STREAM_MAX_AGE);
+
+        // All limits stricter than or equal to the factory bounds: no update.
+        let tighter = jetstream::stream::Config {
+            max_bytes: STREAM_MAX_BYTES - 1,
+            max_messages: STREAM_MAX_MESSAGES - 1,
+            max_age: STREAM_MAX_AGE - Duration::from_secs(1),
+            ..stream_config("tighter")
+        };
+        assert!(!stream_needs_bounds_update(&tighter));
+        let mut untouched = tighter.clone();
+        tighten_stream_bounds(&mut untouched);
+        assert_eq!(untouched, tighter);
+    }
 
     #[test]
     fn trigger_subjects_follow_the_d2_scheme() {

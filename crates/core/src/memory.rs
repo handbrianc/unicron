@@ -592,6 +592,7 @@ mod tests {
                     ticket.attach_verification_plan(
                         crate::test_support::passing_verification_plan(false),
                     );
+                    ticket.attach_environment_preflight(crate::test_support::passing_preflight());
                     ticket.approve_proposal("alice");
                     ticket.record_agent_action(
                         Actor::agent(ActorRole::Gatekeeper, &session.session_id),
@@ -800,6 +801,7 @@ mod tests {
         ticket.attach_test_results(TestResults {
             unit: Some(passing_suite("12 passed")),
             integration: Some(failing_suite("2 failed", Some("run://42".to_string()))),
+            host_e2e: None,
             e2e: None,
             residual_risk: None,
         });

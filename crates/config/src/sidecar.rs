@@ -11,16 +11,26 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::bundle::{BundleManifest, ResolvedBundles};
 use crate::library::SidecarLibrary;
 use crate::reachability::{ChildWait, SidecarRef, classify_sidecar, wait_with_deadline};
 
 const CLONE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The loaded sidecar: the parsed document and piece library used for
-/// task-scoped context loading.
+/// The loaded sidecar: the parsed document and piece library plus the
+/// validated, cap-enforced role bundles from `bundles.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidecarContext {
     pub library: SidecarLibrary,
+    pub bundles: ResolvedBundles,
+}
+
+impl SidecarContext {
+    /// Deterministic fingerprint over the indexed library and the sidecar
+    /// bundle manifest/resolved structure.
+    pub fn fingerprint(&self) -> &str {
+        &self.bundles.fingerprint
+    }
 }
 
 /// Loads the sidecar's selectable Markdown library. Remote references are
@@ -46,7 +56,9 @@ pub fn load_sidecar(source: &str) -> Result<SidecarContext, String> {
     };
 
     let library = load_library(&root)?;
-    Ok(SidecarContext { library })
+    let (manifest, manifest_bytes) = BundleManifest::load(&root)?;
+    let bundles = manifest.resolve_with_bytes(&library, &manifest_bytes)?;
+    Ok(SidecarContext { library, bundles })
 }
 
 fn load_library(root: &Path) -> Result<SidecarLibrary, String> {
@@ -121,7 +133,8 @@ impl Drop for TemporaryCheckout {
 }
 
 fn clone_sidecar(url: &str, destination: &Path) -> Result<(), String> {
-    let child = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .args([
             "clone",
             "--depth=1",
@@ -136,7 +149,9 @@ fn clone_sidecar(url: &str, destination: &Path) -> Result<(), String> {
         )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::opencode::strip_human_credentials(&mut command);
+    let child = command
         .spawn()
         .map_err(|error| format!("starting bestpractices sidecar clone: {error}"))?;
 
@@ -172,6 +187,11 @@ mod tests {
     #[test]
     fn loads_sidecar_documents_without_root_agents_guidance() {
         let root = temp_sidecar();
+        std::fs::write(
+            root.join("bundles.json"),
+            r#"{"schema":1,"universal":[],"roles":{}}"#,
+        )
+        .unwrap();
         std::fs::write(
             root.join("AGENTS.md"),
             "SIDECAR-CONTRIBUTOR-GUIDANCE-SENTINEL",
@@ -238,6 +258,11 @@ mod tests {
     fn charter_and_role_foundations_are_selectable_like_other_documents() {
         let root = temp_sidecar();
         std::fs::write(
+            root.join("bundles.json"),
+            r#"{"schema":1,"universal":[],"roles":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
             root.join("src/vol-00-charter.md"),
             "# Charter\n\nCharter guidance.\n",
         )
@@ -291,6 +316,11 @@ mod tests {
             "# 1. Scope\n\nRemote sidecar guidance.\n",
         )
         .unwrap();
+        std::fs::write(
+            root.join("bundles.json"),
+            r#"{"schema":1,"universal":[],"roles":{}}"#,
+        )
+        .unwrap();
         std::fs::write(root.join("AGENTS.md"), "sidecar contributor guidance").unwrap();
         for args in [
             vec!["init", "--quiet"],
@@ -299,6 +329,7 @@ mod tests {
             vec![
                 "add",
                 "AGENTS.md",
+                "bundles.json",
                 "src/vol-01-software-engineering-foundations.md",
             ],
             vec!["commit", "--quiet", "-m", "sidecar fixture"],

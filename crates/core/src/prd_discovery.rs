@@ -3144,6 +3144,115 @@ pub fn draft_atomic_ideas(intents: &[DocumentIntent]) -> Vec<IdeaCandidate> {
         .collect()
 }
 
+/// Default bound for the prompt-sized PRD source excerpt stored on a promoted
+/// ticket's intake.
+pub const PRD_SOURCE_EXCERPT_MAX_CHARS: usize = 1_200;
+
+/// Builds a bounded, deterministic source excerpt for one promoted idea from
+/// the verified manifest: the covered document intents' statements plus nearby
+/// intents from the same source(s), each line labelled with
+/// `filename:locator`. No source-file read is required (formats such as PDF or
+/// Office would otherwise need re-extraction).
+pub fn source_excerpt_for_idea(
+    manifest: &PrdDiscoveryManifest,
+    idea: &IdeaCandidate,
+    max_chars: usize,
+) -> Option<String> {
+    let source_by_id: HashMap<&str, &SourceDocument> = manifest
+        .sources
+        .iter()
+        .map(|source| (source.id.as_str(), source))
+        .collect();
+    let index_by_id: HashMap<&str, usize> = manifest
+        .document_intents
+        .iter()
+        .enumerate()
+        .map(|(index, intent)| (intent.id.as_str(), index))
+        .collect();
+    let covered_indices: Vec<usize> = idea
+        .covers
+        .iter()
+        .filter_map(|id| index_by_id.get(id.as_str()).copied())
+        .collect();
+    if covered_indices.is_empty() {
+        return None;
+    }
+    let covered_sources: HashSet<&str> = covered_indices
+        .iter()
+        .map(|index| manifest.document_intents[*index].source_id.as_str())
+        .collect();
+    let min_index = covered_indices.iter().copied().min().unwrap_or(0);
+    let max_index = covered_indices.iter().copied().max().unwrap_or(0);
+    let mut selected: Vec<(usize, bool, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for index in min_index.saturating_sub(2)
+        ..=(max_index + 2).min(manifest.document_intents.len().saturating_sub(1))
+    {
+        let intent = &manifest.document_intents[index];
+        let is_covered = idea.covers.iter().any(|id| id == &intent.id);
+        if !is_covered && !covered_sources.contains(intent.source_id.as_str()) {
+            continue;
+        }
+        if !seen.insert(index) {
+            continue;
+        }
+        let source = source_by_id.get(intent.source_id.as_str());
+        let label = match source {
+            Some(source) => format!("{}:{}", source.filename, intent.locator),
+            None => intent.locator.clone(),
+        };
+        selected.push((
+            index,
+            is_covered,
+            format!("- {label}: {}", normalize_ws(&intent.statement)),
+        ));
+    }
+    if selected.is_empty() {
+        for index in &covered_indices {
+            let intent = &manifest.document_intents[*index];
+            let source = source_by_id.get(intent.source_id.as_str());
+            let label = match source {
+                Some(source) => format!("{}:{}", source.filename, intent.locator),
+                None => intent.locator.clone(),
+            };
+            selected.push((
+                *index,
+                true,
+                format!("- {label}: {}", normalize_ws(&intent.statement)),
+            ));
+        }
+    }
+    // Spend the character budget on the covered requirement statements first;
+    // only the remaining space is offered to nearby context lines. The chosen
+    // lines are then emitted in source order for natural reading.
+    selected.sort_by_key(|(index, is_covered, _)| (if *is_covered { 0u8 } else { 1u8 }, *index));
+    let max_chars = max_chars.max(1);
+    let mut used = 0usize;
+    let mut chosen: Vec<(usize, String)> = Vec::new();
+    for (index, _, line) in selected {
+        let line_len = line.chars().count();
+        let separator = usize::from(!chosen.is_empty());
+        if used + separator + line_len <= max_chars {
+            used += separator + line_len;
+            chosen.push((index, line));
+        } else {
+            let remaining = max_chars.saturating_sub(used + separator);
+            if remaining > 1 {
+                let truncated: String = line.chars().take(remaining - 1).collect();
+                chosen.push((index, format!("{}…", truncated.trim_end())));
+            }
+            break;
+        }
+    }
+    chosen.sort_by_key(|(index, _)| *index);
+    let excerpt = chosen
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!excerpt.trim().is_empty()).then_some(excerpt)
+}
+
 /// Resolves the canonical bestpractices guideline documents: the real
 /// sidecar's ids when present, otherwise the canonical volume ids.
 pub fn resolve_guideline_documents(library_document_ids: Option<&[String]>) -> Vec<String> {
@@ -5153,6 +5262,114 @@ mod tests {
         assert_eq!(covers, vec!["i-first", "i-second", "i-third"]);
         let ids: Vec<&str> = ideas.iter().map(|idea| idea.id.as_str()).collect();
         assert_eq!(ids, vec!["idea-1", "idea-2", "idea-3"]);
+    }
+
+    #[test]
+    fn source_excerpt_for_idea_is_bounded_and_includes_covered_and_nearby_intents() {
+        let mut other = intent("src-02-i1", "Users SHALL export reports.");
+        other.source_id = "src-02".to_string();
+        let intents = vec![
+            intent("src-01-i1", "Users SHALL sign in with cookies."),
+            intent("src-01-i2", "Users SHALL sign out safely."),
+            intent("src-01-i3", "Admins MUST audit login attempts."),
+            other,
+        ];
+        let manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-excerpt".to_string(),
+            sources: vec![
+                SourceDocument {
+                    id: "src-01".to_string(),
+                    filename: "prd.md".to_string(),
+                    stored_path: "sources/01-prd.md".to_string(),
+                    format: SourceFormat::Markdown,
+                    sha256: "x".to_string(),
+                    byte_len: 1,
+                },
+                SourceDocument {
+                    id: "src-02".to_string(),
+                    filename: "other.md".to_string(),
+                    stored_path: "sources/02-other.md".to_string(),
+                    format: SourceFormat::Markdown,
+                    sha256: "y".to_string(),
+                    byte_len: 1,
+                },
+            ],
+            guideline_documents: Vec::new(),
+            document_intents: intents,
+            ideas: Vec::new(),
+            proof: None,
+            created_tickets: Vec::new(),
+        };
+        let idea = IdeaCandidate {
+            id: "idea-1".to_string(),
+            title: "Cookie sign-in".to_string(),
+            intent: "Users SHALL sign in with cookies.".to_string(),
+            covers: vec!["src-01-i2".to_string()],
+            acceptance: Vec::new(),
+        };
+        let excerpt = source_excerpt_for_idea(&manifest, &idea, 500).expect("excerpt");
+        assert!(excerpt.contains("prd.md:"), "{excerpt}");
+        assert!(
+            excerpt.contains("Users SHALL sign in with cookies."),
+            "{excerpt}"
+        );
+        assert!(
+            excerpt.contains("Users SHALL sign out safely."),
+            "{excerpt}"
+        );
+        assert!(
+            !excerpt.contains("Users SHALL export reports."),
+            "{excerpt}"
+        );
+        let bounded = source_excerpt_for_idea(&manifest, &idea, 40).expect("bounded");
+        assert!(bounded.chars().count() <= 40, "{}", bounded.chars().count());
+        assert!(bounded.ends_with('…'), "{bounded}");
+    }
+
+    #[test]
+    fn source_excerpt_spends_budget_on_covered_intents_before_neighbors() {
+        let long_neighbor = format!(
+            "- prd.md:loc1: {}",
+            "Earlier unrelated narrative context ".repeat(20)
+        );
+        assert!(long_neighbor.chars().count() > 300);
+        let intents = vec![
+            intent(
+                "src-01-i1",
+                "Earlier unrelated narrative context ".repeat(20).as_str(),
+            ),
+            intent("src-01-i2", "The system SHALL export CSV files."),
+            intent("src-01-i3", "Later surrounding context."),
+        ];
+        let manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-excerpt-priority".to_string(),
+            sources: vec![SourceDocument {
+                id: "src-01".to_string(),
+                filename: "prd.md".to_string(),
+                stored_path: "sources/01-prd.md".to_string(),
+                format: SourceFormat::Markdown,
+                sha256: "x".to_string(),
+                byte_len: 1,
+            }],
+            guideline_documents: Vec::new(),
+            document_intents: intents,
+            ideas: Vec::new(),
+            proof: None,
+            created_tickets: Vec::new(),
+        };
+        let idea = IdeaCandidate {
+            id: "idea-1".to_string(),
+            title: "CSV export".to_string(),
+            intent: "The system SHALL export CSV files.".to_string(),
+            covers: vec!["src-01-i2".to_string()],
+            acceptance: Vec::new(),
+        };
+        let excerpt = source_excerpt_for_idea(&manifest, &idea, 120).expect("excerpt");
+        assert!(excerpt.chars().count() <= 120, "{excerpt}");
+        assert!(
+            excerpt.contains("The system SHALL export CSV files."),
+            "covered requirement must survive the budget: {excerpt}"
+        );
     }
 
     #[test]

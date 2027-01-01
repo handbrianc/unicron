@@ -27,6 +27,7 @@ pub mod audit;
 pub mod escalation;
 pub mod event;
 pub mod gate;
+pub mod host_tool;
 pub mod intent_proof;
 pub mod machine;
 pub mod memory;
@@ -35,6 +36,7 @@ pub mod openspec_fs;
 pub mod pg;
 pub mod ports;
 pub mod prd_discovery;
+pub mod preflight;
 pub mod status;
 pub mod ticket;
 pub mod time;
@@ -49,12 +51,14 @@ pub mod test_support;
 
 // Core domain surface, re-exported for downstream crates.
 pub use audit::{
-    BestPracticesAudit, KeptPieceAudit, OmissionReason, OmittedPieceAudit, PracticeAttestation,
-    PracticeAttestationStatus, QaAdherence, StepOutcome,
+    AttestationWarning, AttestationWarningKind, BestPracticesAudit, CompactAttestation,
+    KeptPieceAudit, OmissionReason, OmittedPieceAudit, PracticeAttestation,
+    PracticeAttestationStatus, QaAdherence, StepOutcome, TurnLatencySummary,
 };
 pub use escalation::{
-    DEFAULT_FAILURE_THRESHOLD, Escalation, EscalationCase, HostToolInstallRequest, escalate,
-    failing_tests, failure_loop, proposal_awaiting_approval, record_failure, resume,
+    DEFAULT_FAILURE_THRESHOLD, Escalation, EscalationCase, HostToolInstallItem,
+    HostToolInstallRequest, escalate, failing_tests, failure_loop, proposal_awaiting_approval,
+    record_failure, resume,
 };
 pub use event::{
     ActionOutcome, Actor, ActorRole, DomainEvent, EventKind, NATS_SUBJECT_PREFIX,
@@ -64,6 +68,9 @@ pub use gate::{
     GateDecider, GateKind, GateResult, GateVerdict, RuleBasedGateDecider, check_definition_of_done,
     check_definition_of_done_without_lifecycle, check_definition_of_ready, check_proposal_present,
 };
+pub use host_tool::{
+    is_valid_host_tool_name, validate_host_tool_basename, validate_host_tool_name,
+};
 pub use intent_proof::{
     ArtifactKind, ClaimArtifact, IntentClaim, IntentProofManifest, IntentProofResult,
     ProofArtifactBinding, VerifiedClaim, verify_intent_proof,
@@ -71,7 +78,8 @@ pub use intent_proof::{
 pub use machine::{TransitionError, advance};
 pub use openspec_fs::{
     ChangeArtifacts, apply_change_artifacts, change_ids_on_disk, proof_change_ids_on_disk,
-    read_change_artifacts, read_test_results, read_verification_plan, valid_change_id,
+    read_change_artifacts, read_environment_preflight, read_test_results, read_verification_plan,
+    valid_change_id,
 };
 pub use ports::{
     EscalationRecord, EscalationStore, FactoryStateStore, GatewayError, QueueError, SessionGateway,
@@ -82,16 +90,21 @@ pub use ports::{
 };
 pub use prd_discovery::{
     CreatedDiscoveryTicket, DocumentIntent, IdeaCandidate, PRD_DISCOVERY_MANIFEST,
-    PRD_DISCOVERY_ROOT, PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile,
-    PrdSourceBinding, PreparedDiscovery, SourceDocument, SourceFormat, coverage_gaps,
-    discovery_dir, draft_atomic_ideas, extract_document_intents, extract_document_text,
-    load_manifest, new_discovery_id, prepare_discovery, resolve_guideline_documents, sha256_bytes,
+    PRD_DISCOVERY_ROOT, PRD_SOURCE_EXCERPT_MAX_CHARS, PrdDiscoveryManifest,
+    PrdDiscoveryProofResult, PrdError, PrdFile, PrdSourceBinding, PreparedDiscovery,
+    SourceDocument, SourceFormat, coverage_gaps, discovery_dir, draft_atomic_ideas,
+    extract_document_intents, extract_document_text, load_manifest, new_discovery_id,
+    prepare_discovery, resolve_guideline_documents, sha256_bytes, source_excerpt_for_idea,
     valid_discovery_id, verify_prd_discovery, verify_prd_discovery_structure,
     write_discovery_source, write_manifest,
 };
+pub use preflight::{
+    EnvironmentPreflight, ProbedExecutable, command_executable, project_preflight_path,
+    read_project_preflight, write_project_preflight,
+};
 pub use status::Status;
 pub use ticket::{
-    AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, Intake, LifecycleReport,
-    OpenSpecLink, PlannedSuite, SuiteResult, SuiteStatus, TestResults, Ticket, TicketId,
-    VerificationPlan, is_repo_relative_path,
+    AtomicityVerdict, BlockInfo, BrowserVerification, BrowserVerificationStatus, FailureRecord,
+    HumanApproval, Intake, LifecycleReport, OpenSpecLink, PlannedSuite, SuiteResult, SuiteStatus,
+    TestResults, Ticket, TicketId, VerificationPlan, is_repo_relative_path,
 };

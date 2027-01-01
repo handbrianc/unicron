@@ -3,18 +3,23 @@
 //! the same [`AppServices`] operations; this module adds the HTTP semantics
 //! (status codes + structured refusal payloads).
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::multipart::Field;
 use axum::extract::{Multipart, Path, State};
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
 use unicron_core::prd_discovery::{MAX_PRD_FILE_BYTES, MAX_PRD_FILES, MAX_PRD_TOTAL_BYTES};
-use unicron_core::{Escalation, HostToolInstallRequest, PrdError, PrdFile, Status, TicketId};
+use unicron_core::{
+    Escalation, HostToolInstallItem, HostToolInstallRequest, PrdError, PrdFile, Status, TicketId,
+};
 
 use crate::dto::{
-    BoardData, MutationError, PrdDiscoveryRecordDto, ProjectData, SessionInfo, SettingsDto,
-    TicketDetail, TicketSummary, TranscriptData,
+    BoardData, MutationError, PrdDiscoveryRecordDto, ProjectData, RuntimeMetricsDto, SessionInfo,
+    SettingsDto, TicketDetail, TicketSummary, TranscriptData,
 };
 use crate::state::{self, AppServices, DASHBOARD_ACTOR};
 
@@ -44,7 +49,9 @@ impl ApiError {
             | "project_pending"
             | "no_project"
             | "wrong_project"
-            | "host_tool_install_failed" => StatusCode::CONFLICT,
+            | "host_tool_install_failed"
+            | "manual_install_required" => StatusCode::CONFLICT,
+            "unauthorized" => StatusCode::UNAUTHORIZED,
             "invalid_input"
             | "invalid_status"
             | "invalid_case"
@@ -99,6 +106,59 @@ pub async fn health() -> &'static str {
 
 pub async fn board(State(services): State<AppServices>) -> ApiResult<BoardData> {
     Ok(Json(services.board().await.map_err(ApiError::from_action)?))
+}
+
+/// Runtime observability snapshot: ticket counts, oldest non-terminal age per
+/// status, and optional queue metrics from the trigger sink.
+pub async fn metrics(State(services): State<AppServices>) -> ApiResult<RuntimeMetricsDto> {
+    let tickets =
+        services.tickets.list().await.map_err(|error| {
+            ApiError::from_action(MutationError::new("storage", error.to_string()))
+        })?;
+    let now = chrono::Utc::now();
+    let active_project = services.project.get();
+    let mut tickets_by_status: BTreeMap<String, usize> = BTreeMap::new();
+    let mut oldest_nonterminal_age_seconds_by_status: BTreeMap<String, u64> = BTreeMap::new();
+    let mut tickets_total = 0usize;
+    for ticket in &tickets {
+        let Some(active_project) = active_project.as_deref() else {
+            continue;
+        };
+        if !services.ticket_in_project(ticket, active_project) {
+            continue;
+        }
+        tickets_total += 1;
+        let status = ticket.status.to_string();
+        *tickets_by_status.entry(status.clone()).or_insert(0) += 1;
+        if matches!(ticket.status, Status::Done | Status::Blocked) {
+            continue;
+        }
+        let age_seconds = now
+            .signed_duration_since(ticket.updated_at)
+            .num_seconds()
+            .max(0) as u64;
+        oldest_nonterminal_age_seconds_by_status
+            .entry(status)
+            .and_modify(|oldest| *oldest = (*oldest).max(age_seconds))
+            .or_insert(age_seconds);
+    }
+    let queue = match services.triggers.as_ref() {
+        Some(sink) => sink
+            .queue_metrics()
+            .await
+            .map_err(|error| ApiError::from_action(MutationError::internal(error)))?,
+        None => None,
+    };
+    Ok(Json(RuntimeMetricsDto {
+        active_project: active_project
+            .as_ref()
+            .map(|project| project.to_string_lossy().into_owned()),
+        generated_at: now.to_rfc3339(),
+        tickets_total,
+        tickets_by_status,
+        oldest_nonterminal_age_seconds_by_status,
+        queue,
+    }))
 }
 
 /// The persisted instance settings (design D1).
@@ -278,6 +338,76 @@ pub async fn approve(
     ))
 }
 
+fn bearer_credential(headers: &HeaderMap) -> Option<&str> {
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .trim();
+    let (scheme, credential) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !credential.trim().is_empty())
+        .then_some(credential.trim())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserVerificationRequest {
+    /// `manual_smoke_passed` or `waived`.
+    pub status: String,
+    pub summary: String,
+    #[serde(default)]
+    pub evidence_path: Option<String>,
+    #[serde(default)]
+    pub waiver_reason: Option<String>,
+}
+
+/// Record a human-only browser-verification decision (manual smoke sign-off
+/// or waiver) for a browser-facing ticket. Never accepted from agents.
+pub async fn record_browser_verification(
+    State(services): State<AppServices>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<BrowserVerificationRequest>,
+) -> ApiResult<TicketSummary> {
+    let id = parse_ticket_id(&id)?;
+    let credential = bearer_credential(&headers).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            MutationError::new(
+                "unauthorized",
+                "human authorization required: send Authorization: Bearer <credential>",
+            ),
+        )
+    })?;
+    let recorded_by = services
+        .authorize_human_action(credential)
+        .map_err(ApiError::from_action)?;
+    let status = match request.status.as_str() {
+        "manual_smoke_passed" => unicron_core::BrowserVerificationStatus::ManualSmokePassed,
+        "waived" => unicron_core::BrowserVerificationStatus::Waived,
+        other => {
+            return Err(ApiError::from_action(MutationError::new(
+                "invalid_input",
+                format!(
+                    "unknown browser verification status `{other}`; expected `manual_smoke_passed` or `waived`"
+                ),
+            )));
+        }
+    };
+    Ok(Json(
+        services
+            .record_browser_verification(
+                id,
+                &recorded_by,
+                status,
+                &request.summary,
+                request.evidence_path.as_deref(),
+                request.waiver_reason.as_deref(),
+            )
+            .await
+            .map_err(ApiError::from_action)?,
+    ))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct EscalateRequest {
     /// Escalation case slug (snake_case, e.g. `failing_tests`).
@@ -285,10 +415,14 @@ pub struct EscalateRequest {
     pub reason: String,
     #[serde(default)]
     pub evidence: Vec<String>,
-    /// Typed host tool installation request for the
+    /// Legacy typed host tool installation request for the
     /// `host_tool_installation` case (tests/machine callers).
     #[serde(default)]
     pub host_tool: Option<HostToolInstallRequest>,
+    /// Summarized list of identified missing host executables with their
+    /// install plans or manual guidance for the `host_tool_installation` case.
+    #[serde(default)]
+    pub host_tools: Vec<HostToolInstallItem>,
 }
 
 pub async fn escalate(
@@ -309,11 +443,21 @@ pub async fn escalate(
             "escalation reason must not be empty",
         )));
     }
+    let mut host_tools = request.host_tools;
+    if host_tools.is_empty()
+        && let Some(request) = request.host_tool.as_ref()
+    {
+        host_tools.push(HostToolInstallItem::planned(
+            request.tool.clone(),
+            request.clone(),
+        ));
+    }
     let escalation = Escalation {
         case,
         reason: request.reason,
         evidence: request.evidence,
         host_tool: request.host_tool,
+        host_tools,
     };
     Ok(Json(
         services

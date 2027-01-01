@@ -8,7 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::ticket::{VerificationPlan, is_repo_relative_path};
+use crate::preflight::EnvironmentPreflight;
+use crate::ticket::{BrowserVerification, VerificationPlan, is_repo_relative_path};
 use crate::{Actor, TestResults, Ticket};
 
 /// Change ids that cannot escape the changes directory: non-empty, no path
@@ -41,6 +42,10 @@ pub struct ChangeArtifacts {
     /// The planned verification capability — `verification-plan.json` — the
     /// Definition of Ready's runnable-capability evidence.
     pub verification_plan: Option<VerificationPlan>,
+    /// The canonical execution-environment preflight —
+    /// `environment-preflight.json` — shared across roles and consumed by the
+    /// Definition of Ready gate.
+    pub environment_preflight: Option<EnvironmentPreflight>,
 }
 
 impl ChangeArtifacts {
@@ -221,6 +226,7 @@ pub fn rebase_test_results(results: &mut TestResults, change_id: &str, change_di
     for suite in [
         &mut results.unit,
         &mut results.integration,
+        &mut results.host_e2e,
         &mut results.e2e,
     ]
     .into_iter()
@@ -232,6 +238,22 @@ pub fn rebase_test_results(results: &mut TestResults, change_id: &str, change_di
         if let Some(path) = &mut suite.output_ref {
             *path = rebase_change_path(change_id, change_dir, path);
         }
+        if let Some(path) = &mut suite.browser_runner_evidence {
+            *path = rebase_change_path(change_id, change_dir, path);
+        }
+    }
+}
+
+/// Rebase a recorded human browser-verification evidence path when the
+/// linked change's evidence directory moves into the archive. A waiver has no
+/// evidence path; paths elsewhere in the project remain unchanged.
+pub fn rebase_browser_verification(
+    verification: &mut BrowserVerification,
+    change_id: &str,
+    change_dir: &Path,
+) {
+    if let Some(path) = &mut verification.evidence_path {
+        *path = rebase_change_path(change_id, change_dir, path);
     }
 }
 
@@ -267,6 +289,25 @@ pub fn read_verification_plan(project_root: &Path, change_id: &str) -> Option<Ve
     let path = project_root.join(dir).join("verification-plan.json");
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+/// The canonical execution-environment preflight a change records
+/// (`openspec/changes/<id>/environment-preflight.json`). A missing or
+/// malformed file is `None`: the DoR gate then reports the preflight criterion
+/// as unmet instead of guessing.
+pub fn read_environment_preflight(
+    project_root: &Path,
+    change_id: &str,
+) -> Option<EnvironmentPreflight> {
+    if !valid_change_id(change_id) {
+        return None;
+    }
+    let dir =
+        resolve_change_dir_for_artifact(project_root, change_id, "environment-preflight.json")
+            .ok()??;
+    let path = project_root.join(dir).join("environment-preflight.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    EnvironmentPreflight::parse(&raw).ok()
 }
 
 /// The change ids currently on disk under `<root>/openspec/changes` — the
@@ -450,12 +491,15 @@ pub fn read_change_artifacts(project_root: &Path, change_id: &str) -> ChangeArti
     let current_state_doc = read("design.md").or_else(|| read("design-notes.md"));
     let verification_plan = read("verification-plan.json")
         .and_then(|raw| serde_json::from_str::<VerificationPlan>(&raw).ok());
+    let environment_preflight =
+        read("environment-preflight.json").and_then(|raw| EnvironmentPreflight::parse(&raw).ok());
     ChangeArtifacts {
         proposal,
         supplemental_docs,
         breakdown,
         current_state_doc,
         verification_plan,
+        environment_preflight,
     }
 }
 
@@ -486,6 +530,12 @@ pub fn apply_change_artifacts(ticket: &mut Ticket, change_id: &str, artifacts: &
     }
     if let Some(plan) = &artifacts.verification_plan {
         ticket.attach_verification_plan(plan.clone());
+    }
+    if let Some(preflight) = &artifacts.environment_preflight {
+        ticket.attach_environment_preflight(preflight.clone());
+    } else if ticket.environment_preflight.is_some() {
+        ticket.environment_preflight = None;
+        ticket.updated_at = crate::time::now();
     }
 }
 
@@ -675,7 +725,7 @@ mod tests {
         fs::write(archive.join("evidence/unit.log"), "pass").unwrap();
         fs::write(
             archive.join("test-results.json"),
-            r#"{"unit":{"passed":true,"summary":"pass","evidence":["tests/unit.rs","openspec/changes/draft/evidence/unit.log","openspec/changes/draft-other/evidence/no.log","openspec/changes/draft/../bad"],"output_ref":"openspec/changes/draft/evidence/unit.log"}}"#,
+            r#"{"unit":{"passed":true,"summary":"pass","evidence":["tests/unit.rs","openspec/changes/draft/evidence/unit.log","openspec/changes/draft-other/evidence/no.log","openspec/changes/draft/../bad"],"output_ref":"openspec/changes/draft/evidence/unit.log"},"e2e":{"passed":true,"summary":"pass","evidence":["openspec/changes/draft/evidence/e2e.log"],"output_ref":"openspec/changes/draft/evidence/e2e.log","browser_engine":"chromium","browser_runner_evidence":"openspec/changes/draft/evidence/browser-runner.log"}}"#,
         )
         .unwrap();
 
@@ -693,6 +743,15 @@ mod tests {
         assert_eq!(unit.evidence[3], "openspec/changes/draft/../bad");
         assert_eq!(unit.output_ref.as_deref(), Some(unit.evidence[1].as_str()));
         assert!(dir.path().join(unit.output_ref.unwrap()).is_file());
+        let e2e = results.e2e.unwrap();
+        assert_eq!(
+            e2e.browser_runner_evidence.as_deref(),
+            Some("openspec/changes/archive/2026-12-23-draft/evidence/browser-runner.log")
+        );
+        assert_eq!(
+            e2e.evidence[0],
+            "openspec/changes/archive/2026-12-23-draft/evidence/e2e.log"
+        );
         assert_eq!(
             read_change_artifacts(dir.path(), "draft")
                 .proposal
@@ -935,6 +994,58 @@ mod tests {
         let mut ticket = Ticket::new("an idea");
         apply_change_artifacts(&mut ticket, "draft", &artifacts);
         assert_eq!(ticket.verification_plan.as_ref(), Some(plan));
+    }
+
+    #[test]
+    fn preflight_is_read_attached_and_cleared_when_malformed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let preflight_json = r#"{
+            "schema": 1,
+            "environment": "linux container with cargo",
+            "tools": [
+                {"name":"cargo","available":true,"path":"/usr/bin/cargo","version":"1.97","probe_command":"cargo --version","exit_code":0}
+            ],
+            "missing_required": []
+        }"#;
+        temp_change(
+            dir.path(),
+            "draft",
+            &[
+                ("proposal.md", "INVEST: one deliverable"),
+                ("environment-preflight.json", preflight_json),
+            ],
+        );
+        let preflight = read_environment_preflight(dir.path(), "draft").expect("preflight read");
+        assert_eq!(preflight.schema, "1");
+        assert!(preflight.is_available("cargo"));
+        let artifacts = read_change_artifacts(dir.path(), "draft");
+        assert_eq!(
+            artifacts.environment_preflight.as_ref(),
+            Some(&preflight),
+            "change artifacts carry the parsed preflight"
+        );
+
+        let mut ticket = Ticket::new("an idea");
+        apply_change_artifacts(&mut ticket, "draft", &artifacts);
+        assert_eq!(ticket.environment_preflight.as_ref(), Some(&preflight));
+
+        assert!(read_environment_preflight(dir.path(), "ghost").is_none());
+        assert!(read_environment_preflight(dir.path(), "../escape").is_none());
+
+        fs::write(
+            dir.path()
+                .join("openspec/changes/draft/environment-preflight.json"),
+            "{not json",
+        )
+        .unwrap();
+        assert!(read_environment_preflight(dir.path(), "draft").is_none());
+        let artifacts = read_change_artifacts(dir.path(), "draft");
+        assert!(artifacts.environment_preflight.is_none());
+        apply_change_artifacts(&mut ticket, "draft", &artifacts);
+        assert!(
+            ticket.environment_preflight.is_none(),
+            "a malformed preflight clears stale preflight input"
+        );
     }
 
     #[test]

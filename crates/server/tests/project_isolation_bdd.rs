@@ -142,6 +142,7 @@ fn build_services(
     let triggers: Arc<dyn TriggerSink> = sink;
     AppServices {
         tickets: Arc::new(InMemoryTicketRepository::new()),
+        human_actions: Default::default(),
         sessions,
         session_store: Arc::new(InMemorySessionStore::new()),
         transcripts: Arc::new(InMemoryTranscriptStore::new()),

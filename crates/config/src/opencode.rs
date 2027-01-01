@@ -52,6 +52,24 @@ pub const ENV_OPENCODE_SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
 /// OpenCode server (a spawned one gets unicron's own credentials).
 pub const ENV_OPENCODE_USERNAME: &str = "OPENCODE_USERNAME";
 
+/// Environment variable carrying human-only authorization grants for browser
+/// verification sign-off/waiver actions. The server reads it for the dashboard
+/// but it must never reach the agent-accessible OpenCode server process.
+pub const ENV_HUMAN_CREDENTIALS: &str = "UNICRON_HUMAN_CREDENTIALS";
+
+/// All environment variables that hold human-only authorization credentials
+/// and therefore must be removed from any spawned child process (agent,
+/// OpenCode, host tool, or shell) that could run alongside an agent.
+pub const HUMAN_CREDENTIAL_ENV_VARS: &[&str] = &[ENV_HUMAN_CREDENTIALS];
+
+/// Remove human-only authorization credentials from a child command's
+/// environment before spawning it.
+pub fn strip_human_credentials(command: &mut Command) {
+    for variable in HUMAN_CREDENTIAL_ENV_VARS {
+        command.env_remove(variable);
+    }
+}
+
 /// The basic-auth username used when [`ENV_OPENCODE_USERNAME`] is unset —
 /// OpenCode v2's own default.
 pub const DEFAULT_OPENCODE_USERNAME: &str = "opencode";
@@ -259,7 +277,8 @@ pub fn ensure_opencode_with(
     // generated one), so the server unicron talks to is never one whose
     // password nobody knows.
     let password = spawn_password(env_password);
-    let mut child = match Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .current_dir(&neutral_dir)
         .args([
             "serve",
@@ -268,9 +287,11 @@ pub fn ensure_opencode_with(
             "--port",
             port.as_str(),
         ])
-        .env(ENV_OPENCODE_PASSWORD, &password)
-        .spawn()
-    {
+        .env(ENV_OPENCODE_PASSWORD, &password);
+    // Role sessions run on the agent-accessible OpenCode server; human-only
+    // sign-off/waiver credentials must stay in the server process only.
+    strip_human_credentials(&mut command);
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             return ProvisionedOpenCode {
@@ -732,6 +753,23 @@ mod tests {
         assert_eq!(
             resolve_executable("./tools/opencode").unwrap(),
             std::env::current_dir().unwrap().join("./tools/opencode")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_command_environment_omits_human_credentials() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "printf '%s' \"${UNICRON_HUMAN_CREDENTIALS:-absent}\""])
+            .env(ENV_HUMAN_CREDENTIALS, "operator-secret");
+        strip_human_credentials(&mut command);
+        let output = command.output().expect("run sh");
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "absent",
+            "human authorization credentials must be removed from the spawned command environment"
         );
     }
 

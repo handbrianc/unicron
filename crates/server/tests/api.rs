@@ -338,6 +338,7 @@ fn project_app_with_host_tools(
         bootstrap.clone();
     let services = AppServices {
         tickets: Arc::new(InMemoryTicketRepository::new()),
+        human_actions: Default::default(),
         sessions: Arc::new(InMemorySessionGateway::new()),
         session_store: Arc::new(InMemorySessionStore::new()),
         transcripts: transcripts.clone(),
@@ -403,6 +404,20 @@ fn write_project(dir: &Path) {
         }"#,
     )
     .unwrap();
+    std::fs::write(
+        prepared.join("environment-preflight.json"),
+        r#"{
+            "schema": 1,
+            "environment": "execution environment probed: rust toolchain runnable",
+            "tools": [
+                {"name": "cargo", "available": true, "path": "/usr/bin/cargo",
+                 "version": "1.97.0", "probe_command": "cargo --version",
+                 "exit_code": 0, "probe_output": "cargo 1.97.0"}
+            ],
+            "missing_required": []
+        }"#,
+    )
+    .unwrap();
 
     let empty = dir.join("openspec/changes/empty-change");
     std::fs::create_dir_all(&empty).unwrap();
@@ -427,17 +442,26 @@ async fn get(app: &TestApp, uri: &str) -> (StatusCode, Value) {
 }
 
 async fn post(app: &TestApp, uri: &str, body: Value) -> (StatusCode, Value) {
+    post_with_bearer(app, uri, body, None).await
+}
+
+async fn post_with_bearer(
+    app: &TestApp,
+    uri: &str,
+    body: Value,
+    bearer: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(bearer) = bearer {
+        builder = builder.header("authorization", format!("Bearer {bearer}"));
+    }
     let response = app
         .router
         .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(uri)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(builder.body(Body::from(body.to_string())).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -632,6 +656,33 @@ async fn create_raw_idea_and_gate_refusal_payload() {
     let (status, board) = get(&app, "/api/board").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(board["tickets"][0]["status"], "idea");
+}
+
+#[tokio::test]
+async fn board_marks_ticket_active_while_server_side_work_runs() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+
+    let (status, ticket) = post(&app, "/api/tickets", json!({"title": "lifecycle work"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let ticket_id = id.parse().expect("ticket uuid");
+
+    // No generating session exists, but the ticket has server-side lifecycle
+    // work in progress (the final-status window where it looks stuck).
+    assert!(app.services.registry.set_ticket_working(ticket_id, true));
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(board["tickets"][0]["id"], id);
+    assert_eq!(
+        board["tickets"][0]["active"], true,
+        "working ticket must carry the active-work indicator: {board}"
+    );
+
+    assert!(app.services.registry.set_ticket_working(ticket_id, false));
+    let (status, board) = get(&app, "/api/board").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(board["tickets"][0]["active"], false, "{board}");
 }
 
 #[tokio::test]
@@ -1056,6 +1107,123 @@ impl unicron_server::hosttools::HostToolBackend for FakeHostTools {
     }
 }
 
+/// Scripted host-tool backend for multi-tool approval tests: records every
+/// install call and returns a configured outcome per tool.
+#[derive(Clone)]
+enum ScriptedInstallOutcome {
+    Success {
+        message: String,
+        output: String,
+    },
+    Failure {
+        message: String,
+        output: String,
+        credentials_required: bool,
+    },
+    Error(String),
+}
+
+impl ScriptedInstallOutcome {
+    fn success(message: &str, output: &str) -> Self {
+        Self::Success {
+            message: message.to_string(),
+            output: output.to_string(),
+        }
+    }
+
+    fn failure(message: &str, output: &str, credentials_required: bool) -> Self {
+        Self::Failure {
+            message: message.to_string(),
+            output: output.to_string(),
+            credentials_required,
+        }
+    }
+}
+
+struct ScriptedHostTools {
+    installs: Mutex<Vec<(String, Option<String>)>>,
+    outcomes: std::collections::HashMap<String, ScriptedInstallOutcome>,
+}
+
+impl ScriptedHostTools {
+    fn new(outcomes: Vec<(&str, ScriptedInstallOutcome)>) -> Arc<Self> {
+        Arc::new(Self {
+            installs: Mutex::new(Vec::new()),
+            outcomes: outcomes
+                .into_iter()
+                .map(|(tool, outcome)| (tool.to_string(), outcome))
+                .collect(),
+        })
+    }
+
+    fn installs(&self) -> Vec<(String, Option<String>)> {
+        self.installs.lock().unwrap().clone()
+    }
+}
+
+impl unicron_server::hosttools::HostToolBackend for ScriptedHostTools {
+    fn probe<'a>(
+        &'a self,
+        tool: &'a str,
+    ) -> BoxFuture<'a, Result<unicron_server::hosttools::HostProbe, String>> {
+        Box::pin(async move { Err(format!("unexpected probe of {tool} in approval test")) })
+    }
+
+    fn run<'a>(
+        &'a self,
+        tool: &'a str,
+        _args: Vec<String>,
+        _cwd: PathBuf,
+    ) -> BoxFuture<'a, Result<unicron_server::hosttools::HostRunResult, String>> {
+        Box::pin(async move { Err(format!("unexpected run of {tool} in approval test")) })
+    }
+
+    fn install<'a>(
+        &'a self,
+        tool: &'a str,
+        password: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<unicron_server::hosttools::HostInstallResult, String>> {
+        Box::pin(async move {
+            self.installs
+                .lock()
+                .unwrap()
+                .push((tool.to_string(), password.map(str::to_string)));
+            let outcome = self.outcomes.get(tool).cloned().unwrap_or_else(|| {
+                ScriptedInstallOutcome::Error(format!(
+                    "unexpected install of `{tool}` in approval test"
+                ))
+            });
+            match outcome {
+                ScriptedInstallOutcome::Success { message, output } => {
+                    Ok(unicron_server::hosttools::HostInstallResult {
+                        tool: tool.to_string(),
+                        success: true,
+                        output,
+                        message,
+                        available: true,
+                        plan: None,
+                        credentials_required: false,
+                    })
+                }
+                ScriptedInstallOutcome::Failure {
+                    message,
+                    output,
+                    credentials_required,
+                } => Ok(unicron_server::hosttools::HostInstallResult {
+                    tool: tool.to_string(),
+                    success: false,
+                    output,
+                    message,
+                    available: false,
+                    plan: None,
+                    credentials_required,
+                }),
+                ScriptedInstallOutcome::Error(message) => Err(message),
+            }
+        })
+    }
+}
+
 #[tokio::test]
 async fn host_tool_installation_approval_uses_password_once_and_resumes() {
     let (_dir, project) = tmp_project();
@@ -1095,6 +1263,10 @@ async fn host_tool_installation_approval_uses_password_once_and_resumes() {
         blocked["blocked"]["host_tool"]["install_command"],
         "sudo apt-get install -y --no-install-recommends zip"
     );
+    // The legacy request also appears as one planned item in the summarized
+    // list so the board renders the list shape.
+    assert_eq!(blocked["blocked"]["host_tools"][0]["tool"], "zip");
+    assert_eq!(blocked["blocked"]["host_tools"][0]["plan"]["tool"], "zip");
 
     // A missing password fails (or asks for credentials) and leaves the
     // ticket blocked; the response never contains a password.
@@ -1170,6 +1342,375 @@ async fn host_tool_installation_approval_uses_password_once_and_resumes() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
     assert_eq!(refusal["code"], "invalid_state");
+}
+
+fn host_tool_plan(tool: &str, sudo_required: bool) -> Value {
+    json!({
+        "tool": tool,
+        "package_manager": "apt-get",
+        "packages": [tool],
+        "install_command": format!(
+            "{}apt-get install -y --no-install-recommends {tool}",
+            if sudo_required { "sudo " } else { "" }
+        ),
+        "requires_approval": true,
+        "sudo_required": sudo_required,
+    })
+}
+
+#[tokio::test]
+async fn host_tool_approval_installs_planned_tools_in_order_and_resumes() {
+    let (_dir, project) = tmp_project();
+    let backend = ScriptedHostTools::new(vec![
+        (
+            "zip",
+            ScriptedInstallOutcome::success("installed host tool `zip`", "Setting up zip ..."),
+        ),
+        (
+            "tar",
+            ScriptedInstallOutcome::success("installed host tool `tar`", "Setting up tar ..."),
+        ),
+    ]);
+    let (app, _) =
+        project_app_with_host_tools(Some(project), None, "http://127.0.0.1:1", backend.clone());
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "needs zip and tar"})).await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let host_tools = json!([
+        {"tool": "zip", "plan": host_tool_plan("zip", true)},
+        {"tool": "tar", "plan": host_tool_plan("tar", true)}
+    ]);
+    let (status, blocked) = post(
+        &app,
+        &format!("/api/tickets/{id}/escalate"),
+        json!({
+            "case": "host_tool_installation",
+            "reason": "missing host tools `zip` and `tar` request permission to install on the host",
+            "evidence": ["host-tool:zip", "host-tool:tar"],
+            "host_tools": host_tools,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+    assert_eq!(blocked["status"], "blocked");
+    let items = blocked["blocked"]["host_tools"]
+        .as_array()
+        .expect("host_tools list");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["tool"], "zip");
+    assert_eq!(items[0]["plan"]["package_manager"], "apt-get");
+    assert_eq!(
+        items[0]["plan"]["install_command"],
+        "sudo apt-get install -y --no-install-recommends zip"
+    );
+    assert_eq!(items[1]["tool"], "tar");
+    assert!(blocked["blocked"]["host_tool"].is_null(), "{blocked}");
+
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["blocked"]["host_tools"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["blocked"]["host_tools"][1]["tool"], "tar");
+
+    let (status, resumed) = post(
+        &app,
+        &format!("/api/tickets/{id}/host-tool/approve"),
+        json!({"sudo_password": "batch-secret", "approved_by": "operator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["status"], "idea");
+    assert!(resumed["blocked"].is_null(), "{resumed}");
+    assert_eq!(
+        backend.installs(),
+        vec![
+            ("zip".to_string(), Some("batch-secret".to_string())),
+            ("tar".to_string(), Some("batch-secret".to_string())),
+        ]
+    );
+    let stored = app
+        .services
+        .tickets
+        .get(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let serialized = serde_json::to_string(&stored).unwrap();
+    assert!(!serialized.contains("batch-secret"), "{serialized}");
+    assert!(!resumed.to_string().contains("batch-secret"), "{resumed}");
+}
+
+#[tokio::test]
+async fn host_tool_approval_collects_batch_failures_and_prefers_credentials_code() {
+    let (_dir, project) = tmp_project();
+    let backend = ScriptedHostTools::new(vec![
+        (
+            "zip",
+            ScriptedInstallOutcome::success("installed host tool `zip`", ""),
+        ),
+        (
+            "tar",
+            ScriptedInstallOutcome::failure(
+                "sudo credentials are required to install host tool `tar`",
+                "sudo: a password is required",
+                true,
+            ),
+        ),
+        (
+            "fd",
+            ScriptedInstallOutcome::failure(
+                "failed to install host tool `fd`",
+                "package `fd` was not found",
+                false,
+            ),
+        ),
+    ]);
+    let (app, _) =
+        project_app_with_host_tools(Some(project), None, "http://127.0.0.1:1", backend.clone());
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "needs three tools"})).await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let (status, blocked) = post(
+        &app,
+        &format!("/api/tickets/{id}/escalate"),
+        json!({
+            "case": "host_tool_installation",
+            "reason": "missing host tools request permission to install on the host",
+            "host_tools": [
+                {"tool": "zip", "plan": host_tool_plan("zip", true)},
+                {"tool": "tar", "plan": host_tool_plan("tar", true)},
+                {"tool": "fd", "plan": host_tool_plan("fd", true)}
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+
+    let (status, refusal) = post(
+        &app,
+        &format!("/api/tickets/{id}/host-tool/approve"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+    assert_eq!(refusal["code"], "sudo_credentials_required");
+    let message = refusal["message"].as_str().unwrap();
+    assert!(message.contains("`tar`"), "{refusal}");
+    assert!(
+        message.contains("sudo credentials are required"),
+        "{refusal}"
+    );
+    assert!(message.contains("`fd`"), "{refusal}");
+    assert!(message.contains("package `fd` was not found"), "{refusal}");
+    assert_eq!(
+        backend.installs(),
+        vec![
+            ("zip".to_string(), None),
+            ("tar".to_string(), None),
+            ("fd".to_string(), None),
+        ]
+    );
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["status"], "blocked");
+    assert_eq!(detail["blocked"]["host_tools"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn host_tool_approval_redacts_batch_password_and_never_persists_it() {
+    let (_dir, project) = tmp_project();
+    let secret = "batch-secret";
+    let backend = ScriptedHostTools::new(vec![
+        (
+            "zip",
+            ScriptedInstallOutcome::failure(
+                &format!("installing `zip` failed because {secret} was rejected"),
+                &format!("sudo: {secret} rejected"),
+                false,
+            ),
+        ),
+        (
+            "tar",
+            ScriptedInstallOutcome::success("installed host tool `tar`", "Setting up tar ..."),
+        ),
+    ]);
+    let (app, _) =
+        project_app_with_host_tools(Some(project), None, "http://127.0.0.1:1", backend.clone());
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "needs zip and tar"})).await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let (status, blocked) = post(
+        &app,
+        &format!("/api/tickets/{id}/escalate"),
+        json!({
+            "case": "host_tool_installation",
+            "reason": "missing host tools request permission to install on the host",
+            "host_tools": [
+                {"tool": "zip", "plan": host_tool_plan("zip", true)},
+                {"tool": "tar", "plan": host_tool_plan("tar", true)}
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+
+    let (status, refusal) = post(
+        &app,
+        &format!("/api/tickets/{id}/host-tool/approve"),
+        json!({"sudo_password": secret}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["code"], "host_tool_install_failed");
+    let message = refusal["message"].as_str().unwrap();
+    assert!(message.contains("`zip`"), "{refusal}");
+    assert!(message.contains("[redacted]"), "{refusal}");
+    assert!(message.contains("sudo: [redacted] rejected"), "{refusal}");
+    assert!(!refusal.to_string().contains(secret), "{refusal}");
+    assert_eq!(
+        backend.installs(),
+        vec![
+            ("zip".to_string(), Some(secret.to_string())),
+            ("tar".to_string(), Some(secret.to_string())),
+        ]
+    );
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["status"], "blocked");
+    assert!(!detail.to_string().contains(secret));
+    let stored = app
+        .services
+        .tickets
+        .get(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let serialized = serde_json::to_string(&stored).unwrap();
+    assert!(!serialized.contains(secret), "{serialized}");
+}
+
+#[tokio::test]
+async fn host_tool_approval_manual_only_requires_manual_install_and_stays_blocked() {
+    let (_dir, project) = tmp_project();
+    let backend = ScriptedHostTools::new(Vec::new());
+    let (app, _) =
+        project_app_with_host_tools(Some(project), None, "http://127.0.0.1:1", backend.clone());
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "needs manual tools"})).await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let guidance = "install `ripgrep` manually or provide it on the host PATH";
+    let fd_guidance = "cargo install fd-find on the host";
+    let (status, blocked) = post(
+        &app,
+        &format!("/api/tickets/{id}/escalate"),
+        json!({
+            "case": "host_tool_installation",
+            "reason": "missing host tools request permission to install on the host",
+            "host_tools": [
+                {"tool": "ripgrep", "manual_guidance": guidance},
+                {"tool": "fd", "manual_guidance": fd_guidance}
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+    assert_eq!(
+        blocked["blocked"]["host_tools"].as_array().unwrap().len(),
+        2
+    );
+
+    let (status, refusal) = post(
+        &app,
+        &format!("/api/tickets/{id}/host-tool/approve"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["code"], "manual_install_required");
+    let message = refusal["message"].as_str().unwrap();
+    assert!(message.contains("ripgrep"), "{refusal}");
+    assert!(message.contains(guidance), "{refusal}");
+    assert!(message.contains("fd"), "{refusal}");
+    assert!(message.contains(fd_guidance), "{refusal}");
+    assert!(backend.installs().is_empty());
+
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["status"], "blocked");
+    let items = detail["blocked"]["host_tools"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["tool"], "ripgrep");
+    assert_eq!(items[0]["manual_guidance"], guidance);
+    assert!(items[0]["plan"].is_null(), "{detail}");
+    assert_eq!(items[1]["tool"], "fd");
+    assert_eq!(items[1]["manual_guidance"], fd_guidance);
+}
+
+#[tokio::test]
+async fn host_tool_approval_mixed_list_installs_plans_and_keeps_remaining_manual_items() {
+    let (_dir, project) = tmp_project();
+    let secret = "mixed-secret";
+    let backend = ScriptedHostTools::new(vec![(
+        "zip",
+        ScriptedInstallOutcome::success("installed host tool `zip`", "Setting up zip ..."),
+    )]);
+    let (app, _) =
+        project_app_with_host_tools(Some(project), None, "http://127.0.0.1:1", backend.clone());
+    let (_, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "needs zip and ripgrep"}),
+    )
+    .await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+    let guidance = "install `ripgrep` manually or provide it on the host PATH";
+    let (status, blocked) = post(
+        &app,
+        &format!("/api/tickets/{id}/escalate"),
+        json!({
+            "case": "host_tool_installation",
+            "reason": "missing host tools `zip` and `ripgrep` request permission to install on the host",
+            "host_tools": [
+                {"tool": "zip", "plan": host_tool_plan("zip", true)},
+                {"tool": "ripgrep", "manual_guidance": guidance}
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+
+    let (status, refusal) = post(
+        &app,
+        &format!("/api/tickets/{id}/host-tool/approve"),
+        json!({"sudo_password": secret}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["code"], "manual_install_required");
+    let message = refusal["message"].as_str().unwrap();
+    assert!(message.contains("ripgrep"), "{refusal}");
+    assert!(message.contains(guidance), "{refusal}");
+    assert!(!refusal.to_string().contains(secret), "{refusal}");
+    assert_eq!(
+        backend.installs(),
+        vec![("zip".to_string(), Some(secret.to_string()))]
+    );
+
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["status"], "blocked");
+    assert_eq!(detail["blocked"]["case"], "host_tool_installation");
+    assert_eq!(detail["blocked"]["prior_status"], "idea");
+    assert!(detail["blocked"]["host_tool"].is_null(), "{detail}");
+    let items = detail["blocked"]["host_tools"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["tool"], "ripgrep");
+    assert_eq!(items[0]["manual_guidance"], guidance);
+    assert!(items[0]["plan"].is_null(), "{detail}");
+    let reason = detail["blocked"]["reason"].as_str().unwrap();
+    assert!(reason.contains("ripgrep"), "{detail}");
+    assert!(reason.contains(guidance), "{detail}");
+    assert!(!detail.to_string().contains(secret));
+
+    let stored = app
+        .services
+        .tickets
+        .get(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let serialized = serde_json::to_string(&stored).unwrap();
+    assert!(!serialized.contains(secret), "{serialized}");
 }
 
 #[tokio::test]
@@ -2354,6 +2895,7 @@ async fn a_storage_failure_between_read_and_publish_emits_no_trigger() {
     let sink = Arc::new(RecordingSink::default());
     let services = AppServices {
         tickets: repo.clone(),
+        human_actions: Default::default(),
         sessions: Arc::new(InMemorySessionGateway::new()),
         session_store: Arc::new(InMemorySessionStore::new()),
         transcripts: Arc::new(InMemoryTranscriptStore::new()),
@@ -3881,6 +4423,7 @@ async fn a_failed_persistence_can_be_retried_even_if_it_committed() {
         });
         let services = AppServices {
             tickets: Arc::new(InMemoryTicketRepository::new()),
+            human_actions: Default::default(),
             sessions: Arc::new(InMemorySessionGateway::new()),
             session_store: Arc::new(InMemorySessionStore::new()),
             transcripts: Arc::new(InMemoryTranscriptStore::new()),
@@ -3966,6 +4509,7 @@ async fn a_resumed_create_preserves_the_folder_when_bootstrap_fails() {
         let bootstrap = Arc::new(TestBootstrap::default());
         let services = AppServices {
             tickets: Arc::new(InMemoryTicketRepository::new()),
+            human_actions: Default::default(),
             sessions: Arc::new(InMemorySessionGateway::new()),
             session_store: Arc::new(InMemorySessionStore::new()),
             transcripts: Arc::new(InMemoryTranscriptStore::new()),
@@ -4044,6 +4588,7 @@ async fn a_resumed_create_preserves_the_folder_when_bootstrap_fails() {
 fn restarted_services(app: &TestApp) -> AppServices {
     AppServices {
         tickets: app.services.tickets.clone(),
+        human_actions: Default::default(),
         sessions: app.services.sessions.clone(),
         session_store: app.services.session_store.clone(),
         transcripts: app.services.transcripts.clone(),
@@ -4426,7 +4971,7 @@ async fn ticket_detail_exposes_verification_plan_lifecycle_and_honest_suite_fiel
     );
     assert_eq!(
         detail["verification_plan"]["unit"]["evidence"],
-        "unit command dry-run confirmed in the execution environment"
+        "unit command dry-run confirmed in the execution environment (environment-preflight.json)"
     );
     assert!(
         detail["verification_plan"]["environment"]
@@ -5269,4 +5814,929 @@ async fn non_terminal_save_does_not_finalize_sessions() {
     assert!(app.transcripts.read(&session_id).await.unwrap().is_empty());
 
     server.abort();
+}
+
+/// Writes a browser-facing OpenSpec change fixture with a verification plan
+/// (distinct host/browser E2E suites) and a canonical environment preflight.
+fn write_browser_facing_change(project: &Path, change_id: &str) {
+    let change = project.join("openspec/changes").join(change_id);
+    std::fs::create_dir_all(&change).unwrap();
+    std::fs::write(
+        change.join("proposal.md"),
+        "# Proposal\n\nbrowser-facing change\n",
+    )
+    .unwrap();
+    std::fs::write(change.join("tasks.md"), "- [ ] Browser-facing work\n").unwrap();
+    std::fs::write(
+        change.join("design.md"),
+        "# Design\n\nbrowser-facing design\n",
+    )
+    .unwrap();
+    std::fs::write(
+        change.join("verification-plan.json"),
+        r#"{
+            "browser_facing": true,
+            "unit": {
+                "command": "cargo test --lib",
+                "runnable": true,
+                "evidence": "unit capability cites environment-preflight.json",
+                "test_paths": ["tests/unit.rs"]
+            },
+            "integration": {
+                "command": "cargo test --test integration",
+                "runnable": true,
+                "evidence": "integration capability cites environment-preflight.json",
+                "test_paths": ["tests/integration.rs"]
+            },
+            "host_e2e": {
+                "command": "cargo test --test host",
+                "runnable": true,
+                "evidence": "host E2E capability cites environment-preflight.json",
+                "test_paths": ["tests/host.rs"]
+            },
+            "e2e": {
+                "command": "cargo test --test browser",
+                "runnable": true,
+                "evidence": "browser E2E capability cites environment-preflight.json",
+                "test_paths": ["tests/browser.rs"]
+            },
+            "environment": "linux container with rust and node"
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        change.join("environment-preflight.json"),
+        r#"{
+            "schema": 1,
+            "environment": "linux container with rust and node",
+            "tools": [
+                {"name": "cargo", "available": true, "path": "/usr/bin/cargo",
+                 "version": "1.97.0", "probe_command": "cargo --version",
+                 "exit_code": 0, "probe_output": "cargo 1.97.0"},
+                {"name": "playwright", "available": false,
+                 "probe_command": "playwright --version",
+                 "exit_code": 127, "probe_output": "not found"}
+            ],
+            "missing_required": ["playwright"]
+        }"#,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ticket_detail_exposes_preflight_browser_verification_and_host_e2e() {
+    let (_dir, project) = tmp_project();
+    write_browser_facing_change(&project, "browser-change");
+    let app = test_app(&project);
+    let (status, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "browser change", "change_id": "browser-change"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let id = ticket["id"].as_str().unwrap().to_string();
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["verification_plan"]["browser_facing"], true,
+        "{detail}"
+    );
+    assert_eq!(
+        detail["verification_plan"]["host_e2e"]["command"],
+        "cargo test --test host"
+    );
+    assert_eq!(
+        detail["verification_plan"]["e2e"]["command"],
+        "cargo test --test browser"
+    );
+    let preflight = &detail["environment_preflight"];
+    assert_eq!(preflight["schema"], "1", "{detail}");
+    assert_eq!(
+        preflight["environment"],
+        "linux container with rust and node"
+    );
+    assert_eq!(preflight["missing_required"], json!(["playwright"]));
+    assert_eq!(preflight["tools"][0]["name"], "cargo");
+    assert_eq!(preflight["tools"][0]["available"], true);
+    assert_eq!(preflight["tools"][0]["path"], "/usr/bin/cargo");
+    assert_eq!(preflight["tools"][1]["name"], "playwright");
+    assert_eq!(preflight["tools"][1]["available"], false);
+    assert!(detail["browser_verification"].is_null(), "{detail}");
+
+    // Attach results with distinct host and browser E2E suites.
+    let ticket_id: unicron_core::TicketId = id.parse().unwrap();
+    let mut stored = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    let mut results = unicron_core::test_support::passing_results(false);
+    results.host_e2e = Some(unicron_core::test_support::passing_suite(
+        "host harness passed",
+    ));
+    results.e2e = Some(unicron_core::test_support::passing_browser_e2e_suite(
+        "browser scenarios passed",
+    ));
+    stored.attach_test_results(results);
+    app.services.tickets.save(&mut stored).await.unwrap();
+
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    let results = &detail["test_results"];
+    assert_eq!(results["host_e2e"]["summary"], "host harness passed");
+    assert_eq!(results["host_e2e"]["status"], "executed");
+    assert_eq!(results["e2e"]["summary"], "browser scenarios passed");
+    assert_eq!(results["e2e"]["browser_engine"], "chromium");
+    assert_eq!(
+        results["e2e"]["browser_runner_evidence"],
+        "openspec/changes/add-login/evidence/browser-e2e.log"
+    );
+    assert!(detail["browser_verification"].is_null(), "{detail}");
+
+    // Legacy rows (missing the new columns/fields) decode to None.
+    let mut legacy_json = detail.clone();
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("environment_preflight");
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("browser_verification");
+    let legacy: unicron_server::dto::TicketDetail =
+        serde_json::from_value(legacy_json).expect("legacy ticket detail decodes");
+    assert!(legacy.environment_preflight.is_none());
+    assert!(legacy.browser_verification.is_none());
+
+    let mut legacy_results = results.clone();
+    legacy_results.as_object_mut().unwrap().remove("host_e2e");
+    let legacy_results: unicron_server::dto::TestResultsDto =
+        serde_json::from_value(legacy_results).expect("legacy test results decode");
+    assert!(legacy_results.host_e2e.is_none());
+}
+
+#[tokio::test]
+async fn browser_verification_human_action_records_signoff_and_waiver_with_audit_and_events() {
+    let (_dir, project) = tmp_project();
+    write_browser_facing_change(&project, "browser-change");
+    let app = test_app(&project);
+    let (status, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "browser change", "change_id": "browser-change"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let id = ticket["id"].as_str().unwrap().to_string();
+
+    let alice_credential = "alice-human-credential-0001";
+    let dashboard_credential = "dashboard-human-credential-0001";
+    app.services.human_actions.grant("alice", alice_credential);
+    app.services
+        .human_actions
+        .grant("dashboard", dashboard_credential);
+
+    // Missing or unknown human credentials are refused before recording.
+    let (status, refusal) = post(
+        &app,
+        &format!("/api/tickets/{id}/browser-verification"),
+        json!({
+            "status": "manual_smoke_passed",
+            "summary": "clicked without authorization",
+            "evidence_path": "openspec/changes/browser-change/evidence/manual-smoke.md"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{refusal}");
+    assert_eq!(refusal["code"], "unauthorized", "{refusal}");
+    let (status, refusal) = post_with_bearer(
+        &app,
+        &format!("/api/tickets/{id}/browser-verification"),
+        json!({
+            "status": "waived",
+            "summary": "unknown credential",
+            "waiver_reason": "staging environment has no browser runner"
+        }),
+        Some("not-a-real-human-credential"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{refusal}");
+    assert_eq!(refusal["code"], "unauthorized", "{refusal}");
+
+    let mut events = app.services.fanout.subscribe();
+    let (status, body) = post_with_bearer(
+        &app,
+        &format!("/api/tickets/{id}/browser-verification"),
+        json!({
+            "status": "manual_smoke_passed",
+            "summary": "  clicked through checkout  ",
+            "evidence_path": "openspec/changes/browser-change/evidence/manual-smoke.md"
+        }),
+        Some(alice_credential),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+        .await
+        .expect("TicketUpdated event")
+        .unwrap();
+    assert!(
+        matches!(event, BoardEvent::TicketUpdated { ref ticket_id, .. } if ticket_id == &id),
+        "manual sign-off must publish TicketUpdated: {event:?}"
+    );
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let verification = &detail["browser_verification"];
+    assert_eq!(verification["status"], "manual_smoke_passed");
+    assert_eq!(verification["actor"], "alice");
+    assert_eq!(verification["summary"], "clicked through checkout");
+    assert_eq!(
+        verification["evidence_path"],
+        "openspec/changes/browser-change/evidence/manual-smoke.md"
+    );
+    assert!(verification["waiver_reason"].is_null(), "{detail}");
+
+    let stored = app
+        .services
+        .tickets
+        .get(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let audit = stored
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            unicron_core::EventKind::AgentAction { action, outcome }
+                if action.starts_with("browser verification") =>
+            {
+                Some((event.actor.clone(), action.clone(), *outcome))
+            }
+            _ => None,
+        })
+        .expect("browser verification audit event");
+    assert_eq!(audit.0.role, unicron_core::ActorRole::Human);
+    assert_eq!(audit.0.name, "alice");
+    assert_eq!(audit.1, "browser verification manual_smoke_passed");
+    assert_eq!(audit.2, unicron_core::ActionOutcome::Succeeded);
+
+    // The actor is derived from the credential presented for the waiver.
+    let mut events = app.services.fanout.subscribe();
+    let (status, body) = post_with_bearer(
+        &app,
+        &format!("/api/tickets/{id}/browser-verification"),
+        json!({
+            "status": "waived",
+            "summary": "  waiver approved  ",
+            "waiver_reason": "  staging environment has no browser runner  "
+        }),
+        Some(dashboard_credential),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+        .await
+        .expect("TicketUpdated event")
+        .unwrap();
+    assert!(
+        matches!(event, BoardEvent::TicketUpdated { .. }),
+        "{event:?}"
+    );
+
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    let verification = &detail["browser_verification"];
+    assert_eq!(verification["status"], "waived");
+    assert_eq!(verification["actor"], "dashboard");
+    assert_eq!(verification["summary"], "waiver approved");
+    assert_eq!(
+        verification["waiver_reason"],
+        "staging environment has no browser runner"
+    );
+    assert!(verification["evidence_path"].is_null(), "{detail}");
+
+    let stored = app
+        .services
+        .tickets
+        .get(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let audit = stored
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            unicron_core::EventKind::AgentAction { action, .. }
+                if action.starts_with("browser verification") =>
+            {
+                Some(event.actor.clone())
+            }
+            _ => None,
+        })
+        .expect("waiver audit event");
+    assert_eq!(audit.role, unicron_core::ActorRole::Human);
+    assert_eq!(audit.name, "dashboard");
+
+    // The AppServices action itself also defaults a blank actor identity.
+    let summary = app
+        .services
+        .record_browser_verification(
+            id.parse().unwrap(),
+            "   ",
+            unicron_core::BrowserVerificationStatus::ManualSmokePassed,
+            "service-level signoff",
+            Some("openspec/changes/browser-change/evidence/service-smoke.md"),
+            None,
+        )
+        .await
+        .expect("service records browser verification");
+    assert_eq!(summary.id, id);
+    let stored = app
+        .services
+        .tickets
+        .get(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let verification = stored
+        .browser_verification
+        .expect("browser verification persisted");
+    assert_eq!(
+        verification.status,
+        unicron_core::BrowserVerificationStatus::ManualSmokePassed
+    );
+    assert_eq!(verification.actor, "dashboard");
+    assert_eq!(verification.summary, "service-level signoff");
+}
+
+#[tokio::test]
+async fn browser_verification_rejects_invalid_fields_unknown_status_and_non_browser_tickets() {
+    let (_dir, project) = tmp_project();
+    write_browser_facing_change(&project, "browser-change");
+    let app = test_app(&project);
+    let credential = "reviewer-human-credential-0001";
+    app.services.human_actions.grant("alice", credential);
+    let (status, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "browser change", "change_id": "browser-change"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+    let before_events = app
+        .services
+        .tickets
+        .get(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .events
+        .len();
+
+    for (case, body) in [
+        (
+            "empty summary",
+            json!({
+                "status": "manual_smoke_passed",
+                "summary": "   ",
+                "evidence_path": "openspec/changes/browser-change/evidence/smoke.md"
+            }),
+        ),
+        (
+            "missing evidence path",
+            json!({
+                "status": "manual_smoke_passed",
+                "summary": "clicked through checkout"
+            }),
+        ),
+        (
+            "absolute evidence path",
+            json!({
+                "status": "manual_smoke_passed",
+                "summary": "clicked through checkout",
+                "evidence_path": "/tmp/smoke.md"
+            }),
+        ),
+        (
+            "escaping evidence path",
+            json!({
+                "status": "manual_smoke_passed",
+                "summary": "clicked through checkout",
+                "evidence_path": "../smoke.md"
+            }),
+        ),
+        (
+            "sign-off carrying a waiver reason",
+            json!({
+                "status": "manual_smoke_passed",
+                "summary": "clicked through checkout",
+                "evidence_path": "openspec/changes/browser-change/evidence/smoke.md",
+                "waiver_reason": "not needed"
+            }),
+        ),
+        (
+            "waiver missing reason",
+            json!({
+                "status": "waived",
+                "summary": "waived browser smoke"
+            }),
+        ),
+        (
+            "waiver carrying evidence path",
+            json!({
+                "status": "waived",
+                "summary": "waived browser smoke",
+                "waiver_reason": "no browser runner",
+                "evidence_path": "openspec/changes/browser-change/evidence/smoke.md"
+            }),
+        ),
+    ] {
+        let (status, refusal) = post_with_bearer(
+            &app,
+            &format!("/api/tickets/{id}/browser-verification"),
+            body,
+            Some(credential),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {refusal}");
+        assert_eq!(refusal["code"], "invalid_input", "{case}: {refusal}");
+    }
+
+    let (status, refusal) = post_with_bearer(
+        &app,
+        &format!("/api/tickets/{id}/browser-verification"),
+        json!({
+            "status": "browser_e2e_passed",
+            "summary": "unknown status",
+            "evidence_path": "openspec/changes/browser-change/evidence/smoke.md"
+        }),
+        Some(credential),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+    assert_eq!(refusal["code"], "invalid_input", "{refusal}");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown browser verification status")),
+        "{refusal}"
+    );
+
+    let stored = app.services.tickets.get(id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.events.len(),
+        before_events,
+        "rejected browser decisions must not record audit events"
+    );
+    assert!(stored.browser_verification.is_none());
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert!(detail["browser_verification"].is_null(), "{detail}");
+
+    // A non-browser-facing ticket refuses the human browser action.
+    let (status, raw) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "raw non-browser idea"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{raw}");
+    let raw_id = raw["id"].as_str().unwrap();
+    let (status, refusal) = post_with_bearer(
+        &app,
+        &format!("/api/tickets/{raw_id}/browser-verification"),
+        json!({
+            "status": "manual_smoke_passed",
+            "summary": "clicked through checkout",
+            "evidence_path": "openspec/changes/browser-change/evidence/smoke.md"
+        }),
+        Some(credential),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["code"], "invalid_state", "{refusal}");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("not browser-facing")),
+        "{refusal}"
+    );
+    let (_, detail) = get(&app, &format!("/api/tickets/{raw_id}")).await;
+    assert!(detail["browser_verification"].is_null(), "{detail}");
+}
+
+#[tokio::test]
+async fn agent_browser_signoff_text_is_not_human_decision_and_human_action_satisfies_dod() {
+    let (_dir, project) = tmp_project();
+    write_browser_facing_change(&project, "browser-change");
+    let app = test_app(&project);
+    let credential = "carol-human-credential-0001";
+    app.services.human_actions.grant("carol", credential);
+    let (status, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "browser change", "change_id": "browser-change"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    let mut stored = app.services.tickets.get(id).await.unwrap().unwrap();
+    let mut results = unicron_core::test_support::passing_results(false);
+    results.residual_risk = Some(
+        "agent says manual_smoke_passed and waived; browser verification not required".to_string(),
+    );
+    results.e2e = Some(unicron_core::SuiteResult {
+        passed: false,
+        summary: "manual_smoke_passed by implementer agent; waived by agent".to_string(),
+        output_ref: Some("openspec/changes/browser-change/evidence/agent-verdict.log".to_string()),
+        status: unicron_core::SuiteStatus::NotRun,
+        evidence: vec!["openspec/changes/browser-change/evidence/agent-verdict.log".to_string()],
+        residual_risk: None,
+        browser_engine: None,
+        browser_runner_evidence: None,
+    });
+    stored.attach_test_results(results);
+    stored.attach_intent_proof(unicron_core::test_support::passing_intent_proof(
+        "browser-change",
+    ));
+    stored.record_agent_action(
+        unicron_core::Actor::agent(unicron_core::ActorRole::Verifier, "verifier-session"),
+        "browser verification manual_smoke_passed",
+        unicron_core::ActionOutcome::Succeeded,
+    );
+    app.services.tickets.save(&mut stored).await.unwrap();
+
+    let stored = app.services.tickets.get(id).await.unwrap().unwrap();
+    assert!(
+        stored.browser_verification.is_none(),
+        "agent-authored sign-off/waiver text must never populate the human decision"
+    );
+    let verdict = unicron_core::check_definition_of_done_without_lifecycle(&stored);
+    assert!(!verdict.approved, "{verdict:?}");
+    assert!(
+        verdict
+            .unmet_criteria
+            .iter()
+            .any(|criterion| criterion.contains("browser verification")),
+        "{:?}",
+        verdict.unmet_criteria
+    );
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert!(detail["browser_verification"].is_null(), "{detail}");
+
+    // Human manual-smoke sign-off satisfies the browser-verification gate.
+    let (status, body) = post_with_bearer(
+        &app,
+        &format!("/api/tickets/{id}/browser-verification"),
+        json!({
+            "status": "manual_smoke_passed",
+            "summary": "manually checked the browser flow under chromium",
+            "evidence_path": "openspec/changes/browser-change/evidence/manual-smoke.md"
+        }),
+        Some(credential),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = app.services.tickets.get(id).await.unwrap().unwrap();
+    assert_eq!(
+        stored
+            .browser_verification
+            .as_ref()
+            .map(|value| value.status),
+        Some(unicron_core::BrowserVerificationStatus::ManualSmokePassed)
+    );
+    let verdict = unicron_core::check_definition_of_done_without_lifecycle(&stored);
+    assert!(verdict.approved, "{verdict:?}");
+
+    // Human waiver also satisfies the browser-verification gate.
+    let (status, body) = post_with_bearer(
+        &app,
+        &format!("/api/tickets/{id}/browser-verification"),
+        json!({
+            "status": "waived",
+            "summary": "browser smoke waived for staging-only release",
+            "waiver_reason": "staging environment has no browser runner"
+        }),
+        Some(credential),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = app.services.tickets.get(id).await.unwrap().unwrap();
+    assert_eq!(
+        stored
+            .browser_verification
+            .as_ref()
+            .map(|value| value.status),
+        Some(unicron_core::BrowserVerificationStatus::Waived)
+    );
+    let verdict = unicron_core::check_definition_of_done_without_lifecycle(&stored);
+    assert!(verdict.approved, "{verdict:?}");
+}
+
+#[tokio::test]
+async fn compact_best_practices_audit_detail_carries_bundle_memory_and_attestation_fields() {
+    use unicron_core::{
+        AttestationWarning, AttestationWarningKind, BestPracticesAudit, CompactAttestation,
+        KeptPieceAudit, OmittedPieceAudit, PracticeAttestationStatus, StepOutcome,
+    };
+
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (status, ticket) = post(&app, "/api/tickets", json!({"title": "compact audit"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    let mut audit = BestPracticesAudit::new(ActorRole::Implementer);
+    audit.outcome = StepOutcome::Completed;
+    audit.needed = Some(true);
+    audit.task_model = Some("litellm/deepseek-ai/DeepSeek-V4-Flash#high".to_string());
+    audit.task_effort = Some("high".to_string());
+    audit.bundle_fingerprint = Some("sha256:manifest-fp".to_string());
+    audit.bundle_manifest = Some("bundles.json".to_string());
+    audit.memory_version = Some("sha256:memory-fp".to_string());
+    audit.memory_path = Some(".unicron/memory/implementer.md".to_string());
+    audit.memory_rebuilt = true;
+    audit.base_memory_path = Some(".unicron/memory/base.md".to_string());
+    audit.base_memory_reused = true;
+    audit.role_memory_path = Some(".unicron/memory/implementer.md".to_string());
+    audit.role_memory_rebuilt = true;
+    audit.role_memory_reused = false;
+    audit.compact_attestations = vec![
+        CompactAttestation {
+            piece_id: "vol-01-code#1-1-clarity".to_string(),
+            status: PracticeAttestationStatus::Applied,
+            detail: Some("added focused tests".to_string()),
+        },
+        CompactAttestation {
+            piece_id: "vol-01-code#2-3-tests".to_string(),
+            status: PracticeAttestationStatus::Waived,
+            detail: Some("covered by integration harness".to_string()),
+        },
+    ];
+    audit.compact_attestation_warnings = vec![
+        AttestationWarning {
+            kind: AttestationWarningKind::UnknownId,
+            piece_id: Some("unknown#1".to_string()),
+            message: "unknown piece id".to_string(),
+            line: Some("unicron-practice: unknown#1 applied — x".to_string()),
+        },
+        AttestationWarning {
+            kind: AttestationWarningKind::OverLimit,
+            piece_id: None,
+            message: "over the eight-line cap".to_string(),
+            line: None,
+        },
+    ];
+    audit.kept_pieces = vec![
+        KeptPieceAudit::new("vol-01-code#1-1-clarity", "vol-01-code", 42),
+        KeptPieceAudit::new("vol-01-code#2-3-tests", "vol-01-code", 11),
+    ];
+    audit.omitted_pieces = vec![OmittedPieceAudit::duplicate_or_subsumed(
+        "vol-01-code#10-dup",
+        "vol-01-code",
+        80,
+    )];
+    audit.total_chars = 53;
+
+    let mut missing_report = BestPracticesAudit::new(ActorRole::Implementer);
+    missing_report.outcome = StepOutcome::Completed;
+    missing_report.bundle_fingerprint = Some("sha256:manifest-fp".to_string());
+    missing_report.compact_report_missing = true;
+    missing_report.kept_pieces = vec![KeptPieceAudit::new(
+        "vol-01-code#1-1-clarity",
+        "vol-01-code",
+        42,
+    )];
+
+    let mut stored = app.services.tickets.get(id).await.unwrap().unwrap();
+    stored.record_best_practices_audit(
+        unicron_core::Actor::agent(ActorRole::Implementer, "impl-session"),
+        audit,
+    );
+    stored.record_best_practices_audit(
+        unicron_core::Actor::agent(ActorRole::Implementer, "impl-session-2"),
+        missing_report,
+    );
+    app.services.tickets.save(&mut stored).await.unwrap();
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let audits = detail["best_practices_audit"].as_array().unwrap();
+    assert_eq!(audits.len(), 2, "{detail}");
+
+    let first = &audits[0];
+    assert_eq!(first["bundle_fingerprint"], "sha256:manifest-fp");
+    assert_eq!(first["bundle_manifest"], "bundles.json");
+    assert_eq!(first["base_memory_path"], ".unicron/memory/base.md");
+    assert_eq!(first["base_memory_reused"], true);
+    assert_eq!(first["base_memory_rebuilt"], false);
+    assert_eq!(first["role_memory_path"], ".unicron/memory/implementer.md");
+    assert_eq!(first["role_memory_reused"], false);
+    assert_eq!(first["role_memory_rebuilt"], true);
+    assert_eq!(first["compact_report_missing"], false);
+    assert_eq!(first["memory_rebuilt"], true);
+    assert!(first["selection_model"].is_null(), "{detail}");
+    assert!(first.get("budget_chars").is_none(), "{detail}");
+
+    let attestations = first["compact_attestations"].as_array().unwrap();
+    assert_eq!(attestations.len(), 2);
+    assert_eq!(attestations[0]["piece_id"], "vol-01-code#1-1-clarity");
+    assert_eq!(attestations[0]["status"], "applied");
+    assert_eq!(attestations[0]["detail"], "added focused tests");
+    assert_eq!(attestations[1]["piece_id"], "vol-01-code#2-3-tests");
+    assert_eq!(attestations[1]["status"], "waived");
+    assert_eq!(attestations[1]["detail"], "covered by integration harness");
+
+    let warnings = first["compact_attestation_warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2);
+    assert_eq!(warnings[0]["kind"], "unknown_id");
+    assert_eq!(warnings[0]["piece_id"], "unknown#1");
+    assert_eq!(warnings[0]["message"], "unknown piece id");
+    assert_eq!(warnings[1]["kind"], "over_limit");
+    assert_eq!(warnings[1]["message"], "over the eight-line cap");
+    assert_eq!(first["omitted_pieces"][0]["reason"], "duplicate_subsumed");
+    assert_eq!(first["total_chars"], 53);
+
+    let second = &audits[1];
+    assert_eq!(second["compact_report_missing"], true);
+    assert_eq!(second["kept_pieces"][0]["id"], "vol-01-code#1-1-clarity");
+}
+
+#[tokio::test]
+async fn live_ticket_updates_publish_and_refresh_audit_and_preflight_sections() {
+    let (_dir, project) = tmp_project();
+    write_browser_facing_change(&project, "browser-change");
+    let app = test_app(&project);
+    let (status, ticket) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "browser change", "change_id": "browser-change"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+    let id_string = id.to_string();
+
+    // Move to ready so the ready-input refresh path is armed, then amend the
+    // on-disk preflight.
+    app.services
+        .advance(id, unicron_core::Status::Ready)
+        .await
+        .expect("ready");
+    let change = project.join("openspec/changes/browser-change");
+    std::fs::write(
+        change.join("environment-preflight.json"),
+        r#"{
+            "schema": 1,
+            "environment": "updated linux container with rust",
+            "tools": [
+                {"name": "cargo", "available": true, "path": "/usr/bin/cargo",
+                 "version": "1.98.0", "probe_command": "cargo --version",
+                 "exit_code": 0, "probe_output": "cargo 1.98.0"},
+                {"name": "playwright", "available": false,
+                 "probe_command": "playwright --version",
+                 "exit_code": 127, "probe_output": "not found"}
+            ],
+            "missing_required": ["playwright", "tar"]
+        }"#,
+    )
+    .unwrap();
+
+    let mut events = app.services.fanout.subscribe();
+    let refreshed = app.services.refresh_ready_inputs(id).await.unwrap();
+    assert!(refreshed.is_some(), "changed preflight must be attached");
+    let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+        .await
+        .expect("TicketUpdated event")
+        .unwrap();
+    assert!(
+        matches!(event, BoardEvent::TicketUpdated { ref ticket_id, .. } if ticket_id == &id_string),
+        "preflight refresh must publish TicketUpdated: {event:?}"
+    );
+
+    // Saving a ticket with new audit records is what an open drill-down
+    // refetches after a live ticket update.
+    let mut stored = app.services.tickets.get(id).await.unwrap().unwrap();
+    let mut audit = unicron_core::BestPracticesAudit::new(ActorRole::Implementer);
+    audit.outcome = unicron_core::StepOutcome::Completed;
+    audit.bundle_fingerprint = Some("sha256:fresh".to_string());
+    audit.bundle_manifest = Some("bundles.json".to_string());
+    stored.record_best_practices_audit(
+        unicron_core::Actor::agent(ActorRole::Implementer, "live-session"),
+        audit,
+    );
+    app.services.tickets.save(&mut stored).await.unwrap();
+
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["environment_preflight"]["environment"],
+        "updated linux container with rust"
+    );
+    assert_eq!(
+        detail["environment_preflight"]["missing_required"],
+        json!(["playwright", "tar"])
+    );
+    assert_eq!(
+        detail["environment_preflight"]["tools"][0]["version"],
+        "1.98.0"
+    );
+    let audits = detail["best_practices_audit"].as_array().unwrap();
+    assert_eq!(audits.len(), 1, "{detail}");
+    assert_eq!(audits[0]["bundle_fingerprint"], "sha256:fresh");
+    assert_eq!(audits[0]["role"], "implementer");
+}
+
+/// Reconcile throttle: with a positive interval, repeated passes over an
+/// unchanged old ticket publish its status trigger only once until the
+/// per-ticket/status backoff is due.
+#[tokio::test]
+async fn reconcile_with_positive_interval_publishes_once_for_unchanged_ticket() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _) = project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, ticket) = post(&app, "/api/tickets", json!({"title": "throttled work"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    // Make the ticket old enough to pass the reconcile interval debounce.
+    let mut stored = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    stored.updated_at = chrono::Utc::now() - chrono::Duration::seconds(3600);
+    app.services.tickets.save(&mut stored).await.unwrap();
+
+    let sink = Arc::new(RecordingTriggerSink::default());
+    let mut services = app.services.clone();
+    services.triggers = Some(sink.clone());
+    let interval = std::time::Duration::from_secs(5);
+
+    reconcile_once(&services, interval).await.unwrap();
+    assert_eq!(sink.triggers().len(), 1, "{:?}", sink.triggers());
+
+    reconcile_once(&services, interval).await.unwrap();
+    reconcile_once(&services, interval).await.unwrap();
+    assert_eq!(
+        sink.triggers().len(),
+        1,
+        "unchanged ticket must not republish before the backoff is due"
+    );
+}
+
+/// The runtime metrics endpoint reports the active project, generated
+/// timestamp, ticket counts by status, oldest non-terminal age per status, and
+/// a null queue when the stack has no trigger sink.
+#[tokio::test]
+async fn metrics_reports_ticket_counts_and_null_in_memory_queue() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+
+    let (status, proposed) = post(
+        &app,
+        "/api/tickets",
+        json!({"title": "add dashboard", "change_id": "add-dashboard"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{proposed}");
+    let (status, idea) = post(&app, "/api/tickets", json!({"title": "raw idea"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{idea}");
+    let proposed_id: unicron_core::TicketId = proposed["id"].as_str().unwrap().parse().unwrap();
+    let mut stored = app
+        .services
+        .tickets
+        .get(proposed_id)
+        .await
+        .unwrap()
+        .unwrap();
+    stored.updated_at = chrono::Utc::now() - chrono::Duration::seconds(120);
+    app.services.tickets.save(&mut stored).await.unwrap();
+
+    let (status, metrics) = get(&app, "/api/metrics").await;
+    assert_eq!(status, StatusCode::OK, "{metrics}");
+    assert_eq!(
+        metrics["active_project"],
+        json!(project.to_string_lossy().into_owned()),
+        "{metrics}"
+    );
+    assert!(
+        metrics["generated_at"]
+            .as_str()
+            .is_some_and(|value| value.contains('T')),
+        "{metrics}"
+    );
+    assert_eq!(metrics["tickets_total"], 2, "{metrics}");
+    assert_eq!(metrics["tickets_by_status"]["proposed"], 1, "{metrics}");
+    assert_eq!(metrics["tickets_by_status"]["idea"], 1, "{metrics}");
+    assert!(
+        metrics["oldest_nonterminal_age_seconds_by_status"]["proposed"]
+            .as_u64()
+            .is_some_and(|age| age >= 120),
+        "{metrics}"
+    );
+    assert!(
+        metrics["oldest_nonterminal_age_seconds_by_status"]["idea"]
+            .as_u64()
+            .is_some(),
+        "{metrics}"
+    );
+    assert!(metrics["queue"].is_null(), "{metrics}");
 }

@@ -28,7 +28,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use unicron_config::{
     Config, DEFAULT_OPENCODE_USERNAME, ENV_OPENCODE_PASSWORD, ENV_OPENCODE_SERVER_PASSWORD,
-    ENV_OPENCODE_USERNAME, SidecarLibrary,
+    ENV_OPENCODE_USERNAME, SidecarLibrary, opencode::ENV_HUMAN_CREDENTIALS,
 };
 use unicron_core::memory::{
     InMemoryEscalationStore, InMemoryFactoryStateStore, InMemorySessionGateway,
@@ -37,11 +37,12 @@ use unicron_core::memory::{
 use unicron_core::ports::StoredSession;
 use unicron_core::{
     Actor, ActorRole, CreatedDiscoveryTicket, DocumentIntent, Escalation, EscalationCase, GateKind,
-    GatewayError, Intake, PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile,
-    RuleBasedGateDecider, SessionHandle, SessionRequest, SourceDocument, Status, StorageError,
-    Ticket, TicketId, TranscriptEntry, WorkTrigger, advance, coverage_gaps, discovery_dir,
-    escalate, load_manifest, new_discovery_id, prepare_discovery, resolve_guideline_documents,
-    resume, valid_discovery_id, write_discovery_source, write_manifest,
+    GatewayError, HostToolInstallItem, Intake, PRD_SOURCE_EXCERPT_MAX_CHARS, PrdDiscoveryManifest,
+    PrdDiscoveryProofResult, PrdError, PrdFile, RuleBasedGateDecider, SessionHandle,
+    SessionRequest, SourceDocument, Status, StorageError, Ticket, TicketId, TranscriptEntry,
+    WorkTrigger, advance, coverage_gaps, discovery_dir, escalate, load_manifest, new_discovery_id,
+    prepare_discovery, resolve_guideline_documents, resume, source_excerpt_for_idea,
+    valid_discovery_id, write_discovery_source, write_manifest,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
@@ -136,6 +137,96 @@ pub const FANOUT_CAPACITY: usize = 256;
 /// (advance, escalate, resume, approve) — the audit trail's spelling, agreed
 /// by the API's approve default and the server functions.
 pub const DASHBOARD_ACTOR: &str = "dashboard";
+
+/// Human-authorized credentials for sensitive manual actions (browser
+/// verification sign-off/waiver). A credential maps to the human actor name
+/// recorded in the audit trail; role sessions never receive these values.
+/// Production loads `UNICRON_HUMAN_CREDENTIALS` as comma-separated
+/// `actor=credential` entries.
+#[derive(Clone, Debug, Default)]
+pub struct HumanActionAuth {
+    grants: Arc<std::sync::RwLock<Vec<HumanActionGrant>>>,
+}
+
+#[derive(Clone, Debug)]
+struct HumanActionGrant {
+    actor: String,
+    credential: String,
+}
+
+impl HumanActionAuth {
+    /// Parses `UNICRON_HUMAN_CREDENTIALS` (`actor=credential,...`). Missing or
+    /// blank means no human actions are authorized (fail closed).
+    pub fn from_env() -> Result<Self, String> {
+        let raw = match std::env::var(ENV_HUMAN_CREDENTIALS) {
+            Ok(raw) if !raw.trim().is_empty() => raw,
+            Ok(_) => return Ok(Self::default()),
+            Err(std::env::VarError::NotPresent) => return Ok(Self::default()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(format!("{ENV_HUMAN_CREDENTIALS} must be valid UTF-8"));
+            }
+        };
+        let auth = Self::default();
+        for entry in raw.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let Some((actor, credential)) = entry.split_once('=') else {
+                return Err(format!(
+                    "{ENV_HUMAN_CREDENTIALS} entries must use `actor=credential`"
+                ));
+            };
+            let actor = actor.trim();
+            let credential = credential.trim();
+            if actor.is_empty() || credential.len() < 16 {
+                return Err(format!(
+                    "{ENV_HUMAN_CREDENTIALS} requires a non-empty actor and a credential of at least 16 characters"
+                ));
+            }
+            auth.grant(actor, credential);
+        }
+        Ok(auth)
+    }
+
+    /// Registers one human credential/actor grant. Used by configuration and
+    /// tests; duplicate actor names are allowed with distinct credentials.
+    pub fn grant(&self, actor: impl Into<String>, credential: impl Into<String>) {
+        let actor = actor.into().trim().to_string();
+        let credential = credential.into().trim().to_string();
+        if actor.is_empty() || credential.is_empty() {
+            return;
+        }
+        if let Ok(mut grants) = self.grants.write() {
+            grants.push(HumanActionGrant { actor, credential });
+        }
+    }
+
+    /// Returns the actor bound to `presented`, or `None` when the credential
+    /// does not authorize a human action.
+    pub fn authorize(&self, presented: &str) -> Option<String> {
+        let presented = presented.trim();
+        if presented.is_empty() {
+            return None;
+        }
+        let grants = self.grants.read().ok()?;
+        grants
+            .iter()
+            .find(|grant| constant_time_eq(grant.credential.as_bytes(), presented.as_bytes()))
+            .map(|grant| grant.actor.clone())
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in left.iter().zip(right.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
 
 /// Reconnect backoff for the OpenCode relay.
 pub const RELAY_BACKOFF: Duration = Duration::from_secs(5);
@@ -294,6 +385,9 @@ pub struct AppServices {
     /// the in-process local host backend). Tests overwrite this with a
     /// deterministic double.
     pub host_tools: Arc<dyn crate::hosttools::HostToolBackend>,
+    /// Human-authorized credentials for sensitive manual actions. Empty by
+    /// default in tests; production loads `UNICRON_HUMAN_CREDENTIALS`.
+    pub human_actions: HumanActionAuth,
 }
 
 /// Resolves the terminal Host/Origin allowlist from the environment plus the
@@ -357,6 +451,7 @@ impl AppServices {
             terminal_enabled,
             terminal_allowed_hosts,
             host_tools: Arc::new(crate::hosttools::DirectHostToolBackend::new()),
+            human_actions: HumanActionAuth::from_env().map_err(|error| anyhow::anyhow!(error))?,
         })
     }
 
@@ -616,6 +711,17 @@ impl AppServices {
             .map_err(|e| MutationError::new("storage", e.to_string()))
     }
 
+    /// Derives the human actor from a presented credential, refusing with
+    /// `unauthorized` when the credential is missing or unknown.
+    pub fn authorize_human_action(&self, credential: &str) -> Result<String, MutationError> {
+        self.human_actions.authorize(credential).ok_or_else(|| {
+            MutationError::new(
+                "unauthorized",
+                "a valid human authorization credential is required for this action",
+            )
+        })
+    }
+
     /// Drill-down data for one ticket: proposal and supplemental docs are
     /// read from disk at request time (the OpenSpec change is the source of
     /// truth), with the stored proposal as fallback.
@@ -739,6 +845,7 @@ impl AppServices {
             test_results: ticket.test_results.as_ref().map(|results| TestResultsDto {
                 unit: results.unit.as_ref().map(suite_result),
                 integration: results.integration.as_ref().map(suite_result),
+                host_e2e: results.host_e2e.as_ref().map(suite_result),
                 e2e: results.e2e.as_ref().map(suite_result),
                 residual_risk: results.residual_risk.clone(),
             }),
@@ -747,6 +854,14 @@ impl AppServices {
                 .verification_plan
                 .as_ref()
                 .map(mapping::verification_plan),
+            environment_preflight: ticket
+                .environment_preflight
+                .as_ref()
+                .map(mapping::environment_preflight),
+            browser_verification: ticket
+                .browser_verification
+                .as_ref()
+                .map(mapping::browser_verification),
             lifecycle: ticket.lifecycle.as_ref().map(mapping::lifecycle),
             best_practices_audit: best_practices_audit_records(&ticket),
             proposal,
@@ -999,7 +1114,8 @@ impl AppServices {
                 "no factory project bound — create a project first",
             )
         })?;
-        self.create_ticket_with_binding(&binding, title, change_id, goal, constraints, acceptance)
+        let intake = Intake::from_parts(goal, constraints, acceptance);
+        self.create_ticket_with_binding(&binding, title, change_id, intake)
             .await
     }
 
@@ -1012,9 +1128,7 @@ impl AppServices {
         binding: &Path,
         title: &str,
         change_id: Option<&str>,
-        goal: Option<String>,
-        constraints: Vec<String>,
-        acceptance: Vec<String>,
+        intake: Option<Intake>,
     ) -> Result<TicketSummary, MutationError> {
         let title = title.trim();
         if title.is_empty() {
@@ -1074,7 +1188,7 @@ impl AppServices {
         // and this stamp inside one project even when a concurrent
         // create_project swaps the live binding mid-flight.
         ticket.project = Some(binding.to_string_lossy().into_owned());
-        ticket.intake = Intake::from_parts(goal, constraints, acceptance);
+        ticket.intake = intake;
 
         // Derive the Definition-of-Ready inputs from the linked change at
         // creation (resolved ambiguity R1): the board reads the change's
@@ -1310,12 +1424,14 @@ impl AppServices {
             ticket.atomicity.clone(),
             ticket.current_state_doc.clone(),
             ticket.verification_plan.clone(),
+            ticket.environment_preflight.clone(),
         );
         self.derive_ready_inputs(&mut ticket).await;
         let after = (
             ticket.atomicity.clone(),
             ticket.current_state_doc.clone(),
             ticket.verification_plan.clone(),
+            ticket.environment_preflight.clone(),
         );
         if before == after {
             return Ok(None);
@@ -1427,12 +1543,69 @@ impl AppServices {
         Ok(self.summary(&ticket))
     }
 
+    /// Record a human-only browser-verification decision for a browser-facing
+    /// ticket. Agents can never write this field through test results or
+    /// verdicts; only this human action records it, with the human actor in the
+    /// audit trail.
+    pub async fn record_browser_verification(
+        &self,
+        id: TicketId,
+        recorded_by: &str,
+        status: unicron_core::BrowserVerificationStatus,
+        summary: &str,
+        evidence_path: Option<&str>,
+        waiver_reason: Option<&str>,
+    ) -> Result<TicketSummary, MutationError> {
+        let mut ticket = self.ticket(id).await?;
+        self.ensure_ticket_in_active_project(&ticket)?;
+        if !ticket.is_browser_facing() {
+            return Err(MutationError::new(
+                "invalid_state",
+                "ticket is not browser-facing; browser verification is not required",
+            ));
+        }
+        let actor = if recorded_by.trim().is_empty() {
+            DASHBOARD_ACTOR.to_string()
+        } else {
+            recorded_by.trim().to_string()
+        };
+        let verification = unicron_core::BrowserVerification {
+            status,
+            actor: actor.clone(),
+            recorded_at: chrono::Utc::now(),
+            summary: summary.trim().to_string(),
+            evidence_path: evidence_path
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string),
+            waiver_reason: waiver_reason
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .map(str::to_string),
+        };
+        if !verification.is_valid() {
+            let detail = match status {
+                unicron_core::BrowserVerificationStatus::ManualSmokePassed => {
+                    "manual smoke sign-off requires a non-empty summary and repository-relative evidence path (and no waiver reason)"
+                }
+                unicron_core::BrowserVerificationStatus::Waived => {
+                    "waiver requires a non-empty summary and waiver reason (and no manual-smoke evidence path)"
+                }
+            };
+            return Err(MutationError::new("invalid_input", detail));
+        }
+        ticket.record_browser_verification(actor, verification);
+        self.save_and_publish(&mut ticket).await?;
+        Ok(self.summary(&ticket))
+    }
+
     /// Approve a pending host tool installation for a ticket blocked on
-    /// `host_tool_installation`: run the host install for the recorded tool
-    /// (passing an optional sudo password only for this request), and on
-    /// success clear the block by resuming to the prior status (which
-    /// republishes that status's trigger). The password is never stored or
-    /// returned; failures leave the ticket blocked.
+    /// `host_tool_installation`: run the host install for every recorded
+    /// planned tool in order (passing an optional sudo password only for this
+    /// request), then either clear the block by resuming to the prior status
+    /// (which republishes that status's trigger) when no manual items remain,
+    /// or keep the block with only the remaining manual items. The password is
+    /// never stored or returned; failures leave the ticket blocked.
     pub async fn approve_host_tool_install(
         &self,
         id: TicketId,
@@ -1456,54 +1629,160 @@ impl AppServices {
                 ),
             ));
         }
-        let Some(request) = blocked.host_tool.clone() else {
+        let items = if !blocked.host_tools.is_empty() {
+            blocked.host_tools.clone()
+        } else if let Some(request) = blocked.host_tool.clone() {
+            vec![HostToolInstallItem::planned(request.tool.clone(), request)]
+        } else {
             return Err(MutationError::new(
                 "invalid_state",
                 "blocked ticket carries no host tool installation request",
             ));
         };
-        let password = sudo_password.filter(|value| !value.is_empty());
-        let mut result = self
-            .host_tools
-            .install(&request.tool, password)
-            .await
-            .map_err(|error| {
-                MutationError::new(
-                    "host_tool_install_failed",
-                    format!(
-                        "host tool installation for `{}` failed: {error}",
-                        request.tool
-                    ),
-                )
-            })?;
-        // Defense in depth: never echo an attempted credential even if a
-        // misbehaving backend captured it in its output.
-        if let Some(secret) = password {
-            result.message = result.message.replace(secret, "[redacted]");
-            result.output = result.output.replace(secret, "[redacted]");
+        let mut planned = Vec::new();
+        let mut manual_items = Vec::new();
+        for item in items {
+            if item.is_manual() {
+                manual_items.push(item);
+            } else if let Some(plan) = item.plan.clone() {
+                planned.push(plan);
+            } else {
+                manual_items.push(item);
+            }
         }
-        if !result.success {
-            let code = if result.credentials_required {
+        let manual_description = |items: &[HostToolInstallItem]| -> String {
+            items
+                .iter()
+                .map(|item| {
+                    let tool = item.tool.trim();
+                    let guidance = item
+                        .manual_guidance
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|guidance| !guidance.is_empty());
+                    match guidance {
+                        Some(guidance) => format!("`{tool}` ({guidance})"),
+                        None => format!("`{tool}` (install manually on the host)"),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        if planned.is_empty() {
+            return Err(MutationError::new(
+                "manual_install_required",
+                format!(
+                    "manual installation required on the host for missing tools: {}; \
+                     install them manually on the host and resume the ticket",
+                    manual_description(&manual_items)
+                ),
+            ));
+        }
+
+        struct BatchInstallFailure {
+            tool: String,
+            detail: String,
+            credentials_required: bool,
+            backend_error: bool,
+        }
+
+        let password = sudo_password.filter(|value| !value.is_empty());
+        let mut failures: Vec<BatchInstallFailure> = Vec::new();
+        for plan in &planned {
+            match self.host_tools.install(&plan.tool, password).await {
+                Ok(mut result) => {
+                    // Defense in depth: never echo an attempted credential even
+                    // if a misbehaving backend captured it in its output.
+                    if let Some(secret) = password {
+                        result.message = result.message.replace(secret, "[redacted]");
+                        result.output = result.output.replace(secret, "[redacted]");
+                    }
+                    if result.success {
+                        continue;
+                    }
+                    let mut detail = result.message;
+                    if !result.output.trim().is_empty() {
+                        detail.push_str(": ");
+                        detail.push_str(result.output.trim());
+                    }
+                    failures.push(BatchInstallFailure {
+                        tool: plan.tool.clone(),
+                        detail,
+                        credentials_required: result.credentials_required,
+                        backend_error: false,
+                    });
+                }
+                Err(error) => {
+                    let detail = match password {
+                        Some(secret) => error.replace(secret, "[redacted]"),
+                        None => error,
+                    };
+                    failures.push(BatchInstallFailure {
+                        tool: plan.tool.clone(),
+                        detail,
+                        credentials_required: false,
+                        backend_error: true,
+                    });
+                }
+            }
+        }
+        if !failures.is_empty() {
+            let code = if failures.iter().any(|failure| failure.credentials_required) {
                 "sudo_credentials_required"
             } else {
                 "host_tool_install_failed"
             };
-            let mut message = result.message;
-            if !result.output.trim().is_empty() {
-                message.push_str(": ");
-                message.push_str(result.output.trim());
-            }
+            let message = if planned.len() == 1 {
+                // Preserve the legacy single-tool failure message shapes.
+                let failure = &failures[0];
+                if failure.backend_error {
+                    format!(
+                        "host tool installation for `{}` failed: {}",
+                        failure.tool, failure.detail
+                    )
+                } else {
+                    failure.detail.clone()
+                }
+            } else {
+                let details = failures
+                    .iter()
+                    .map(|failure| format!("`{}`: {}", failure.tool, failure.detail))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!("host tool installation failed for missing tools: {details}")
+            };
             return Err(MutationError::new(code, message));
         }
-        match resume(&mut ticket, Actor::human(approved_by)) {
-            Ok(_) => {}
-            Err(unicron_core::TransitionError::InvalidState(message)) => {
-                return Err(MutationError::new("invalid_state", message));
+
+        if manual_items.is_empty() {
+            match resume(&mut ticket, Actor::human(approved_by)) {
+                Ok(_) => {}
+                Err(unicron_core::TransitionError::InvalidState(message)) => {
+                    return Err(MutationError::new("invalid_state", message));
+                }
+                Err(other) => return Err(MutationError::new("invalid_state", other.to_string())),
             }
-            Err(other) => return Err(MutationError::new("invalid_state", other.to_string())),
+            self.save_and_publish(&mut ticket).await?;
+            return Ok(self.summary(&ticket));
+        }
+
+        if let Some(blocked) = ticket.blocked.as_mut() {
+            blocked.host_tools = manual_items.clone();
+            blocked.host_tool = None;
+            blocked.reason = format!(
+                "manual installation required on the host for remaining missing tools: {}",
+                manual_description(&manual_items)
+            );
         }
         self.save_and_publish(&mut ticket).await?;
-        Ok(self.summary(&ticket))
+        Err(MutationError::new(
+            "manual_install_required",
+            format!(
+                "manual installation required on the host for remaining missing tools: {}; \
+                 install them manually on the host and resume the ticket",
+                manual_description(&manual_items)
+            ),
+        ))
     }
 
     /// Lists the projects available under the configured projects root
@@ -2231,7 +2510,8 @@ impl AppServices {
                 .unwrap_or(false),
             dashboard_facing: ticket.dashboard_facing,
             blocked: ticket.blocked.as_ref().map(blocked_info),
-            active: sessions.iter().any(|entry| entry.active && !entry.closed),
+            active: self.registry.is_ticket_working(&ticket.id)
+                || sessions.iter().any(|entry| entry.active && !entry.closed),
             session_count: sessions.len() as u32,
             updated_at: ticket.updated_at.to_rfc3339(),
         }
@@ -2336,6 +2616,28 @@ impl AppServices {
             Err(_) => {
                 if ticket.verification_plan.is_some() {
                     ticket.verification_plan = None;
+                    ticket.updated_at = chrono::Utc::now();
+                }
+            }
+        }
+        // Canonical environment preflight: attach when parseable, clear any
+        // stale preflight when missing/malformed so DoR refuses instead of
+        // consuming stale evidence.
+        match tokio::fs::read_to_string(dir.join("environment-preflight.json")).await {
+            Ok(raw) => match unicron_core::EnvironmentPreflight::parse(&raw) {
+                Ok(preflight) => {
+                    if ticket.environment_preflight.as_ref() != Some(&preflight) {
+                        ticket.attach_environment_preflight(preflight);
+                    }
+                }
+                Err(_) => {
+                    if ticket.environment_preflight.take().is_some() {
+                        ticket.updated_at = chrono::Utc::now();
+                    }
+                }
+            },
+            Err(_) => {
+                if ticket.environment_preflight.take().is_some() {
                     ticket.updated_at = chrono::Utc::now();
                 }
             }
@@ -2468,15 +2770,26 @@ impl AppServices {
                     }
                 })
                 .collect();
+            let source_excerpt =
+                source_excerpt_for_idea(&manifest, &idea, PRD_SOURCE_EXCERPT_MAX_CHARS);
+            let intake = match Intake::from_parts(
+                Some(idea.intent.clone()),
+                constraints,
+                idea.acceptance.clone(),
+            ) {
+                Some(intake) => Some(intake.with_source_excerpt(source_excerpt)),
+                None => source_excerpt.and_then(|excerpt| {
+                    let excerpt = excerpt.trim();
+                    (!excerpt.is_empty()).then(|| Intake {
+                        goal: None,
+                        constraints: Vec::new(),
+                        acceptance: Vec::new(),
+                        source_excerpt: Some(excerpt.to_string()),
+                    })
+                }),
+            };
             let summary = match self
-                .create_ticket_with_binding(
-                    &binding,
-                    &idea.title,
-                    None,
-                    Some(idea.intent.clone()),
-                    constraints,
-                    idea.acceptance.clone(),
-                )
+                .create_ticket_with_binding(&binding, &idea.title, None, intake)
                 .await
             {
                 Ok(summary) => summary,

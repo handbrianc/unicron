@@ -30,14 +30,15 @@
 //!   (a failed verdict records the failure and waits), so pending work
 //!   triggers are re-derived from ticket status on a timer (design D8:
 //!   triggers are re-derivable; re-publishing costs latency, never
-//!   correctness). Tickets whose next gate was refused are skipped — they
-//!   wait for human input, except the proposal gate: there the loop links
-//!   the planner's drafted `proposal.md` back onto the ticket and advances
-//!   it (design D3).
+//!   correctness). Republished triggers back off per ticket/status with
+//!   deterministic jitter so a large backlog cannot flood the queue. Tickets
+//!   whose next gate was refused are skipped — they wait for human input,
+//!   except the proposal gate: there the loop links the planner's drafted
+//!   `proposal.md` back onto the ticket and advances it (design D3).
 
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,18 +61,20 @@ use unicron_core::pg::{
 };
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, EscalationCase, EventKind,
-    FactoryStateStore, NATS_SUBJECT_PREFIX, Status, Ticket, TicketId, WorkTrigger, machine, resume,
+    FactoryStateStore, LifecycleReport, NATS_SUBJECT_PREFIX, Status, Ticket, TicketId, WorkTrigger,
+    machine, resume,
 };
 use unicron_opencode_client::OpenCodeClient;
+use unicron_orchestrator::runner::ProjectLifecycle;
 use unicron_orchestrator::{
     DEFAULT_RUNNER_POLL_MS, HostToolInstallOutcome, HostToolProvisioner, NatsEventFanout,
-    NatsWorkQueue, OpenCodeSessionGateway, RoleModels, RoleRunner, RunnerOptions, SessionObserver,
-    SharedWorkGate, TranscriptFinalizer, TranscriptMirror, trigger_subject,
+    NatsWorkQueue, OpenCodeSessionGateway, RoleModels, RoleRunner, RunnerOptions, STREAM_NAME,
+    SessionObserver, SharedWorkGate, TranscriptFinalizer, TranscriptMirror, trigger_subject,
 };
 
 use crate::bootstrap::{SystemProjectBootstrapper, parse_model_ref};
-use crate::dto::BoardEvent;
-use crate::events::InMemoryFanout;
+use crate::dto::{BoardEvent, ConsumerMetrics, QueueMetrics};
+use crate::events::{EventFanout, InMemoryFanout};
 use crate::lifecycle::SystemProjectLifecycle;
 use crate::state::{
     AppServices, FANOUT_CAPACITY, ProjectHandle, SessionRegistry, TriggerSink, step_is_in_flight,
@@ -89,8 +92,8 @@ const ENV_LEAN_VERIFIER_SOCKET: &str = "UNICRON_LEAN_VERIFIER_SOCKET";
 // helper (`crate::state`); the spawned-instance password arrives as a
 // parameter, the environment's as its fallback.
 
-/// Default cadence for the reconcile loop.
-const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+/// Default cadence for the reconcile loop (5 s; `UNICRON_RECONCILE_MS` wins).
+const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Reconnect pause for the NATS bridge subscription.
 const BRIDGE_BACKOFF: Duration = Duration::from_secs(1);
@@ -105,6 +108,54 @@ impl SessionObserver for SessionRegistry {
     }
 }
 
+/// Wraps the post-Done project lifecycle so the board keeps showing the ticket
+/// as actively worked while lifecycle finalization runs. The final-status
+/// agent session is already idle (often after a needfulness skip) while the
+/// ticket remains in its final status until archive/spec-sync/proofs/CodeGraph/
+/// guidance/commit finish; without this ticket-level work flag the card looks
+/// stuck for the whole lifecycle window.
+struct ActivityTrackingLifecycle {
+    inner: Arc<dyn ProjectLifecycle>,
+    registry: SessionRegistry,
+    fanout: Arc<dyn EventFanout>,
+}
+
+/// Clears the ticket's working flag on every return path (including a dropped
+/// future) and announces the transition so an open board refreshes.
+struct TicketWorkingGuard {
+    registry: SessionRegistry,
+    fanout: Arc<dyn EventFanout>,
+    ticket_id: TicketId,
+}
+
+impl Drop for TicketWorkingGuard {
+    fn drop(&mut self) {
+        if self.registry.set_ticket_working(self.ticket_id, false) {
+            self.fanout.publish(BoardEvent::Refresh);
+        }
+    }
+}
+
+impl ProjectLifecycle for ActivityTrackingLifecycle {
+    fn finalize_done<'a>(
+        &'a self,
+        ticket: &'a Ticket,
+        project_root: &'a Path,
+    ) -> BoxFuture<'a, Result<LifecycleReport, String>> {
+        Box::pin(async move {
+            if self.registry.set_ticket_working(ticket.id, true) {
+                self.fanout.publish(BoardEvent::Refresh);
+            }
+            let _guard = TicketWorkingGuard {
+                registry: self.registry.clone(),
+                fanout: Arc::clone(&self.fanout),
+                ticket_id: ticket.id,
+            };
+            self.inner.finalize_done(ticket, project_root).await
+        })
+    }
+}
+
 /// Adapts the server's host-tool backend to the orchestrator's provisioning
 /// port: probe the host, return approval-required plans as escalations, and
 /// auto-install only when the host permits non-interactive installation.
@@ -112,13 +163,43 @@ struct ServerHostToolProvisioner {
     backend: Arc<dyn crate::hosttools::HostToolBackend>,
 }
 
+/// True when a probe refusal is the host bridge's unsupported-mapping
+/// guidance rather than a transport or protocol failure: the bridge names the
+/// executable and says it has no known package mapping / must be installed
+/// manually. Those become manual-guidance items on the blocked list; any other
+/// probe error stays an error.
+fn is_manual_install_guidance(error: &str) -> bool {
+    let error = error.trim();
+    error.starts_with("unsupported host tool")
+        && (error.contains("no known package mapping") || error.contains("manually"))
+}
+
 impl HostToolProvisioner for ServerHostToolProvisioner {
+    fn probe_tool<'a>(&'a self, tool: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            match self.backend.probe(tool).await {
+                Ok(probe) => Ok(probe.available),
+                Err(error) if is_manual_install_guidance(&error) => Ok(false),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
     fn request_tool_install<'a>(
         &'a self,
         tool: &'a str,
     ) -> BoxFuture<'a, Result<HostToolInstallOutcome, String>> {
         Box::pin(async move {
-            let probe = self.backend.probe(tool).await?;
+            let probe = match self.backend.probe(tool).await {
+                Ok(probe) => probe,
+                Err(error) if is_manual_install_guidance(&error) => {
+                    return Ok(HostToolInstallOutcome::ManualRequired {
+                        tool: tool.to_string(),
+                        guidance: error,
+                    });
+                }
+                Err(error) => return Err(error),
+            };
             if probe.available {
                 return Ok(HostToolInstallOutcome::AlreadyAvailable);
             }
@@ -283,6 +364,8 @@ pub async fn start(
     }
     let host_tools: Arc<dyn crate::hosttools::HostToolBackend> = configured_host_tools
         .unwrap_or_else(|| Arc::new(crate::hosttools::DirectHostToolBackend::new()));
+    let human_actions =
+        crate::state::HumanActionAuth::from_env().map_err(|error| anyhow::anyhow!(error))?;
     let services = AppServices {
         tickets: Arc::new(PgTicketRepository::new(pool.clone())),
         sessions: Arc::new(OpenCodeSessionGateway::new(
@@ -316,6 +399,7 @@ pub async fn start(
         terminal_enabled,
         terminal_allowed_hosts,
         host_tools: host_tools.clone(),
+        human_actions,
     };
 
     // The shutdown watch stays open for the process lifetime: the sender
@@ -415,8 +499,14 @@ pub async fn start(
         // Post-Done project lifecycle (harden-factory-run-quality D3,
         // post-done-project-maintenance): cleanup, `openspec archive`/spec
         // verification, all project Lean proofs, CodeGraph index refresh,
-        // OpenCode `/init` guidance refresh, and git commit.
-        lifecycle: Some(Arc::new(lifecycle)),
+        // OpenCode `/init` guidance refresh, and git commit. The tracking
+        // decorator keeps the card's active-work indicator lit while this
+        // server-side finalization runs after the final role session is idle.
+        lifecycle: Some(Arc::new(ActivityTrackingLifecycle {
+            inner: Arc::new(lifecycle),
+            registry: services.registry.clone(),
+            fanout: services.fanout.clone(),
+        })),
         poll_interval,
         failure_threshold: config
             .failure_threshold()
@@ -571,6 +661,42 @@ impl TriggerSink for NatsTriggerSink {
             }
         });
     }
+
+    fn queue_metrics(&self) -> BoxFuture<'_, Result<Option<QueueMetrics>, String>> {
+        Box::pin(async move {
+            let stream = self
+                .context
+                .get_stream(STREAM_NAME)
+                .await
+                .map_err(|error| format!("getting JetStream stream `{STREAM_NAME}`: {error}"))?;
+            let info = stream.get_info().await.map_err(|error| {
+                format!("reading JetStream stream `{STREAM_NAME}` info: {error}")
+            })?;
+            let mut consumers = Vec::new();
+            for role in ROLES {
+                match stream.consumer_info(role.as_str()).await {
+                    Ok(consumer) => consumers.push(ConsumerMetrics {
+                        role: role.as_str().to_string(),
+                        delivered: consumer.delivered.consumer_sequence,
+                        ack_pending: consumer.num_ack_pending as u64,
+                        pending: consumer.num_pending,
+                        waiting: consumer.num_waiting as u64,
+                    }),
+                    Err(error) => {
+                        debug!(%role, "consumer info unavailable for queue metrics: {error}");
+                    }
+                }
+            }
+            Ok(Some(QueueMetrics {
+                stream_name: info.config.name,
+                messages: info.state.messages,
+                bytes: info.state.bytes,
+                first_seq: info.state.first_sequence,
+                last_seq: info.state.last_sequence,
+                consumers,
+            }))
+        })
+    }
 }
 
 /// The NATS → board bridge: the orchestrator's domain events
@@ -638,7 +764,7 @@ fn host_bridge_unreachable_warning(endpoint: &str, error: &str) -> String {
     )
 }
 
-/// The reconcile-loop interval (`UNICRON_RECONCILE_MS`, default 2 s). The
+/// The reconcile-loop interval (`UNICRON_RECONCILE_MS`, default 5 s). The
 /// interval must exceed one agent step's duration: a trigger published while
 /// a step is in flight would queue a duplicate step.
 fn reconcile_interval() -> Duration {
@@ -673,7 +799,10 @@ fn lean_bin() -> PathBuf {
 /// - tickets touched within the interval: an agent is mid-step or a trigger
 ///   was just published; the debounce keeps one attempt in flight,
 /// - tickets whose role opened a session since the last save: the step may
-///   still be running (the runner saves the ticket only at step end).
+///   still be running (the runner saves the ticket only at step end),
+/// - tickets whose per-ticket/status backoff is not due yet (exponential from
+///   15 s to a 10-minute cap, plus deterministic jitter; reset when the
+///   ticket's `updated_at` or status changes).
 async fn reconcile_loop(services: AppServices, interval: Duration) {
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -866,6 +995,15 @@ pub async fn reconcile_once(
             debug!(ticket = %ticket.id, %role, "step session is in flight; the trigger waits");
             continue;
         }
+        let throttle = services.registry.reconcile_throttle();
+        if !throttle.is_due(ticket.id, ticket.status, ticket.updated_at, now, interval) {
+            debug!(
+                ticket = %ticket.id,
+                status = %ticket.status,
+                "reconcile backoff not due; skipping the trigger"
+            );
+            continue;
+        }
         if let Err(error) = services
             .ensure_ticket_project_bootstrapped_locked(&ticket)
             .await
@@ -878,6 +1016,7 @@ pub async fn reconcile_once(
         }
         debug!(ticket = %ticket.id, status = %ticket.status, "re-deriving the work trigger");
         services.publish_status_trigger(&ticket);
+        throttle.record_publish(ticket.id, ticket.status, ticket.updated_at, now);
     }
     Ok(())
 }
@@ -897,6 +1036,68 @@ fn gate_criteria_met(gate: GateKind, ticket: &Ticket) -> bool {
         GateKind::Proposal => check_proposal_present(ticket).approved,
         GateKind::DefinitionOfReady => check_definition_of_ready(ticket).approved,
         GateKind::DefinitionOfDone => check_definition_of_done(ticket).approved,
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_activity_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CheckWorkingLifecycle {
+        registry: SessionRegistry,
+        during: Arc<AtomicBool>,
+    }
+
+    impl ProjectLifecycle for CheckWorkingLifecycle {
+        fn finalize_done<'a>(
+            &'a self,
+            ticket: &'a Ticket,
+            _project_root: &'a Path,
+        ) -> BoxFuture<'a, Result<LifecycleReport, String>> {
+            self.during.store(
+                self.registry.is_ticket_working(&ticket.id),
+                Ordering::SeqCst,
+            );
+            Box::pin(async { Ok(LifecycleReport::completed("demo-change")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_finalization_marks_ticket_working_and_clears_afterward() {
+        let registry = SessionRegistry::new();
+        let fanout = InMemoryFanout::shared(16);
+        let mut rx = fanout.subscribe();
+        let during = Arc::new(AtomicBool::new(false));
+        let lifecycle = ActivityTrackingLifecycle {
+            inner: Arc::new(CheckWorkingLifecycle {
+                registry: registry.clone(),
+                during: Arc::clone(&during),
+            }),
+            registry: registry.clone(),
+            fanout: fanout.clone(),
+        };
+        let ticket = Ticket::new("lifecycle indicator");
+        let ticket_id = ticket.id;
+
+        let report = lifecycle
+            .finalize_done(&ticket, Path::new("/tmp"))
+            .await
+            .expect("lifecycle result");
+        assert!(report.completed);
+        assert!(
+            during.load(Ordering::SeqCst),
+            "ticket must be marked working while finalize_done runs"
+        );
+        assert!(
+            !registry.is_ticket_working(&ticket_id),
+            "ticket working flag must clear after lifecycle finalization"
+        );
+        let mut refreshes = 0;
+        while let Ok(BoardEvent::Refresh) = rx.try_recv() {
+            refreshes += 1;
+        }
+        assert_eq!(refreshes, 2, "start and finish each announce a refresh");
     }
 }
 
@@ -1205,6 +1406,7 @@ mod reconcile_auto_approval_reads {
             terminal_enabled: false,
             terminal_allowed_hosts: Vec::new(),
             host_tools: Arc::new(crate::hosttools::DirectHostToolBackend::new()),
+            human_actions: crate::state::HumanActionAuth::default(),
         };
         (services, setting_reads)
     }
@@ -1578,5 +1780,92 @@ mod host_bridge_probe_tests {
             assert!(warning.contains("unicron up"), "{warning}");
             assert!(warning.contains(error), "{warning}");
         }
+    }
+}
+
+#[cfg(test)]
+mod host_tool_provisioner_tests {
+    use super::*;
+    use crate::hosttools::{HostInstallResult, HostProbe, HostRunResult, HostToolBackend};
+
+    struct FakeHostToolBackend {
+        probe: Result<HostProbe, String>,
+    }
+
+    impl FakeHostToolBackend {
+        fn new(probe: Result<HostProbe, String>) -> Self {
+            Self { probe }
+        }
+    }
+
+    impl HostToolBackend for FakeHostToolBackend {
+        fn probe<'a>(&'a self, _tool: &'a str) -> BoxFuture<'a, Result<HostProbe, String>> {
+            let result = self.probe.clone();
+            Box::pin(async move { result })
+        }
+
+        fn run<'a>(
+            &'a self,
+            _tool: &'a str,
+            _args: Vec<String>,
+            _cwd: PathBuf,
+        ) -> BoxFuture<'a, Result<HostRunResult, String>> {
+            Box::pin(async move { Err("unused run".to_string()) })
+        }
+
+        fn install<'a>(
+            &'a self,
+            _tool: &'a str,
+            _password: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<HostInstallResult, String>> {
+            Box::pin(async move { Err("unused install".to_string()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_package_mapping_becomes_manual_required() {
+        let guidance = "unsupported host tool `ripgrep`: no known package mapping for package \
+             manager `apt-get`; install `ripgrep` manually or provide it on the host PATH";
+        let backend = Arc::new(FakeHostToolBackend::new(Err(guidance.to_string())));
+        let provisioner = ServerHostToolProvisioner { backend };
+        let outcome = provisioner
+            .request_tool_install("ripgrep")
+            .await
+            .expect("manual guidance is an outcome, not an error");
+        assert_eq!(
+            outcome,
+            HostToolInstallOutcome::ManualRequired {
+                tool: "ripgrep".to_string(),
+                guidance: guidance.to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn transport_and_other_probe_errors_stay_errors() {
+        for error in [
+            "failed to connect to host tool bridge socket `/run/unicron-host-tools/bridge.sock`: connection refused",
+            "invalid host tool name `Rust`: language names are not executables",
+            "host tool bridge request unauthorized: missing or invalid token",
+        ] {
+            let backend = Arc::new(FakeHostToolBackend::new(Err(error.to_string())));
+            let provisioner = ServerHostToolProvisioner { backend };
+            let result = provisioner.request_tool_install("ripgrep").await;
+            assert_eq!(result, Err(error.to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn available_probe_still_resolves_as_already_available() {
+        let backend = Arc::new(FakeHostToolBackend::new(Ok(HostProbe {
+            tool: "zip".to_string(),
+            available: true,
+            path: Some("/usr/bin/zip".to_string()),
+            plan: None,
+            path_maps: None,
+        })));
+        let provisioner = ServerHostToolProvisioner { backend };
+        let outcome = provisioner.request_tool_install("zip").await.unwrap();
+        assert_eq!(outcome, HostToolInstallOutcome::AlreadyAvailable);
     }
 }

@@ -13,6 +13,8 @@ use unicron_core::{
     Escalation, SessionHandle, SessionRequest, Ticket, TicketId, TranscriptEntry, WorkTrigger,
 };
 
+use crate::dto::QueueMetrics;
+
 /// Tickets (mirrors [`unicron_core::TicketRepository`]).
 pub trait BoardTickets: Send + Sync {
     fn save<'a>(
@@ -265,4 +267,10 @@ impl<S: unicron_core::ports::FactoryStateStore> FactoryStateRecords for S {
 /// latency, never correctness.
 pub trait TriggerSink: Send + Sync {
     fn publish_trigger(&self, trigger: WorkTrigger);
+
+    /// Optional broker queue metrics (stream and per-role consumer counters).
+    /// Defaults to `None` for stacks without a queue lane.
+    fn queue_metrics(&self) -> BoxFuture<'_, Result<Option<QueueMetrics>, String>> {
+        Box::pin(async { Ok(None) })
+    }
 }

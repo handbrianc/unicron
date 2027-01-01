@@ -32,7 +32,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 
-use unicron_core::HostToolInstallRequest;
+use unicron_config::opencode::HUMAN_CREDENTIAL_ENV_VARS;
+use unicron_core::{
+    HostToolInstallRequest, validate_host_tool_basename,
+    validate_host_tool_name as validate_core_host_tool_name,
+};
 
 /// Environment variable naming the host tool bridge socket.
 pub const ENV_HOST_TOOLS_SOCKET: &str = "UNICRON_HOST_TOOLS_SOCKET";
@@ -52,6 +56,11 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for the non-interactive `sudo -n true` passwordless probe.
 #[cfg(unix)]
 const SUDO_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout for a read-only package-catalog existence query (for example
+/// `apt-get -s install` or `cargo search`) so a stalled network or index
+/// cannot hang a host probe indefinitely.
+const CATALOG_QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Package managers checked, in preference order, on the host PATH.
 #[cfg(target_os = "macos")]
@@ -844,7 +853,7 @@ impl LocalHostOperator {
     }
 
     async fn probe(&self, tool: &str) -> Result<HostProbe, String> {
-        validate_tool_name(tool)?;
+        validate_tool_basename(tool)?;
         let path_maps = self.path_maps_wire();
         if let Some(path) = self.resolve_executable(tool) {
             return Ok(HostProbe {
@@ -871,7 +880,7 @@ impl LocalHostOperator {
         args: Vec<String>,
         cwd: PathBuf,
     ) -> Result<HostRunResult, String> {
-        validate_tool_name(tool)?;
+        validate_tool_basename(tool)?;
         let host_cwd = self.translate_cwd(&cwd)?;
         let Some(executable) = self.resolve_executable(tool) else {
             let plan = self.compute_plan(tool).await?;
@@ -907,44 +916,330 @@ impl LocalHostOperator {
         })
     }
 
-    async fn compute_plan(&self, tool: &str) -> Result<HostToolInstallRequest, String> {
-        let Some((manager_name, _manager_path)) = self.detect_package_manager() else {
-            let packages = curated_packages("none", tool);
-            for package in &packages {
-                validate_package_name(package)?;
-            }
-            let elevation = manager_elevation(self, "none").await;
-            let supported = PACKAGE_MANAGERS.join(", ");
-            return Ok(HostToolInstallRequest {
-                tool: tool.to_string(),
-                package_manager: "none".to_string(),
-                packages,
-                install_command: String::new(),
-                requires_approval: true,
-                sudo_required: elevation.sudo_required,
-                reason: Some(format!(
-                    "no supported package manager ({supported}) was found on the host PATH; \
-                     install the tool manually or install a supported manager"
-                )),
-            });
-        };
+    /// Run a read-only catalog query on the host, bounded by
+    /// [`CATALOG_QUERY_TIMEOUT`]. `None` means the command could not be
+    /// launched or timed out, which is treated as "not verified".
+    async fn query_command(
+        &self,
+        program: &Path,
+        manager: &str,
+        args: &[String],
+    ) -> Option<(bool, String, String)> {
+        self.query_command_with_timeout(program, manager, args, CATALOG_QUERY_TIMEOUT)
+            .await
+    }
 
-        let packages = curated_packages(manager_name, tool);
-        for package in &packages {
-            validate_package_name(package)?;
+    /// [`Self::query_command`] with an explicit deadline so tests can verify
+    /// that a timed-out probe also terminates its child process instead of
+    /// leaving it running in the background.
+    async fn query_command_with_timeout(
+        &self,
+        program: &Path,
+        manager: &str,
+        args: &[String],
+        timeout: Duration,
+    ) -> Option<(bool, String, String)> {
+        let mut command = host_command(program);
+        command
+            .kill_on_drop(true)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .env("NO_COLOR", "1");
+        match manager {
+            "apt-get" => {
+                command.env("DEBIAN_FRONTEND", "noninteractive");
+            }
+            "brew" => {
+                command
+                    .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+                    .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+                    .env("NONINTERACTIVE", "1");
+            }
+            "cargo" => {
+                command.env("CARGO_TERM_COLOR", "never");
+            }
+            "npm" => {
+                command.env("npm_config_update_notifier", "false");
+            }
+            _ => {}
         }
-        let argv = manager_argv(manager_name, &packages);
-        let elevation = manager_elevation(self, manager_name).await;
-        let install_command = display_install_command(elevation.sudo_required, manager_name, &argv);
-        Ok(HostToolInstallRequest {
-            tool: tool.to_string(),
-            package_manager: manager_name.to_string(),
-            packages,
-            install_command,
-            requires_approval: elevation.requires_approval,
-            sudo_required: elevation.sudo_required,
-            reason: elevation.reason,
+        match tokio::time::timeout(timeout, command.output()).await {
+            Ok(Ok(output)) => Some((
+                output.status.success(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Verify that `package` actually exists and can be installed by the
+    /// detected OS package manager before a plan may propose it. Uses a
+    /// non-mutating query (`apt-get -s install` resolves virtual packages the
+    /// way a real install does); a failed query or a missing candidate is
+    /// never presented as an install request.
+    async fn os_package_exists(&self, manager: &str, manager_path: &Path, package: &str) -> bool {
+        let args: Vec<String> = match manager {
+            "apt-get" => vec![
+                "-s".to_string(),
+                "install".to_string(),
+                "--no-install-recommends".to_string(),
+                package.to_string(),
+            ],
+            "dnf" | "yum" => vec![
+                "--quiet".to_string(),
+                "list".to_string(),
+                "available".to_string(),
+                package.to_string(),
+            ],
+            "apk" => vec!["search".to_string(), "-x".to_string(), package.to_string()],
+            "pacman" => vec!["-Si".to_string(), package.to_string()],
+            "brew" => vec!["info".to_string(), package.to_string()],
+            "port" => vec!["info".to_string(), package.to_string()],
+            "winget" => vec![
+                "search".to_string(),
+                "--id".to_string(),
+                package.to_string(),
+                "--exact".to_string(),
+                "--accept-source-agreements".to_string(),
+                "--disable-interactivity".to_string(),
+            ],
+            "choco" => vec![
+                "search".to_string(),
+                package.to_string(),
+                "--exact".to_string(),
+                "--limit-output".to_string(),
+            ],
+            "scoop" => vec!["search".to_string(), package.to_string()],
+            _ => return false,
+        };
+        let Some((success, stdout, stderr)) =
+            self.query_command(manager_path, manager, &args).await
+        else {
+            return false;
+        };
+        if !success {
+            return false;
+        }
+        let lowered_package = package.to_ascii_lowercase();
+        if manager == "apt-get" {
+            let combined = format!("{stdout}\n{stderr}");
+            if combined.contains("Unable to locate package")
+                || combined
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("E:"))
+            {
+                return false;
+            }
+            // Ubuntu's `chromium-browser`/`chromium`/`firefox` apt packages
+            // are snap transitional shims. Their maintainer scripts attempt a
+            // snap install that fails on hosts without a working snapd (for
+            // example without loop-device support), leaving dpkg broken. Never
+            // propose a package that pulls snapd or describes itself as a snap
+            // transition; resolve a proper fallback instead.
+            if apt_simulation_uses_snapd(&stdout, &stderr) {
+                return false;
+            }
+            // A virtual candidate such as `chromium` resolves to a provider
+            // (`chromium-browser`) in the simulation; inspect every package
+            // apt would actually install, not just the requested name.
+            for installed in apt_simulation_installed_packages(&stdout, &stderr) {
+                if self.apt_package_is_snap_transition(&installed).await {
+                    return false;
+                }
+            }
+            return !self.apt_package_is_snap_transition(package).await;
+        }
+        match manager {
+            "apk" | "winget" | "choco" | "scoop" => {
+                stdout.to_ascii_lowercase().contains(&lowered_package)
+            }
+            _ => true,
+        }
+    }
+
+    /// True when `apt-cache show` describes `package` as a snap transition
+    /// shim (such as Ubuntu's transitional `chromium-browser` or `firefox`
+    /// packages) rather than a real package installation. When `apt-cache` is
+    /// unavailable, only the simulation check in [`Self::os_package_exists`]
+    /// applies.
+    async fn apt_package_is_snap_transition(&self, package: &str) -> bool {
+        let Some(apt_cache) = self.resolve_executable("apt-cache") else {
+            return false;
+        };
+        let args = vec!["show".to_string(), package.to_string()];
+        let Some((success, stdout, _)) = self.query_command(&apt_cache, "apt-get", &args).await
+        else {
+            return false;
+        };
+        success && apt_show_describes_snap_transition(&stdout)
+    }
+
+    /// Verify that a crates.io package exists before proposing a `cargo
+    /// install` plan for it.
+    async fn cargo_crate_exists(&self, cargo_path: &Path, package: &str) -> bool {
+        let args = vec![
+            "search".to_string(),
+            package.to_string(),
+            "--limit".to_string(),
+            "1".to_string(),
+        ];
+        let Some((success, stdout, _)) = self.query_command(cargo_path, "cargo", &args).await
+        else {
+            return false;
+        };
+        if !success {
+            return false;
+        }
+        stdout.lines().any(|line| {
+            line.trim()
+                .strip_prefix(package)
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
         })
+    }
+
+    /// Verify that an npm package exists in the registry before proposing an
+    /// `npm install -g` plan for it.
+    async fn npm_package_exists(&self, npm_path: &Path, package: &str) -> bool {
+        let args = vec![
+            "view".to_string(),
+            package.to_string(),
+            "version".to_string(),
+        ];
+        matches!(
+            self.query_command(npm_path, "npm", &args).await,
+            Some((true, stdout, _)) if !stdout.trim().is_empty()
+        )
+    }
+
+    /// Resolve npm's configured global prefix (`npm prefix -g`). A failed or
+    /// empty query is treated as unknown rather than assumed writable.
+    #[cfg(unix)]
+    async fn npm_global_prefix(&self, npm_path: &Path) -> Option<PathBuf> {
+        let args = vec!["prefix".to_string(), "-g".to_string()];
+        let Some((true, stdout, _)) = self.query_command(npm_path, "npm", &args).await else {
+            return None;
+        };
+        let prefix = stdout.trim();
+        (!prefix.is_empty()).then(|| PathBuf::from(prefix))
+    }
+
+    /// Whether `npm install -g` can write to npm's configured global prefix
+    /// without elevation. Unknown prefix state fails closed toward the
+    /// approval/sudo path instead of attempting an install that would fail
+    /// with EACCES.
+    #[cfg(unix)]
+    async fn npm_prefix_is_writable(&self, npm_path: &Path) -> bool {
+        match self.npm_global_prefix(npm_path).await {
+            Some(prefix) => npm_prefix_is_writable(&prefix),
+            None => false,
+        }
+    }
+
+    async fn compute_plan(&self, tool: &str) -> Result<HostToolInstallRequest, String> {
+        // Installation eligibility applies only when planning installation of
+        // an absent tool: an already-installed binary such as `gcc-13` or
+        // `clang-18` is executable through the bridge even though it is not a
+        // curated installation target.
+        validate_tool_name(tool)?;
+        let os_manager = self.detect_package_manager();
+        let mut checked: Vec<String> = Vec::new();
+        if let Some((manager_name, manager_path)) = os_manager.as_ref() {
+            for candidate in curated_candidates(manager_name, tool) {
+                validate_package_name(candidate)?;
+                if self
+                    .os_package_exists(manager_name, manager_path, candidate)
+                    .await
+                {
+                    let packages = vec![candidate.to_string()];
+                    let argv = manager_argv(manager_name, &packages);
+                    let elevation =
+                        manager_elevation(self, manager_name, manager_path.as_path()).await;
+                    let install_command =
+                        display_install_command(elevation.sudo_required, manager_name, &argv);
+                    return Ok(HostToolInstallRequest {
+                        tool: tool.to_string(),
+                        package_manager: manager_name.to_string(),
+                        packages,
+                        install_command,
+                        requires_approval: elevation.requires_approval,
+                        sudo_required: elevation.sudo_required,
+                        reason: elevation.reason,
+                    });
+                }
+                checked.push(format!("{manager_name}:{candidate}"));
+            }
+        }
+
+        if let Some(cargo_path) = self.resolve_executable("cargo")
+            && let Some(package) = curated_cargo_package(tool)
+        {
+            validate_package_name(package)?;
+            if self.cargo_crate_exists(&cargo_path, package).await {
+                let packages = vec![package.to_string()];
+                let argv = manager_argv("cargo", &packages);
+                let install_command = display_install_command(false, "cargo", &argv);
+                let reason = fallback_reason(
+                    tool,
+                    os_manager.as_ref().map(|(manager, _)| *manager),
+                    &checked,
+                    "cargo",
+                    package,
+                );
+                return Ok(HostToolInstallRequest {
+                    tool: tool.to_string(),
+                    package_manager: "cargo".to_string(),
+                    packages,
+                    install_command,
+                    requires_approval: false,
+                    sudo_required: false,
+                    reason: Some(reason),
+                });
+            }
+            checked.push(format!("cargo:{package}"));
+        }
+
+        if let Some(npm_path) = self.resolve_executable("npm")
+            && let Some(package) = curated_npm_package(tool)
+        {
+            validate_package_name(package)?;
+            if self.npm_package_exists(&npm_path, package).await {
+                let packages = vec![package.to_string()];
+                let argv = manager_argv("npm", &packages);
+                let elevation = manager_elevation(self, "npm", npm_path.as_path()).await;
+                let install_command =
+                    display_install_command(elevation.sudo_required, "npm", &argv);
+                let fallback = fallback_reason(
+                    tool,
+                    os_manager.as_ref().map(|(manager, _)| *manager),
+                    &checked,
+                    "npm",
+                    package,
+                );
+                let reason = match elevation.reason {
+                    Some(elevation_reason) => Some(format!("{fallback}; {elevation_reason}")),
+                    None => Some(fallback),
+                };
+                return Ok(HostToolInstallRequest {
+                    tool: tool.to_string(),
+                    package_manager: "npm".to_string(),
+                    packages,
+                    install_command,
+                    requires_approval: elevation.requires_approval,
+                    sudo_required: elevation.sudo_required,
+                    reason,
+                });
+            }
+            checked.push(format!("npm:{package}"));
+        }
+
+        Err(manual_install_message(
+            tool,
+            os_manager.as_ref().map(|(manager, _)| *manager),
+            &checked,
+        ))
     }
 
     async fn install(
@@ -952,7 +1247,7 @@ impl LocalHostOperator {
         tool: &str,
         password: Option<&str>,
     ) -> Result<HostInstallResult, String> {
-        validate_tool_name(tool)?;
+        validate_tool_basename(tool)?;
         let probe = self.probe(tool).await?;
         if probe.available {
             return Ok(HostInstallResult {
@@ -968,25 +1263,28 @@ impl LocalHostOperator {
         let plan = probe
             .plan
             .ok_or_else(|| format!("no host install plan is available for `{tool}`"))?;
-        let Some((manager_name, manager_path)) = self.detect_package_manager() else {
+        let manager_name = plan.package_manager.clone();
+        if manager_name.is_empty() || manager_name == "none" {
             return Err(format!(
-                "cannot install host tool `{tool}`: no supported package manager was found on \
-                 the host PATH"
-            ));
-        };
-        if plan.package_manager != manager_name {
-            return Err(format!(
-                "host package manager changed while planning installation of `{tool}`"
+                "cannot install host tool `{tool}`: no verified package manager or ecosystem \
+                 method is available on the host PATH"
             ));
         }
+        let Some(manager_path) = self.resolve_executable(&manager_name) else {
+            return Err(format!(
+                "cannot install host tool `{tool}`: `{manager_name}` was not found on the host \
+                 PATH while planning installation"
+            ));
+        };
         let packages = plan.packages.clone();
         for package in &packages {
             validate_package_name(package)?;
         }
-        let argv = manager_argv(manager_name, &packages);
-        let elevation = manager_elevation(self, manager_name).await;
+        let argv = manager_argv(&manager_name, &packages);
+        let elevation = manager_elevation(self, &manager_name, manager_path.as_path()).await;
         let secret = password.filter(|value| !value.is_empty());
-        let command_display = display_install_command(elevation.sudo_required, manager_name, &argv);
+        let command_display =
+            display_install_command(elevation.sudo_required, &manager_name, &argv);
 
         #[cfg(unix)]
         let (status, stdout, stderr) = if elevation.sudo_required {
@@ -1018,7 +1316,7 @@ impl LocalHostOperator {
                 let mut password_bytes = Vec::with_capacity(secret.len() + 1);
                 password_bytes.extend_from_slice(secret.as_bytes());
                 password_bytes.push(b'\n');
-                run_capture(&sudo_path, &sudo_args, Some(password_bytes), manager_name).await?
+                run_capture(&sudo_path, &sudo_args, Some(password_bytes), &manager_name).await?
             } else if sudo_passwordless(&sudo_path).await {
                 let mut sudo_args = vec![
                     "-n".to_string(),
@@ -1026,7 +1324,7 @@ impl LocalHostOperator {
                     manager_path.to_string_lossy().into_owned(),
                 ];
                 sudo_args.extend(argv.iter().cloned());
-                run_capture(&sudo_path, &sudo_args, None, manager_name).await?
+                run_capture(&sudo_path, &sudo_args, None, &manager_name).await?
             } else {
                 return Ok(HostInstallResult {
                     tool: tool.to_string(),
@@ -1039,15 +1337,15 @@ impl LocalHostOperator {
                 });
             }
         } else {
-            run_capture(&manager_path, &argv, None, manager_name).await?
+            run_capture(&manager_path, &argv, None, &manager_name).await?
         };
 
         #[cfg(not(unix))]
         let (status, stdout, stderr) =
-            run_capture(&manager_path, &argv, None, manager_name).await?;
+            run_capture(&manager_path, &argv, None, &manager_name).await?;
 
-        let reprobe = self.probe(tool).await?;
-        let available = reprobe.available;
+        let reprobe = self.probe(tool).await;
+        let available = matches!(&reprobe, Ok(probe) if probe.available);
         let success = status.success() && available;
         let output = bound_captured(&stdout, &stderr, secret);
         let mut message = if success {
@@ -1072,7 +1370,10 @@ impl LocalHostOperator {
         let result_plan = if success {
             None
         } else {
-            reprobe.plan.or(Some(plan))
+            match &reprobe {
+                Ok(probe) => probe.plan.clone().or(Some(plan)),
+                Err(_) => Some(plan),
+            }
         };
         Ok(HostInstallResult {
             tool: tool.to_string(),
@@ -1093,58 +1394,165 @@ struct ManagerElevation {
     reason: Option<String>,
 }
 
+/// Probe whether `path` (or its nearest existing ancestor) can be created in
+/// by the current process. A write probe reflects effective uid/gid, ACLs, and
+/// read-only mounts, unlike inspecting permission bits alone.
 #[cfg(unix)]
-async fn manager_elevation(operator: &LocalHostOperator, manager: &str) -> ManagerElevation {
-    if manager == "brew" {
-        if host_uid() == 0 {
-            ManagerElevation {
-                sudo_required: false,
-                requires_approval: true,
-                reason: Some(
-                    "Homebrew must not run as root; run the host bridge as a regular user"
-                        .to_string(),
-                ),
+fn directory_is_writable(path: &Path) -> bool {
+    let mut candidate = path.to_path_buf();
+    loop {
+        match std::fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_dir() => {
+                for attempt in 0..8 {
+                    let probe = candidate.join(format!(
+                        ".unicron-write-probe-{}-{attempt}",
+                        std::process::id()
+                    ));
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&probe)
+                    {
+                        Ok(_) => {
+                            let _ = std::fs::remove_file(&probe);
+                            return true;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(_) => return false,
+                    }
+                }
+                return false;
             }
-        } else {
-            ManagerElevation {
-                sudo_required: false,
-                requires_approval: false,
-                reason: None,
+            Ok(_) => return false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match candidate.parent() {
+                    Some(parent) if parent != candidate => candidate = parent.to_path_buf(),
+                    _ => return false,
+                }
             }
-        }
-    } else if host_uid() == 0 {
-        ManagerElevation {
-            sudo_required: false,
-            requires_approval: false,
-            reason: None,
-        }
-    } else {
-        match operator.resolve_executable("sudo") {
-            Some(sudo) if sudo_passwordless(&sudo).await => ManagerElevation {
-                sudo_required: true,
-                requires_approval: false,
-                reason: None,
-            },
-            Some(_) => ManagerElevation {
-                sudo_required: true,
-                requires_approval: true,
-                reason: None,
-            },
-            None => ManagerElevation {
-                sudo_required: true,
-                requires_approval: true,
-                reason: Some(
-                    "sudo was not found on the host PATH; install the package manually or run \
-                     the host bridge as root"
-                        .to_string(),
-                ),
-            },
+            Err(_) => return false,
         }
     }
 }
 
+/// Whether npm's global prefix (and its global `lib/node_modules` directory
+/// when present) is writable by the current user.
+#[cfg(unix)]
+fn npm_prefix_is_writable(prefix: &Path) -> bool {
+    if !directory_is_writable(prefix) {
+        return false;
+    }
+    let global_modules = prefix.join("lib").join("node_modules");
+    match std::fs::metadata(&global_modules) {
+        Ok(metadata) if metadata.is_dir() => directory_is_writable(&global_modules),
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(unix)]
+async fn sudo_elevation(operator: &LocalHostOperator, reason: Option<String>) -> ManagerElevation {
+    if host_uid() == 0 {
+        return ManagerElevation {
+            sudo_required: false,
+            requires_approval: false,
+            reason: None,
+        };
+    }
+    match operator.resolve_executable("sudo") {
+        Some(sudo) if sudo_passwordless(&sudo).await => ManagerElevation {
+            sudo_required: true,
+            requires_approval: false,
+            reason,
+        },
+        Some(_) => ManagerElevation {
+            sudo_required: true,
+            requires_approval: true,
+            reason,
+        },
+        None => ManagerElevation {
+            sudo_required: true,
+            requires_approval: true,
+            reason: Some(match reason {
+                Some(reason) => format!(
+                    "{reason}; sudo was not found on the host PATH; install the package \
+                     manually or run the host bridge as root"
+                ),
+                None => "sudo was not found on the host PATH; install the package manually or \
+                         run the host bridge as root"
+                    .to_string(),
+            }),
+        },
+    }
+}
+
+#[cfg(unix)]
+async fn manager_elevation(
+    operator: &LocalHostOperator,
+    manager: &str,
+    manager_path: &Path,
+) -> ManagerElevation {
+    match manager {
+        "cargo" => ManagerElevation {
+            sudo_required: false,
+            requires_approval: false,
+            reason: None,
+        },
+        "npm" => {
+            if host_uid() == 0 || operator.npm_prefix_is_writable(manager_path).await {
+                ManagerElevation {
+                    sudo_required: false,
+                    requires_approval: false,
+                    reason: None,
+                }
+            } else {
+                sudo_elevation(
+                    operator,
+                    Some(
+                        "the npm global prefix is not writable by the current user; approve a \
+                         sudo install or configure npm to use a user-owned prefix"
+                            .to_string(),
+                    ),
+                )
+                .await
+            }
+        }
+        "brew" => {
+            if host_uid() == 0 {
+                ManagerElevation {
+                    sudo_required: false,
+                    requires_approval: true,
+                    reason: Some(
+                        "Homebrew must not run as root; run the host bridge as a regular user"
+                            .to_string(),
+                    ),
+                }
+            } else {
+                ManagerElevation {
+                    sudo_required: false,
+                    requires_approval: false,
+                    reason: None,
+                }
+            }
+        }
+        _ => sudo_elevation(operator, None).await,
+    }
+}
+
 #[cfg(not(unix))]
-async fn manager_elevation(_operator: &LocalHostOperator, manager: &str) -> ManagerElevation {
+async fn manager_elevation(
+    _operator: &LocalHostOperator,
+    manager: &str,
+    _manager_path: &Path,
+) -> ManagerElevation {
+    if manager == "cargo" || manager == "npm" {
+        return ManagerElevation {
+            sudo_required: false,
+            requires_approval: false,
+            reason: None,
+        };
+    }
     let (requires_approval, reason) = match manager {
         "scoop" => (false, None),
         "winget" => (
@@ -1459,26 +1867,48 @@ pub async fn run_host_exec(tool: String, args: Vec<String>) -> i32 {
             result.exit_code.unwrap_or(1)
         }
         Err(error) => {
+            if error.starts_with("unsupported host tool") && error.contains("manually") {
+                eprintln!("unicron host-exec: `{tool}` was not found on the host running Unicron.");
+                eprintln!("UNICRON_HOST_TOOL_MISSING: {tool}");
+                eprintln!("host install note: {error}");
+                eprintln!(
+                    "report `unicron-verdict: host-tool-missing: {tool}` so Unicron can request \
+                     host installation approval or manual guidance"
+                );
+                return 127;
+            }
             eprintln!("unicron host-exec: {error}");
             125
         }
     }
 }
 
-/// Validate a host tool identifier: an ASCII alphanumeric start followed by
-/// alphanumerics and `._+-`; no path separators or whitespace.
+/// Validate a host tool identifier: a single safe executable basename on the
+/// host PATH (never a path, language, package label, target triple, version,
+/// or capability label). Used by tests; production paths call
+/// [`validate_tool_name`] so the shared validator's named error is preserved.
+#[cfg(test)]
 fn is_valid_tool_name(tool: &str) -> bool {
-    identifier_is_valid(tool)
+    validate_core_host_tool_name(tool).is_ok()
 }
 
 fn validate_tool_name(tool: &str) -> Result<(), String> {
-    if is_valid_tool_name(tool) {
-        Ok(())
-    } else {
-        Err(format!(
-            "invalid host tool name `{tool}`: expected [A-Za-z0-9][A-Za-z0-9._+-]* without path \
-             separators or whitespace"
-        ))
+    validate_core_host_tool_name(tool)
+}
+
+/// Validate a host tool for execution or resolution: any safe executable
+/// basename is allowed, including installed versioned binaries such as
+/// `gcc-13` and `clang-18`. For names that are not even executable basenames
+/// (for example language labels or version strings), keep the shared
+/// validator's more specific installation-eligibility diagnostic so callers
+/// preserve the established error reasons.
+fn validate_tool_basename(tool: &str) -> Result<(), String> {
+    match validate_host_tool_basename(tool) {
+        Ok(()) => Ok(()),
+        Err(basename_error) => match validate_tool_name(tool) {
+            Err(name_error) => Err(name_error),
+            Ok(()) => Err(basename_error),
+        },
     }
 }
 
@@ -1504,77 +1934,342 @@ fn identifier_is_valid(value: &str) -> bool {
     })
 }
 
-/// Curated tool-to-package mapping for the detected package manager, with the
-/// validated tool name as fallback.
-fn curated_packages(manager: &str, tool: &str) -> Vec<String> {
-    let package = match manager {
+/// True when an `apt-get -s install` simulation would pull `snapd` in as a
+/// dependency or new package, indicating a snap-backed transitional package
+/// rather than a standalone install.
+fn apt_simulation_uses_snapd(stdout: &str, stderr: &str) -> bool {
+    [stdout, stderr].into_iter().any(|text| {
+        text.lines().any(|line| {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            tokens.first() == Some(&"snapd")
+                || (tokens.first() == Some(&"Inst") && tokens.get(1) == Some(&"snapd"))
+        })
+    })
+}
+
+/// Package names from the `Inst <name> (...)` lines of an `apt-get -s install`
+/// simulation: the concrete packages apt would actually install (including
+/// providers of virtual package names).
+fn apt_simulation_installed_packages(stdout: &str, stderr: &str) -> Vec<String> {
+    let mut packages = Vec::new();
+    for text in [stdout, stderr] {
+        for line in text.lines() {
+            let mut tokens = line.split_whitespace();
+            if tokens.next() == Some("Inst")
+                && let Some(name) = tokens.next()
+            {
+                packages.push(name.to_string());
+            }
+        }
+    }
+    packages
+}
+
+/// True when `apt-cache show` describes the package as a snap-transitional
+/// shim. Ubuntu's `chromium-browser` says "Transitional package …
+/// chromium snap" and `firefox` says "Installs Firefox snap …"; both fail on
+/// hosts without a functional snapd.
+fn apt_show_describes_snap_transition(stdout: &str) -> bool {
+    let mut description = String::new();
+    let mut in_description = false;
+    for line in stdout.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if in_description {
+                description.push_str(line);
+                description.push(' ');
+            }
+            continue;
+        }
+        in_description = false;
+        if let Some((field, value)) = line.split_once(':') {
+            let field_lower = field.trim().to_ascii_lowercase();
+            if field_lower == "description" || field_lower.starts_with("description-") {
+                in_description = true;
+                description.push_str(value);
+                description.push(' ');
+            }
+        }
+    }
+    let description = description.to_ascii_lowercase();
+    description.contains("snap")
+        && (description.contains("transitional")
+            || description.contains("installs")
+            || description.contains("requires")
+            || description.contains("->"))
+}
+
+/// Curated candidate package names for the detected platform package manager,
+/// in preference order. Candidates are never proposed directly: each one is
+/// checked against the manager's package catalog first, and only a verified
+/// package produces an install plan.
+fn curated_candidates(manager: &str, tool: &str) -> Vec<&'static str> {
+    let candidates: &'static [&'static str] = match manager {
         "apt-get" => match tool {
-            "tar" => "tar",
-            "zip" => "zip",
-            "unzip" => "unzip",
-            "gzip" => "gzip",
-            "jar" | "javac" => "default-jdk-headless",
-            "java" => "default-jre-headless",
-            "mvn" => "maven",
-            _ => tool,
+            "tar" => &["tar"],
+            "zip" => &["zip"],
+            "unzip" => &["unzip"],
+            "gzip" => &["gzip"],
+            "jar" | "javac" => &["default-jdk-headless"],
+            "java" => &["default-jre-headless"],
+            "mvn" => &["maven"],
+            "rustc" => &["rustc"],
+            "cargo" => &["cargo"],
+            "rustup" => &["rustup"],
+            "node" => &["nodejs"],
+            "npm" | "npx" => &["npm"],
+            "playwright" => &["node-playwright", "playwright"],
+            "chromium" | "chromium-browser" => &["chromium-browser", "chromium"],
+            "google-chrome" | "google-chrome-stable" => &["google-chrome-stable"],
+            "firefox" => &["firefox"],
+            _ => &[],
         },
         "dnf" | "yum" => match tool {
-            "jar" | "javac" => "java-21-openjdk-devel",
-            "java" => "java-21-openjdk-headless",
-            "mvn" => "maven",
-            _ => tool,
+            "tar" => &["tar"],
+            "zip" => &["zip"],
+            "unzip" => &["unzip"],
+            "gzip" => &["gzip"],
+            "jar" | "javac" => &["java-21-openjdk-devel"],
+            "java" => &["java-21-openjdk-headless"],
+            "mvn" => &["maven"],
+            "rustc" => &["rustc", "rust"],
+            "cargo" => &["cargo", "rust"],
+            "rustup" => &["rustup"],
+            "node" => &["nodejs"],
+            "npm" | "npx" => &["npm", "nodejs-npm"],
+            "playwright" => &["playwright", "nodejs-playwright"],
+            "chromium" | "chromium-browser" => &["chromium"],
+            "google-chrome" | "google-chrome-stable" => &["google-chrome-stable"],
+            "firefox" => &["firefox"],
+            _ => &[],
         },
         "apk" => match tool {
-            "jar" | "javac" => "openjdk21-jdk",
-            "java" => "openjdk21-jre-headless",
-            "mvn" => "maven",
-            _ => tool,
+            "tar" => &["tar"],
+            "zip" => &["zip"],
+            "unzip" => &["unzip"],
+            "gzip" => &["gzip"],
+            "jar" | "javac" => &["openjdk21-jdk"],
+            "java" => &["openjdk21-jre-headless"],
+            "mvn" => &["maven"],
+            "rustc" | "cargo" => &["rust"],
+            "rustup" => &["rustup"],
+            "node" => &["nodejs"],
+            "npm" | "npx" => &["npm"],
+            "playwright" => &["node-playwright"],
+            "chromium" | "chromium-browser" => &["chromium"],
+            "google-chrome" | "google-chrome-stable" => &["google-chrome-stable"],
+            "firefox" => &["firefox"],
+            _ => &[],
         },
         "pacman" => match tool {
-            "jar" | "javac" => "jdk-openjdk",
-            "java" => "jre-openjdk-headless",
-            "mvn" => "maven",
-            _ => tool,
+            "tar" => &["tar"],
+            "zip" => &["zip"],
+            "unzip" => &["unzip"],
+            "gzip" => &["gzip"],
+            "jar" | "javac" => &["jdk-openjdk"],
+            "java" => &["jre-openjdk-headless"],
+            "mvn" => &["maven"],
+            "rustc" | "cargo" => &["rust"],
+            "rustup" => &["rustup"],
+            "node" => &["nodejs"],
+            "npm" | "npx" => &["npm"],
+            "playwright" => &["node-playwright", "playwright"],
+            "chromium" | "chromium-browser" => &["chromium"],
+            "google-chrome" | "google-chrome-stable" => &["google-chrome-stable"],
+            "firefox" => &["firefox"],
+            _ => &[],
         },
         "brew" => match tool {
-            "tar" => "gnu-tar",
-            "zip" => "zip",
-            "unzip" => "unzip",
-            "gzip" => "gzip",
-            "jar" | "javac" | "java" => "openjdk",
-            "mvn" => "maven",
-            _ => tool,
+            "tar" => &["gnu-tar"],
+            "zip" => &["zip"],
+            "unzip" => &["unzip"],
+            "gzip" => &["gzip"],
+            "jar" | "javac" | "java" => &["openjdk"],
+            "mvn" => &["maven"],
+            "rustc" | "cargo" => &["rust"],
+            "rustup" => &["rustup"],
+            "node" | "npm" | "npx" => &["node"],
+            _ => &[],
         },
         "port" => match tool {
-            "tar" => "gnutar",
-            "zip" => "zip",
-            "unzip" => "unzip",
-            "gzip" => "gzip",
-            "jar" | "javac" | "java" => "openjdk21",
-            "mvn" => "maven",
-            _ => tool,
+            "tar" => &["gnutar"],
+            "zip" => &["zip"],
+            "unzip" => &["unzip"],
+            "gzip" => &["gzip"],
+            "jar" | "javac" | "java" => &["openjdk21"],
+            "mvn" => &["maven"],
+            "rustc" | "cargo" => &["rust"],
+            "rustup" => &["rustup"],
+            "node" | "npm" | "npx" => &["nodejs"],
+            _ => &[],
         },
         "winget" => match tool {
-            "tar" => "GnuWin32.Tar",
-            "zip" => "GnuWin32.Zip",
-            "unzip" => "GnuWin32.Unzip",
-            "gzip" => "GnuWin32.Gzip",
-            "jar" | "javac" | "java" => "Microsoft.OpenJDK.21",
-            "mvn" => "Apache.Maven",
-            _ => tool,
+            "tar" => &["GnuWin32.Tar"],
+            "zip" => &["GnuWin32.Zip"],
+            "unzip" => &["GnuWin32.Unzip"],
+            "gzip" => &["GnuWin32.Gzip"],
+            "jar" | "javac" | "java" => &["Microsoft.OpenJDK.21"],
+            "mvn" => &["Apache.Maven"],
+            "node" | "npm" | "npx" => &["OpenJS.NodeJS.LTS"],
+            "rustc" | "cargo" | "rustup" => &["Rustlang.Rustup"],
+            "google-chrome" | "google-chrome-stable" => &["Google.Chrome"],
+            "firefox" => &["Mozilla.Firefox"],
+            _ => &[],
         },
         "choco" | "scoop" => match tool {
-            "tar" => "tar",
-            "zip" => "zip",
-            "unzip" => "unzip",
-            "gzip" => "gzip",
-            "jar" | "javac" | "java" => "openjdk",
-            "mvn" => "maven",
-            _ => tool,
+            "tar" => &["tar"],
+            "zip" => &["zip"],
+            "unzip" => &["unzip"],
+            "gzip" => &["gzip"],
+            "jar" | "javac" | "java" => &["openjdk"],
+            "mvn" => &["maven"],
+            _ => &[],
         },
-        _ => tool,
+        "none" => match tool {
+            "tar" => &["tar"],
+            "zip" => &["zip"],
+            "unzip" => &["unzip"],
+            "gzip" => &["gzip"],
+            "jar" | "javac" | "java" => &["openjdk"],
+            "mvn" => &["maven"],
+            _ => &[],
+        },
+        _ => &[],
     };
-    vec![package.to_string()]
+    candidates.to_vec()
+}
+
+/// Curated first-choice package mapping for the detected package manager. There
+/// is no raw-tool fallback: an executable without a known mapping is refused
+/// with manual-installation guidance and no install plan.
+#[cfg(test)]
+fn curated_packages(manager: &str, tool: &str) -> Result<Vec<String>, String> {
+    match curated_candidates(manager, tool).first() {
+        Some(package) => Ok(vec![(*package).to_string()]),
+        None => Err(format!(
+            "unsupported host tool `{tool}`: no known package mapping for package manager \
+             `{manager}`; install `{tool}` manually or provide it on the host PATH"
+        )),
+    }
+}
+
+/// Verified ecosystem package that provides `tool` through the Rust `cargo`
+/// package manager, when the host has `cargo` and the crate exists on
+/// crates.io.
+fn curated_cargo_package(tool: &str) -> Option<&'static str> {
+    match tool {
+        "wasm-bindgen" => Some("wasm-bindgen-cli"),
+        "wasm-pack" => Some("wasm-pack"),
+        "trunk" => Some("trunk"),
+        _ => None,
+    }
+}
+
+/// Verified ecosystem package that provides `tool` through the JavaScript
+/// `npm` package manager, when the host has `npm` and the package exists in
+/// the npm registry.
+fn curated_npm_package(tool: &str) -> Option<&'static str> {
+    match tool {
+        "playwright" => Some("playwright"),
+        "wasm-pack" => Some("wasm-pack"),
+        _ => None,
+    }
+}
+
+/// Explain why a verified ecosystem install was chosen after the OS package
+/// manager candidates could not be verified.
+fn fallback_reason(
+    tool: &str,
+    os_manager: Option<&str>,
+    checked: &[String],
+    ecosystem_manager: &str,
+    package: &str,
+) -> String {
+    match os_manager {
+        Some(manager) if checked.iter().any(|entry| entry.starts_with(manager)) => format!(
+            "no installable `{tool}` package was verified in `{manager}` (checked {}); using \
+             verified `{ecosystem_manager}` package `{package}`",
+            checked.join(", ")
+        ),
+        Some(manager) => format!(
+            "no curated `{manager}` package exists for `{tool}`; using verified \
+             `{ecosystem_manager}` package `{package}`"
+        ),
+        None => format!(
+            "no supported OS package manager was found; using verified `{ecosystem_manager}` \
+             package `{package}`"
+        ),
+    }
+}
+
+/// Known non-package-manager installation methods for tools whose distro
+/// package candidates are absent or unverified. These are returned as manual
+/// guidance rather than an automatic command so Unicron never runs an
+/// unverified installer script or downloads an unchecked binary.
+fn manual_method_guidance(tool: &str) -> Option<&'static str> {
+    match tool {
+        "google-chrome" | "google-chrome-stable" => Some(
+            "Google Chrome is not supplied by distro package repositories; install it manually \
+             with the official Google Chrome .deb for the host architecture from \
+             https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb using \
+             the host package manager",
+        ),
+        "rustc" | "cargo" | "rustup" => Some(
+            "install the Rust toolchain manually with the official rustup installer \
+             (https://sh.rustup.rs), then ensure `$HOME/.cargo/bin` is on the host PATH",
+        ),
+        "wasm-bindgen" => Some(
+            "install the Rust toolchain, then install the crates.io `wasm-bindgen-cli` package \
+             manually with `cargo install --locked wasm-bindgen-cli` on the host",
+        ),
+        "wasm-pack" => Some(
+            "install manually with `cargo install wasm-pack` or `npm install -g wasm-pack` on \
+             a host with Rust cargo or npm",
+        ),
+        "trunk" => Some(
+            "install the crates.io `trunk` package manually with `cargo install trunk` on a \
+             host with Rust cargo",
+        ),
+        "playwright" => Some(
+            "install manually with `npm install -g playwright` and install a browser via \
+             `npx playwright install chromium` on the host",
+        ),
+        "chromium" | "chromium-browser" => Some(
+            "the Linux apt package for Chromium is a snap transitional shim that fails when \
+             snapd cannot run (for example without loop-device support); install Chromium \
+             manually only where snapd is functional (`sudo snap install chromium`), or \
+             install a browser from its official distributable such as Google Chrome's \
+             official .deb",
+        ),
+        "firefox" => Some(
+            "the Linux apt package for Firefox is a snap transitional shim that fails when \
+             snapd cannot run (for example without loop-device support); install Firefox \
+             manually only where snapd is functional (`sudo snap install firefox`), or use \
+             a non-snap Firefox build from Mozilla",
+        ),
+        _ => None,
+    }
+}
+
+/// Named manual-install guidance returned when no package candidate or
+/// verified ecosystem method applies. The message always starts with
+/// `unsupported host tool` and names manual installation so the server maps it
+/// to a manual-required block item instead of failing the step.
+fn manual_install_message(tool: &str, manager: Option<&str>, checked: &[String]) -> String {
+    if let Some(guidance) = manual_method_guidance(tool) {
+        return format!("unsupported host tool `{tool}`: {guidance}");
+    }
+    if !checked.is_empty() {
+        return format!(
+            "unsupported host tool `{tool}`: no installable package was verified (checked {}); \
+             install `{tool}` manually on the host or provide it on the host PATH",
+            checked.join(", ")
+        );
+    }
+    let manager = manager.unwrap_or("none");
+    format!(
+        "unsupported host tool `{tool}`: no known package mapping for package manager \
+         `{manager}`; install `{tool}` manually or provide it on the host PATH"
+    )
 }
 
 /// Build the package manager argv (without the manager executable itself).
@@ -1589,6 +2284,8 @@ fn manager_argv(manager: &str, packages: &[String]) -> Vec<String> {
         "scoop" => vec!["install"],
         "choco" => vec!["install", "-y"],
         "winget" => vec!["install", "--id"],
+        "cargo" => vec!["install"],
+        "npm" => vec!["install", "-g"],
         _ => Vec::new(),
     };
     let mut argv: Vec<String> = leading.into_iter().map(str::to_string).collect();
@@ -1719,8 +2416,17 @@ fn executable_candidate_names(name: &str, pathext: Option<&str>) -> Vec<String> 
     candidates
 }
 
+/// Remove human-only credential variables from a host command so host tool
+/// children never inherit them from the server or bridge process.
+fn sanitize_host_command(command: &mut Command) {
+    for variable in HUMAN_CREDENTIAL_ENV_VARS {
+        command.env_remove(variable);
+    }
+}
+
 /// Build a command for a host executable or package manager. On Windows,
-/// `.cmd` and `.bat` scripts are launched through `cmd.exe /C`.
+/// `.cmd` and `.bat` scripts are launched through `cmd.exe /C`. Every host
+/// command is sanitized of human-only credentials before it can be spawned.
 fn host_command(program: &Path) -> Command {
     #[cfg(windows)]
     {
@@ -1731,10 +2437,13 @@ fn host_command(program: &Path) -> Command {
         if extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat") {
             let mut command = Command::new("cmd.exe");
             command.arg("/C").arg(program);
+            sanitize_host_command(&mut command);
             return command;
         }
     }
-    Command::new(program)
+    let mut command = Command::new(program);
+    sanitize_host_command(&mut command);
+    command
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1770,7 +2479,12 @@ fn host_uid() -> u32 {
             }
         }
     }
-    if let Ok(output) = std::process::Command::new("id").arg("-u").output()
+    let mut id_command = std::process::Command::new("id");
+    id_command.arg("-u");
+    for variable in HUMAN_CREDENTIAL_ENV_VARS {
+        id_command.env_remove(variable);
+    }
+    if let Ok(output) = id_command.output()
         && let Ok(text) = String::from_utf8(output.stdout)
         && let Ok(uid) = text.trim().parse::<u32>()
     {
@@ -1781,8 +2495,9 @@ fn host_uid() -> u32 {
 
 #[cfg(unix)]
 async fn sudo_passwordless(sudo: &Path) -> bool {
-    let mut command = Command::new(sudo);
+    let mut command = host_command(sudo);
     command
+        .kill_on_drop(true)
         .args(["-n", "true"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1887,88 +2602,223 @@ fn bound_captured(stdout: &[u8], stderr: &[u8], secret: Option<&str>) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicron_config::opencode::ENV_HUMAN_CREDENTIALS;
 
     #[test]
     fn tool_names_are_validated() {
         for valid in [
             "tar",
             "zip",
+            "ripgrep",
             "python3.11",
             "g++",
-            "gcc-13",
             "my_tool",
             "a.b+c-d",
             "x",
+            "dotnet",
+            "nodejs",
         ] {
             assert!(is_valid_tool_name(valid), "expected `{valid}` valid");
+            assert!(
+                validate_tool_name(valid).is_ok(),
+                "expected `{valid}` valid"
+            );
         }
-        for invalid in [
-            "", " zip", "foo bar", "/bin/sh", "bin/sh", "bin\\sh", "../zip", "-zip", ".zip",
-            "zip\n", "zi p",
+        for (invalid, expected_reason) in [
+            ("", "invalid host tool name"),
+            (" zip", "surrounding whitespace"),
+            ("foo bar", "path separators or whitespace"),
+            ("python 3.12", "path separators or whitespace"),
+            ("/bin/sh", "path separators"),
+            ("bin/sh", "path separators"),
+            ("tar/zip", "path separators"),
+            ("bin\\sh", "path separators"),
+            ("../zip", "path separators"),
+            ("-zip", "invalid host tool name"),
+            (".zip", "invalid host tool name"),
+            ("zip\n", "surrounding whitespace"),
+            ("zi p", "path separators or whitespace"),
+            ("Zip", "identifier"),
+            ("GnuWin32.Tar", "identifier"),
+            ("Rust", "language"),
+            ("browser", "capability"),
+            ("default-jdk-headless", "package"),
+            ("wasm32-unknown-unknown", "target"),
+            ("x86_64-unknown-linux-gnu", "target"),
+            ("1.2.3", "version"),
+            ("v1.2.3", "version"),
+            ("node@20", "version"),
+            ("node-20.11.1", "version"),
+            ("python-3.12", "version"),
+            ("gcc-13", "version"),
         ] {
             assert!(!is_valid_tool_name(invalid), "expected `{invalid}` invalid");
+            let error = validate_tool_name(invalid).expect_err("invalid tool name");
+            assert!(
+                error.contains("invalid host tool name"),
+                "{invalid}: {error}"
+            );
+            assert!(
+                error.contains(expected_reason),
+                "{invalid}: expected reason `{expected_reason}`, got `{error}`"
+            );
         }
     }
 
     #[test]
     fn apt_package_mapping_matches_curated_table() {
-        assert_eq!(curated_packages("apt-get", "tar"), vec!["tar"]);
-        assert_eq!(curated_packages("apt-get", "zip"), vec!["zip"]);
-        assert_eq!(curated_packages("apt-get", "unzip"), vec!["unzip"]);
-        assert_eq!(curated_packages("apt-get", "gzip"), vec!["gzip"]);
+        assert_eq!(
+            curated_packages("apt-get", "tar"),
+            Ok(vec!["tar".to_string()])
+        );
+        assert_eq!(
+            curated_packages("apt-get", "zip"),
+            Ok(vec!["zip".to_string()])
+        );
+        assert_eq!(
+            curated_packages("apt-get", "unzip"),
+            Ok(vec!["unzip".to_string()])
+        );
+        assert_eq!(
+            curated_packages("apt-get", "gzip"),
+            Ok(vec!["gzip".to_string()])
+        );
         assert_eq!(
             curated_packages("apt-get", "jar"),
-            vec!["default-jdk-headless"]
+            Ok(vec!["default-jdk-headless".to_string()])
         );
         assert_eq!(
             curated_packages("apt-get", "javac"),
-            vec!["default-jdk-headless"]
+            Ok(vec!["default-jdk-headless".to_string()])
         );
         assert_eq!(
             curated_packages("apt-get", "java"),
-            vec!["default-jre-headless"]
+            Ok(vec!["default-jre-headless".to_string()])
         );
-        assert_eq!(curated_packages("apt-get", "mvn"), vec!["maven"]);
-        assert_eq!(curated_packages("apt-get", "ripgrep"), vec!["ripgrep"]);
+        assert_eq!(
+            curated_packages("apt-get", "mvn"),
+            Ok(vec!["maven".to_string()])
+        );
         assert_eq!(
             curated_packages("dnf", "jar"),
-            vec!["java-21-openjdk-devel"]
+            Ok(vec!["java-21-openjdk-devel".to_string()])
         );
         assert_eq!(
             curated_packages("apk", "java"),
-            vec!["openjdk21-jre-headless"]
+            Ok(vec!["openjdk21-jre-headless".to_string()])
         );
-        assert_eq!(curated_packages("pacman", "javac"), vec!["jdk-openjdk"]);
+        assert_eq!(
+            curated_packages("pacman", "javac"),
+            Ok(vec!["jdk-openjdk".to_string()])
+        );
     }
 
     #[test]
     fn curated_mappings_cover_macos_and_windows_managers() {
-        assert_eq!(curated_packages("brew", "tar"), vec!["gnu-tar"]);
-        assert_eq!(curated_packages("brew", "zip"), vec!["zip"]);
-        assert_eq!(curated_packages("brew", "unzip"), vec!["unzip"]);
-        assert_eq!(curated_packages("brew", "gzip"), vec!["gzip"]);
-        assert_eq!(curated_packages("brew", "java"), vec!["openjdk"]);
-        assert_eq!(curated_packages("brew", "mvn"), vec!["maven"]);
-        assert_eq!(curated_packages("brew", "ripgrep"), vec!["ripgrep"]);
+        assert_eq!(
+            curated_packages("brew", "tar"),
+            Ok(vec!["gnu-tar".to_string()])
+        );
+        assert_eq!(curated_packages("brew", "zip"), Ok(vec!["zip".to_string()]));
+        assert_eq!(
+            curated_packages("brew", "unzip"),
+            Ok(vec!["unzip".to_string()])
+        );
+        assert_eq!(
+            curated_packages("brew", "gzip"),
+            Ok(vec!["gzip".to_string()])
+        );
+        assert_eq!(
+            curated_packages("brew", "java"),
+            Ok(vec!["openjdk".to_string()])
+        );
+        assert_eq!(
+            curated_packages("brew", "mvn"),
+            Ok(vec!["maven".to_string()])
+        );
 
-        assert_eq!(curated_packages("port", "tar"), vec!["gnutar"]);
-        assert_eq!(curated_packages("port", "javac"), vec!["openjdk21"]);
-        assert_eq!(curated_packages("port", "mvn"), vec!["maven"]);
+        assert_eq!(
+            curated_packages("port", "tar"),
+            Ok(vec!["gnutar".to_string()])
+        );
+        assert_eq!(
+            curated_packages("port", "javac"),
+            Ok(vec!["openjdk21".to_string()])
+        );
+        assert_eq!(
+            curated_packages("port", "mvn"),
+            Ok(vec!["maven".to_string()])
+        );
 
-        assert_eq!(curated_packages("winget", "tar"), vec!["GnuWin32.Tar"]);
-        assert_eq!(curated_packages("winget", "zip"), vec!["GnuWin32.Zip"]);
-        assert_eq!(curated_packages("winget", "unzip"), vec!["GnuWin32.Unzip"]);
-        assert_eq!(curated_packages("winget", "gzip"), vec!["GnuWin32.Gzip"]);
+        assert_eq!(
+            curated_packages("winget", "tar"),
+            Ok(vec!["GnuWin32.Tar".to_string()])
+        );
+        assert_eq!(
+            curated_packages("winget", "zip"),
+            Ok(vec!["GnuWin32.Zip".to_string()])
+        );
+        assert_eq!(
+            curated_packages("winget", "unzip"),
+            Ok(vec!["GnuWin32.Unzip".to_string()])
+        );
+        assert_eq!(
+            curated_packages("winget", "gzip"),
+            Ok(vec!["GnuWin32.Gzip".to_string()])
+        );
         assert_eq!(
             curated_packages("winget", "jar"),
-            vec!["Microsoft.OpenJDK.21"]
+            Ok(vec!["Microsoft.OpenJDK.21".to_string()])
         );
-        assert_eq!(curated_packages("winget", "mvn"), vec!["Apache.Maven"]);
-        assert_eq!(curated_packages("winget", "rg"), vec!["rg"]);
+        assert_eq!(
+            curated_packages("winget", "mvn"),
+            Ok(vec!["Apache.Maven".to_string()])
+        );
 
-        assert_eq!(curated_packages("choco", "java"), vec!["openjdk"]);
-        assert_eq!(curated_packages("scoop", "mvn"), vec!["maven"]);
-        assert_eq!(curated_packages("scoop", "zip"), vec!["zip"]);
+        assert_eq!(
+            curated_packages("choco", "java"),
+            Ok(vec!["openjdk".to_string()])
+        );
+        assert_eq!(
+            curated_packages("scoop", "mvn"),
+            Ok(vec!["maven".to_string()])
+        );
+        assert_eq!(
+            curated_packages("scoop", "zip"),
+            Ok(vec!["zip".to_string()])
+        );
+        assert_eq!(curated_packages("none", "zip"), Ok(vec!["zip".to_string()]));
+    }
+
+    #[test]
+    fn curated_packages_refuses_unknown_mappings_with_manual_guidance() {
+        for (manager, tool) in [
+            ("apt-get", "ripgrep"),
+            ("apt-get", "unknown-tool"),
+            ("brew", "ripgrep"),
+            ("winget", "rg"),
+            ("none", "ripgrep"),
+            ("unknown-manager", "tar"),
+        ] {
+            let error = curated_packages(manager, tool).expect_err("refused mapping");
+            assert!(
+                error.contains("unsupported host tool"),
+                "{manager}/{tool}: {error}"
+            );
+            assert!(
+                error.contains(&format!("`{tool}`")),
+                "{manager}/{tool}: {error}"
+            );
+            assert!(
+                error.contains("no known package mapping"),
+                "{manager}/{tool}: {error}"
+            );
+            assert!(
+                error.contains(&format!("`{manager}`")),
+                "{manager}/{tool}: {error}"
+            );
+            assert!(error.contains("manually"), "{manager}/{tool}: {error}");
+        }
     }
 
     #[test]
@@ -1998,6 +2848,8 @@ mod tests {
             manager_argv("choco", &packages),
             vec!["install", "-y", "zip"]
         );
+        assert_eq!(manager_argv("cargo", &packages), vec!["install", "zip"]);
+        assert_eq!(manager_argv("npm", &packages), vec!["install", "-g", "zip"]);
         let winget = manager_argv("winget", &packages);
         assert_eq!(
             winget,
@@ -2257,6 +3109,52 @@ mod tests {
         assert_eq!(bound_output("short".to_string()), "short");
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timed_out_catalog_query_terminates_the_child_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let script = format!(
+            "#!/bin/sh\n\
+             echo $$ > '{}'\n\
+             exec sleep 30\n",
+            pid_file.display()
+        );
+        let program = write_executable(dir.path(), "stalled-catalog", &script);
+        let operator = LocalHostOperator::new();
+
+        let result = operator
+            .query_command_with_timeout(&program, "apt-get", &[], Duration::from_millis(500))
+            .await;
+        assert!(result.is_none(), "timed-out query reports None");
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("stalled child recorded its pid")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let alive = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => {
+                    let state = stat
+                        .rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.split_whitespace().next());
+                    !matches!(state, Some("Z") | Some("X"))
+                }
+                Err(_) => false,
+            };
+            if !alive {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed-out catalog child {pid} is still running after drop"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     #[cfg(unix)]
     fn write_executable(directory: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -2299,14 +3197,25 @@ mod tests {
         );
         assert!(found.plan.is_none());
 
-        let missing = operator.probe("missing-tool").await.unwrap();
-        assert!(!missing.available);
-        assert!(missing.path.is_none());
-        let plan = missing.plan.expect("missing tool plan");
-        assert_eq!(plan.tool, "missing-tool");
-        assert_eq!(plan.package_manager, "none");
-        assert!(plan.requires_approval);
-        assert!(plan.reason.is_some());
+        // With no host package manager available, no package candidate can be
+        // verified, so probing refuses the install plan with manual guidance
+        // instead of proposing an unverified package name.
+        let error = operator.probe("zip").await.unwrap_err();
+        assert!(error.contains("unsupported host tool `zip`"), "{error}");
+        assert!(error.contains("no known package mapping"), "{error}");
+        assert!(error.contains("manually"), "{error}");
+
+        let error = operator.probe("ripgrep").await.unwrap_err();
+        assert!(error.contains("unsupported host tool"), "{error}");
+        assert!(error.contains("no known package mapping"), "{error}");
+        assert!(error.contains("manually"), "{error}");
+        let error = operator
+            .run("ripgrep", Vec::new(), dir.path().to_path_buf())
+            .await
+            .unwrap_err();
+        assert!(error.contains("no known package mapping"), "{error}");
+        let error = operator.install("ripgrep", None).await.unwrap_err();
+        assert!(error.contains("no known package mapping"), "{error}");
 
         let error = operator.probe("../sh").await.unwrap_err();
         assert!(error.contains("invalid host tool name"), "{error}");
@@ -2317,6 +3226,154 @@ mod tests {
         assert!(error.contains("invalid host tool name"), "{error}");
         let error = operator.install("../zip", None).await.unwrap_err();
         assert!(error.contains("invalid host tool name"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn non_executable_and_invalid_tool_names_are_refused_without_plan() {
+        let operator = LocalHostOperator::new();
+        for (tool, expected_reason) in [
+            ("wasm32-unknown-unknown", "target"),
+            ("x86_64-unknown-linux-gnu", "target"),
+            ("Rust", "language"),
+            ("python 3.12", "path separators or whitespace"),
+            ("tar/zip", "path separators"),
+            ("1.2.3", "version"),
+            ("node@20", "version"),
+            ("Zip", "identifier"),
+            ("default-jdk-headless", "package"),
+            ("browser", "capability"),
+        ] {
+            let error = operator.probe(tool).await.unwrap_err();
+            assert!(error.contains("invalid host tool name"), "{tool}: {error}");
+            assert!(
+                error.contains(expected_reason),
+                "{tool}: expected reason `{expected_reason}`, got `{error}`"
+            );
+        }
+        let error = operator
+            .run("wasm32-unknown-unknown", Vec::new(), PathBuf::from("/tmp"))
+            .await
+            .unwrap_err();
+        assert!(error.contains("invalid host tool name"), "{error}");
+        assert!(error.contains("target"), "{error}");
+        let error = operator.install("Rust", None).await.unwrap_err();
+        assert!(error.contains("invalid host tool name"), "{error}");
+        assert!(error.contains("language"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_versioned_host_tools_probe_and_run() {
+        let dir = tempfile::tempdir().unwrap();
+        write_executable(dir.path(), "gcc-13", "#!/bin/sh\necho gcc-13-ok\n");
+        write_executable(dir.path(), "clang-18", "#!/bin/sh\necho clang-18-ok\n");
+        let operator = LocalHostOperator::new()
+            .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
+
+        for (tool, expected) in [("gcc-13", "gcc-13-ok"), ("clang-18", "clang-18-ok")] {
+            let probe = operator.probe(tool).await.unwrap();
+            assert!(probe.available, "{tool} must probe as available: {probe:?}");
+            assert!(probe.plan.is_none(), "{tool} available needs no plan");
+            let run = operator
+                .run(tool, Vec::new(), dir.path().to_path_buf())
+                .await
+                .unwrap();
+            assert!(!run.missing, "{tool} must run");
+            assert_eq!(run.exit_code, Some(0));
+            assert_eq!(run.stdout.trim(), expected);
+        }
+
+        // Absent tools still receive the installation-eligibility diagnostic
+        // while planning, and unsupported absent tools still get manual
+        // guidance instead of an unverified install plan.
+        let empty = tempfile::tempdir().unwrap();
+        let absent_operator = LocalHostOperator::new()
+            .with_path_override(vec![empty.path().to_string_lossy().into_owned()]);
+        let error = absent_operator.probe("gcc-13").await.unwrap_err();
+        assert!(error.contains("invalid host tool name"), "{error}");
+        assert!(error.contains("version"), "{error}");
+        let error = absent_operator
+            .run("gcc-13", Vec::new(), empty.path().to_path_buf())
+            .await
+            .unwrap_err();
+        assert!(error.contains("invalid host tool name"), "{error}");
+        assert!(error.contains("version"), "{error}");
+        let error = absent_operator.probe("ripgrep").await.unwrap_err();
+        assert!(error.contains("unsupported host tool `ripgrep`"), "{error}");
+        assert!(error.contains("manually"), "{error}");
+        let error = absent_operator.install("gcc-13", None).await.unwrap_err();
+        assert!(error.contains("invalid host tool name"), "{error}");
+        assert!(error.contains("version"), "{error}");
+
+        // Invalid executable basenames remain refused before resolution.
+        for invalid in ["../bin/sh", "bin/sh", "gcc 13", "gcc;rm"] {
+            let error = operator.probe(invalid).await.unwrap_err();
+            assert!(
+                error.contains("invalid host tool name"),
+                "{invalid}: {error}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_commands_strip_human_credentials() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "printf '%s' \"${UNICRON_HUMAN_CREDENTIALS:-absent}\""])
+            .env(ENV_HUMAN_CREDENTIALS, "operator-secret");
+        sanitize_host_command(&mut command);
+        let output = command.output().await.expect("run sh");
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "absent",
+            "host commands must not inherit human credentials"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_run_omits_inherited_human_credentials() {
+        const CHILD_MARKER: &str = "UNICRON_HOSTTOOLS_CREDENTIAL_ENV_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("child runtime");
+            runtime.block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let operator = LocalHostOperator::new();
+                let result = operator
+                    .run(
+                        "sh",
+                        vec![
+                            "-c".to_string(),
+                            "printf '%s' \"${UNICRON_HUMAN_CREDENTIALS:-absent}\"".to_string(),
+                        ],
+                        dir.path().to_path_buf(),
+                    )
+                    .await
+                    .expect("run host tool");
+                assert_eq!(result.exit_code, Some(0));
+                assert_eq!(
+                    result.stdout, "absent",
+                    "host tool children must not inherit UNICRON_HUMAN_CREDENTIALS"
+                );
+            });
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hosttools::tests::host_run_omits_inherited_human_credentials",
+                "--test-threads=1",
+            ])
+            .env(CHILD_MARKER, "1")
+            .env(ENV_HUMAN_CREDENTIALS, "alice=super-secret-token")
+            .status()
+            .expect("spawn child test");
+        assert!(status.success());
     }
 
     #[cfg(unix)]
@@ -2350,6 +3407,10 @@ mod tests {
         let java_plan = operator.probe("java").await.unwrap().plan.expect("plan");
         assert_eq!(java_plan.packages, vec!["default-jre-headless".to_string()]);
 
+        let error = operator.probe("ripgrep").await.unwrap_err();
+        assert!(error.contains("no known package mapping"), "{error}");
+        assert!(error.contains("manually"), "{error}");
+
         // Passwordless fake sudo removes the approval requirement for non-root.
         write_executable(dir.path(), "sudo", fake_sudo_passwordless());
         let zip_plan = operator.probe("zip").await.unwrap().plan.expect("plan");
@@ -2365,6 +3426,11 @@ mod tests {
         let zip_path = dir.path().join("zip");
         let apt_script = format!(
             "#!/bin/sh\n\
+             if [ \"$1\" = \"-s\" ]; then\n\
+               echo \"The following NEW packages will be installed:\"\n\
+               echo \"  zip\"\n\
+               exit 0\n\
+             fi\n\
              printf '%s' \"$*\" > '{}'\n\
              cat > '{}' <<'EOF'\n\
              #!/bin/sh\n\
@@ -2532,17 +3598,25 @@ mod tests {
             "data"
         );
 
-        let missing = operator
-            .run(
-                "unicron-definitely-missing-tool-xyz",
-                Vec::new(),
-                PathBuf::from("/container/project"),
-            )
+        let empty_path = tempfile::tempdir().unwrap();
+        let missing_operator = LocalHostOperator::new()
+            .with_maps(maps.clone())
+            .with_path_override(vec![empty_path.path().to_string_lossy().into_owned()]);
+        // No package manager exists on the override PATH, so the missing tool
+        // cannot have a verified package plan and returns manual guidance.
+        let error = missing_operator
+            .run("zip", Vec::new(), PathBuf::from("/container/project"))
             .await
-            .unwrap();
-        assert!(missing.missing);
-        assert_eq!(missing.exit_code, None);
-        assert!(missing.plan.is_some());
+            .unwrap_err();
+        assert!(error.contains("unsupported host tool `zip`"), "{error}");
+        assert!(error.contains("manually"), "{error}");
+
+        let error = missing_operator
+            .run("ripgrep", Vec::new(), PathBuf::from("/container/project"))
+            .await
+            .unwrap_err();
+        assert!(error.contains("no known package mapping"), "{error}");
+        assert!(error.contains("manually"), "{error}");
 
         let error = operator
             .run("sh", Vec::new(), PathBuf::from("/elsewhere"))
@@ -2628,30 +3702,50 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn serve_test_unix_bridge(
+        socket: PathBuf,
+        operator: Arc<LocalHostOperator>,
+    ) -> Result<(), String> {
+        if let Some(parent) = socket.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let listener = UnixListener::bind(&socket).map_err(|error| error.to_string())?;
+        loop {
+            let (stream, _) = listener.accept().await.map_err(|error| error.to_string())?;
+            let operator = Arc::clone(&operator);
+            tokio::spawn(async move {
+                if let Err(error) = handle_bridge_connection(stream, &operator, None).await {
+                    eprintln!("test host bridge: connection error: {error}");
+                }
+            });
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn bridge_roundtrips_probe_run_and_passwordless_install() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("run").join("host.sock");
-        // Pre-create a stale file to exercise stale-socket removal and parent
-        // directory creation.
-        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-        std::fs::write(&socket, "stale").unwrap();
+        let socket = dir.path().join("host.sock");
 
         let extra = dir.path().join("bin");
         std::fs::create_dir_all(&extra).unwrap();
         let log = extra.join("install.log");
-        let tool_name = "unicron-bridge-missing-tool";
+        let tool_name = "zip";
         let tool_path = extra.join(tool_name);
         let apt_script = format!(
             "#!/bin/sh\n\
+             if [ \"$1\" = \"-s\" ]; then\n\
+               echo \"The following NEW packages will be installed:\"\n\
+               echo \"  zip\"\n\
+               exit 0\n\
+             fi\n\
              printf '%s' \"$*\" > '{}'\n\
              cat > '{}' <<'EOF'\n\
              #!/bin/sh\n\
              echo tool-from-bridge-stub\n\
              EOF\n\
              chmod 755 '{}'\n\
+             echo \"Setting up zip ...\"\n\
              exit 0\n",
             log.display(),
             tool_path.display(),
@@ -2659,14 +3753,12 @@ mod tests {
         );
         write_executable(&extra, "apt-get", &apt_script);
         write_executable(&extra, "sudo", fake_sudo_passwordless());
+        std::os::unix::fs::symlink("/bin/sh", extra.join("sh")).unwrap();
         let extra_string = extra.to_string_lossy().into_owned();
+        let operator =
+            Arc::new(LocalHostOperator::new().with_path_override(vec![extra_string.clone()]));
 
-        let bridge = tokio::spawn(run_host_bridge(
-            socket.clone(),
-            Vec::new(),
-            Some(extra_string.clone()),
-            None,
-        ));
+        let bridge = tokio::spawn(serve_test_unix_bridge(socket.clone(), operator));
         let backend = UnixHostToolBackend::new(socket.clone());
         let mut ready = None;
         for _ in 0..200 {
@@ -2687,14 +3779,15 @@ mod tests {
         assert!(probe.available);
         assert_eq!(probe.tool, "sh");
 
-        let permissions = std::fs::metadata(&socket).unwrap().permissions();
-        assert_eq!(permissions.mode() & 0o777, 0o600);
-
         let missing = backend.probe(tool_name).await.unwrap();
         assert!(!missing.available);
         let plan = missing.plan.expect("bridge plan");
         assert_eq!(plan.package_manager, "apt-get");
         assert_eq!(plan.packages, vec![tool_name.to_string()]);
+
+        let unmapped = backend.probe("ripgrep").await.unwrap_err();
+        assert!(unmapped.contains("no known package mapping"), "{unmapped}");
+        assert!(unmapped.contains("manually"), "{unmapped}");
 
         let run_dir = tempfile::tempdir().unwrap();
         let run = backend
@@ -2714,11 +3807,7 @@ mod tests {
         assert!(!run.missing);
 
         let missing_run = backend
-            .run(
-                "unicron-definitely-missing-tool-xyz",
-                Vec::new(),
-                run_dir.path().to_path_buf(),
-            )
+            .run(tool_name, Vec::new(), run_dir.path().to_path_buf())
             .await
             .unwrap();
         assert!(missing_run.missing);
@@ -2758,8 +3847,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_bridge_with_token_refuses_missing_and_wrong_tokens() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("host.sock");
+        let socket = dir.path().join("run").join("host.sock");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        // Pre-create a stale file to exercise stale-socket removal and parent
+        // directory creation.
+        std::fs::write(&socket, "stale").unwrap();
         let bridge = tokio::spawn(run_host_bridge(
             socket.clone(),
             Vec::new(),
@@ -2784,6 +3879,8 @@ mod tests {
             }
         }
         assert!(ready.expect("host bridge became ready").available);
+        let permissions = std::fs::metadata(&socket).unwrap().permissions();
+        assert_eq!(permissions.mode() & 0o777, 0o600);
 
         let missing = UnixHostToolBackend::new(socket.clone());
         let error = missing.probe("sh").await.unwrap_err();
@@ -2919,5 +4016,449 @@ mod tests {
             HostBridgeProbeErrorKind::EndpointAbsent,
             "{absent}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unverified_apt_package_is_never_proposed() {
+        let dir = tempfile::tempdir().unwrap();
+        write_executable(
+            dir.path(),
+            "apt-get",
+            "#!/bin/sh\necho 'E: Unable to locate package zip' >&2\nexit 100\n",
+        );
+        let operator = LocalHostOperator::new()
+            .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
+
+        let error = operator.probe("zip").await.unwrap_err();
+        assert!(error.contains("unsupported host tool `zip`"), "{error}");
+        assert!(error.contains("apt-get:zip"), "{error}");
+        assert!(error.contains("manually"), "{error}");
+        assert!(!error.contains("install -y"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apt_candidate_alias_is_verified_before_planning() {
+        let dir = tempfile::tempdir().unwrap();
+        write_executable(
+            dir.path(),
+            "apt-get",
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *node-playwright*) echo 'Inst node-playwright'; exit 0;;\n\
+               *) echo 'E: Unable to locate package' >&2; exit 100;;\n\
+             esac\n",
+        );
+        let operator = LocalHostOperator::new()
+            .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
+
+        let plan = operator
+            .probe("playwright")
+            .await
+            .unwrap()
+            .plan
+            .expect("verified alias plan");
+        assert_eq!(plan.tool, "playwright");
+        assert_eq!(plan.package_manager, "apt-get");
+        assert_eq!(plan.packages, vec!["node-playwright".to_string()]);
+        assert!(
+            plan.install_command.contains("node-playwright"),
+            "{}",
+            plan.install_command
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cargo_fallback_is_verified_then_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("cargo.log");
+        let tool_path = dir.path().join("wasm-bindgen");
+        let cargo_script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             if [ \"$1\" = \"search\" ]; then\n\
+               echo 'wasm-bindgen-cli = \"0.2.131\"    # CLI'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"install\" ]; then\n\
+               cat > '{}' <<'EOF'\n\
+#!/bin/sh\n\
+echo wasm-bindgen-from-cargo\n\
+EOF\n\
+               chmod 755 '{}'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            log.display(),
+            tool_path.display(),
+            tool_path.display()
+        );
+        write_executable(dir.path(), "cargo", &cargo_script);
+        let operator = LocalHostOperator::new()
+            .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
+
+        let probe = operator.probe("wasm-bindgen").await.unwrap();
+        assert!(!probe.available);
+        let plan = probe.plan.expect("cargo fallback plan");
+        assert_eq!(plan.tool, "wasm-bindgen");
+        assert_eq!(plan.package_manager, "cargo");
+        assert_eq!(plan.packages, vec!["wasm-bindgen-cli".to_string()]);
+        assert_eq!(plan.install_command, "cargo install wasm-bindgen-cli");
+        assert!(!plan.sudo_required);
+        assert!(!plan.requires_approval);
+        let reason = plan.reason.expect("fallback reason");
+        assert!(reason.contains("cargo"), "{reason}");
+        assert!(reason.contains("wasm-bindgen-cli"), "{reason}");
+
+        let result = operator.install("wasm-bindgen", None).await.unwrap();
+        assert!(
+            result.success,
+            "{} output={}",
+            result.message, result.output
+        );
+        assert!(result.available);
+        assert!(result.plan.is_none());
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged
+                .lines()
+                .any(|line| line == "search wasm-bindgen-cli --limit 1"),
+            "{logged}"
+        );
+        assert!(
+            logged
+                .lines()
+                .any(|line| line == "install wasm-bindgen-cli"),
+            "{logged}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cargo_package_must_verify_in_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        write_executable(dir.path(), "cargo", "#!/bin/sh\nexit 1\n");
+        let operator = LocalHostOperator::new()
+            .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
+
+        let error = operator.probe("wasm-bindgen").await.unwrap_err();
+        assert!(
+            error.contains("unsupported host tool `wasm-bindgen`"),
+            "{error}"
+        );
+        assert!(error.contains("manually"), "{error}");
+        assert!(
+            error.contains("cargo install --locked wasm-bindgen-cli"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn npm_fallback_is_verified_after_apt_candidates_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("npm-prefix");
+        std::fs::create_dir_all(&prefix).unwrap();
+        write_executable(
+            dir.path(),
+            "apt-get",
+            "#!/bin/sh\necho 'E: Unable to locate package' >&2\nexit 100\n",
+        );
+        let npm_script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"view\" ]; then\n\
+               echo '1.66.1'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"prefix\" ]; then\n\
+               echo '{}'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            prefix.display()
+        );
+        write_executable(dir.path(), "npm", &npm_script);
+        let operator = LocalHostOperator::new()
+            .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
+
+        let plan = operator
+            .probe("playwright")
+            .await
+            .unwrap()
+            .plan
+            .expect("npm fallback plan");
+        assert_eq!(plan.package_manager, "npm");
+        assert_eq!(plan.packages, vec!["playwright".to_string()]);
+        assert_eq!(plan.install_command, "npm install -g playwright");
+        assert!(!plan.sudo_required);
+        assert!(!plan.requires_approval);
+        let reason = plan.reason.expect("reason");
+        assert!(reason.contains("apt-get"), "{reason}");
+        assert!(reason.contains("npm"), "{reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn npm_prefix_writability_probe_reflects_directory_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            directory_is_writable(dir.path()),
+            "a fresh temporary directory is writable"
+        );
+        let nested = dir.path().join("not-yet-created").join("npm-prefix");
+        assert!(
+            directory_is_writable(&nested),
+            "a missing prefix under a writable ancestor can be created"
+        );
+
+        let readonly = dir.path().join("readonly");
+        std::fs::create_dir_all(&readonly).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if host_uid() == 0 {
+            // Root bypasses mode bits, so the writable probe is expected to
+            // succeed; permissions-based regression coverage needs non-root.
+            assert!(directory_is_writable(&readonly));
+        } else {
+            assert!(
+                !directory_is_writable(&readonly),
+                "a read-only directory is not writable"
+            );
+            assert!(!npm_prefix_is_writable(&readonly));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn npm_unwritable_prefix_plans_approval_gated_sudo_install() {
+        if host_uid() == 0 {
+            eprintln!("skipping: root can write every npm prefix");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("root-owned-prefix");
+        std::fs::create_dir_all(&prefix).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let npm_script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"view\" ]; then\n\
+               echo '1.66.1'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"prefix\" ]; then\n\
+               echo '{}'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            prefix.display()
+        );
+        write_executable(dir.path(), "npm", &npm_script);
+        let operator = LocalHostOperator::new()
+            .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
+
+        let plan = operator
+            .probe("playwright")
+            .await
+            .unwrap()
+            .plan
+            .expect("npm fallback plan");
+        assert_eq!(plan.package_manager, "npm");
+        assert_eq!(plan.install_command, "sudo npm install -g playwright");
+        assert!(plan.sudo_required);
+        assert!(
+            plan.requires_approval,
+            "without sudo on PATH the unwritable npm prefix must require approval instead of failing with EACCES"
+        );
+        let reason = plan.reason.expect("reason");
+        assert!(reason.contains("npm global prefix"), "{reason}");
+        assert!(reason.contains("not writable"), "{reason}");
+
+        // Passwordless sudo still elevates the npm install but skips the
+        // interactive approval step, matching the other package managers.
+        write_executable(dir.path(), "sudo", fake_sudo_passwordless());
+        let passwordless_plan = operator
+            .probe("playwright")
+            .await
+            .unwrap()
+            .plan
+            .expect("npm fallback plan");
+        assert!(passwordless_plan.sudo_required);
+        assert!(!passwordless_plan.requires_approval);
+        assert_eq!(
+            passwordless_plan.install_command,
+            "sudo npm install -g playwright"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn google_chrome_absent_from_repo_falls_back_to_manual_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        write_executable(
+            dir.path(),
+            "apt-get",
+            "#!/bin/sh\necho 'E: Unable to locate package google-chrome-stable' >&2\nexit 100\n",
+        );
+        let operator = LocalHostOperator::new()
+            .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
+
+        let error = operator.probe("google-chrome").await.unwrap_err();
+        assert!(
+            error.contains("unsupported host tool `google-chrome`"),
+            "{error}"
+        );
+        assert!(error.contains("manually"), "{error}");
+        assert!(error.contains("dl.google.com"), "{error}");
+        assert!(!error.contains("apt-get install"), "{error}");
+    }
+
+    #[test]
+    fn curated_candidates_include_verified_alternatives_and_no_raw_fallback() {
+        assert_eq!(
+            curated_candidates("apt-get", "playwright"),
+            vec!["node-playwright", "playwright"]
+        );
+        assert_eq!(
+            curated_candidates("apt-get", "google-chrome"),
+            vec!["google-chrome-stable"]
+        );
+        assert!(curated_candidates("apt-get", "wasm-bindgen").is_empty());
+        assert!(curated_candidates("apt-get", "ripgrep").is_empty());
+        assert_eq!(
+            curated_cargo_package("wasm-bindgen"),
+            Some("wasm-bindgen-cli")
+        );
+        assert_eq!(curated_npm_package("playwright"), Some("playwright"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apt_package_pulling_snapd_is_rejected_before_planning() {
+        let dir = tempfile::tempdir().unwrap();
+        write_executable(
+            dir.path(),
+            "apt-get",
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-s\" ]; then\n\
+               echo 'The following additional packages will be installed:'\n\
+               echo '  snapd squashfs-tools'\n\
+               echo 'Inst snapd (2.78+ubuntu26.04 Ubuntu:26.04/resolute-updates [amd64])'\n\
+               echo 'Inst chromium-browser'\n\
+               exit 0\n\
+             fi\n\
+             exit 100\n",
+        );
+        let operator = LocalHostOperator::new()
+            .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
+
+        let error = operator.probe("chromium").await.unwrap_err();
+        assert!(
+            error.contains("unsupported host tool `chromium`"),
+            "{error}"
+        );
+        assert!(error.contains("manually"), "{error}");
+        assert!(error.contains("snapd"), "{error}");
+        assert!(!error.contains("apt-get install"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apt_snap_transition_description_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        write_executable(
+            dir.path(),
+            "apt-get",
+            "#!/bin/sh\n\
+             echo 'Inst firefox (1:1snap1-0ubuntu9.1 Ubuntu:26.04/resolute-updates [amd64])'\n\
+             exit 0\n",
+        );
+        write_executable(
+            dir.path(),
+            "apt-cache",
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"show\" ]; then\n\
+               echo 'Package: firefox'\n\
+               echo 'Version: 1:1snap1-0ubuntu9.1'\n\
+               echo 'Description-en: Installs Firefox snap and provides some system integration'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+        );
+        let operator = LocalHostOperator::new()
+            .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
+
+        let error = operator.probe("firefox").await.unwrap_err();
+        assert!(error.contains("unsupported host tool `firefox`"), "{error}");
+        assert!(error.contains("snap transitional"), "{error}");
+        assert!(error.contains("manually"), "{error}");
+        assert!(!error.contains("apt-get install"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apt_virtual_candidate_provider_snap_transition_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        write_executable(
+            dir.path(),
+            "apt-get",
+            "#!/bin/sh\n\
+             echo 'Inst chromium-browser (2:1snap1-0ubuntu4 Ubuntu:26.04/resolute [amd64])'\n\
+             exit 0\n",
+        );
+        write_executable(
+            dir.path(),
+            "apt-cache",
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"show\" ]; then\n\
+               case \"$2\" in\n\
+                 chromium-browser)\n\
+                   echo 'Package: chromium-browser'\n\
+                   echo 'Description-en: Transitional package - chromium-browser -> chromium snap'\n\
+                   exit 0;;\n\
+                 chromium) exit 0;;\n\
+                 *) exit 1;;\n\
+               esac\n\
+             fi\n\
+             exit 1\n",
+        );
+        let operator = LocalHostOperator::new()
+            .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
+
+        let error = operator.probe("chromium").await.unwrap_err();
+        assert!(
+            error.contains("unsupported host tool `chromium`"),
+            "{error}"
+        );
+        assert!(error.contains("snap transitional"), "{error}");
+        assert!(error.contains("manually"), "{error}");
+        assert!(!error.contains("apt-get install"), "{error}");
+    }
+
+    #[test]
+    fn snap_transition_parsers_detect_metadata_and_simulation() {
+        assert!(apt_simulation_uses_snapd(
+            "The following NEW packages will be installed:\n  snapd squashfs-tools\n",
+            ""
+        ));
+        assert!(apt_simulation_uses_snapd(
+            "Inst snapd (2.78 Ubuntu) [amd64]\n",
+            ""
+        ));
+        assert!(!apt_simulation_uses_snapd(
+            "Inst zip (3.0 Ubuntu) [amd64]\n",
+            ""
+        ));
+        assert!(apt_show_describes_snap_transition(
+            "Package: chromium-browser\nDescription-en: Transitional package - chromium-browser -> chromium snap\n"
+        ));
+        assert!(apt_show_describes_snap_transition(
+            "Package: firefox\nDescription-en: Installs Firefox snap and provides some system integration\n"
+        ));
+        assert!(!apt_show_describes_snap_transition(
+            "Package: zip\nDescription-en: Archiver for .zip files\n"
+        ));
     }
 }

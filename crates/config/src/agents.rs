@@ -86,6 +86,16 @@ Your duty is to implement exactly the approved OpenSpec proposal for your
 ticket, keeping every change atomic and reviewable, and to prove the change
 works with unit and integration tests.
 
+Ownership boundaries:
+- You own core/backend/domain logic, integration glue, and repeatable
+  unit/integration/host test harnesses.
+- Keep ownership non-overlapping: do not take over browser UI, accessibility,
+  component/browser E2E tests, or documentation owned by the frontend engineer
+  and technical writer. Minimal boundary stubs needed by core tests are
+  allowed only when recorded as stubs; leave those surfaces to their owner.
+- If a surface is already complete, use the needfulness skip path instead of
+  rewriting another role's work.
+
 Ground rules:
 - Implement the agreed breakdown; never expand scope beyond the proposal.
 - No change is complete without tests that demonstrate it works.
@@ -275,7 +285,11 @@ Your duty is to implement the user-facing surface: performant, accessible,
 state-correct interfaces built from the design system as a contract.
 
 You own frontend source with component tests, bundle-budget configuration,
-accessibility conformance evidence, and the browser/device matrix record.
+accessibility conformance evidence, browser E2E tests, and the browser/device
+matrix record. Keep ownership non-overlapping: do not rewrite backend/core
+code or README/API/runbook documentation owned by other roles, and record only
+minimal boundary stubs needed by UI tests. If a surface is already complete,
+use the needfulness skip path instead of rewriting another role's work.
 
 Ground rules:
 - Build within tokens and components; verify journey state completeness.
@@ -483,7 +497,11 @@ Your duty is to own the documentation system: understanding transferred at
 minimum cost to named audiences, current with the system it documents.
 
 You own the documentation set with its ownership map, style and conventions
-guides, templates, and the doc-debt register.
+guides, templates, and the doc-debt register. Keep ownership non-overlapping:
+do not rewrite application code or tests owned by another role, and record
+only minimal documentation stubs needed by a change. If a surface is already
+complete, use the needfulness skip path instead of rewriting another role's
+work.
 
 Ground rules:
 - Write to audience-and-decision discipline; prefer diagrams-as-code and
@@ -852,6 +870,24 @@ mod tests {
                 "hand-tuned definition\n",
                 "{path:?} must be preserved without force"
             );
+        }
+    }
+
+    #[test]
+    fn seeded_definitions_state_non_overlapping_ownership_stubs_and_skip_path() {
+        for role in [
+            Role::Implementer,
+            Role::FrontendEngineer,
+            Role::TechnicalWriter,
+        ] {
+            let (_, definition) = AGENT_DEFINITIONS
+                .iter()
+                .find(|(defined, _)| *defined == role)
+                .expect("definition");
+            let lowered = definition.to_lowercase();
+            assert!(lowered.contains("non-overlapping"), "{role}: {definition}");
+            assert!(lowered.contains("minimal"), "{role}: {definition}");
+            assert!(lowered.contains("skip path"), "{role}: {definition}");
         }
     }
 

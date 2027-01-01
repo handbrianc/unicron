@@ -29,11 +29,12 @@ use crate::pg::{
     to_json,
 };
 use crate::ports::{StorageError, TicketRepository};
+use crate::preflight::EnvironmentPreflight;
 use crate::ticket::{
     AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, Intake, OpenSpecLink, TestResults,
     Ticket, TicketId, check_event_sequences,
 };
-use crate::ticket::{LifecycleReport, VerificationPlan};
+use crate::ticket::{BrowserVerification, LifecycleReport, VerificationPlan};
 
 /// The ticket aggregate repository over `tickets` + `ticket_events`.
 #[derive(Debug, Clone)]
@@ -82,6 +83,12 @@ impl TicketRepository for PgTicketRepository {
         let intent_proof = optional_json(ticket.intent_proof.as_ref(), "intent_proof")?;
         let verification_plan =
             optional_json(ticket.verification_plan.as_ref(), "verification_plan")?;
+        let environment_preflight = optional_json(
+            ticket.environment_preflight.as_ref(),
+            "environment_preflight",
+        )?;
+        let browser_verification =
+            optional_json(ticket.browser_verification.as_ref(), "browser_verification")?;
         let lifecycle = optional_json(ticket.lifecycle.as_ref(), "lifecycle")?;
         let (blocked, blocked_case, blocked_reason) = match &ticket.blocked {
             Some(info) => (
@@ -108,7 +115,7 @@ impl TicketRepository for PgTicketRepository {
         // `project`, `intent_proof`, `verification_plan`, and `lifecycle` are
         // the last columns ($22–$25), appended so the pre-existing binds keep
         // their positions.
-        let result = sqlx::query!(
+        let result = sqlx::query(
             r#"
             INSERT INTO tickets (
                 id, title, status, created_at, updated_at, version,
@@ -116,8 +123,9 @@ impl TicketRepository for PgTicketRepository {
                 current_state_doc, intake, dashboard_facing, test_results,
                 blocked, blocked_case, blocked_reason, consecutive_failures,
                 failure_history, gate_results, project, intent_proof,
-                verification_plan, lifecycle
-            ) VALUES ($1, $2, $3, $4, $5, $21, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $22, $23, $24, $25)
+                verification_plan, environment_preflight, browser_verification,
+                lifecycle
+            ) VALUES ($1, $2, $3, $4, $5, $26, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $27)
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 status = EXCLUDED.status,
@@ -139,36 +147,40 @@ impl TicketRepository for PgTicketRepository {
                 project = EXCLUDED.project,
                 intent_proof = EXCLUDED.intent_proof,
                 verification_plan = EXCLUDED.verification_plan,
+                environment_preflight = EXCLUDED.environment_preflight,
+                browser_verification = EXCLUDED.browser_verification,
                 lifecycle = EXCLUDED.lifecycle,
                 version = tickets.version + 1
             WHERE tickets.version = $6
             "#,
-            ticket.id,
-            ticket.title,
-            status_name(ticket.status),
-            ticket.created_at,
-            ticket.updated_at,
-            expected_version,
-            openspec,
-            openspec_change,
-            approval,
-            atomicity,
-            ticket.current_state_doc,
-            intake,
-            ticket.dashboard_facing,
-            test_results,
-            blocked,
-            blocked_case,
-            blocked_reason,
-            consecutive_failures,
-            failure_history,
-            gate_results,
-            next_version,
-            ticket.project,
-            intent_proof,
-            verification_plan,
-            lifecycle,
         )
+        .bind(ticket.id)
+        .bind(&ticket.title)
+        .bind(status_name(ticket.status))
+        .bind(ticket.created_at)
+        .bind(ticket.updated_at)
+        .bind(expected_version)
+        .bind(&openspec)
+        .bind(&openspec_change)
+        .bind(&approval)
+        .bind(&atomicity)
+        .bind(&ticket.current_state_doc)
+        .bind(&intake)
+        .bind(ticket.dashboard_facing)
+        .bind(&test_results)
+        .bind(&blocked)
+        .bind(&blocked_case)
+        .bind(&blocked_reason)
+        .bind(consecutive_failures)
+        .bind(&failure_history)
+        .bind(&gate_results)
+        .bind(&ticket.project)
+        .bind(&intent_proof)
+        .bind(&verification_plan)
+        .bind(&environment_preflight)
+        .bind(&browser_verification)
+        .bind(next_version)
+        .bind(&lifecycle)
         .execute(&mut *tx)
         .await
         .map_err(storage_error)?;
@@ -261,18 +273,18 @@ impl TicketRepository for PgTicketRepository {
     }
 
     async fn get(&self, id: TicketId) -> Result<Option<Ticket>, StorageError> {
-        let Some(row) = sqlx::query_as!(
-            TicketRow,
+        let Some(row) = sqlx::query_as::<_, TicketRow>(
             r#"
             SELECT id, title, status, created_at, updated_at, version,
                    openspec, openspec_change, approval, atomicity,
                    current_state_doc, project, intake, dashboard_facing, test_results,
-                   intent_proof, verification_plan, lifecycle, blocked, blocked_case,
+                   intent_proof, verification_plan, environment_preflight,
+                   browser_verification, lifecycle, blocked, blocked_case,
                    blocked_reason, consecutive_failures, failure_history, gate_results
             FROM tickets WHERE id = $1
             "#,
-            id,
         )
+        .bind(id)
         .fetch_optional(&self.pool)
         .await
         .map_err(storage_error)?
@@ -285,13 +297,13 @@ impl TicketRepository for PgTicketRepository {
     }
 
     async fn list(&self) -> Result<Vec<Ticket>, StorageError> {
-        let rows = sqlx::query_as!(
-            TicketRow,
+        let rows = sqlx::query_as::<_, TicketRow>(
             r#"
             SELECT id, title, status, created_at, updated_at, version,
                    openspec, openspec_change, approval, atomicity,
                    current_state_doc, project, intake, dashboard_facing, test_results,
-                   intent_proof, verification_plan, lifecycle, blocked, blocked_case,
+                   intent_proof, verification_plan, environment_preflight,
+                   browser_verification, lifecycle, blocked, blocked_case,
                    blocked_reason, consecutive_failures, failure_history, gate_results
             FROM tickets ORDER BY id
             "#,
@@ -348,6 +360,7 @@ impl PgTicketRepository {
     }
 }
 
+#[derive(sqlx::FromRow)]
 struct TicketRow {
     id: Uuid,
     title: String,
@@ -366,6 +379,8 @@ struct TicketRow {
     test_results: Option<Value>,
     intent_proof: Option<Value>,
     verification_plan: Option<Value>,
+    environment_preflight: Option<Value>,
+    browser_verification: Option<Value>,
     lifecycle: Option<Value>,
     blocked: Option<Value>,
     blocked_case: Option<String>,
@@ -397,6 +412,10 @@ impl TicketRow {
             from_optional_json(self.intent_proof, "intent_proof")?;
         let verification_plan: Option<VerificationPlan> =
             from_optional_json(self.verification_plan, "verification_plan")?;
+        let environment_preflight: Option<EnvironmentPreflight> =
+            from_optional_json(self.environment_preflight, "environment_preflight")?;
+        let browser_verification: Option<BrowserVerification> =
+            from_optional_json(self.browser_verification, "browser_verification")?;
         let lifecycle: Option<LifecycleReport> = from_optional_json(self.lifecycle, "lifecycle")?;
         let blocked: Option<BlockInfo> = from_optional_json(self.blocked, "blocked")?;
         let blocked_case_reason = blocked
@@ -436,6 +455,8 @@ impl TicketRow {
             test_results,
             intent_proof,
             verification_plan,
+            environment_preflight,
+            browser_verification,
             lifecycle,
             blocked,
             u32::try_from(self.consecutive_failures).map_err(|_| {

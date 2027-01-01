@@ -24,7 +24,7 @@ CLI), and reuses an already-running one otherwise.
    host-side startup wrapper:
 
    ```bash
-   mkdir -p ~/project
+   mkdir -p ~/projects
    printf 'UNICRON_UID=%s\nUNICRON_GID=%s\n' "$(id -u)" "$(id -g)" >> .env
    cargo run --release -- up -d
    ```
@@ -45,14 +45,14 @@ CLI), and reuses an already-running one otherwise.
    PostgreSQL, and NATS. Host bind mounts are never chowned.
    The long-running processes and project files they create under the projects
    mount are therefore owned by you on the host. If an older root-running
-   container already created root-owned files in `~/project`, chown the tree
+   container already created root-owned files in `~/projects`, chown the tree
    once before starting
-   (`sudo chown -R "$(id -u):$(id -g)" ~/project`).
+   (`sudo chown -R "$(id -u):$(id -g)" ~/projects`).
 
    The app mounts a dedicated projects directory at `/projects`
    (`UNICRON_PROJECTS_ROOT`); the unicron checkout itself is not mounted, so
    nothing unicron-specific leaks into the projects the factory builds.
-   By default that directory is the host's `~/project` (the `project` folder
+   By default that directory is the host's `~/projects` (the `projects` folder
    under the home directory of the machine running Compose). Set
    `UNICRON_PROJECTS_HOST_PATH` in `.env` to another host directory (absolute
    or `./` relative) — or to `projects` to use the Docker-managed named volume
@@ -106,8 +106,8 @@ The single image contains:
 
 - the static `unicron` server and `intent-proof-verifier` binaries, board
   assets, baked config, CA certificates, git, SSH, bash/dash and basic POSIX
-  verification utilities (`uname`, `cmp`, `od`, `base64`, `sha256sum`, ...),
-  and `setpriv`;
+  verification utilities (`uname`, `cmp`, `od`, `base64`, `sha256sum`, `tee`,
+  `diff`, ...), and `setpriv`;
 - the OpenCode v2 CLI (shipped as published; it has no debug sections, and
   GNU stripping corrupts its Bun standalone payload so `opencode serve`
   breaks), the pinned OpenSpec 1.13.2 and CodeGraph 1.6.0 CLIs, and
@@ -234,7 +234,7 @@ itself, the OpenCode CLI, Unicron's own bootstrap tooling (`git`, `openspec`,
 Node/npm payload), the pruned Lean 4.37.0 runtime for isolated intent proofs,
 the folded PostgreSQL 17 and NATS server payloads used by the Compose
 services, and general-purpose POSIX verification utilities (`uname`, `cmp`,
-`od`, `base64`, ...). It does not bake application-project SDKs or build
+`od`, `base64`, `sha256sum`, `tee`, `diff`, ...). It does not bake application-project SDKs or build
 tools (OpenJDK, Maven, Python, Go, ...); Node is present only as the runtime
 for the pinned bootstrap CLIs, not as a project toolchain guarantee. Agent
 shell commands run inside whichever OpenCode server executes the session, so
@@ -292,7 +292,7 @@ Malformed interpolation errors name the variable key without echoing values
 or tokens.
 
 - Projects map: `UNICRON_PROJECTS_ROOT` (default `/projects`) to
-  `UNICRON_PROJECTS_HOST_PATH` (default `~/project`; `~` and relative paths
+  `UNICRON_PROJECTS_HOST_PATH` (default `~/projects`; `~` and relative paths
   resolve on the host). If `UNICRON_PROJECTS_HOST_PATH=projects` selects the
   named Docker volume, no host map is passed and a warning explains that host
   tools cannot access project files on a named volume.
@@ -357,7 +357,7 @@ host projects folder:
 mkdir -p ~/.local/share/unicron-host-tools
 cargo run --release -- host-bridge \
   --socket ~/.local/share/unicron-host-tools/bridge.sock \
-  --map /projects="$HOME/project"
+  --map /projects="$HOME/projects"
 ```
 
 **macOS and Windows (authenticated TCP):** pick a shared secret, configure
@@ -371,7 +371,7 @@ and the same `UNICRON_HOST_TOOLS_TOKEN`. For example, on macOS:
 export UNICRON_HOST_TOOLS_TOKEN="$(openssl rand -hex 24)"
 cargo run --release -- host-bridge \
   --tcp 127.0.0.1:7890 \
-  --map /projects="$HOME/project"
+  --map /projects="$HOME/projects"
 # add to .env or export in the host environment:
 #   UNICRON_HOST_TOOLS_TCP=host.docker.internal:7890
 #   UNICRON_HOST_TOOLS_TOKEN=<the same secret>
@@ -385,7 +385,7 @@ $env:UNICRON_HOST_TOOLS_TOKEN = -join ((1..24) | ForEach-Object {
   ("{0:x2}" -f (Get-Random -Maximum 256)) })
 cargo run --release -- host-bridge `
   --tcp 127.0.0.1:7890 `
-  --map /projects=C:\Users\you\project
+  --map /projects=C:\Users\you\projects
 # add to .env (or configure in the environment):
 #   UNICRON_HOST_TOOLS_TCP=host.docker.internal:7890
 #   UNICRON_HOST_TOOLS_TOKEN=<the same secret>
@@ -407,24 +407,55 @@ forwards both environment variables.
 
 When a required host tool is missing, `unicron host-exec` exits 127 and prints
 `UNICRON_HOST_TOOL_MISSING: <tool>`; agents report
-`unicron-verdict: host-tool-missing: <tool>`. If the host allows unattended
-installation, Unicron installs the mapped host package and retries the role
-step without blocking. Otherwise the ticket moves to `blocked` with case
-`host_tool_installation`; its drill-down shows the tool, packages, install
-command, an **Approve installation** button, and a sudo password field only
-when credentials are needed. On Unix the password is piped to `sudo -S` for
-that one install and is never persisted, logged, or returned; on success the
-ticket resumes to its prior status, and failures keep it blocked with the
-error shown.
+`unicron-verdict: host-tool-missing: <tool>`. Host install requests are
+executable-scoped: the requested name must be a single safe executable
+basename, and language names, capability or package labels, target triples
+(for example `wasm32-unknown-unknown`), version strings, paths, and
+non-identifier names are rejected with named validation errors and create no
+install plan or escalation. A request is grounded in the ticket's canonical
+environment preflight (`environment-preflight.json`) or a targeted host probe:
+a tool the preflight records available resolves without blocking or
+provisioning, while an executable recorded unavailable proceeds to the
+install path. Unicron collects every executable the preflight identifies
+unavailable plus the reported tool, resolves each through the host bridge, and
+omits tools already available or installed automatically; if nothing remains
+it retries the role step without blocking. Otherwise the ticket moves to
+`blocked` with case `host_tool_installation`; its drill-down summarizes the
+missing tools in one list, showing each tool's packages and install command or
+manual-install guidance, requests permission to install them on the host,
+offers an **Approve installation** button when a planned install exists, and
+shows a sudo password field only when credentials are needed. On Unix the
+password is piped to `sudo -S` for the planned installs and is never
+persisted, logged, or returned; approval installs every planned tool and
+resumes the ticket only when no manual-installation items remain, otherwise it
+keeps the ticket blocked listing the remaining manual items or the failure
+error.
 
 The bridge detects the platform package manager — `brew`/`port` on macOS,
 `scoop`/`winget`/`choco` on Windows, `apt-get`/`dnf`/`yum`/`apk`/`pacman` on
-Linux — maps common tools to curated packages (`openjdk`, `maven`, etc.), and
-runs argv without a shell, exposing only validated tool names, never arbitrary
-install commands. Homebrew and Scoop install without elevation and run
-automatically; Windows `winget`/`choco` plans are approval-gated with no
-password field because UAC/elevation cannot be driven through stdin (an
-elevation failure keeps the ticket blocked with the manager error). Host PATH
+Linux — maps common tools to explicitly curated candidate packages (`openjdk`,
+`maven`, `node-playwright`, etc.), and runs argv without a shell, exposing only
+validated tool names, never arbitrary install commands. Before a candidate is
+proposed, the bridge verifies it exists and is installable through the
+manager's own read-only catalog query (for example `apt-get -s install`), so
+packages that do not exist on the host are never requested, and snap
+transitional shims (such as Ubuntu's `chromium-browser`/`firefox` apt packages
+that fail when `snapd` cannot run or pull `snapd`) are rejected for package
+plans. When no distro package verifies, the bridge looks up the best supported
+way to install the
+tool: a verified package-manager alternative first (`cargo install` for a
+crates.io package such as `wasm-bindgen-cli`, or `npm install -g` for a
+registry package such as `playwright`), and other means second through manual
+guidance naming the proper method (for example the official Google Chrome
+`.deb` or the rustup installer) without fabricating a package command. An
+executable with no known curated mapping is refused with manual-install
+guidance and no install plan instead of falling back to the raw tool name;
+when it is identified missing it appears in the blocked summary for manual
+installation on the host. `cargo`/`npm`, Homebrew, and Scoop install without
+elevation and run automatically; Windows `winget`/`choco` plans are
+approval-gated with no password field because UAC/elevation cannot be driven
+through stdin (an elevation failure keeps the ticket blocked with the manager
+error). Host PATH
 lookup includes common macOS Homebrew/MacPorts locations and Windows
 Scoop/Chocolatey/WindowsApps directories; Windows resolves `.exe`/`.cmd`/`.bat`
 via `PATHEXT` and runs `.cmd`/`.bat` shims through `cmd.exe`; `--map` accepts
@@ -455,7 +486,7 @@ before the first start (Docker creates a missing bind source root-owned), and
 `chown` existing project trees created by an older root-running container.
 
 `UNICRON_PROJECTS_HOST_PATH` is the host-side bind source; unset or empty
-defaults to `~/project` on the host running Compose (Compose expands `~` to
+defaults to `~/projects` on the host running Compose (Compose expands `~` to
 the host's home directory). Use an absolute path, a `./` relative path, or
 `projects` to keep the Docker-managed named volume `projects`. There is no
 separate `projects-init` service or init image: the `app` entrypoint starts as
@@ -468,7 +499,7 @@ entrypoint runs for `docker compose run --no-deps app` too, so named-volume
 initialization works there as well.
 
 Upgrades from the former named-volume default do not move data into the new
-`~/project` default. Set `UNICRON_PROJECTS_HOST_PATH=projects` to keep using
+`~/projects` default. Set `UNICRON_PROJECTS_HOST_PATH=projects` to keep using
 the existing Compose project's volume. For existing root-owned contents, or
 after changing UID/GID, stop the app and back up the volume before explicitly
 transferring ownership of **all** its contents:
@@ -581,31 +612,103 @@ with a reason naming the expected bare form. The prompt also states that Lean
 verification is project-agnostic — Unicron supplies the Lean toolchain and
 embedded `Unicron.Intent` / generated `UnicronGenerated` modules for any
 project — so the agent writes the proof artifacts and does not search the
-project or toolchain for Lean or try to run it itself.
+project or toolchain for Lean or try to run it itself. The proof result is
+labelled as an evidence-binding proof (fixed `proof_kind: "evidence_binding"`,
+defaulting legacy results to the same kind): Lean binds manifest claim
+metadata, artifact SHA-256 digests, and recorded suite outcomes together, and
+does not prove the runtime behavior or correctness of the built software.
 
-The Definition of Ready now also requires a verification plan
-(`openspec/changes/<id>/verification-plan.json`) naming exact unit and
-integration commands — plus browser E2E when the ticket is dashboard-facing —
-that were confirmed runnable in the execution environment with capability
-evidence and repository-relative test paths. Planner and gatekeeper prompts
-state the exact snake_case JSON shape (`unit`/`integration`/`e2e` suites with
-`command`, `runnable`, string `evidence`, repository-relative `test_paths`, and
-a plain-string `environment` summary), and the reader still accepts common
-agent aliases (`testPaths`, `capabilityEvidence`, `browser_e2e`, list-valued
-evidence/paths, and an object environment rendered as a summary). A corrected
-plan on disk is re-derived on reconcile for a refused `ready` ticket, so it
-unblocks instead of waiting forever. A missing capability is refused
-explicitly at the gate and named in the planner, gatekeeper, implementer, and
-verifier prompts rather than treated as a silent pass. Recorded suite results
-carry an explicit status (`executed`, `inapplicable`, `not_run`, `manual`, or
-`unspecified`), repository-relative evidence paths, a repository-relative
-`output_ref`, and optional residual risk; `executed` passes must include real
-evidence and output references, `not_run`/`manual`/`unspecified` never satisfy
-the Definition of Done, `inapplicable` is allowed only for non-browser suites
-with a justification and recorded residual risk, and dashboard-facing browser
-E2E can never be inapplicable. The verifier prompt directs repeatable tests
-and evidence logs into repository paths (for example
+The Definition of Ready requires a canonical environment preflight
+(`openspec/changes/<id>/environment-preflight.json`, written from read-only
+probes with no package installs or project mutation) and a verification plan
+(`verification-plan.json`). The plan declares `browser_facing`, names exact
+unit and integration commands, an optional distinct `host_e2e` harness (Node
+or fake-DOM etc.), and a browser `e2e` suite when `browser_facing` is true;
+every planned suite records `command`, `runnable`, string `evidence` that
+cites the preflight, repository-relative `test_paths`, and a plain-string
+`environment` summary. The gate parses the preflight, requires a non-empty
+schema/environment and probed tools covering every planned suite executable,
+and refuses blocker disagreement: a recorded-unavailable executable with a
+`runnable: false` plan is refused naming the suite and blocker, never treated
+as runnable. A browser-facing plan whose browser E2E is not runnable is
+refused unless the ticket carries a recorded human browser-verification waiver
+approving manual browser smoke, in which case the plan records the manual smoke
+plan instead of claiming browser E2E ran; non-browser browser `e2e` may be
+omitted or explicitly not applicable. Planner and gatekeeper prompts carry the
+bounded preflight summary and state the exact snake_case JSON shape; the
+reader still accepts common agent aliases (`testPaths`, `capabilityEvidence`,
+`browser_e2e`, list-valued evidence/paths, and an object environment rendered
+as a summary). A corrected plan or preflight on disk is re-derived on reconcile
+for a refused `ready` ticket, so it unblocks instead of waiting forever.
+
+Recorded suite results carry an explicit status (`executed`, `inapplicable`,
+`not_run`, `manual`, or `unspecified`), repository-relative evidence paths, a
+repository-relative `output_ref`, and optional residual risk; `executed` passes
+must include real evidence and output references, `not_run`/`manual`/
+`unspecified` never satisfy the Definition of Done, `inapplicable` is allowed
+only for non-browser suites with a justification and recorded residual risk,
+and browser `e2e` is always browser E2E: an executed pass declares its browser
+engine and repository-relative browser-runner evidence, and a host/fake-DOM
+harness recorded as `e2e` is refused. Host `host_e2e` and browser `e2e` stay
+distinct at plan and results level. Browser-facing tickets
+(`browser_facing: true`) satisfy browser verification at Done either with an
+executed passing browser E2E or with a recorded human decision; the decision
+is recorded only through the dashboard/human action (`POST
+/api/tickets/{id}/browser-verification`, status `manual_smoke_passed` with a
+repository-relative evidence path or `waived` with a non-empty reason), never
+from agent-authored test results or verdict text. Missing decisions and
+outstanding manual smoke refuse Done naming browser verification unmet, while
+non-browser tickets skip that requirement. The verifier prompt includes the
+ticket's recorded human browser-verification decision and exempts unavailable
+browser E2E from its required failed verdict when a valid human sign-off or
+waiver satisfies the gate. The verifier prompt directs repeatable tests and
+evidence logs into repository paths (for example
 `openspec/changes/<id>/evidence/`), never `/tmp`.
+
+### Human browser verification credentials
+
+Human browser-verification sign-off/waiver actions require an authorization
+credential configured through `UNICRON_HUMAN_CREDENTIALS`: one or more
+comma-separated `actor=credential` grants, with a non-empty actor and a
+credential of at least 16 characters. Missing, blank, or malformed values leave
+human actions unauthorized (fail closed, returning 401). Under Compose, set it
+in the host shell or the Compose `.env` file; the `app` service forwards it
+into the unicron server container:
+
+```bash
+# .env (or host environment) — choose a long random secret:
+UNICRON_HUMAN_CREDENTIALS=alice=<at-least-16-character-secret>
+# Multiple grantors: UNICRON_HUMAN_CREDENTIALS=alice=<secret1>,bob=<secret2>
+```
+
+Only the unicron server reads the variable; every server-spawned child
+process (OpenCode/agent processes, host-tool commands including the direct
+host-tool backend, project git/OpenSpec/CodeGraph commands, and terminal
+shells) has it stripped from its environment, so agent sessions never receive
+the credential values. On Linux, `unicron serve` (and
+`unicron host-bridge`) also set `prctl(PR_SET_DUMPABLE, 0)` at startup, so the
+kernel denies same-UID agent processes access to the server's
+`/proc/<pid>/environ` (and ptrace/memory reads) even though the bundled image
+runs agents and the server under the same UID (1000). The server keeps its
+parsed grants in memory and continues to read its own environment normally.
+On non-Linux platforms the `/proc` dumpability boundary does not apply, but
+child-environment stripping still does. Record a decision by sending the matched
+credential as an HTTP bearer token in the `Authorization` header to
+`POST /api/tickets/{id}/browser-verification`:
+
+```bash
+curl -X POST http://localhost:8080/api/tickets/<ticket-id>/browser-verification \
+  -H 'Authorization: Bearer <credential>' \
+  -H 'Content-Type: application/json' \
+  -d '{"status":"waived","summary":"browser runtime unavailable","waiver_reason":"no browsers in this environment"}'
+```
+
+Use `status: "manual_smoke_passed"` with a repository-relative `evidence_path`
+(for example `openspec/changes/<change-id>/evidence/manual-smoke.md`) for a
+manual smoke sign-off, or `status: "waived"` with a non-empty `waiver_reason`
+for a waiver. The actor bound to the credential is recorded in the ticket
+audit trail; requests without a matching `Authorization: Bearer <credential>`
+header are refused with 401.
 
 Every non-terminal, non-blocked status has a governing agent role, and tickets
 advance left to right through the board's full lifecycle chain:
@@ -663,8 +766,12 @@ intent-proof artifacts), updates the project's CodeGraph index (`codegraph
 sync`, or `codegraph init --yes` when absent), refreshes project guidance by
 running OpenCode `/init` against the project root and
 preserving/updating the managed `<!-- unicron:lifecycle:start -->` block in
-`AGENTS.md`, and commits the result with the Unicron identity. The lifecycle
-report is stored on the ticket, shown in the drill-down (including verified
+`AGENTS.md`, and commits the result with the Unicron identity. While this
+server-side lifecycle runs after the final role session is idle, the ticket's
+board card keeps the pulsing active-work indicator so the final status does not
+look stuck while archive, proof, guidance, and commit work is in progress. The
+lifecycle report is stored on the ticket, shown in the drill-down (including
+verified
 proof change ids and the CodeGraph update state), and any failure refuses
 `done` and becomes a failed final-status step. The verifier step in
 `verifying` attaches recorded suite results and verifies the change's intent
@@ -680,16 +787,11 @@ check` reports which layer — environment, file, or built-in default —
 supplied the effective model. Model references accept an optional
 `#<variant>` suffix selecting an OpenCode V2 model variant (for example
 `litellm/deepseek-ai/DeepSeek-V4-Flash#low`), applied at session creation and
-model switches. Configuration also accepts an optional `selection_model` on
-`[defaults]` and on `[roles.<role>]` for the tool-free bestpractices memory
-rebuild selection turns: a role override beats the instance default, and when
-neither is set selection turns keep the role's task model. When a selection
-model is configured and memory is rebuilt, the runner switches the session to
-it before document/piece selection and restores the task model before the
-task prompt, failing the step if either switch fails; memory reuse skips
-those switches. `unicron config check` reports every role's effective
-selection model and its provenance (role override, instance default, or role
-model fallback). The built-in default is
+model switches. Legacy `selection_model` keys under `[defaults]` and
+`[roles.<role>]` remain parseable but are ignored; `unicron config check`
+warns for each ignored key naming the key and provenance and reports no
+effective selection model. Every role step runs on its configured task model
+with no selection turns or model switches. The built-in default is
 `litellm/deepseek-ai/DeepSeek-V4-Flash`, the factory's LiteLLM gateway model:
 an instance that runs on it (no file or environment model configured) needs
 the `litellm` provider configured in OpenCode, while the Compose stack's baked
@@ -811,7 +913,7 @@ when its direct URL is not published on this machine, they check it
 through the dashboard's proxy instead.
 
 `unicron init` writes `unicron.toml` (project binding, per-role models,
-optional selection models, endpoints), installs the sixteen role agent
+endpoints), installs the sixteen role agent
 definitions into the project's `.opencode/agents/` (fresh definitions deny
 unused media generation, browser control, interactive questions, and
 subagents while keeping read/search/edit/shell/skill/web/Code Mode/MCP tools;
@@ -926,6 +1028,35 @@ Lean verifier worker socket (`UNICRON_LEAN_VERIFIER_SOCKET`, protocol kind
 `prd_discovery`) and refuses when that socket is not configured; the
 in-memory test harness injects the structural predicate verifier instead.
 
+### Factory throughput and observability
+
+Project steps coordinate through a reader/writer project lock: artifact-only
+roles (`planner`, `ux_researcher`, `product_designer`, `gatekeeper`) hold a
+shared lock and may overlap on separate tickets, while mutating roles take an
+exclusive lock for the step and its apply/lifecycle/commit work; a busy
+project queues the trigger in a fair lock order instead of acknowledging and
+dropping it, rechecking ticket status after the wait. Reconcile re-derivation
+applies per-ticket/status exponential backoff (15 s base, doubling to a
+10-minute cap, deterministic jitter, reset on status or `updated_at` change)
+and the default `UNICRON_RECONCILE_MS` cadence is 5 s. The NATS `unicron`
+stream retention is bounded (256 MiB, 500,000 messages, 24 h) on creation and
+is tightened in place for an older unbounded stream.
+
+Each role session receives the full deduplicated ticket context (including a
+bounded PRD source excerpt carried on verified PRD-promoted tickets and the
+step ask) once in the tool-free needfulness prompt; the follow-up task prompt
+references that earlier turn instead of repeating the context, while still
+carrying protocol, operating rules, guardrails, preflight, and role blocks.
+Planner prompts include a shared project-level preflight summary from
+`.unicron/environment-preflight.json`, refreshed after a planner completion,
+and prohibit sibling-change scans or full PRD manifest/source dumps.
+
+Step audits record `step_duration_ms`, `queue_wait_ms`, and a transcript
+turn-latency summary (assistant turns, p50/p90/max gaps) in addition to the
+existing bestpractices fields; the runner logs those timings. `GET
+/api/metrics` reports the active project, ticket totals per status, oldest
+non-terminal age per status, and NATS stream/consumer queue metrics.
+
 ## Architecture
 
 - `crates/core` — domain types, lifecycle routing state machine, DoR/DoD gates, persistence
@@ -948,48 +1079,74 @@ adds value that justifies the time and tokens): it answers
 and memory work without modifying files and hands off to the next lifecycle
 agent when gates allow; a protocol violation fails the step.
 
-Each agent's guardrails live in that project's local memory at
-`<project>/.unicron/memory/<role>.md`, never in the Unicron checkout. Memory
-files are Markdown with a metadata header (schema, role, bestpractices
-fingerprint, selected documents, kept pieces) plus rendered verbatim
-guardrail pieces. They are excluded from version control through the
-project's resolved `.git/info/exclude` (installed at bootstrap/backfill and
-before every write, with worktree support), and lifecycle commits and
-post-verification snapshots/cleanup never include `.unicron/memory`. On each
-needed run Unicron resolves the current bestpractices library (reloading a
-local sidecar, or checking a remote sidecar's HEAD revision and reusing the
-cached library until it changes) and compares its fingerprint with the
-agent's memory. A valid matching memory is reused without selection turns or
-selection model switches; a missing, stale, or corrupt memory is rebuilt with
-tool-free document and piece selection focused on the agent's ongoing role in
-this project (using the project's `AGENTS.md` and `openspec/config.yaml`
-context): documents and pieces are selected for completeness rather than a
-single ticket, with no character or token budget, and all resolved pieces
-are applied in full. Rebuilds write the memory atomically; a valid empty
-selection is written as an empty memory; write failures fail the step without
-a task prompt. Selection model switches/restores apply only around rebuild
-selection. Document catalogs show compact word-boundary summary excerpts
-capped at 160 characters; piece catalogs list ids and nested headings without
-length or budget hints. Selection prompts ask only for the marker line. Task
-prompts always carry the full ticket context once (identical current-state
-and supplemental documentation deduplicated), the agent's project-memory
-guardrails with per-piece attestation ids, and concise operating rules
-(honor pinned versions, avoid speculative environment probing, rely on the
-ticket context and change artifacts instead of loading workflow-guide skills
-unless needed, avoid duplicate build/test runs within a role, scope
-CodeGraph use, prefer `cmp`/`sha256sum` byte checks, batch related
-shell/build/test actions into fewer tool calls, and keep harnesses and
-evidence inside the repository rather than `/tmp`), and the planner is
-directed to pin exact dependency, plugin, and named toolchain versions in
-`design.md`, or the project-provided resolution rule, so downstream roles do
-not re-research them. Task prompts require a plain final verdict line, and
-the parser tolerates one matching pair of inline-code backticks around a
-recognized verdict line. Every sidecar `src/` document, including the
+Each agent's guardrails are deterministic sidecar bundles, never in the
+Unicron checkout. The bestpractices sidecar publishes `bundles.json` (schema 1)
+with a `universal` piece list and a `roles` map from role slugs to piece-id
+lists; Unicron validates manifest entries against the indexed library,
+deduplicates ids preserving order, applies ancestor subsumption, and enforces
+hard caps before writing (`universal` ≤ 20 pieces/8,000 chars, role ≤ 25
+pieces/10,000 chars, combined ≤ 40 pieces/18,000 chars; fail closed without
+truncation). The manifest bytes and resolved bundles are part of the
+deterministic fingerprint so manifest-only changes invalidate memory. The
+sidecar repository owns publishing `bundles.json`; a missing or invalid
+manifest fails closed with `bestpractices_bundle` until the sidecar publishes
+it (Unicron never edits sidecar content or keeps a divergent guardrail copy).
+`<project>/.unicron/memory/base.md` renders resolved universal pieces and
+`<project>/.unicron/memory/<role>.md` renders the role's non-base pieces, both
+schema 2 Markdown with metadata (scope, role slug, fingerprint, piece markers,
+body SHA-256 and base-body digest on role overlays) plus verbatim bodies;
+valid files are reused and stale, schema 1, missing, mismatched, or corrupt
+files are rebuilt atomically after git exclusion. A valid empty universal or
+role bundle writes an empty-body metadata file. The full indexed library is
+materialized at `<project>/.unicron/bestpractices/library.md` with the current
+fingerprint for optional bounded reading on demand; a materialization failure
+logs a warning and still delivers the task prompt. `.unicron/memory` and
+`.unicron/bestpractices` are excluded through `.git/info/exclude`; lifecycle
+commits and post-verification snapshots skip `.unicron`, and tracked lookup or
+memory files are refused.
+
+On each needed run Unicron resolves the current bestpractices library
+(reloading a local sidecar, or checking a remote sidecar's HEAD revision and
+reusing the cached library until it changes), resolves and validates the
+bundles, and builds or reuses base + role memory deterministically with no
+LLM selection turn and no selection-model switch; the entire role step runs
+on the configured task model. Bundle, memory-write, memory-root, or
+bestpractices-refresh failures fail the step with their named stage, deliver
+no task prompt, and preserve valid memory. Task prompts carry the full ticket
+context once (identical current-state and supplemental documentation
+deduplicated), the base + role guardrails under a stable prefix ordered as
+verdict protocol and operating rules before guardrails, preflight summary,
+ticket context, and step asks. Operating rules cover tool batching, bounded
+output, no large multi-file dumps, no re-reading prompt guardrails, bounded
+lookup-library reads only on demand, and repository-only evidence/harness
+paths; retry prompts carry the latest failure summary and reuse compact
+memory/preflight without broad re-discovery. Planner asks annotate each
+`tasks.md` task with a single owner and keep surfaces non-overlapping; role
+asks and seeded agent definitions state ownership boundaries for implementer,
+frontend engineer, and technical writer, including recorded minimal stubs and
+skip-path behavior. Task prompts require a plain final verdict line, and the
+parser tolerates one matching pair of inline-code backticks around a
+recognized verdict line.
+
+Role steps report a compact compliance report of at most eight
+`unicron-practice:` lines in the form `applied — <evidence>` or
+`waived — <reason>` naming only the step's kept piece ids. Unknown ids,
+duplicate ids, malformed lines, and lines beyond the cap are recorded as
+audit warnings without being accepted or changing a valid verdict; a step
+with kept pieces and no compact report is flagged once as missing instead of
+marking every piece individually. Verifier steps keep mandatory separate QA
+adherence parsing. Every sidecar `src/` document, including the
 role-foundations volume, is selectable; the sidecar repository's own
 `AGENTS.md` and any fixed baseline text are never injected into prompts,
-memory files, or projects. The bestpractices audit records each step's
-needfulness decision and project-memory version/path and reused/rebuilt
-state, with no budget fields.
+memory files, or projects. The bestpractices audit records the needfulness
+decision, library fingerprint and bundle manifest identity, base/role memory
+paths and reused/rebuilt flags, kept pieces, omitted duplicates, total kept
+characters, accepted compact attestations, warnings, the single missing-report
+flag, and QA adherence; legacy records keep their selection/budget fields
+deserializable and render safely with no budget lines or per-piece missing
+flags. The planner is directed to pin exact dependency, plugin, and named
+toolchain versions in `design.md`, or the project-provided resolution rule, so
+downstream roles do not re-research them.
 A spawned OpenCode server runs from a neutral empty working directory so a
 checkout's `AGENTS.md` is not ambient guidance.
 

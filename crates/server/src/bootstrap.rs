@@ -213,6 +213,9 @@ impl SystemProjectBootstrapper {
     ) -> Result<(), BootstrapError> {
         let mut command = tokio::process::Command::new(program);
         command.current_dir(project).args(args).kill_on_drop(true);
+        for variable in unicron_config::opencode::HUMAN_CREDENTIAL_ENV_VARS {
+            command.env_remove(variable);
+        }
         let display = format!("`{program} {}`", args.join(" "));
         let output = match tokio::time::timeout(self.command_timeout, command.output()).await {
             Err(_) => {
@@ -1338,6 +1341,13 @@ esac
                 .count(),
             1
         );
+        assert_eq!(
+            exclude
+                .matches(unicron_config::LOOKUP_LIBRARY_EXCLUDE_ENTRY)
+                .count(),
+            1,
+            "fresh bootstrap installs the lookup library exclusion once: {exclude}"
+        );
         assert!(project.join("openspec/config.yaml").is_file());
         assert!(project.join(".codegraph/codegraph.db").is_file());
         assert!(project.join("opencode.jsonc").is_file());
@@ -1487,10 +1497,12 @@ esac
         assert_eq!(
             exclude,
             format!(
-                "# existing\n*.log\n{}\n",
-                unicron_config::PROJECT_MEMORY_EXCLUDE_ENTRY
+                "# existing\n*.log\n{}\n{}\n{}\n",
+                unicron_config::PROJECT_MEMORY_EXCLUDE_ENTRY,
+                unicron_config::LOOKUP_LIBRARY_EXCLUDE_ENTRY,
+                unicron_config::PROJECT_PREFLIGHT_EXCLUDE_ENTRY
             ),
-            "backfill adds the memory exclusion without dropping or duplicating lines"
+            "backfill adds memory, lookup, and preflight exclusions without dropping or duplicating lines"
         );
         let second = bootstrap.ensure(&project).await.expect("second backfill");
         assert!(second.performed.is_empty(), "{second:?}");
@@ -1600,6 +1612,12 @@ esac
             exclude
                 .lines()
                 .any(|line| line.trim() == unicron_config::PROJECT_MEMORY_EXCLUDE_ENTRY),
+            "{exclude}"
+        );
+        assert!(
+            exclude
+                .lines()
+                .any(|line| line.trim() == unicron_config::LOOKUP_LIBRARY_EXCLUDE_ENTRY),
             "{exclude}"
         );
     }
