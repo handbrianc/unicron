@@ -547,13 +547,13 @@ impl AppServices {
         &self,
         enabled: bool,
     ) -> Result<SettingsDto, MutationError> {
+        let _guard = self.lock_binding().await;
         self.factory_state
             .set_auto_approve_proposals(enabled)
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?;
         self.fanout.publish(BoardEvent::Refresh);
         if enabled {
-            let _guard = self.lock_binding().await;
             self.sweep_auto_approve_locked().await?;
         }
         Ok(SettingsDto {

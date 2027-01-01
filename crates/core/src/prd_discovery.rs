@@ -2337,11 +2337,14 @@ fn remove_normative_prefix(text: &str) -> String {
         if prefix_has_sentence_end {
             continue;
         }
-        let rest = trimmed[spans[modal_end].1..].trim_start();
-        let rest = rest
+        let mut rest = trimmed[spans[modal_end].1..].trim_start();
+        rest = rest
             .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '—' | '–'));
         if rest.is_empty() {
             return trimmed.to_string();
+        }
+        if is_not_following {
+            return format!("Not {rest}");
         }
         return rest.to_string();
     }
@@ -2355,8 +2358,11 @@ fn bold_lead_summary(statement: &str) -> Option<String> {
             && let Some(end) = rest.find(marker)
         {
             let inner = &rest[..end];
+            let remainder = &rest[end + marker.len()..];
             let cleaned = remove_normative_prefix(&clean_inline_markdown(inner));
-            if is_meaningful_title(&cleaned) {
+            let standalone =
+                remainder.trim().is_empty() || inner.trim_end().ends_with(['.', '!', '?', '…']);
+            if standalone && is_meaningful_title(&cleaned) {
                 return Some(cleaned);
             }
         }
@@ -2955,7 +2961,7 @@ pub fn draft_atomic_ideas(intents: &[DocumentIntent]) -> Vec<IdeaCandidate> {
             }
         }
     }
-    groups.sort_by_key(|(statement, _, source_order)| {
+    groups.sort_by_cached_key(|(statement, _, source_order)| {
         (
             phase_sort_key(statement).unwrap_or(u32::MAX),
             implementation_band(statement),
@@ -4519,6 +4525,14 @@ mod tests {
             caution.starts_with("A MUST is release-blocking"),
             "unexpected title: {caution}"
         );
+        assert_eq!(
+            make_title("The system MUST NOT expose stored credentials.", 0),
+            "Not expose stored credentials"
+        );
+        assert_eq!(
+            make_title("Users SHALL NOT bypass verification.", 0),
+            "Not bypass verification"
+        );
     }
 
     #[test]
@@ -4536,6 +4550,14 @@ mod tests {
                 0
             ),
             "Deterministic ordering"
+        );
+        assert_eq!(
+            make_title("**Users** MUST see a verified result.", 0),
+            "See a verified result"
+        );
+        assert_eq!(
+            make_title("**The system** SHALL accept Markdown uploads.", 0),
+            "Accept Markdown uploads"
         );
     }
 
