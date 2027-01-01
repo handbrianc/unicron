@@ -272,10 +272,18 @@ context: |
     passwd/group entries (and, for `app` with the named `projects` volume, fix
     only that volume root's ownership), then drop to `UNICRON_UID`/
     `UNICRON_GID` (default `1000:1000`) with `setpriv` so files created in the
-    projects mount are host-owned, never root-owned; host bind mounts are
-    never chowned. `README.md` documents setting `UNICRON_UID`/`UNICRON_GID`
-    from `id -u`/`id -g`, creating `~/projects` user-owned, and chowning legacy
-    root-owned project trees and named volumes. The single runtime image
+    projects mount are host-owned, never root-owned; the container entrypoints
+    never chown host bind mounts. The `unicron up` host wrapper creates a
+    missing host projects bind source before Compose starts, owned by the
+    configured runtime `UNICRON_UID`/`UNICRON_GID` (or the invoking host
+    account when unset, with a non-root `1000:1000` fallback for root) and
+    passes those resolved values to Compose so the app runtime matches the
+    directory owner, while existing host directories and contents remain
+    untouched. `README.md`
+    documents setting `UNICRON_UID`/`UNICRON_GID` from `id -u`/`id -g`,
+    automatic creation of a missing `~/projects` user-owned through
+    `unicron up`, and chowning legacy root-owned project trees and named
+    volumes. The single runtime image
     defaults to UID/GID 1000 with a writable `/home/unicron` home
     (`HOME=/home/unicron`); its entrypoints generate passwd/group entries for
     the actual runtime identity. There is no separate `projects-init` service
@@ -737,8 +745,10 @@ context: |
     exit 127.
   - Compose host-bridge startup (ensure-host-bridge-on-compose-up):
     `unicron up [args...]` is the host-side wrapper around `docker compose up`
-    that ensures the configured host tool bridge answers a real protocol probe
-    before starting containers. It resolves bridge settings from the host
+    that creates a missing host projects bind source directory with the
+    runtime identity's ownership before ensuring the configured host tool
+    bridge answers a real protocol probe before starting containers. It
+    resolves bridge settings from the host
     process environment and working-directory `.env` (not Compose override
     files; process environment > `.env` > defaults; a present-but-empty process
     variable overrides `.env` then uses the default like Compose `:-`
@@ -747,7 +757,16 @@ context: |
     values stay literal with `\'` escaping apostrophes; malformed interpolation
     errors name the key without echoing values/tokens): `UNICRON_PROJECTS_ROOT` mapped to
     `UNICRON_PROJECTS_HOST_PATH` (`~` and relative paths resolved on the
-    host; `projects` named volume skips the map with a warning), Unix socket
+    host; `projects` named volume skips the map with a warning; for a missing
+    host bind path the wrapper creates it before the bridge with ownership
+    from configured `UNICRON_UID`/`UNICRON_GID` or the invoking account,
+    falling back to non-root `1000:1000` for root, rejects the reserved
+    maximum 32-bit ID, forwards the resolved UID/GID to Compose, resolves
+    `.env` interpolation under that same effective identity so wrapper and
+    Compose agree on paths, leaves
+    existing host directories and contents untouched, and fails actionably
+    with identity-checked rollback of the fresh empty directory if ownership
+    cannot be applied), Unix socket
     host path from `UNICRON_HOST_TOOLS_HOST_SOCKET` or
     `${UNICRON_HOST_TOOLS_HOST_DIR}/<UNICRON_HOST_TOOLS_SOCKET path relative to /run/unicron-host-tools>`
     (preserving subdirectories and refusing paths that escape the mount

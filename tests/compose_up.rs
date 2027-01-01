@@ -194,6 +194,175 @@ mod unix {
     }
 
     #[test]
+    fn up_creates_missing_host_projects_dir_with_host_ownership() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let host_tools = dir.path().join("host-tools");
+        let docker_log = dir.path().join("docker.log");
+        let docker_env_log = dir.path().join("docker-env.log");
+        std::fs::create_dir_all(&home).expect("home");
+
+        let fake_docker = dir.path().join("fake-docker");
+        std::fs::write(
+            &fake_docker,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${FAKE_DOCKER_LOG:?}\"\nprintf '%s:%s\\n' \"${UNICRON_UID:-}\" \"${UNICRON_GID:-}\" >> \"${FAKE_DOCKER_ENV_LOG:?}\"\nexit 0\n",
+        )
+        .expect("fake docker");
+        let mut permissions = std::fs::metadata(&fake_docker)
+            .expect("fake docker metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_docker, permissions).expect("chmod fake docker");
+
+        // With UID/GID unset, the wrapper creates a missing default host
+        // projects directory and passes the same resolved host identity to
+        // Compose so the app runs as the directory owner.
+        let (effective_uid, effective_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let expected_uid = if effective_uid == 0 {
+            1000
+        } else {
+            effective_uid
+        };
+        let expected_gid = if effective_gid == 0 {
+            expected_uid
+        } else {
+            effective_gid
+        };
+
+        let up = Command::new(env!("CARGO_BIN_EXE_unicron"))
+            .args(["up", "-d"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("UNICRON_HOST_TOOLS_HOST_DIR", &host_tools)
+            .env("UNICRON_DOCKER_BIN", &fake_docker)
+            .env("FAKE_DOCKER_LOG", &docker_log)
+            .env("FAKE_DOCKER_ENV_LOG", &docker_env_log)
+            .output()
+            .expect("run unicron up");
+        let pid_path = host_tools.join("bridge.pid");
+        let _guard = BridgeGuard::from_pid_file(&pid_path);
+        assert!(
+            up.status.success(),
+            "up failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&up.stdout),
+            String::from_utf8_lossy(&up.stderr)
+        );
+
+        let projects = home.join("projects");
+        let metadata = std::fs::metadata(&projects).expect("host projects directory");
+        assert!(metadata.is_dir());
+        assert_eq!(
+            (metadata.uid(), metadata.gid()),
+            (expected_uid, expected_gid),
+            "missing host projects directory must be owned by the runtime identity"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&docker_log)
+                .expect("docker log")
+                .trim(),
+            "compose up -d"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&docker_env_log)
+                .expect("docker env log")
+                .trim(),
+            format!("{expected_uid}:{expected_gid}"),
+            "Compose must receive the resolved host identity"
+        );
+    }
+
+    #[test]
+    fn up_rolls_back_new_projects_dir_on_ownership_failure_and_retry_succeeds() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (effective_uid, effective_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        if effective_uid == 0 {
+            eprintln!("skipping: root can assign any ownership");
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let projects = dir.path().join("projects");
+        let host_tools = dir.path().join("host-tools");
+        let docker_log = dir.path().join("docker.log");
+        std::fs::create_dir_all(&home).expect("home");
+
+        let fake_docker = dir.path().join("fake-docker");
+        std::fs::write(
+            &fake_docker,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${FAKE_DOCKER_LOG:?}\"\nexit 0\n",
+        )
+        .expect("fake docker");
+        let mut permissions = std::fs::metadata(&fake_docker)
+            .expect("fake docker metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_docker, permissions).expect("chmod fake docker");
+
+        let run_up = |uid: &str, gid: &str| {
+            Command::new(env!("CARGO_BIN_EXE_unicron"))
+                .args(["up", "-d"])
+                .current_dir(dir.path())
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("UNICRON_PROJECTS_HOST_PATH", &projects)
+                .env("UNICRON_UID", uid)
+                .env("UNICRON_GID", gid)
+                .env("UNICRON_HOST_TOOLS_HOST_DIR", &host_tools)
+                .env("UNICRON_DOCKER_BIN", &fake_docker)
+                .env("FAKE_DOCKER_LOG", &docker_log)
+                .output()
+                .expect("run unicron up")
+        };
+
+        let unusable_uid = if effective_uid == 23456 { 23457 } else { 23456 };
+        let unusable_gid = if effective_gid == 23456 { 23457 } else { 23456 };
+        let rejected = run_up(&unusable_uid.to_string(), &unusable_gid.to_string());
+        assert!(
+            !rejected.status.success(),
+            "ownership assignment to another user must fail for a non-root invoke"
+        );
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(stderr.contains("failed to set ownership"), "{stderr}");
+        assert!(stderr.contains("UNICRON_UID"), "{stderr}");
+        assert!(
+            !projects.exists(),
+            "the fresh empty directory must be removed after ownership failure"
+        );
+        assert!(
+            !docker_log.exists(),
+            "Compose must not run after ownership failure"
+        );
+
+        let retry = run_up(&effective_uid.to_string(), &effective_gid.to_string());
+        let _guard = BridgeGuard::from_pid_file(&host_tools.join("bridge.pid"));
+        assert!(
+            retry.status.success(),
+            "retry with usable IDs failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&retry.stdout),
+            String::from_utf8_lossy(&retry.stderr)
+        );
+        let metadata = std::fs::metadata(&projects).expect("host projects directory");
+        assert!(metadata.is_dir());
+        assert_eq!(
+            (metadata.uid(), metadata.gid()),
+            (effective_uid, effective_gid)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&docker_log)
+                .expect("docker log")
+                .trim(),
+            "compose up -d"
+        );
+    }
+
+    #[test]
     fn up_starts_authenticated_tcp_bridge_from_dotenv() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("home");
