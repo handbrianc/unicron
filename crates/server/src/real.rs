@@ -950,6 +950,28 @@ pub async fn reconcile_once(
         if matches!(ticket.status, Status::Done | Status::Blocked) {
             continue;
         }
+        // A Ready step still in flight owns the ticket's inputs: the runner
+        // saves the ticket only at step end, so a session opened after the
+        // ticket's last save means the active agent has not reported back.
+        // Refreshing from disk here would save the ticket and advance
+        // `updated_at` past the session's `opened_at`, making the live step
+        // look finished and resetting the reconcile throttle — which would
+        // publish duplicate remediation triggers mid-step. Defer the whole
+        // ticket pass until the step saves the ticket normally.
+        if ticket.status == Status::Ready {
+            let sessions = services.session_store.list_for_ticket(ticket.id).await?;
+            let in_flight = [ActorRole::Implementer, ActorRole::Gatekeeper]
+                .into_iter()
+                .find(|role| step_is_in_flight(*role, ticket.updated_at, sessions.clone()));
+            if let Some(role) = in_flight {
+                debug!(
+                    ticket = %ticket.id,
+                    %role,
+                    "ready step session is in flight; deferring the ticket pass"
+                );
+                continue;
+            }
+        }
         // A refused ready gate can recover when the linked change's on-disk
         // ready inputs are corrected (for example a fixed verification plan):
         // refresh from disk before the refused-gate wait check so the

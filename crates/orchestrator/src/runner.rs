@@ -285,24 +285,40 @@ pub fn parse_needfulness(transcript: &[TranscriptEntry]) -> Result<NeedfulnessDe
 /// failed steps too (D2): a finished-but-silent run is a protocol violation,
 /// and the escalation engine is the existing handler for that.
 pub fn parse_verdict(transcript: &[TranscriptEntry]) -> Verdict {
+    parse_verdict_with_origin(transcript).0
+}
+
+/// Parses the verdict together with its failure provenance: the bool is true
+/// only when the transcript carried an explicit agent-authored
+/// `unicron-verdict: failed:` line. Runtime markers (errored/interrupted
+/// runs), missing assistant messages, missing verdict lines, and
+/// unknown/malformed markers all produce a failed verdict with `false`, so
+/// callers can tell a review refusal apart from a runtime/protocol failure.
+pub(crate) fn parse_verdict_with_origin(transcript: &[TranscriptEntry]) -> (Verdict, bool) {
     if let Some(failure) = transcript
         .iter()
         .rev()
         .find(|entry| entry.speaker == SPEAKER_IDLE)
         .and_then(|entry| run_marker_failure(&entry.content))
     {
-        return Verdict::Failed {
-            summary: format!("run errored: {failure}"),
-        };
+        return (
+            Verdict::Failed {
+                summary: format!("run errored: {failure}"),
+            },
+            false,
+        );
     }
     let Some(entry) = transcript
         .iter()
         .rev()
         .find(|entry| entry.speaker == "assistant")
     else {
-        return Verdict::Failed {
-            summary: "the transcript has no assistant message".to_string(),
-        };
+        return (
+            Verdict::Failed {
+                summary: "the transcript has no assistant message".to_string(),
+            },
+            false,
+        );
     };
     let Some(line) = entry
         .content
@@ -310,16 +326,26 @@ pub fn parse_verdict(transcript: &[TranscriptEntry]) -> Verdict {
         .rev()
         .find(|line| normalize_verdict_line(line).starts_with(VERDICT_PREFIX))
     else {
-        return Verdict::Failed {
-            summary: "the final assistant message has no verdict line".to_string(),
-        };
+        return (
+            Verdict::Failed {
+                summary: "the final assistant message has no verdict line".to_string(),
+            },
+            false,
+        );
     };
-    parse_verdict_line(line).unwrap_or_else(|| {
-        debug!(line, "unrecognized verdict marker counts as a failure");
-        Verdict::Failed {
-            summary: "the verdict line was not recognized".to_string(),
+    match parse_verdict_line(line) {
+        Some(Verdict::Failed { summary }) => (Verdict::Failed { summary }, true),
+        Some(verdict) => (verdict, false),
+        None => {
+            debug!(line, "unrecognized verdict marker counts as a failure");
+            (
+                Verdict::Failed {
+                    summary: "the verdict line was not recognized".to_string(),
+                },
+                false,
+            )
         }
-    })
+    }
 }
 
 /// Normalizes a verdict line for parsing: trims surrounding whitespace and
@@ -3530,10 +3556,7 @@ where
         // event, leave the ticket in Proposed for retry, and do not feed the
         // outcome into the escalation engine (so consecutive failures and the
         // repeated-failure block never count review refusals).
-        let agent_reported_failure = outcome
-            .audit
-            .as_ref()
-            .is_some_and(|audit| audit.failure_stage.is_none());
+        let agent_reported_failure = outcome.agent_reported_failure;
         let proposed_review_refusal = role == ActorRole::Gatekeeper
             && ticket.status == Status::Proposed
             && matches!(outcome.kind, OutcomeKind::Failed { .. })
@@ -4537,7 +4560,8 @@ where
             audit.qa_adherence = Some(parsed.qa.unwrap_or(QaAdherence::Missing));
         }
 
-        let outcome = match parse_verdict(task_transcript) {
+        let (verdict, agent_reported_failure) = parse_verdict_with_origin(task_transcript);
+        let outcome = match verdict {
             Verdict::Completed { change_id } => {
                 audit.needed = Some(true);
                 // The planner's drafted change rides the verdict line (D3);
@@ -4562,7 +4586,36 @@ where
             }
             Verdict::Failed { summary } => {
                 audit.needed = Some(true);
-                RoleOutcome::failed(Some(handle.session_id), summary, Vec::new())
+                let outcome = RoleOutcome::failed(
+                    Some(handle.session_id.clone()),
+                    summary.clone(),
+                    Vec::new(),
+                );
+                if agent_reported_failure {
+                    // Explicit agent `unicron-verdict: failed:` line: preserve
+                    // that provenance on the outcome (a Gatekeeper refusal at
+                    // Proposed is not an ordinary failed step).
+                    outcome.with_agent_reported_failure()
+                } else {
+                    // Synthesized runtime/protocol failure (errored or
+                    // interrupted run, missing assistant message or verdict
+                    // line, malformed marker): escalate/count as a failed step
+                    // and record a distinct audit stage.
+                    let stage = if summary.starts_with("run errored:") {
+                        "run_errored"
+                    } else {
+                        "verdict_protocol"
+                    };
+                    return failed_step(
+                        audit,
+                        role,
+                        ticket.status,
+                        stage,
+                        Some(handle.session_id),
+                        summary,
+                        outcome,
+                    );
+                }
             }
             Verdict::FailingTests { summary } => {
                 audit.needed = Some(true);
@@ -9134,6 +9187,39 @@ mod tests {
     }
 
     #[test]
+    fn verdict_origin_distinguishes_explicit_agent_failures_from_runtime_protocol_failures() {
+        let explicit = vec![assistant_entry(
+            "reviewed\nunicron-verdict: failed: review refusal",
+        )];
+        let (verdict, explicit_origin) = parse_verdict_with_origin(&explicit);
+        assert_eq!(
+            verdict,
+            Verdict::Failed {
+                summary: "review refusal".to_string()
+            }
+        );
+        assert!(explicit_origin);
+
+        for transcript in [
+            vec![assistant_entry("reviewed, all green")],
+            vec![assistant_entry("unicron-verdict: banana")],
+            vec![assistant_entry("unicron-verdict: ok")],
+            vec![idle_entry("run failed: provider down")],
+            vec![
+                assistant_entry("reviewed\nunicron-verdict: failed: not explicit"),
+                idle_entry("run interrupted"),
+            ],
+            Vec::new(),
+        ] {
+            let (_, explicit_origin) = parse_verdict_with_origin(&transcript);
+            assert!(
+                !explicit_origin,
+                "unexpected explicit origin: {transcript:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_terminal_idle_marker_decides_before_the_verdict_line() {
         // An errored run is a failed step whatever the assistant said (D1):
         // the error payload rides the idle marker.
@@ -10640,7 +10726,7 @@ mod tests {
         }
         let audit = outcome.audit.as_ref().expect("audit attached");
         assert_eq!(audit.needed, Some(true));
-        assert_eq!(audit.failure_stage, None);
+        assert_eq!(audit.failure_stage.as_deref(), Some("verdict_protocol"));
         assert_eq!(
             runner.gateway().prompts().len(),
             2,
@@ -15966,6 +16052,97 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[tokio::test]
+    async fn proposed_gatekeeper_silent_invalid_verdict_counts_as_a_failed_step() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Proposed);
+        let ticket_id = ticket.id;
+        let gate_results_before = ticket.gate_results.len();
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("reviewed without a verdict line")]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Proposed))
+            .await
+            .unwrap();
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Proposed);
+        assert_eq!(saved.consecutive_failures, 1);
+        assert_eq!(saved.failure_history.len(), 1);
+        assert!(
+            saved.failure_history[0].summary.contains("no verdict line"),
+            "{:?}",
+            saved.failure_history[0].summary
+        );
+        assert_eq!(
+            saved.gate_results.len(),
+            gate_results_before,
+            "a silent/invalid verdict is not a Proposed review refusal"
+        );
+        assert!(!saved.events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::GateFailed {
+                gate: GateKind::Proposal,
+                ..
+            }
+        )));
+        let audit = latest_step_audit(&saved);
+        assert_eq!(audit.failure_stage.as_deref(), Some("verdict_protocol"));
+    }
+
+    #[tokio::test]
+    async fn proposed_gatekeeper_errored_or_interrupted_run_counts_as_a_failed_step() {
+        for marker in ["run failed: provider crashed", "run interrupted"] {
+            let runner = test_runner();
+            let mut ticket = ticket_in(Status::Proposed);
+            let ticket_id = ticket.id;
+            let gate_results_before = ticket.gate_results.len();
+            runner.repo().save(&mut ticket).await.unwrap();
+            runner.gateway().set_transcript(vec![
+                assistant_entry("reviewed\nunicron-verdict: failed: stale line"),
+                idle_entry(marker),
+            ]);
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(ticket_id, Status::Proposed))
+                .await
+                .unwrap();
+            runner.run_once().await.unwrap();
+
+            let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+            assert_eq!(saved.status, Status::Proposed, "{marker}");
+            assert_eq!(saved.consecutive_failures, 1, "{marker}");
+            assert_eq!(saved.failure_history.len(), 1, "{marker}");
+            assert!(
+                saved.failure_history[0].summary.contains("run errored:"),
+                "{marker}: {:?}",
+                saved.failure_history[0].summary
+            );
+            assert_eq!(
+                saved.gate_results.len(),
+                gate_results_before,
+                "{marker}: an errored/interrupted run is not a review refusal"
+            );
+            assert!(!saved.events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::GateFailed {
+                    gate: GateKind::Proposal,
+                    ..
+                }
+            )));
+            let audit = latest_step_audit(&saved);
+            assert_eq!(
+                audit.failure_stage.as_deref(),
+                Some("run_errored"),
+                "{marker}"
+            );
+        }
     }
 
     #[tokio::test]

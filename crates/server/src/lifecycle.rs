@@ -414,7 +414,7 @@ impl SystemProjectLifecycle {
     }
 
     /// Stages all project changes except `.unicron/**`, refuses tracked or
-    /// staged project memory/lookup paths, and commits with `message` under
+    /// staged `.unicron` internal state paths, and commits with `message` under
     /// the explicit Unicron identity. Returns whether a commit was created; a
     /// clean tree is a successful no-op. When `report` is provided, records
     /// commit status/branch/sha for the post-Done lifecycle report.
@@ -448,18 +448,18 @@ impl SystemProjectLifecycle {
         unicron_config::ensure_project_memory_git_exclude(project_root)
             .map_err(|error| format!("ensuring project memory git exclusion failed: {error}"))?;
 
-        let tracked_paths = [".unicron/memory", ".unicron/bestpractices"];
+        let tracked_paths = [".unicron"];
         let mut tracked_args = vec!["ls-files", "--"];
         tracked_args.extend(tracked_paths);
         let output = self
             .run_command(&self.git_bin, &tracked_args, project_root)
             .await
             .map_err(|error| {
-                format!("checking tracked project memory or lookup library failed: {error}")
+                format!("checking tracked project internal .unicron state failed: {error}")
             })?;
         if !output.status.success() {
             return Err(format!(
-                "checking tracked project memory failed: {}",
+                "checking tracked project internal .unicron state failed: {}",
                 command_failure(&self.git_bin, &tracked_args, &output)
             ));
         }
@@ -471,7 +471,7 @@ impl SystemProjectLifecycle {
             .collect();
         if !tracked.is_empty() {
             return Err(format!(
-                "project memory or bestpractices lookup path is tracked in git and must not be committed: {}",
+                "project internal .unicron state is tracked or staged in git and must not be committed: {}",
                 tracked.join(", ")
             ));
         }
@@ -492,18 +492,18 @@ impl SystemProjectLifecycle {
             ));
         }
 
-        let staged_paths = [".unicron/memory", ".unicron/bestpractices"];
+        let staged_paths = [".unicron"];
         let mut staged_memory_args = vec!["diff", "--cached", "--name-only", "--"];
         staged_memory_args.extend(staged_paths);
         let output = self
             .run_command(&self.git_bin, &staged_memory_args, project_root)
             .await
             .map_err(|error| {
-                format!("checking staged project memory or lookup library failed: {error}")
+                format!("checking staged project internal .unicron state failed: {error}")
             })?;
         if !output.status.success() {
             return Err(format!(
-                "checking staged project memory failed: {}",
+                "checking staged project internal .unicron state failed: {}",
                 command_failure(&self.git_bin, &staged_memory_args, &output)
             ));
         }
@@ -515,7 +515,7 @@ impl SystemProjectLifecycle {
             .collect();
         if !staged_memory.is_empty() {
             return Err(format!(
-                "project memory or bestpractices lookup path was staged for commit: {}",
+                "project internal .unicron state was staged for commit: {}",
                 staged_memory.join(", ")
             ));
         }
@@ -3646,6 +3646,73 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
             "no .unicron paths may be tracked"
         );
         assert!(memory.exists(), "local memory stays on disk");
+        assert!(internal_note.exists(), "internal state stays on disk");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_refuses_pre_staged_unicron_internal_state() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("README.md"), "baseline\n").unwrap();
+        init_git(&project);
+        configure_git_identity(&project);
+        for args in [
+            vec!["add", "--", "README.md"],
+            vec!["commit", "--quiet", "-m", "baseline"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&project)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+
+        write_project_change(&project);
+        std::fs::write(project.join("README.md"), "implementation work\n").unwrap();
+        let internal_note = project.join(".unicron/notes.txt");
+        std::fs::create_dir_all(internal_note.parent().unwrap()).unwrap();
+        std::fs::write(&internal_note, "internal state\n").unwrap();
+        let status = Command::new("git")
+            .args(["add", "--", ".unicron/notes.txt"])
+            .current_dir(&project)
+            .status()
+            .unwrap();
+        assert!(status.success(), "staging .unicron/notes.txt");
+        let head_before = git_output(&project, &["rev-parse", "HEAD"]);
+
+        let lifecycle = SystemProjectLifecycle::new().with_timeout(Duration::from_secs(10));
+        let error = lifecycle
+            .checkpoint_implementation(&ticket(), &project)
+            .await
+            .expect_err("pre-staged .unicron state must be refused");
+        assert!(
+            error.contains("staged") && error.contains(".unicron/notes.txt"),
+            "{error}"
+        );
+        assert!(
+            error.contains("unicron state"),
+            "error must identify internal unicron state: {error}"
+        );
+        assert_eq!(
+            git_output(&project, &["rev-parse", "HEAD"]),
+            head_before,
+            "refused checkpoint must not create a commit"
+        );
+        let committed = git_output(
+            &project,
+            &["show", "--name-only", "--pretty=format:", "HEAD"],
+        );
+        assert!(
+            !committed.contains(".unicron"),
+            "checkpoint must not commit .unicron state: {committed}"
+        );
+        assert_eq!(
+            git_output(&project, &["ls-files", "--", ".unicron"]),
+            ".unicron/notes.txt",
+            "pre-staged internal state stays staged but uncommitted"
+        );
         assert!(internal_note.exists(), "internal state stays on disk");
     }
 

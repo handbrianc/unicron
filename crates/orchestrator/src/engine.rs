@@ -30,6 +30,13 @@ pub struct RoleOutcome {
     /// session could be opened at all.
     pub session_id: Option<String>,
     pub kind: OutcomeKind,
+    /// Whether the failing outcome came from an explicit agent-authored
+    /// `unicron-verdict: failed:` verdict line. Runtime/gateway errors,
+    /// protocol failures (missing/malformed verdicts), and synthesized
+    /// failures leave this `false`, preserving failure provenance so callers
+    /// can distinguish an agent's review refusal from an infrastructure or
+    /// protocol failure.
+    pub agent_reported_failure: bool,
     /// The OpenSpec change the step names as its drafted product: the
     /// planner's verdict line carries it, or the runner resolved it from
     /// the ticket's link or the factory's on-disk diff. The runner attaches
@@ -79,6 +86,7 @@ impl RoleOutcome {
         Self {
             session_id: Some(session_id.into()),
             kind: OutcomeKind::Completed,
+            agent_reported_failure: false,
             change_id: None,
             audit: None,
         }
@@ -92,6 +100,7 @@ impl RoleOutcome {
             kind: OutcomeKind::Skipped {
                 reason: reason.into(),
             },
+            agent_reported_failure: false,
             change_id: None,
             audit: None,
         }
@@ -103,6 +112,7 @@ impl RoleOutcome {
         Self {
             session_id: Some(session_id.into()),
             kind: OutcomeKind::Completed,
+            agent_reported_failure: false,
             change_id: Some(change_id),
             audit: None,
         }
@@ -119,9 +129,28 @@ impl RoleOutcome {
                 summary: summary.into(),
                 evidence,
             },
+            agent_reported_failure: false,
             change_id: None,
             audit: None,
         }
+    }
+
+    /// A failed step whose failure came from an explicit agent-authored
+    /// `unicron-verdict: failed:` verdict line (not a runtime or protocol
+    /// failure synthesized by the runner).
+    pub fn agent_failed(
+        session_id: Option<String>,
+        summary: impl Into<String>,
+        evidence: Vec<String>,
+    ) -> Self {
+        Self::failed(session_id, summary, evidence).with_agent_reported_failure()
+    }
+
+    /// Mark a failed outcome as an explicit agent-reported failure. Used only
+    /// when the verdict parser actually read an agent's `failed:` line.
+    pub fn with_agent_reported_failure(mut self) -> Self {
+        self.agent_reported_failure = true;
+        self
     }
 
     pub fn failing_tests(
@@ -135,6 +164,7 @@ impl RoleOutcome {
                 summary: summary.into(),
                 output_refs,
             },
+            agent_reported_failure: false,
             change_id: None,
             audit: None,
         }
@@ -151,6 +181,7 @@ impl RoleOutcome {
                 reason: reason.into(),
                 evidence,
             },
+            agent_reported_failure: false,
             change_id: None,
             audit: None,
         }
@@ -177,6 +208,7 @@ impl RoleOutcome {
         Self {
             session_id: Some(session_id.into()),
             kind: OutcomeKind::HostToolMissing { tools },
+            agent_reported_failure: false,
             change_id: None,
             audit: None,
         }
@@ -187,6 +219,7 @@ impl RoleOutcome {
         Self {
             session_id: Some(session_id.into()),
             kind: OutcomeKind::HostToolReady { tool },
+            agent_reported_failure: false,
             change_id: None,
             audit: None,
         }
