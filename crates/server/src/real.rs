@@ -1469,7 +1469,7 @@ mod reconcile_auto_approval_reads {
             terminal_enabled: false,
             terminal_allowed_hosts: Vec::new(),
             host_tools: Arc::new(crate::hosttools::DirectHostToolBackend::new()),
-            human_actions: crate::state::HumanActionAuth::default(),
+            human_actions: Default::default(),
         };
         (services, setting_reads)
     }

@@ -6,6 +6,7 @@
 #![cfg(feature = "ssr")]
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -723,6 +724,21 @@ async fn non_file_multipart_parts_are_rejected_without_artifacts() {
     assert!(app.services.tickets.list().await.unwrap().is_empty());
 }
 
+struct CountingPrdProofVerifier {
+    calls: Arc<AtomicUsize>,
+}
+
+impl PrdProofVerifier for CountingPrdProofVerifier {
+    fn verify(
+        &self,
+        project_root: &Path,
+        discovery_id: &str,
+    ) -> unicron_core::PrdDiscoveryProofResult {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        unicron_core::verify_prd_discovery_structure(project_root, discovery_id)
+    }
+}
+
 struct RebindingVerifier {
     handle: ProjectHandle,
     rebound: PathBuf,
@@ -924,6 +940,88 @@ async fn promote_requires_a_verified_stored_proof() {
                     .contains("not been verified")
             }),
         "{error}"
+    );
+    assert!(app.services.tickets.list().await.unwrap().is_empty());
+    assert!(app.triggers.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn promote_fails_closed_when_no_proof_verifier_is_configured() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"The system SHALL accept Markdown uploads.";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+
+    // A server with no verifier configured must fail closed rather than
+    // degrading to structural-only verification during promotion.
+    let verifierless_app = test_app_with_verifier(Some(project.clone()), None);
+    let (status, error) = promote(&verifierless_app, &discovery_id, ids(&["idea-1"])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "gate_refused", "{error}");
+    assert_eq!(error["gate"], "prd_discovery");
+    let unmet = error["unmet_criteria"].as_array().unwrap();
+    assert!(
+        unmet.iter().any(|criterion| {
+            let criterion = criterion.as_str().unwrap_or_default();
+            criterion.contains("no PRD proof verifier configured")
+                || criterion.contains("Lean verification is required")
+        }),
+        "gate refusal names the missing Lean verifier: {error}"
+    );
+    assert!(
+        verifierless_app
+            .services
+            .tickets
+            .list()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(verifierless_app.triggers.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn promote_validates_selection_before_invoking_verifier() {
+    let (_dir, project) = project();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let verifier: Arc<dyn PrdProofVerifier> = Arc::new(CountingPrdProofVerifier {
+        calls: calls.clone(),
+    });
+    let app = test_app_with_verifier(Some(project.clone()), Some(verifier));
+    let md = b"The system SHALL accept Markdown uploads.";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+    assert!(
+        calls.load(Ordering::SeqCst) >= 1,
+        "upload verification invoked the configured verifier"
+    );
+    calls.store(0, Ordering::SeqCst);
+
+    let over_limit: Vec<String> = (1..=unicron_core::MAX_PRD_PROMOTE_IDEAS + 1)
+        .map(|index| format!("idea-{index}"))
+        .collect();
+    for body in [
+        json!({ "idea_ids": [] }),
+        json!({ "idea_ids": ["", "   "] }),
+        json!({ "idea_ids": ["idea-404"] }),
+        json!({ "idea_ids": over_limit }),
+    ] {
+        let (status, error) = post_json(
+            &app,
+            &format!("/api/prd/discovery/{discovery_id}/promote"),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["code"], "invalid_input", "{error}");
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "invalid selections must be rejected before invoking the verifier"
     );
     assert!(app.services.tickets.list().await.unwrap().is_empty());
     assert!(app.triggers.0.lock().unwrap().is_empty());

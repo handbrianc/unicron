@@ -2813,72 +2813,9 @@ impl AppServices {
                 MutationError::internal(format!("PRD discovery load panicked: {error}"))
             })??;
 
-        if !manifest.proof.as_ref().is_some_and(|proof| proof.verified) {
-            let mut unmet = coverage_gaps(&manifest);
-            let message = manifest
-                .proof
-                .as_ref()
-                .and_then(|proof| proof.error.clone())
-                .unwrap_or_else(|| {
-                    "PRD discovery coverage proof has not been verified".to_string()
-                });
-            if !unmet.contains(&message) {
-                unmet.push(message.clone());
-            }
-            return Err(MutationError::new("gate_refused", message)
-                .with_gate("prd_discovery")
-                .with_unmet_criteria(unmet));
-        }
-
-        // The stored `verified` flag alone is not evidence about the current
-        // manifest or stored source bytes: reject a proof whose declared
-        // metadata no longer matches the manifest, then reverify the current
-        // inputs with the configured verifier (or the structural verifier
-        // when none is configured). Fail closed with a gate refusal before
-        // any ticket or trigger is created.
-        let stale_proof = stale_proof_failures(&manifest);
-        if !stale_proof.is_empty() {
-            let message = stale_proof[0].clone();
-            let mut unmet = coverage_gaps(&manifest);
-            for failure in stale_proof {
-                if !unmet.contains(&failure) {
-                    unmet.push(failure);
-                }
-            }
-            return Err(MutationError::new("gate_refused", message)
-                .with_gate("prd_discovery")
-                .with_unmet_criteria(unmet));
-        }
-        let verify_root = binding.clone();
-        let verify_id = id.clone();
-        let verifier = self.prd_proof_verifier.clone();
-        let reverified = tokio::task::spawn_blocking(move || match verifier {
-            Some(verifier) => verifier.verify(&verify_root, &verify_id),
-            None => unicron_core::verify_prd_discovery_structure(&verify_root, &verify_id),
-        })
-        .await
-        .map_err(|error| {
-            MutationError::internal(format!("PRD discovery verification panicked: {error}"))
-        })?;
-        if !reverified.verified {
-            let mut unmet = coverage_gaps(&manifest);
-            if let Some(error) = &reverified.error
-                && !unmet.contains(error)
-            {
-                unmet.push(error.clone());
-            }
-            let message = reverified.error.clone().unwrap_or_else(|| {
-                "PRD discovery coverage proof no longer verifies against the stored sources"
-                    .to_string()
-            });
-            if !unmet.contains(&message) {
-                unmet.push(message.clone());
-            }
-            return Err(MutationError::new("gate_refused", message)
-                .with_gate("prd_discovery")
-                .with_unmet_criteria(unmet));
-        }
-
+        // Validate the requested selection before any proof metadata check or
+        // verifier invocation so empty, unknown, and over-limit requests fail
+        // fast without holding the binding lock through expensive verification.
         let mut selected: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
         for raw in idea_ids {
@@ -2917,6 +2854,76 @@ impl AppServices {
                 "invalid_input",
                 format!("unknown idea candidate(s): {}", unknown.join(", ")),
             ));
+        }
+
+        if !manifest.proof.as_ref().is_some_and(|proof| proof.verified) {
+            let mut unmet = coverage_gaps(&manifest);
+            let message = manifest
+                .proof
+                .as_ref()
+                .and_then(|proof| proof.error.clone())
+                .unwrap_or_else(|| {
+                    "PRD discovery coverage proof has not been verified".to_string()
+                });
+            if !unmet.contains(&message) {
+                unmet.push(message.clone());
+            }
+            return Err(MutationError::new("gate_refused", message)
+                .with_gate("prd_discovery")
+                .with_unmet_criteria(unmet));
+        }
+
+        // The stored `verified` flag alone is not evidence about the current
+        // manifest or stored source bytes: reject a proof whose declared
+        // metadata no longer matches the manifest, then reverify the current
+        // inputs with the configured verifier. Production fails closed when
+        // no verifier is configured rather than degrading to structural-only
+        // verification. Gate refusals happen before any ticket or trigger is
+        // created.
+        let stale_proof = stale_proof_failures(&manifest);
+        if !stale_proof.is_empty() {
+            let message = stale_proof[0].clone();
+            let mut unmet = coverage_gaps(&manifest);
+            for failure in stale_proof {
+                if !unmet.contains(&failure) {
+                    unmet.push(failure);
+                }
+            }
+            return Err(MutationError::new("gate_refused", message)
+                .with_gate("prd_discovery")
+                .with_unmet_criteria(unmet));
+        }
+        let verify_root = binding.clone();
+        let verify_id = id.clone();
+        let verifier = self.prd_proof_verifier.clone();
+        let reverified = tokio::task::spawn_blocking(move || match verifier {
+            Some(verifier) => verifier.verify(&verify_root, &verify_id),
+            None => PrdDiscoveryProofResult::failed(
+                &verify_id,
+                "no PRD proof verifier configured; Lean verification is required",
+            ),
+        })
+        .await
+        .map_err(|error| {
+            MutationError::internal(format!("PRD discovery verification panicked: {error}"))
+        })?;
+        if !reverified.verified {
+            let mut unmet = coverage_gaps(&manifest);
+            if let Some(error) = &reverified.error
+                && !unmet.contains(error)
+            {
+                unmet.push(error.clone());
+            }
+            let message = reverified.error.clone().unwrap_or_else(|| {
+                "PRD discovery coverage proof no longer verifies against the stored sources"
+                    .to_string()
+            });
+            if !unmet.contains(&message) {
+                unmet.push(message.clone());
+            }
+            return Err(MutationError::new("gate_refused", message)
+                .with_gate("prd_discovery")
+                .with_unmet_criteria(unmet));
         }
 
         let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();

@@ -2184,10 +2184,42 @@ fn normalized_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Scans a CommonMark inline code span beginning at `start` (which must point
+/// at a backtick). Returns `(end, inner)` where `end` is the index just past
+/// the matching closing run of backticks with the same delimiter length.
+fn scan_inline_code_span(chars: &[char], start: usize) -> Option<(usize, String)> {
+    if chars.get(start) != Some(&'`') {
+        return None;
+    }
+    let mut delimiter_len = 0usize;
+    while start + delimiter_len < chars.len() && chars[start + delimiter_len] == '`' {
+        delimiter_len += 1;
+    }
+    let content_start = start + delimiter_len;
+    let mut j = content_start;
+    while j < chars.len() {
+        if chars[j] == '`' {
+            let mut run_len = 0usize;
+            while j + run_len < chars.len() && chars[j + run_len] == '`' {
+                run_len += 1;
+            }
+            if run_len == delimiter_len {
+                let inner: String = chars[content_start..j].iter().collect();
+                return Some((j + delimiter_len, inner));
+            }
+            j += run_len;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
 /// Canonical case/presentation-insensitive token sequence used to group
 /// near-identical requirement statements. Meaningful Unicode text, operators,
-/// signed numbers, and quoted literal values are preserved verbatim apart from
-/// case folding outside literals.
+/// grouping delimiters, unary negation, signed numbers, quoted literal values,
+/// and Markdown inline code-span contents are preserved verbatim apart from
+/// case folding outside literals and code spans.
 fn canonical_statement_key(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut tokens: Vec<String> = Vec::new();
@@ -2196,6 +2228,20 @@ fn canonical_statement_key(text: &str) -> String {
         let ch = chars[i];
         if ch.is_whitespace() {
             i += 1;
+            continue;
+        }
+        if ch == '`' {
+            if let Some((end, inner)) = scan_inline_code_span(&chars, i) {
+                tokens.push(format!("code:{inner}"));
+                i = end;
+                continue;
+            }
+            // An unmatched backtick run is presentation punctuation.
+            let mut run_len = 0usize;
+            while i + run_len < chars.len() && chars[i + run_len] == '`' {
+                run_len += 1;
+            }
+            i += run_len.max(1);
             continue;
         }
         if ch == '"' || ch == '\'' {
@@ -2258,15 +2304,37 @@ fn canonical_statement_key(text: &str) -> String {
             i += 1;
             continue;
         }
+        if matches!(ch, '(' | ')' | '[' | ']' | '{' | '}') {
+            tokens.push(ch.to_string());
+            i += 1;
+            continue;
+        }
+        if ch == '!' && chars.get(i + 1) != Some(&'=') {
+            let next = chars.get(i + 1).copied();
+            let prev = i.checked_sub(1).map(|index| chars[index]);
+            let unary_follows = next.is_some_and(|c| {
+                c.is_alphanumeric()
+                    || matches!(
+                        c,
+                        '(' | '[' | '{' | '!' | '~' | '-' | '+' | '`' | '"' | '\''
+                    )
+            });
+            let unary_position = prev.is_none_or(|c| {
+                !c.is_alphanumeric() && !matches!(c, ')' | ']' | '}' | '`' | '"' | '\'')
+            });
+            if unary_follows && unary_position {
+                tokens.push("!".to_string());
+                i += 1;
+                continue;
+            }
+            // A sentence-final `!` is presentation punctuation, not an operator.
+            i += 1;
+            continue;
+        }
         if matches!(
             ch,
             '<' | '>' | '=' | '!' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '~'
         ) {
-            // A sentence-final `!` is presentation punctuation, not an operator.
-            if ch == '!' && chars.get(i + 1) != Some(&'=') {
-                i += 1;
-                continue;
-            }
             let start = i;
             while i < chars.len()
                 && matches!(
@@ -2394,9 +2462,9 @@ fn is_table_header_cell(cell: &str) -> bool {
 }
 
 fn table_row_is_metadata(statement: &str) -> bool {
-    let raw_cells: Vec<String> = statement
-        .split('|')
-        .map(clean_inline_markdown)
+    let raw_cells: Vec<String> = table_raw_cells(statement)
+        .into_iter()
+        .map(|cell| clean_inline_markdown(&cell))
         .filter(|cell| !cell.is_empty())
         .collect();
     if raw_cells.len() < 2 {
@@ -2430,16 +2498,87 @@ fn table_row_is_metadata(statement: &str) -> bool {
         .is_some_and(|first| is_metadata_key(first))
 }
 
-fn table_raw_cells(statement: &str) -> Vec<&str> {
-    statement
-        .split('|')
-        .map(str::trim)
-        .filter(|cell| !cell.is_empty())
-        .collect()
+/// Returns char positions of unescaped pipes outside Markdown inline code
+/// spans, so prose literals such as `a\|b` and `` `a|b` `` are not mistaken for
+/// table cell separators.
+fn unescaped_pipe_positions(text: &str) -> Vec<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut positions = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                i += 2;
+            }
+            '`' => {
+                if let Some((end, _)) = scan_inline_code_span(&chars, i) {
+                    i = end;
+                } else {
+                    let mut run_len = 0usize;
+                    while i + run_len < chars.len() && chars[i + run_len] == '`' {
+                        run_len += 1;
+                    }
+                    i += run_len.max(1);
+                }
+            }
+            '|' => {
+                positions.push(i);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    positions
+}
+
+fn table_raw_cells(statement: &str) -> Vec<String> {
+    let chars: Vec<char> = statement.chars().collect();
+    let positions = unescaped_pipe_positions(statement);
+    let mut cells = Vec::new();
+    let mut start = 0usize;
+    for position in positions {
+        let cell: String = chars[start..position].iter().collect();
+        let trimmed = cell.trim();
+        if !trimmed.is_empty() {
+            cells.push(trimmed.to_string());
+        }
+        start = position + 1;
+    }
+    let tail: String = chars[start..].iter().collect();
+    let trimmed = tail.trim();
+    if !trimmed.is_empty() {
+        cells.push(trimmed.to_string());
+    }
+    cells
 }
 
 fn is_markdown_table_row(statement: &str) -> bool {
-    statement.contains('|') && table_raw_cells(statement).len() >= 2
+    let trimmed = statement.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let positions = unescaped_pipe_positions(trimmed);
+    if positions.is_empty() {
+        return false;
+    }
+    if chars.first() == Some(&'|') || chars.last() == Some(&'|') {
+        return true;
+    }
+    // An unpiped table row has at least three columns (two unescaped
+    // delimiters). A two-cell unpiped row is only accepted when its leading
+    // cell is an explicit table/metadata key, so ordinary prose with a single
+    // `foo | bar` pipe and expressions such as `a|b` are not table rows.
+    if positions.len() >= 2 {
+        return true;
+    }
+    let cells = table_raw_cells(trimmed);
+    let Some(first) = cells.first() else {
+        return false;
+    };
+    let first = clean_inline_markdown(first);
+    is_table_header_cell(&first)
+        || is_metadata_key(&first)
+        || is_id_or_data_cell(&first)
+        || is_priority_keyword(&first)
+        || is_separator_cell(&first)
 }
 
 fn has_table_normative_modal(statement: &str) -> bool {
@@ -2481,7 +2620,7 @@ fn is_scenario_fragment(statement: &str) -> bool {
 }
 
 fn is_navigation_or_metadata_statement(statement: &str, cleaned: &str, words: &[String]) -> bool {
-    if statement.contains('|') && table_row_is_metadata(statement) {
+    if is_markdown_table_row(statement) && table_row_is_metadata(statement) {
         return true;
     }
     let normalized = words.join(" ");
@@ -3428,6 +3567,9 @@ pub fn is_tangible_outcome(statement: &str) -> bool {
     if is_descriptive_definition(&words) || !has_requested_deliverable(&words) {
         return false;
     }
+    if has_normative_modal(&words) && has_measurable_constraint(&cleaned, &words) {
+        return true;
+    }
     has_tangible_term(&words)
 }
 
@@ -3564,38 +3706,19 @@ fn split_outside_code(statement: &str, is_delimiter: impl Fn(char) -> bool) -> V
 
 /// Splits pipe-delimited row text on unescaped `|` delimiters outside inline-code spans.
 fn split_table_pipe_segments(statement: &str) -> Vec<&str> {
-    split_outside_code(statement, |ch| ch == '|')
-}
-
-fn is_markdown_table_row(statement: &str) -> bool {
-    let trimmed = statement.trim();
-    if !trimmed.contains('|') {
-        return false;
+    let byte_offsets: Vec<usize> = statement.char_indices().map(|(index, _)| index).collect();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    for position in unescaped_pipe_positions(statement) {
+        let byte = byte_offsets
+            .get(position)
+            .copied()
+            .unwrap_or(statement.len());
+        segments.push(&statement[start..byte]);
+        start = byte + 1;
     }
-    let segments = split_table_pipe_segments(trimmed);
-    let delimiters = segments.len().saturating_sub(1);
-    if delimiters == 0 || !segments.iter().any(|cell| !cell.trim().is_empty()) {
-        return false;
-    }
-    if trimmed.starts_with('|') || trimmed.ends_with('|') {
-        return true;
-    }
-    // An unpiped table row has at least three columns (two delimiters).
-    if delimiters >= 2 {
-        return true;
-    }
-    // A two-column unpiped row is a table row only when one side is an
-    // ID/priority/data cell (`REQ-1 | Accept uploads`, `Accept uploads | P0`).
-    // Literal single-pipe prose (`The parser must accept foo | bar`) keeps
-    // neither side as such a cell and stays ordinary prose.
-    let left = segments[0].trim();
-    let right = segments[1].trim();
-    !left.is_empty()
-        && !right.is_empty()
-        && (is_priority_keyword(left)
-            || is_id_or_data_cell(left)
-            || is_priority_keyword(right)
-            || is_id_or_data_cell(right))
+    segments.push(&statement[start..]);
+    segments
 }
 
 fn is_separator_cell(cell: &str) -> bool {
@@ -5996,6 +6119,82 @@ mod tests {
     }
 
     #[test]
+    fn table_row_detection_distinguishes_prose_escaped_pipes_and_code_spans() {
+        let prose = "The parser must accept a|b as alternation.";
+        assert!(!is_markdown_table_row(prose));
+        assert!(!is_non_deliverable_table_row(prose));
+        assert!(is_tangible_outcome(prose), "{prose}");
+
+        for statement in [
+            r"The parser must accept a\|b as a literal sequence.",
+            "The parser must accept `a|b` as alternation.",
+            "The parser must accept ``a|`b`|c`` as alternation.",
+        ] {
+            assert!(!is_markdown_table_row(statement), "{statement}");
+            assert!(is_tangible_outcome(statement), "{statement}");
+        }
+
+        for statement in [
+            "| ID | Requirement | PRIORITY |",
+            "| TC-001 | Verify the system MUST render the screen |",
+            "| The parser SHALL accept a\\|b | MUST |",
+            "Requirement | Description | Priority",
+        ] {
+            assert!(is_markdown_table_row(statement), "{statement}");
+        }
+        assert!(is_non_deliverable_table_row(
+            "| ID | Requirement | PRIORITY |"
+        ));
+        assert!(!is_non_deliverable_table_row(
+            "| The parser SHALL accept inputs. | MUST |"
+        ));
+    }
+
+    #[test]
+    fn tangible_extraction_keeps_pipe_prose_and_performance_only_prds() {
+        let md = b"The parser must accept a|b as alternation.\n";
+        let intents = extract_tangible_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(
+            intents[0].statement,
+            "The parser must accept a|b as alternation."
+        );
+
+        let perf = b"Latency MUST be below 200 ms.\nMemory usage MUST stay under 256 MB.\n";
+        let intents = extract_tangible_document_intents("src-01", "prd.md", perf).unwrap();
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        assert_eq!(intents[0].statement, "Latency MUST be below 200 ms.");
+        assert_eq!(intents[1].statement, "Memory usage MUST stay under 256 MB.");
+    }
+
+    #[test]
+    fn tangible_outcome_retains_normative_measurable_constraints() {
+        for statement in [
+            "Latency MUST be below 200 ms.",
+            "Throughput SHALL be at least 1000 requests per second.",
+            "Memory usage MUST stay under 256 MB.",
+            "Cold start MUST NOT exceed 500 ms.",
+            "Payload size MUST remain below 64 KB.",
+        ] {
+            assert!(
+                is_tangible_outcome(statement),
+                "expected measurable constraint retention for: {statement}"
+            );
+        }
+
+        for statement in [
+            "Latency is measured in milliseconds.",
+            "The game MUST be fun.",
+            "The API is a network interface.",
+        ] {
+            assert!(
+                !is_tangible_outcome(statement),
+                "expected measurable-constraint rejection for: {statement}"
+            );
+        }
+    }
+
+    #[test]
     fn tangible_outcome_classifier_recognizes_security_behaviors_and_rejects_definitions() {
         for statement in [
             "The system MUST encrypt passwords at rest.",
@@ -6194,6 +6393,76 @@ mod tests {
             canonical_statement_key("The UI MUST display \"A\"."),
             canonical_statement_key("The UI MUST display A.")
         );
+    }
+
+    #[test]
+    fn canonical_statement_key_preserves_markdown_code_spans() {
+        assert_ne!(
+            canonical_statement_key("The UI MUST display `OK`."),
+            canonical_statement_key("The UI MUST display `ok`.")
+        );
+        assert_ne!(
+            canonical_statement_key("The UI MUST display `foo-bar`."),
+            canonical_statement_key("The UI MUST display `foo bar`.")
+        );
+        assert_ne!(
+            canonical_statement_key("The UI MUST display `A`."),
+            canonical_statement_key("The UI MUST display A.")
+        );
+        assert_eq!(
+            canonical_statement_key("The UI MUST display `OK`."),
+            canonical_statement_key("the ui must display `OK`")
+        );
+        // Multiple-backtick delimiters preserve their literal contents,
+        // including nested single backticks, verbatim.
+        assert_ne!(
+            canonical_statement_key("The parser MUST accept `` `OK` `` as status."),
+            canonical_statement_key("The parser MUST accept `` `ok` `` as status.")
+        );
+        assert_ne!(
+            canonical_statement_key("The parser MUST accept ``a `b` c``."),
+            canonical_statement_key("The parser MUST accept ``a `c` c``.")
+        );
+        assert_eq!(
+            canonical_statement_key("The parser MUST accept ``a `b` c``."),
+            canonical_statement_key("THE PARSER MUST ACCEPT ``a `b` c``")
+        );
+    }
+
+    #[test]
+    fn canonical_statement_key_preserves_unary_negation_and_grouping() {
+        assert_ne!(
+            canonical_statement_key("The feature flag MUST be !enabled."),
+            canonical_statement_key("The feature flag MUST be enabled.")
+        );
+        assert_ne!(
+            canonical_statement_key("The check MUST reject !ready."),
+            canonical_statement_key("The check MUST reject ready.")
+        );
+        assert_ne!(
+            canonical_statement_key("The formula MUST compute (a+b)*c."),
+            canonical_statement_key("The formula MUST compute a+b*c.")
+        );
+        assert_ne!(
+            canonical_statement_key("The formula MUST compute [a+b]*c."),
+            canonical_statement_key("The formula MUST compute [a+b*c].")
+        );
+        assert_ne!(
+            canonical_statement_key("The guard MUST check !(a && b)."),
+            canonical_statement_key("The guard MUST check (a && b).")
+        );
+    }
+
+    #[test]
+    fn drafting_keeps_code_span_and_negation_distinctions_separate() {
+        let intents = vec![
+            intent("i-a", "The UI MUST display `OK`."),
+            intent("i-b", "The UI MUST display `ok`."),
+            intent("i-c", "The system MUST accept !enabled."),
+            intent("i-d", "The system MUST accept enabled."),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        assert_eq!(ideas.len(), 4, "{ideas:?}");
     }
 
     #[test]
