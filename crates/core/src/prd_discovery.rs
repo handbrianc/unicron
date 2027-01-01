@@ -2205,7 +2205,7 @@ fn is_priority_keyword(text: &str) -> bool {
             )
         })
         .to_ascii_uppercase();
-    matches!(
+    if matches!(
         normalized.as_str(),
         "MUST"
             | "MUST NOT"
@@ -2220,11 +2220,29 @@ fn is_priority_keyword(text: &str) -> bool {
             | "HIGH"
             | "MEDIUM"
             | "LOW"
-    )
+    ) {
+        return true;
+    }
+    // Numeric priority codes (P0–P3, and ranges such as `P0-P3`) are priority
+    // metadata too: they must not leak into requirement titles or be mistaken
+    // for a metadata value to append.
+    let parts: Vec<&str> = normalized
+        .split(|c| c == '-' || c == '–')
+        .map(str::trim)
+        .collect();
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            let mut chars = part.chars();
+            matches!(chars.next(), Some('P'))
+                && matches!(chars.next(), Some('0'..='3'))
+                && chars.next().is_none()
+        })
 }
 
-/// Splits pipe-delimited row text on unescaped `|` delimiters outside inline-code spans.
-fn split_table_pipe_segments(statement: &str) -> Vec<&str> {
+/// Splits `statement` on delimiters that occur outside inline-code spans and
+/// are not backslash-escaped. Inline-code pipes and clause punctuation are
+/// literal text, not delimiters.
+fn split_outside_code<'a>(statement: &'a str, is_delimiter: impl Fn(char) -> bool) -> Vec<&'a str> {
     let mut segments = Vec::new();
     let mut start = 0usize;
     let mut in_code = false;
@@ -2232,20 +2250,26 @@ fn split_table_pipe_segments(statement: &str) -> Vec<&str> {
     while let Some((index, ch)) = chars.next() {
         match ch {
             '\\' => {
-                // Skip the escaped character so `\|` and escaped backticks
-                // cannot act as delimiters or code-span toggles.
+                // Skip the escaped character so `\|`, escaped backticks, and
+                // escaped clause punctuation cannot act as delimiters or
+                // code-span toggles.
                 let _ = chars.next();
             }
             '`' => in_code = !in_code,
-            '|' if !in_code => {
+            _ if !in_code && is_delimiter(ch) => {
                 segments.push(&statement[start..index]);
-                start = index + 1;
+                start = index + ch.len_utf8();
             }
             _ => {}
         }
     }
     segments.push(&statement[start..]);
     segments
+}
+
+/// Splits pipe-delimited row text on unescaped `|` delimiters outside inline-code spans.
+fn split_table_pipe_segments(statement: &str) -> Vec<&str> {
+    split_outside_code(statement, |ch| ch == '|')
 }
 
 fn is_markdown_table_row(statement: &str) -> bool {
@@ -2261,9 +2285,22 @@ fn is_markdown_table_row(statement: &str) -> bool {
     if trimmed.starts_with('|') || trimmed.ends_with('|') {
         return true;
     }
-    // An unpiped table row has at least three columns (two delimiters), so
-    // ordinary prose with a single `foo | bar` pipe is not treated as a table.
-    delimiters >= 2
+    // An unpiped table row has at least three columns (two delimiters).
+    if delimiters >= 2 {
+        return true;
+    }
+    // A two-column unpiped row is a table row only when one side is an
+    // ID/priority/data cell (`REQ-1 | Accept uploads`, `Accept uploads | P0`).
+    // Literal single-pipe prose (`The parser must accept foo | bar`) keeps
+    // neither side as such a cell and stays ordinary prose.
+    let left = segments[0].trim();
+    let right = segments[1].trim();
+    !left.is_empty()
+        && !right.is_empty()
+        && (is_priority_keyword(left)
+            || is_id_or_data_cell(left)
+            || is_priority_keyword(right)
+            || is_id_or_data_cell(right))
 }
 
 fn is_separator_cell(cell: &str) -> bool {
@@ -2744,8 +2781,12 @@ fn classification_text(statement: &str) -> String {
 fn phase_sort_key(statement: &str) -> Option<u32> {
     // A phase marker is an explicit leading label on a clause or table cell
     // (`Phase 2: ...`, `| REQ-1 | Step 1: ... |`), never an incidental mention
-    // like `scatter phase 1 timer` or `gameplay step 181` mid-sentence.
-    for segment in statement.split(['|', ';', '.', '!', '?', '\n']) {
+    // like `scatter phase 1 timer` or `gameplay step 181` mid-sentence. Pipes
+    // and clause punctuation inside inline-code spans are literal content, not
+    // clause boundaries.
+    for segment in split_outside_code(statement, |ch| {
+        matches!(ch, '|' | ';' | '.' | '!' | '?' | '\n')
+    }) {
         let cleaned = clean_inline_markdown(segment);
         if let Some(number) = leading_phase_label_number(&cleaned) {
             return Some(number);
@@ -2764,9 +2805,21 @@ fn implementation_band(statement: &str) -> u8 {
             "set up",
             "platform",
             "platforms",
-            "build",
-            "builds",
-            "building",
+            "build pipeline",
+            "build pipelines",
+            "build toolchain",
+            "build toolchains",
+            "build system",
+            "build systems",
+            "build configuration",
+            "build configurations",
+            "build environment",
+            "build environments",
+            "build script",
+            "build scripts",
+            "build tooling",
+            "build setup",
+            "build infrastructure",
             "config",
             "configuration",
             "configurations",
@@ -4639,6 +4692,43 @@ mod tests {
             make_title("| REQ-3 | The system SHALL record errors | low |", 0),
             "Record errors"
         );
+        // Numeric priority codes are discarded like High/Medium/Low, while
+        // version/date metadata rows keep their values.
+        assert_eq!(make_title("| Accept uploads | P0 |", 0), "Accept uploads");
+        assert_eq!(make_title("| Accept uploads | P1 |", 0), "Accept uploads");
+        assert_eq!(make_title("| Accept uploads | p2 |", 0), "Accept uploads");
+        assert_eq!(
+            make_title("| REQ-1 | The system SHALL accept uploads | P0-P3 |", 0),
+            "Accept uploads"
+        );
+        assert_eq!(
+            make_title("| REQ-1 | The system SHALL accept uploads | P0–P3 |", 0),
+            "Accept uploads"
+        );
+        assert_eq!(
+            make_title("| Document version | 1.2 |", 0),
+            "Document version: 1.2"
+        );
+        assert_eq!(make_title("| Date | 2026-12-31 |", 0), "Date: 2026-12-31");
+    }
+
+    #[test]
+    fn make_title_recognizes_unpiped_two_column_table_rows() {
+        assert!(is_markdown_table_row("REQ-1 | Accept uploads"));
+        assert_eq!(make_title("REQ-1 | Accept uploads", 0), "Accept uploads");
+        assert_eq!(make_title("P1 | Accept uploads", 0), "Accept uploads");
+        assert_eq!(make_title("Accept uploads | P0", 0), "Accept uploads");
+
+        // Literal single-pipe prose stays prose and is not misread as a table.
+        assert!(!is_markdown_table_row("The parser must accept foo | bar"));
+        assert_eq!(
+            make_title("The parser must accept foo | bar", 0),
+            "Accept foo | bar"
+        );
+        assert_eq!(
+            make_title("The parser must accept foo | bar.", 0),
+            "Accept foo | bar"
+        );
     }
 
     #[test]
@@ -4946,6 +5036,35 @@ mod tests {
     }
 
     #[test]
+    fn phase_detection_ignores_delimiters_inside_inline_code() {
+        let inline_code = "The parser SHALL preserve `foo | Step 1 | bar` strings.";
+        assert_eq!(phase_sort_key(inline_code), None);
+        assert_eq!(
+            phase_sort_key("The parser SHALL preserve `foo; Phase 2; bar` strings."),
+            None
+        );
+        assert_eq!(
+            phase_sort_key("Step 1: The system SHALL build the UI."),
+            Some(1)
+        );
+
+        let intents = vec![
+            intent(
+                "i-foundation",
+                "The system SHALL set up the foundation platform.",
+            ),
+            intent("i-code", inline_code),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        let covers: Vec<&str> = ideas.iter().map(|idea| idea.covers[0].as_str()).collect();
+        assert_eq!(
+            covers,
+            vec!["i-foundation", "i-code"],
+            "a code-span pipe/step mention must not promote the requirement as phase 1"
+        );
+    }
+
+    #[test]
     fn incidental_phase_or_step_mentions_do_not_reorder_ideas() {
         let intents = vec![
             intent(
@@ -4977,6 +5096,42 @@ mod tests {
             covers.iter().position(|&id| id == "i-foundation")
                 < covers.iter().position(|&id| id == "i-timer"),
             "foundation sorts before a core timer requirement"
+        );
+    }
+
+    #[test]
+    fn generic_build_verb_does_not_promote_presentation_before_core() {
+        let dashboard = "The system SHALL build the dashboard UI.";
+        let core = "The system SHALL implement core domain logic.";
+        assert!(
+            implementation_band(core) < implementation_band(dashboard),
+            "core ({}) must sort before presentation UI ({})",
+            implementation_band(core),
+            implementation_band(dashboard)
+        );
+        assert_ne!(
+            implementation_band(dashboard),
+            0,
+            "generic build is not foundation work"
+        );
+
+        let intents = vec![intent("i-dashboard", dashboard), intent("i-core", core)];
+        let ideas = draft_atomic_ideas(&intents);
+        let covers: Vec<&str> = ideas.iter().map(|idea| idea.covers[0].as_str()).collect();
+        assert_eq!(covers, vec!["i-core", "i-dashboard"]);
+
+        // Infrastructure build concepts remain foundation band 0.
+        assert_eq!(
+            implementation_band("The system SHALL provide a build pipeline and toolchain."),
+            0
+        );
+        assert_eq!(
+            implementation_band("The system SHALL provide a build configuration environment."),
+            0
+        );
+        assert_eq!(
+            implementation_band("The system SHALL define build scripts and build systems."),
+            0
         );
     }
 

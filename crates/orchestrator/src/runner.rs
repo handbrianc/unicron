@@ -80,11 +80,11 @@ use unicron_core::{
     ActionOutcome, Actor, ActorRole, BestPracticesAudit, DEFAULT_FAILURE_THRESHOLD, DomainEvent,
     EventKind, GateKind, Intake, IntentProofResult, KeptPieceAudit, LifecycleReport,
     OmittedPieceAudit, PracticeAttestation, PracticeAttestationStatus, QaAdherence,
-    RuleBasedGateDecider, SessionGateway, SessionRequest, Status, StepOutcome, StorageError,
-    Ticket, TicketId, TicketRepository, TranscriptEntry, TransitionError, WorkQueue, WorkTrigger,
-    apply_change_artifacts, change_ids_on_disk, check_definition_of_done_without_lifecycle,
-    escalate, machine, proposal_awaiting_approval, read_change_artifacts, read_test_results,
-    read_verification_plan, valid_change_id,
+    RuleBasedGateDecider, SessionGateway, SessionHandle, SessionRequest, Status, StepOutcome,
+    StorageError, Ticket, TicketId, TicketRepository, TranscriptEntry, TransitionError, WorkQueue,
+    WorkTrigger, apply_change_artifacts, change_ids_on_disk,
+    check_definition_of_done_without_lifecycle, escalate, machine, proposal_awaiting_approval,
+    read_change_artifacts, read_test_results, read_verification_plan, valid_change_id,
 };
 
 use crate::engine::{EscalationEngine, OutcomeKind, RoleOutcome};
@@ -1780,6 +1780,18 @@ pub trait TranscriptFinalizer: Send + Sync {
     /// Snapshot then close every open session linked to the ticket; returns
     /// the number of sessions finalized.
     fn finalize_ticket<'a>(&'a self, ticket_id: TicketId) -> BoxFuture<'a, Result<u32, String>>;
+
+    /// Persist the binding of a session the runner just opened. Called before
+    /// the runner releases its work admission so the server's in-flight check
+    /// sees the session immediately instead of waiting for the asynchronous
+    /// transcript mirror. Defaults to a no-op for test stacks without durable
+    /// session storage.
+    fn record_opened<'a>(
+        &'a self,
+        _handle: &'a SessionHandle,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Post-Done project lifecycle port (harden-factory-run-quality D3): once a
@@ -3094,6 +3106,46 @@ where
                 .map(|root| root.to_string_lossy().into_owned()),
         };
         let open_result = self.gateway.open(request).await;
+        // Persist the opened session before releasing work admission: the
+        // server's auto-approval/reconcile in-flight checks read the session
+        // store, while the transcript mirror binds `session.created` events
+        // asynchronously. Releasing admission first would leave a window where
+        // auto-approval advances `updated_at` past the delayed session, making
+        // it look finished and republishing duplicate work. Persistence is
+        // fail-closed: if the binding cannot be recorded, close the unstarted
+        // session while admission is still held, then fail the step without
+        // sending any prompt.
+        if let Ok(handle) = &open_result
+            && let Some(finalizer) = self.finalizer.as_ref()
+            && let Err(error) = finalizer.record_opened(handle).await
+        {
+            let summary =
+                format!("failed to record the opened session before releasing admission: {error}");
+            warn!(
+                ticket = %ticket.id,
+                session = %handle.session_id,
+                "{summary}"
+            );
+            if let Err(close_error) = self.gateway.close(&handle.session_id).await {
+                warn!(
+                    ticket = %ticket.id,
+                    session = %handle.session_id,
+                    "closing the unstarted session after failing to record it failed: {close_error}"
+                );
+            }
+            drop(admission);
+            let outcome =
+                RoleOutcome::failed(Some(handle.session_id.clone()), summary.clone(), Vec::new());
+            return failed_step(
+                audit,
+                role,
+                ticket.status,
+                "session_open",
+                Some(handle.session_id.clone()),
+                summary,
+                outcome,
+            );
+        }
         drop(admission);
         let handle = match open_result {
             Ok(handle) => handle,
@@ -4841,6 +4893,295 @@ mod tests {
             !live.load(Ordering::SeqCst),
             "the admission token drops once the session has opened"
         );
+    }
+
+    /// Regression for the auto-approval/mirror race: the runner must persist
+    /// the opened session before releasing work admission, so the server sees
+    /// the session in flight even when the async transcript mirror has not
+    /// delivered `session.created` yet.
+    #[tokio::test]
+    async fn runner_records_opened_session_before_releasing_admission() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct AdmissionGuard(Arc<AtomicBool>);
+        impl Drop for AdmissionGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        struct HoldingGate {
+            live: Arc<AtomicBool>,
+        }
+        impl WorkGate for HoldingGate {
+            fn ensure_ready<'a>(
+                &'a self,
+                _ticket: &'a Ticket,
+            ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>> {
+                let live = self.live.clone();
+                Box::pin(async move {
+                    live.store(true, Ordering::SeqCst);
+                    Ok(Box::new(AdmissionGuard(live)) as Box<dyn WorkAdmission>)
+                })
+            }
+        }
+
+        struct RecordingFinalizer {
+            live: Arc<AtomicBool>,
+            recorded_while_held: Arc<AtomicBool>,
+            recorded_session: Arc<Mutex<Option<String>>>,
+        }
+        impl TranscriptFinalizer for RecordingFinalizer {
+            fn snapshot<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn finalize_ticket<'a>(
+                &'a self,
+                _ticket_id: TicketId,
+            ) -> BoxFuture<'a, Result<u32, String>> {
+                Box::pin(async { Ok(0) })
+            }
+
+            fn record_opened<'a>(
+                &'a self,
+                handle: &'a SessionHandle,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async move {
+                    self.recorded_while_held
+                        .store(self.live.load(Ordering::SeqCst), Ordering::SeqCst);
+                    *self.recorded_session.lock().unwrap() = Some(handle.session_id.clone());
+                    Ok(())
+                })
+            }
+        }
+
+        let live = Arc::new(AtomicBool::new(false));
+        let recorded_while_held = Arc::new(AtomicBool::new(false));
+        let recorded_session = Arc::new(Mutex::new(None));
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                work_gate: Some(SharedWorkGate::new(Arc::new(HoldingGate {
+                    live: live.clone(),
+                }))),
+                finalizer: Some(Arc::new(RecordingFinalizer {
+                    live: live.clone(),
+                    recorded_while_held: recorded_while_held.clone(),
+                    recorded_session: recorded_session.clone(),
+                })),
+                ..RunnerOptions::default()
+            },
+        );
+        let mut ticket = ticket_in(Status::Verifying);
+        let id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(id, Status::Verifying))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        assert!(
+            recorded_while_held.load(Ordering::SeqCst),
+            "the opened session must be recorded while the work admission is held"
+        );
+        assert!(
+            !live.load(Ordering::SeqCst),
+            "the admission token drops once the session has opened and been recorded"
+        );
+        assert!(
+            recorded_session.lock().unwrap().is_some(),
+            "the opened session binding must be persisted"
+        );
+    }
+
+    /// Regression for fail-closed admission release: if recording the opened
+    /// session fails, the runner must not send any prompt or release admission
+    /// before closing the unstarted session, and the step must fail.
+    #[tokio::test]
+    async fn runner_fails_closed_when_session_record_fails_before_releasing_admission() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct AdmissionGuard(Arc<AtomicBool>);
+        impl Drop for AdmissionGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        struct HoldingGate {
+            live: Arc<AtomicBool>,
+        }
+        impl WorkGate for HoldingGate {
+            fn ensure_ready<'a>(
+                &'a self,
+                _ticket: &'a Ticket,
+            ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>> {
+                let live = self.live.clone();
+                Box::pin(async move {
+                    live.store(true, Ordering::SeqCst);
+                    Ok(Box::new(AdmissionGuard(live)) as Box<dyn WorkAdmission>)
+                })
+            }
+        }
+
+        struct FailingFinalizer;
+        impl TranscriptFinalizer for FailingFinalizer {
+            fn snapshot<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn finalize_ticket<'a>(
+                &'a self,
+                _ticket_id: TicketId,
+            ) -> BoxFuture<'a, Result<u32, String>> {
+                Box::pin(async { Ok(0) })
+            }
+
+            fn record_opened<'a>(
+                &'a self,
+                _handle: &'a SessionHandle,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Err("session store unavailable".to_string()) })
+            }
+        }
+
+        struct AdmissionObservingGateway {
+            inner: Arc<StubSessionGateway>,
+            live: Arc<AtomicBool>,
+            prompt_attempts: Arc<AtomicUsize>,
+            close_called: Arc<AtomicBool>,
+            close_while_held: Arc<AtomicBool>,
+        }
+        impl SessionGateway for AdmissionObservingGateway {
+            async fn open(&self, request: SessionRequest) -> Result<SessionHandle, GatewayError> {
+                SessionGateway::open(&*self.inner, request).await
+            }
+
+            async fn send_prompt(
+                &self,
+                session_id: &str,
+                prompt: String,
+            ) -> Result<(), GatewayError> {
+                self.prompt_attempts.fetch_add(1, Ordering::SeqCst);
+                SessionGateway::send_prompt(&*self.inner, session_id, prompt).await
+            }
+
+            async fn send_prompt_without_tools(
+                &self,
+                session_id: &str,
+                prompt: String,
+            ) -> Result<(), GatewayError> {
+                self.prompt_attempts.fetch_add(1, Ordering::SeqCst);
+                SessionGateway::send_prompt_without_tools(&*self.inner, session_id, prompt).await
+            }
+
+            async fn transcript(
+                &self,
+                session_id: &str,
+            ) -> Result<Vec<TranscriptEntry>, GatewayError> {
+                SessionGateway::transcript(&*self.inner, session_id).await
+            }
+
+            async fn close(&self, session_id: &str) -> Result<(), GatewayError> {
+                self.close_called.store(true, Ordering::SeqCst);
+                self.close_while_held
+                    .store(self.live.load(Ordering::SeqCst), Ordering::SeqCst);
+                SessionGateway::close(&*self.inner, session_id).await
+            }
+        }
+
+        let live = Arc::new(AtomicBool::new(false));
+        let prompt_attempts = Arc::new(AtomicUsize::new(0));
+        let close_called = Arc::new(AtomicBool::new(false));
+        let close_while_held = Arc::new(AtomicBool::new(false));
+        let stub = Arc::new(StubSessionGateway::new());
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            AdmissionObservingGateway {
+                inner: stub.clone(),
+                live: live.clone(),
+                prompt_attempts: prompt_attempts.clone(),
+                close_called: close_called.clone(),
+                close_while_held: close_while_held.clone(),
+            },
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                work_gate: Some(SharedWorkGate::new(Arc::new(HoldingGate {
+                    live: live.clone(),
+                }))),
+                finalizer: Some(Arc::new(FailingFinalizer)),
+                ..RunnerOptions::default()
+            },
+        );
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        assert!(
+            close_called.load(Ordering::SeqCst),
+            "the unstarted session must be closed when recording fails"
+        );
+        assert!(
+            close_while_held.load(Ordering::SeqCst),
+            "the close must happen while work admission is still held"
+        );
+        assert!(
+            !live.load(Ordering::SeqCst),
+            "admission drops after the close attempt"
+        );
+        assert_eq!(
+            prompt_attempts.load(Ordering::SeqCst),
+            0,
+            "no prompt may be sent after failing to record the session"
+        );
+        assert!(stub.prompts().is_empty());
+        let closed = stub.closed();
+        assert_eq!(closed.len(), 1, "unstarted session closed: {closed:?}");
+        assert!(closed[0].starts_with("stub-"), "{}", closed[0]);
+        assert_eq!(stub.requests().len(), 1);
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Verifying);
+        assert_eq!(saved.consecutive_failures, 1);
+        let failure = saved.failure_history.last().expect("failed step recorded");
+        assert!(
+            failure
+                .summary
+                .contains("failed to record the opened session before releasing admission"),
+            "{}",
+            failure.summary
+        );
+        assert!(
+            failure.summary.contains("session store unavailable"),
+            "{}",
+            failure.summary
+        );
+        let audit = saved
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::BestPracticesAudit { audit } => Some(audit),
+                _ => None,
+            })
+            .expect("audit recorded");
+        assert_eq!(audit.outcome, StepOutcome::Failed);
+        assert_eq!(audit.failure_stage.as_deref(), Some("session_open"));
     }
 
     #[tokio::test]

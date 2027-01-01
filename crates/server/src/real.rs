@@ -160,6 +160,19 @@ impl TranscriptFinalizer for ServerTranscriptFinalizer {
     fn finalize_ticket<'a>(&'a self, ticket_id: TicketId) -> BoxFuture<'a, Result<u32, String>> {
         Box::pin(async move { self.services.finalize_ticket_sessions(ticket_id).await })
     }
+
+    fn record_opened<'a>(
+        &'a self,
+        handle: &'a unicron_core::SessionHandle,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.services
+                .session_store
+                .record_opened(handle)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
 }
 
 /// The endpoints `serve` cannot run without, as operator-facing errors:
@@ -1097,6 +1110,21 @@ mod reconcile_auto_approval_reads {
         }
     }
 
+    #[derive(Default)]
+    struct RecordingSink(std::sync::Mutex<Vec<WorkTrigger>>);
+
+    impl RecordingSink {
+        fn triggers(&self) -> Vec<WorkTrigger> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl TriggerSink for RecordingSink {
+        fn publish_trigger(&self, trigger: WorkTrigger) {
+            self.0.lock().unwrap().push(trigger);
+        }
+    }
+
     struct CountingFactoryState {
         inner: InMemoryFactoryStateStore,
         setting_reads: Arc<AtomicUsize>,
@@ -1271,6 +1299,87 @@ mod reconcile_auto_approval_reads {
         let in_flight_stored = stored(&services, in_flight_id).await;
         assert!(in_flight_stored.approval.is_none());
         assert_eq!(in_flight_stored.updated_at, old_updated);
+    }
+
+    /// Regression for the runner/mirror race: the runner persists the opened
+    /// session through [`ServerTranscriptFinalizer::record_opened`] before
+    /// releasing work admission, while the async transcript mirror's
+    /// `session.created` binding is still delayed. Auto-approval must defer
+    /// (no `updated_at` advance, no trigger) until the step's end-of-step save
+    /// moves `updated_at` past the session, then resume.
+    #[tokio::test]
+    async fn runner_recorded_session_defers_auto_approval_until_step_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let (mut services, _) = services(project).await;
+        let triggers = Arc::new(RecordingSink::default());
+        services.triggers = Some(triggers.clone());
+
+        let mut pending = stamped(
+            Ticket::for_openspec_change(
+                "Runner in-flight ticket",
+                "runner-inflight-change",
+                "proposal",
+            ),
+            project,
+        );
+        let old_updated = chrono::Utc::now() - chrono::Duration::minutes(10);
+        pending.updated_at = old_updated;
+        let pending_id = pending.id;
+        services.tickets.save(&mut pending).await.unwrap();
+
+        let finalizer = ServerTranscriptFinalizer {
+            services: services.clone(),
+        };
+        let handle = SessionHandle {
+            session_id: "gatekeeper-runner-in-flight".to_string(),
+            ticket_id: pending_id,
+            role: ActorRole::Gatekeeper,
+            model: None,
+            opened_at: chrono::Utc::now() - chrono::Duration::seconds(1),
+        };
+        finalizer.record_opened(&handle).await.unwrap();
+        // The mirror later binds the same session asynchronously; the
+        // identical binding is idempotent and must not reopen the race.
+        SessionLedger::record_opened(services.session_store.as_ref(), &handle)
+            .await
+            .unwrap();
+
+        reconcile_once(&services, Duration::ZERO).await.unwrap();
+        let stored_ticket = stored(&services, pending_id).await;
+        assert!(
+            stored_ticket.approval.is_none(),
+            "auto-approval must defer while the recorded session is in flight"
+        );
+        assert_eq!(
+            stored_ticket.updated_at, old_updated,
+            "deferred approval must not advance updated_at"
+        );
+        assert!(
+            triggers.triggers().is_empty(),
+            "no duplicate work trigger while the session is in flight"
+        );
+
+        // The runner's end-of-step save advances updated_at past the session;
+        // auto-approval and work re-derivation resume on later passes.
+        let mut finished = stored_ticket;
+        finished.updated_at = chrono::Utc::now();
+        services.tickets.save(&mut finished).await.unwrap();
+        reconcile_once(&services, Duration::ZERO).await.unwrap();
+        let approved = stored(&services, pending_id).await;
+        assert!(
+            approved.approval.is_some(),
+            "auto-approval resumes once the step has completed"
+        );
+        reconcile_once(&services, Duration::ZERO).await.unwrap();
+        assert!(
+            triggers
+                .triggers()
+                .iter()
+                .any(|trigger| trigger.ticket_id == pending_id),
+            "the approved ticket's work trigger is republished, got {:?}",
+            triggers.triggers()
+        );
     }
 
     #[tokio::test]
