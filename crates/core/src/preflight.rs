@@ -357,8 +357,7 @@ impl EnvironmentPreflight {
         }
         let mut used_chars = lines.iter().map(|line| line.chars().count()).sum::<usize>()
             + lines.len().saturating_sub(1);
-        let mut included_tools = 0usize;
-        for tool in &self.tools {
+        for (included_tools, tool) in self.tools.iter().enumerate() {
             if included_tools >= PROMPT_SUMMARY_MAX_TOOLS {
                 truncated = true;
                 break;
@@ -393,7 +392,6 @@ impl EnvironmentPreflight {
             }
             used_chars += 1 + line_chars;
             lines.push(line);
-            included_tools += 1;
         }
         let mut summary = lines.join("\n");
         if truncated {

@@ -2037,10 +2037,12 @@ pub struct SharedWorkGate(Arc<dyn WorkGate>);
 /// mutex (keyed by canonical project path plus change scope) is layered inside
 /// the shared lane so same-change artifact steps serialize while independent
 /// changes still run concurrently.
+type ChangeLockMap = HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>;
+
 #[derive(Default)]
 pub struct ProjectStepLocks {
     locks: std::sync::Mutex<HashMap<PathBuf, Arc<ProjectLock>>>,
-    change_locks: std::sync::Mutex<HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>>,
+    change_locks: std::sync::Mutex<ChangeLockMap>,
 }
 
 #[derive(Default)]
@@ -4257,13 +4259,14 @@ where
                     .as_ref()
                     .is_some_and(|preflight| preflight.is_missing(&tool));
                 let mut probe_error: Option<String> = None;
-                if !available && !missing_evidence {
-                    if let Some(provisioner) = self.host_tools.as_ref() {
-                        match provisioner.probe_tool(&tool).await {
-                            Ok(true) => available = true,
-                            Ok(false) => missing_evidence = true,
-                            Err(error) => probe_error = Some(error),
-                        }
+                if !available
+                    && !missing_evidence
+                    && let Some(provisioner) = self.host_tools.as_ref()
+                {
+                    match provisioner.probe_tool(&tool).await {
+                        Ok(true) => available = true,
+                        Ok(false) => missing_evidence = true,
+                        Err(error) => probe_error = Some(error),
                     }
                 }
                 if available {
