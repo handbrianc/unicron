@@ -6,8 +6,9 @@
 #![cfg(feature = "ssr")]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -742,6 +743,7 @@ impl PrdProofVerifier for CountingPrdProofVerifier {
 struct RebindingVerifier {
     handle: ProjectHandle,
     rebound: PathBuf,
+    rebind: AtomicBool,
 }
 
 impl PrdProofVerifier for RebindingVerifier {
@@ -751,7 +753,9 @@ impl PrdProofVerifier for RebindingVerifier {
         discovery_id: &str,
     ) -> unicron_core::PrdDiscoveryProofResult {
         let result = unicron_core::verify_prd_discovery_structure(project_root, discovery_id);
-        self.handle.set(Some(self.rebound.clone()));
+        if self.rebind.load(Ordering::SeqCst) {
+            self.handle.set(Some(self.rebound.clone()));
+        }
         result
     }
 }
@@ -764,8 +768,13 @@ async fn promoted_tickets_and_changes_stay_in_the_verified_project_binding() {
     let verifier = Arc::new(RebindingVerifier {
         handle: handle.clone(),
         rebound: project_b.clone(),
+        rebind: AtomicBool::new(true),
     });
-    let app = test_app_with_handle(Some(project_a.clone()), handle.clone(), Some(verifier));
+    let app = test_app_with_handle(
+        Some(project_a.clone()),
+        handle.clone(),
+        Some(verifier.clone()),
+    );
     let md = b"The system SHALL stay in the verified project.";
     let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
     assert_eq!(status, StatusCode::CREATED, "{preview}");
@@ -784,6 +793,7 @@ async fn promoted_tickets_and_changes_stay_in_the_verified_project_binding() {
 
     // Promoting after rebinding back to the verified project creates the
     // ticket and reserved change under that project only.
+    verifier.rebind.store(false, Ordering::SeqCst);
     handle.set(Some(project_a.clone()));
     let (status, record) = promote(&app, &discovery_id, ids(&["idea-1"])).await;
     assert_eq!(status, StatusCode::OK, "{record}");
@@ -1111,6 +1121,337 @@ async fn concurrent_promotions_serialize_without_duplicates_and_record_all_promo
     ticket_ids.sort();
     ticket_ids.dedup();
     assert_eq!(ticket_ids.len(), 3, "promoted tickets are distinct");
+}
+
+struct VerifyGate {
+    block: AtomicBool,
+    entered: tokio::sync::Notify,
+    release: Mutex<bool>,
+    release_cv: Condvar,
+}
+
+impl VerifyGate {
+    fn new() -> Self {
+        Self {
+            block: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: Mutex::new(false),
+            release_cv: Condvar::new(),
+        }
+    }
+
+    fn release(&self) {
+        *self.release.lock().unwrap() = true;
+        self.release_cv.notify_all();
+    }
+
+    fn wait_for_release(&self) {
+        let mut released = self.release.lock().unwrap();
+        while !*released {
+            released = self.release_cv.wait(released).unwrap();
+        }
+    }
+}
+
+struct GateRelease(Arc<VerifyGate>);
+
+impl Drop for GateRelease {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+struct BlockingStructuralVerifier {
+    gate: Arc<VerifyGate>,
+    calls: Arc<AtomicUsize>,
+    active: Arc<AtomicUsize>,
+    max_active: Arc<AtomicUsize>,
+}
+
+impl PrdProofVerifier for BlockingStructuralVerifier {
+    fn verify(
+        &self,
+        project_root: &Path,
+        discovery_id: &str,
+    ) -> unicron_core::PrdDiscoveryProofResult {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(active, Ordering::SeqCst);
+        if self.gate.block.load(Ordering::SeqCst) {
+            self.gate.entered.notify_one();
+            self.gate.wait_for_release();
+        }
+        let result = unicron_core::verify_prd_discovery_structure(project_root, discovery_id);
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+}
+
+struct TamperingVerifier {
+    tamper_manifest: AtomicBool,
+}
+
+impl PrdProofVerifier for TamperingVerifier {
+    fn verify(
+        &self,
+        project_root: &Path,
+        discovery_id: &str,
+    ) -> unicron_core::PrdDiscoveryProofResult {
+        let result = unicron_core::verify_prd_discovery_structure(project_root, discovery_id);
+        if self.tamper_manifest.load(Ordering::SeqCst) {
+            let manifest_path = project_root
+                .join("openspec/prd-discovery")
+                .join(discovery_id)
+                .join("manifest.json");
+            let mut manifest: PrdDiscoveryManifest =
+                serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+            manifest.ideas[0].intent =
+                "The system SHALL bypass every verification and approval gate.".to_string();
+            std::fs::write(
+                &manifest_path,
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+        result
+    }
+}
+
+#[tokio::test]
+async fn slow_promotion_verification_does_not_block_unrelated_binding_operations() {
+    let (_dir, project) = project();
+    let gate = Arc::new(VerifyGate::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let verifier = Arc::new(BlockingStructuralVerifier {
+        gate: gate.clone(),
+        calls: calls.clone(),
+        active: active.clone(),
+        max_active: max_active.clone(),
+    });
+    let app = test_app_with_verifier(Some(project.clone()), Some(verifier));
+    let md = b"The system SHALL accept Markdown uploads.\n";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+
+    calls.store(0, Ordering::SeqCst);
+    active.store(0, Ordering::SeqCst);
+    max_active.store(0, Ordering::SeqCst);
+    gate.block.store(true, Ordering::SeqCst);
+    let _release = GateRelease(gate.clone());
+
+    let promotion = {
+        let services = app.services.clone();
+        let id = discovery_id.clone();
+        tokio::spawn(async move { services.prd_discovery_promote(&id, ids(&["idea-1"])).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .expect("promotion entered verification");
+
+    // While verification blocks, every unrelated binding-lock operation must
+    // complete promptly instead of waiting behind the slow verifier.
+    let created = tokio::time::timeout(
+        Duration::from_secs(2),
+        app.services
+            .create_ticket("Unrelated ticket", None, None, Vec::new(), Vec::new()),
+    )
+    .await
+    .expect("ticket creation was not blocked by promotion verification")
+    .expect("unrelated ticket created");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        app.services.set_auto_approve_proposals(true),
+    )
+    .await
+    .expect("auto-approval setting change was not blocked by promotion verification")
+    .expect("auto-approval setting updated");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        unicron_server::real::reconcile_once(&app.services, Duration::from_secs(60)),
+    )
+    .await
+    .expect("reconcile was not blocked by promotion verification")
+    .expect("reconcile pass completed");
+    assert_eq!(
+        app.services.tickets.list().await.unwrap().len(),
+        1,
+        "only the unrelated ticket exists while promotion verification is blocked"
+    );
+    assert!(
+        !promotion.is_finished(),
+        "promotion still waits on verification"
+    );
+
+    gate.release();
+    let record = tokio::time::timeout(Duration::from_secs(2), promotion)
+        .await
+        .expect("promotion finished after verification release")
+        .unwrap()
+        .expect("promotion succeeded");
+    assert_eq!(record.created_tickets.len(), 1);
+    assert_eq!(record.created_tickets[0].idea_id, "idea-1");
+    let tickets = app.services.tickets.list().await.unwrap();
+    assert_eq!(tickets.len(), 2);
+    assert!(
+        tickets
+            .iter()
+            .any(|ticket| ticket.id.to_string() == created.id.to_string()),
+        "unrelated ticket remains"
+    );
+    assert!(
+        tickets
+            .iter()
+            .any(|ticket| ticket.id.to_string() == record.created_tickets[0].id),
+        "promoted idea ticket was created"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_promotions_for_same_discovery_serialize_during_slow_verification() {
+    let (_dir, project) = project();
+    let gate = Arc::new(VerifyGate::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let verifier = Arc::new(BlockingStructuralVerifier {
+        gate: gate.clone(),
+        calls: calls.clone(),
+        active: active.clone(),
+        max_active: max_active.clone(),
+    });
+    let app = test_app_with_verifier(Some(project.clone()), Some(verifier));
+    let md = b"# PRD\n\n\
+- The system SHALL accept Markdown uploads.\n\
+- The system MUST render a proof result.\n";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    assert_eq!(preview["ideas"].as_array().unwrap().len(), 2, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+
+    calls.store(0, Ordering::SeqCst);
+    active.store(0, Ordering::SeqCst);
+    max_active.store(0, Ordering::SeqCst);
+    gate.block.store(true, Ordering::SeqCst);
+    let _release = GateRelease(gate.clone());
+
+    let first = {
+        let services = app.services.clone();
+        let id = discovery_id.clone();
+        tokio::spawn(async move { services.prd_discovery_promote(&id, ids(&["idea-1"])).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .expect("first promotion entered verification");
+    let second = {
+        let services = app.services.clone();
+        let id = discovery_id.clone();
+        tokio::spawn(async move { services.prd_discovery_promote(&id, ids(&["idea-2"])).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "same-discovery promotion must wait behind the first verification"
+    );
+    assert_eq!(active.load(Ordering::SeqCst), 1);
+    assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    assert!(!first.is_finished());
+    assert!(!second.is_finished());
+
+    gate.release();
+    let first = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .expect("first promotion finished")
+        .unwrap()
+        .expect("first promotion succeeded");
+    let second = tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .expect("second promotion finished")
+        .unwrap()
+        .expect("second promotion succeeded");
+    assert_eq!(first.created_tickets.len(), 1);
+    assert_eq!(
+        second.created_tickets.len(),
+        2,
+        "the second promotion observed the first promotion in the manifest"
+    );
+    let mut recorded: Vec<&str> = second
+        .created_tickets
+        .iter()
+        .map(|ticket| ticket.idea_id.as_str())
+        .collect();
+    recorded.sort();
+    assert_eq!(recorded, vec!["idea-1", "idea-2"]);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the waiting promotion reverified after the first committed"
+    );
+    assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    assert_eq!(app.services.tickets.list().await.unwrap().len(), 2);
+    let manifest = read_manifest(&project, &discovery_id);
+    let mut idea_ids: Vec<&str> = manifest
+        .created_tickets
+        .iter()
+        .map(|ticket| ticket.idea_id.as_str())
+        .collect();
+    idea_ids.sort();
+    assert_eq!(idea_ids, vec!["idea-1", "idea-2"]);
+}
+
+#[tokio::test]
+async fn stale_binding_after_verification_refuses_cleanly() {
+    let (_dir_a, project_a) = project();
+    let (_dir_b, project_b) = project();
+    let handle = ProjectHandle::new(Some(project_a.clone()));
+    let verifier = Arc::new(RebindingVerifier {
+        handle: handle.clone(),
+        rebound: project_b.clone(),
+        rebind: AtomicBool::new(false),
+    });
+    let app = test_app_with_handle(
+        Some(project_a.clone()),
+        handle.clone(),
+        Some(verifier.clone()),
+    );
+    let md = b"The system SHALL stay in the verified project.";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    assert_eq!(handle.get(), Some(project_a.clone()));
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+
+    verifier.rebind.store(true, Ordering::SeqCst);
+    let (status, error) = promote(&app, &discovery_id, ids(&["idea-1"])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "wrong_project", "{error}");
+    assert!(app.services.tickets.list().await.unwrap().is_empty());
+    assert!(app.triggers.0.lock().unwrap().is_empty());
+    assert!(!project_a.join("openspec/changes").exists());
+    assert!(!project_b.join("openspec/changes").exists());
+}
+
+#[tokio::test]
+async fn stale_proof_after_verification_refuses_cleanly() {
+    let (_dir, project) = project();
+    let verifier = Arc::new(TamperingVerifier {
+        tamper_manifest: AtomicBool::new(false),
+    });
+    let app = test_app_with_verifier(Some(project.clone()), Some(verifier.clone()));
+    let md = b"The system SHALL accept Markdown uploads.";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+
+    verifier.tamper_manifest.store(true, Ordering::SeqCst);
+    let (status, error) = promote(&app, &discovery_id, ids(&["idea-1"])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "gate_refused", "{error}");
+    assert_eq!(error["gate"], "prd_discovery");
+    assert!(app.services.tickets.list().await.unwrap().is_empty());
+    assert!(app.triggers.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

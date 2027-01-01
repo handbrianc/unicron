@@ -308,6 +308,10 @@ pub struct ExtractedBlock {
     pub text: String,
     pub explicit_requirement: bool,
     pub heading: bool,
+    /// True when extraction established that this block is a structured
+    /// table row (a Markdown table body/header row with delimiter context or
+    /// a spreadsheet row), rather than ordinary prose containing pipes.
+    pub table_row: bool,
 }
 
 /// Deterministic extraction result for one document.
@@ -873,6 +877,38 @@ fn is_table_separator_row(line: &str) -> bool {
     saw_cell
 }
 
+/// Returns source-line indexes that belong to actual Markdown tables: a
+/// header line containing an unescaped pipe followed by a delimiter row, plus
+/// contiguous piped body rows. Multi-pipe prose lines outside such a table are
+/// intentionally not marked.
+fn markdown_table_line_indices(lines: &[&str]) -> HashSet<usize> {
+    let mut indices = HashSet::new();
+    let mut index = 0usize;
+    while index + 1 < lines.len() {
+        let header = lines[index].trim();
+        if header.is_empty()
+            || unescaped_pipe_positions(header).is_empty()
+            || !is_table_separator_row(lines[index + 1].trim())
+        {
+            index += 1;
+            continue;
+        }
+        indices.insert(index);
+        indices.insert(index + 1);
+        let mut row = index + 2;
+        while row < lines.len() {
+            let trimmed = lines[row].trim();
+            if trimmed.is_empty() || unescaped_pipe_positions(trimmed).is_empty() {
+                break;
+            }
+            indices.insert(row);
+            row += 1;
+        }
+        index = row.max(index + 1);
+    }
+    indices
+}
+
 fn starts_new_block(line: &str) -> bool {
     let (_, list_like) = strip_list_prefix(line);
     list_like
@@ -898,7 +934,13 @@ fn line_blocks(
     let mut open: Option<usize> = None;
     let mut open_list_indent: Option<usize> = None;
     let mut fence: Option<OpenFence> = None;
-    for (line_index, raw_line) in text.lines().enumerate() {
+    let text_lines: Vec<&str> = text.lines().collect();
+    let table_lines = if markdown_syntax {
+        markdown_table_line_indices(&text_lines)
+    } else {
+        HashSet::new()
+    };
+    for (line_index, raw_line) in text_lines.into_iter().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() {
             open = None;
@@ -976,6 +1018,7 @@ fn line_blocks(
                 text: line.to_string(),
                 explicit_requirement: false,
                 heading: true,
+                table_row: false,
             });
             open = None;
             open_list_indent = None;
@@ -994,6 +1037,7 @@ fn line_blocks(
                 text: line.to_string(),
                 explicit_requirement: false,
                 heading: false,
+                table_row: table_lines.contains(&line_index),
             });
             open = if list_like {
                 Some(blocks.len() - 1)
@@ -1015,6 +1059,7 @@ fn line_blocks(
             text: line.to_string(),
             explicit_requirement: false,
             heading: false,
+            table_row: false,
         });
         open = Some(blocks.len() - 1);
         open_list_indent = None;
@@ -1185,6 +1230,7 @@ fn parse_docx_part(
                             text,
                             explicit_requirement: false,
                             heading: paragraph_heading,
+                            table_row: false,
                         });
                     }
                 }
@@ -1295,6 +1341,7 @@ fn extract_pptx(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdEr
                     text,
                     explicit_requirement: false,
                     heading: false,
+                    table_row: false,
                 });
             }
         };
@@ -1533,6 +1580,7 @@ fn extract_xlsx(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdEr
                                 text,
                                 explicit_requirement: false,
                                 heading: false,
+                                table_row: true,
                             });
                         }
                     }
@@ -1620,6 +1668,7 @@ fn extract_xml_requirements(
                         text: attr_text,
                         explicit_requirement: false,
                         heading: false,
+                        table_row: false,
                     });
                 }
                 element_text.clear();
@@ -1666,6 +1715,7 @@ fn extract_xml_requirements(
                         text: attr_text,
                         explicit_requirement: requirement_names.contains(&local.as_str()),
                         heading: false,
+                        table_row: false,
                     });
                 }
             }
@@ -1704,6 +1754,7 @@ fn extract_xml_requirements(
                                 text: statement,
                                 explicit_requirement: is_requirement,
                                 heading: false,
+                                table_row: false,
                             });
                         } else if !requirement_stack.is_empty() && !statement.is_empty() {
                             current_text = statement;
@@ -1716,6 +1767,7 @@ fn extract_xml_requirements(
                         text: element_text.clone(),
                         explicit_requirement: false,
                         heading: false,
+                        table_row: false,
                     });
                     element_text.clear();
                 }
@@ -1795,6 +1847,7 @@ fn extract_drawio(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, Prd
                                     text: text.clone(),
                                     explicit_requirement: true,
                                     heading: false,
+                                    table_row: false,
                                 });
                                 all_text.push_str(&text);
                                 all_text.push('\n');
@@ -1817,6 +1870,7 @@ fn extract_drawio(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, Prd
                                     text: text.clone(),
                                     explicit_requirement: true,
                                     heading: false,
+                                    table_row: false,
                                 });
                                 all_text.push_str(&text);
                                 all_text.push('\n');
@@ -1841,6 +1895,7 @@ fn extract_drawio(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, Prd
                                 text: text.clone(),
                                 explicit_requirement: true,
                                 heading: false,
+                                table_row: false,
                             });
                             all_text.push_str(&text);
                             all_text.push('\n');
@@ -2097,7 +2152,7 @@ fn is_normative(statement: &str) -> bool {
 
 fn atomize_blocks_filtered<F>(blocks: &[ExtractedBlock], accept: F) -> Vec<(String, String)>
 where
-    F: Fn(&str) -> bool,
+    F: Fn(&str, bool) -> bool,
 {
     let explicit: Vec<&ExtractedBlock> = blocks
         .iter()
@@ -2107,7 +2162,7 @@ where
         let mut atoms = Vec::new();
         for block in explicit {
             let statement = normalize_ws(&block.text);
-            if !statement.is_empty() && accept(&statement) {
+            if !statement.is_empty() && accept(&statement, block.table_row) {
                 atoms.push((block.locator.clone(), statement));
             }
         }
@@ -2116,7 +2171,8 @@ where
         }
     }
 
-    let mut units: Vec<(String, String, bool)> = Vec::new(); // locator, text, is_list_like
+    // locator, text, is_list_like, table_row
+    let mut units: Vec<(String, String, bool, bool)> = Vec::new();
     for block in blocks.iter().filter(|block| !block.heading) {
         let (stripped, list_like) = strip_list_prefix(&block.text);
         if stripped.is_empty() {
@@ -2124,21 +2180,29 @@ where
         }
         let is_row = block.text.contains('|');
         if list_like || is_row {
-            units.push((block.locator.clone(), normalize_ws(stripped), true));
+            units.push((
+                block.locator.clone(),
+                normalize_ws(stripped),
+                true,
+                block.table_row,
+            ));
         } else {
             for (sentence_index, sentence) in split_sentences(stripped).into_iter().enumerate() {
                 units.push((
                     format!("{}#s{}", block.locator, sentence_index + 1),
                     normalize_ws(&sentence),
                     false,
+                    block.table_row,
                 ));
             }
         }
     }
     let selected: Vec<(String, String)> = units
         .iter()
-        .filter(|(_, text, is_list_like)| (*is_list_like || is_normative(text)) && accept(text))
-        .map(|(locator, text, _)| (locator.clone(), text.clone()))
+        .filter(|(_, text, is_list_like, table_row)| {
+            (*is_list_like || is_normative(text)) && accept(text, *table_row)
+        })
+        .map(|(locator, text, _, _)| (locator.clone(), text.clone()))
         .collect();
     if !selected.is_empty() {
         return selected;
@@ -2147,13 +2211,14 @@ where
     // suppressed by discarded preferred atoms.
     units
         .into_iter()
+        .map(|(locator, text, _, table_row)| (locator, text, table_row))
+        .filter(|(_, text, table_row)| !text.is_empty() && accept(text, *table_row))
         .map(|(locator, text, _)| (locator, text))
-        .filter(|(_, text)| !text.is_empty() && accept(text))
         .collect::<Vec<_>>()
 }
 
 fn atomize_blocks(blocks: &[ExtractedBlock]) -> Vec<(String, String)> {
-    atomize_blocks_filtered(blocks, |_| true)
+    atomize_blocks_filtered(blocks, |_, _| true)
 }
 
 /// Extracts deterministic atomic document intents for one source id.
@@ -2220,6 +2285,12 @@ fn scan_inline_code_span(chars: &[char], start: usize) -> Option<(usize, String)
 /// grouping delimiters, unary negation, signed numbers, quoted literal values,
 /// and Markdown inline code-span contents are preserved verbatim apart from
 /// case folding outside literals and code spans.
+fn encode_canonical_token(kind: &str, value: &str) -> String {
+    // Length-prefixing every token makes token boundaries unambiguous even
+    // when a literal/code-span value contains whitespace or token-like text.
+    format!("{kind}:{}:{value}", value.chars().count())
+}
+
 fn canonical_statement_key(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut tokens: Vec<String> = Vec::new();
@@ -2232,7 +2303,7 @@ fn canonical_statement_key(text: &str) -> String {
         }
         if ch == '`' {
             if let Some((end, inner)) = scan_inline_code_span(&chars, i) {
-                tokens.push(format!("code:{inner}"));
+                tokens.push(encode_canonical_token("code", &inner));
                 i = end;
                 continue;
             }
@@ -2250,7 +2321,7 @@ fn canonical_statement_key(text: &str) -> String {
                 if let Some(offset) = chars[i + 1..].iter().position(|&c| c == ch) {
                     let end = i + 1 + offset;
                     let inner: String = chars[i + 1..end].iter().collect();
-                    tokens.push(format!("lit:{inner}"));
+                    tokens.push(encode_canonical_token("lit", &inner));
                     i = end + 1;
                     continue;
                 }
@@ -2262,22 +2333,36 @@ fn canonical_statement_key(text: &str) -> String {
         let signed_number = (ch == '-' || ch == '+' || ch == '−')
             && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())
             && !prev_alnum;
-        if signed_number || ch.is_ascii_digit() {
+        let signed_leading_dot_decimal = (ch == '-' || ch == '+' || ch == '−')
+            && !prev_alnum
+            && chars.get(i + 1) == Some(&'.')
+            && chars.get(i + 2).is_some_and(|c| c.is_ascii_digit());
+        let leading_dot_decimal =
+            ch == '.' && !prev_alnum && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit());
+        if signed_number || signed_leading_dot_decimal || leading_dot_decimal || ch.is_ascii_digit()
+        {
             let start = i;
             if ch == '-' || ch == '+' || ch == '−' {
                 i += 1;
             }
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+            if chars.get(i) == Some(&'.') {
                 i += 1;
                 while i < chars.len() && chars[i].is_ascii_digit() {
                     i += 1;
                 }
+            } else {
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+                    i += 1;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
             }
             let number: String = chars[start..i].iter().collect();
-            tokens.push(number);
+            tokens.push(encode_canonical_token("num", &number));
             continue;
         }
         if ch.is_alphanumeric() {
@@ -2290,7 +2375,7 @@ fn canonical_statement_key(text: &str) -> String {
                 .iter()
                 .flat_map(|c| c.to_lowercase())
                 .collect();
-            tokens.push(word);
+            tokens.push(encode_canonical_token("word", &word));
             continue;
         }
         let next_alnum = chars.get(i + 1).is_some_and(|c| c.is_alphanumeric());
@@ -2305,7 +2390,7 @@ fn canonical_statement_key(text: &str) -> String {
             continue;
         }
         if matches!(ch, '(' | ')' | '[' | ']' | '{' | '}') {
-            tokens.push(ch.to_string());
+            tokens.push(encode_canonical_token("group", &ch.to_string()));
             i += 1;
             continue;
         }
@@ -2323,7 +2408,7 @@ fn canonical_statement_key(text: &str) -> String {
                 !c.is_alphanumeric() && !matches!(c, ')' | ']' | '}' | '`' | '"' | '\'')
             });
             if unary_follows && unary_position {
-                tokens.push("!".to_string());
+                tokens.push(encode_canonical_token("unary", "!"));
                 i += 1;
                 continue;
             }
@@ -2346,11 +2431,11 @@ fn canonical_statement_key(text: &str) -> String {
                 i += 1;
             }
             let operator: String = chars[start..i].iter().collect();
-            tokens.push(operator);
+            tokens.push(encode_canonical_token("op", &operator));
             continue;
         }
         if !ch.is_ascii() {
-            tokens.push(ch.to_string());
+            tokens.push(encode_canonical_token("char", &ch.to_string()));
             i += 1;
             continue;
         }
@@ -2493,6 +2578,13 @@ fn table_row_is_metadata(statement: &str) -> bool {
     if meaningful.iter().all(|cell| is_table_header_cell(cell)) {
         return true;
     }
+    // A normative requirement row that happens to name its first cell like a
+    // metadata key (e.g. `| Status | The UI MUST render a status badge. |`)
+    // is still deliverable behavior, not a metadata row. Header rows remain
+    // detected by the all-header/metadata checks above.
+    if has_table_normative_modal(statement) {
+        return false;
+    }
     meaningful
         .first()
         .is_some_and(|first| is_metadata_key(first))
@@ -2562,23 +2654,33 @@ fn is_markdown_table_row(statement: &str) -> bool {
     if chars.first() == Some(&'|') || chars.last() == Some(&'|') {
         return true;
     }
-    // An unpiped table row has at least three columns (two unescaped
-    // delimiters). A two-cell unpiped row is only accepted when its leading
-    // cell is an explicit table/metadata key, so ordinary prose with a single
-    // `foo | bar` pipe and expressions such as `a|b` are not table rows.
-    if positions.len() >= 2 {
-        return true;
-    }
+    // Unpiped rows are accepted only when the leading cell has explicit
+    // table/metadata-key shape. Multi-pipe prose such as
+    // `The parser must accept a||b as logical alternation.` or
+    // `The CLI must support foo | bar | baz pipelines.` is not a table row
+    // solely because it contains two delimiters.
     let cells = table_raw_cells(trimmed);
     let Some(first) = cells.first() else {
         return false;
     };
     let first = clean_inline_markdown(first);
-    is_table_header_cell(&first)
+    if is_table_header_cell(&first)
         || is_metadata_key(&first)
         || is_id_or_data_cell(&first)
         || is_priority_keyword(&first)
         || is_separator_cell(&first)
+    {
+        return true;
+    }
+    // A two-column unpiped row may put the ID/priority cell on either side
+    // (`Accept uploads | P0` as well as `REQ-1 | Accept uploads`). Longer
+    // unpiped prose with multiple pipes keeps requiring a table-shaped leading
+    // cell so expressions such as `foo | bar | baz` stay prose.
+    if cells.len() == 2 {
+        let second = clean_inline_markdown(&cells[1]);
+        return is_id_or_data_cell(&second) || is_priority_keyword(&second);
+    }
+    false
 }
 
 fn has_table_normative_modal(statement: &str) -> bool {
@@ -2592,8 +2694,13 @@ fn has_table_normative_modal(statement: &str) -> bool {
 /// first raw cell) and definition/fact/glossary rows that carry no uppercase
 /// normative modal (`MUST`, `MUST NOT`, `SHALL`, `SHALL NOT`, `SHOULD`,
 /// `SHOULD NOT`, `MAY`).
+#[cfg(test)]
 fn is_non_deliverable_table_row(statement: &str) -> bool {
-    if !is_markdown_table_row(statement) {
+    is_non_deliverable_table_row_with_context(statement, is_markdown_table_row(statement))
+}
+
+fn is_non_deliverable_table_row_with_context(statement: &str, table_row: bool) -> bool {
+    if !table_row {
         return false;
     }
     if let Some(first) = table_raw_cells(statement).first() {
@@ -2619,8 +2726,13 @@ fn is_scenario_fragment(statement: &str) -> bool {
         || lower.starts_with("then ")
 }
 
-fn is_navigation_or_metadata_statement(statement: &str, cleaned: &str, words: &[String]) -> bool {
-    if is_markdown_table_row(statement) && table_row_is_metadata(statement) {
+fn is_navigation_or_metadata_statement(
+    statement: &str,
+    cleaned: &str,
+    words: &[String],
+    table_row: bool,
+) -> bool {
+    if table_row && table_row_is_metadata(statement) {
         return true;
     }
     let normalized = words.join(" ");
@@ -3660,6 +3772,10 @@ fn has_tangible_term(words: &[String]) -> bool {
 /// prose, narrative/lore descriptions, and purely aspirational or experiential
 /// outcomes are rejected.
 pub fn is_tangible_outcome(statement: &str) -> bool {
+    is_tangible_outcome_with_context(statement, false)
+}
+
+fn is_tangible_outcome_with_context(statement: &str, known_table_row: bool) -> bool {
     let trimmed = statement.trim();
     if trimmed.is_empty() {
         return false;
@@ -3672,10 +3788,13 @@ pub fn is_tangible_outcome(statement: &str) -> bool {
     if words.is_empty() {
         return false;
     }
-    if is_non_deliverable_table_row(trimmed) || is_scenario_fragment(trimmed) {
+    let table_row = known_table_row || is_markdown_table_row(trimmed);
+    if is_non_deliverable_table_row_with_context(trimmed, table_row)
+        || is_scenario_fragment(trimmed)
+    {
         return false;
     }
-    if is_navigation_or_metadata_statement(trimmed, &cleaned, &words) {
+    if is_navigation_or_metadata_statement(trimmed, &cleaned, &words, table_row) {
         return false;
     }
     let narrative_text = strip_quoted_literals(&cleaned);
@@ -3707,7 +3826,9 @@ pub fn extract_tangible_document_intents(
     bytes: &[u8],
 ) -> Result<Vec<DocumentIntent>, PrdError> {
     let extracted = extract_document_text(filename, bytes)?;
-    let atoms = atomize_blocks_filtered(&extracted.blocks, is_tangible_outcome);
+    let atoms = atomize_blocks_filtered(&extracted.blocks, |statement, table_row| {
+        is_tangible_outcome_with_context(statement, table_row)
+    });
     Ok(atoms
         .into_iter()
         .enumerate()
@@ -5588,12 +5709,13 @@ fn generate_prd_evidence_module(
         };
         let _ = writeln!(
             module,
-            "    {{ id := {}, sourceId := {}, locator := {}, statement := {}, statementId := {} }}{comma}",
+            "    {{ id := {}, sourceId := {}, locator := {}, statement := {}, statementId := {}, statementKey := {} }}{comma}",
             lean_string(&intent.id),
             lean_string(&intent.source_id),
             lean_string(&intent.locator),
             lean_string(&intent.statement),
-            statement_id_of(&intent.statement)
+            statement_id_of(&intent.statement),
+            lean_string(&canonical_statement_key(&intent.statement))
         );
     }
     module.push_str("  ],\n  ideas := [\n");
@@ -5630,7 +5752,7 @@ fn generate_prd_evidence_module(
             .join(", ");
         let _ = writeln!(
             module,
-            "    {{ id := {}, title := {}, intent := {}, covers := [{}], coverIndexes := [{}], coverStatementIds := [{}], statementId := {}, acceptance := [{}] }}{comma}",
+            "    {{ id := {}, title := {}, intent := {}, covers := [{}], coverIndexes := [{}], coverStatementIds := [{}], statementId := {}, intentKey := {}, acceptance := [{}] }}{comma}",
             lean_string(&idea.id),
             lean_string(&idea.title),
             lean_string(&idea.intent),
@@ -5638,6 +5760,7 @@ fn generate_prd_evidence_module(
             cover_indexes.join(", "),
             cover_statement_ids.join(", "),
             statement_id,
+            lean_string(&canonical_statement_key(&idea.intent)),
             acceptance
         );
     }
@@ -6290,6 +6413,103 @@ mod tests {
     }
 
     #[test]
+    fn metadata_keyed_normative_table_row_is_tangible_and_header_stays_skipped() {
+        let row = "| Status | The UI MUST render a status badge. |";
+        assert!(is_tangible_outcome(row), "{row}");
+
+        let md =
+            b"| Field | Value |\n| --- | --- |\n| Status | The UI MUST render a status badge. |\n";
+        let intents = extract_tangible_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(intents[0].statement, row);
+        assert!(
+            intents[0]
+                .statement
+                .contains("The UI MUST render a status badge.")
+        );
+        assert!(!intents.iter().any(|intent| {
+            intent.statement.contains("Field") || intent.statement.contains("Value")
+        }));
+
+        let prepared = prepare_discovery(
+            "prd-status-row",
+            vec![PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: md.to_vec(),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(prepared.manifest.document_intents, intents);
+        assert_eq!(
+            prepared.manifest.ideas.len(),
+            1,
+            "{:?}",
+            prepared.manifest.ideas
+        );
+        assert!(
+            prepared.manifest.ideas[0]
+                .acceptance
+                .iter()
+                .any(|acceptance| acceptance.contains("The UI MUST render a status badge."))
+        );
+        assert!(
+            coverage_gaps(&prepared.manifest).is_empty(),
+            "{:?}",
+            coverage_gaps(&prepared.manifest)
+        );
+    }
+
+    #[test]
+    fn multi_pipe_prose_is_not_treated_as_a_markdown_table_row() {
+        for statement in [
+            "The parser must accept a||b as logical alternation.",
+            "The CLI must support foo | bar | baz pipelines.",
+        ] {
+            assert!(!is_markdown_table_row(statement), "{statement}");
+            assert!(!is_non_deliverable_table_row(statement), "{statement}");
+            assert!(is_tangible_outcome(statement), "{statement}");
+
+            let md = format!("{statement}\n");
+            let intents =
+                extract_tangible_document_intents("src-01", "prd.md", md.as_bytes()).unwrap();
+            assert_eq!(intents.len(), 1, "{statement}: {intents:?}");
+            assert_eq!(intents[0].statement, statement);
+
+            let prepared = prepare_discovery(
+                "prd-pipe-prose",
+                vec![PrdFile {
+                    filename: "prd.md".to_string(),
+                    bytes: md.into_bytes(),
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(prepared.manifest.document_intents.len(), 1);
+            assert!(
+                coverage_gaps(&prepared.manifest).is_empty(),
+                "{:?}",
+                coverage_gaps(&prepared.manifest)
+            );
+        }
+
+        // Actual Markdown tables still carry table context, including
+        // two-column rows, while metadata-only rows remain filtered out.
+        let table = b"| Requirement | Details |\n| --- | --- |\n| The UI MUST render a status badge. | The badge MUST appear within 100 ms. |\n";
+        let intents = extract_tangible_document_intents("src-01", "prd.md", table).unwrap();
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(
+            intents[0].statement,
+            "| The UI MUST render a status badge. | The badge MUST appear within 100 ms. |"
+        );
+
+        let metadata_table = b"| Field | Value |\n| --- | --- |\n| Owner | Alice |\n";
+        let intents =
+            extract_tangible_document_intents("src-01", "prd.md", metadata_table).unwrap();
+        assert!(intents.is_empty(), "{intents:?}");
+    }
+
+    #[test]
     fn tangible_extraction_keeps_pipe_prose_and_performance_only_prds() {
         let md = b"The parser must accept a|b as alternation.\n";
         let intents = extract_tangible_document_intents("src-01", "prd.md", md).unwrap();
@@ -6656,6 +6876,191 @@ The service SHALL provide a simple health endpoint.\n";
         ];
         let ideas = draft_atomic_ideas(&intents);
         assert_eq!(ideas.len(), 4, "{ideas:?}");
+    }
+
+    #[test]
+    fn canonical_statement_key_preserves_leading_dot_decimals() {
+        assert_ne!(
+            canonical_statement_key("The API MUST reject scores below .5."),
+            canonical_statement_key("The API MUST reject scores below 5.")
+        );
+        assert_eq!(
+            canonical_statement_key("The API MUST reject scores below .5."),
+            canonical_statement_key("THE API MUST REJECT SCORES BELOW .5")
+        );
+        assert_ne!(
+            canonical_statement_key("The API MUST reject scores below -.5."),
+            canonical_statement_key("The API MUST reject scores below .5.")
+        );
+        assert_ne!(
+            canonical_statement_key("The API MUST reject scores below .5."),
+            canonical_statement_key("The API MUST reject scores below 0.5.")
+        );
+
+        let intents = vec![
+            intent("src-01-i1", "The API MUST reject scores below .5."),
+            intent("src-01-i2", "The API MUST reject scores below 5."),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        assert_eq!(ideas.len(), 2, "{ideas:?}");
+        assert_eq!(
+            ideas
+                .iter()
+                .map(|idea| idea.covers.as_slice())
+                .collect::<Vec<_>>(),
+            vec![
+                ["src-01-i1".to_string()].as_slice(),
+                ["src-01-i2".to_string()].as_slice()
+            ]
+        );
+
+        let source = SourceDocument {
+            id: "src-01".to_string(),
+            filename: "prd.md".to_string(),
+            stored_path: "sources/01-prd.md".to_string(),
+            format: SourceFormat::Markdown,
+            sha256: "x".to_string(),
+            byte_len: 1,
+        };
+        let manual_ideas = vec![
+            IdeaCandidate {
+                id: "idea-1".to_string(),
+                title: "Below half".to_string(),
+                intent: intents[0].statement.clone(),
+                covers: vec!["src-01-i1".to_string()],
+                acceptance: Vec::new(),
+            },
+            IdeaCandidate {
+                id: "idea-2".to_string(),
+                title: "Below five".to_string(),
+                intent: intents[1].statement.clone(),
+                covers: vec!["src-01-i2".to_string()],
+                acceptance: Vec::new(),
+            },
+        ];
+        let mut manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-decimals".to_string(),
+            sources: vec![source.clone()],
+            guideline_documents: resolve_guideline_documents(None),
+            document_intents: intents.clone(),
+            ideas: manual_ideas.clone(),
+            proof: None,
+            created_tickets: Vec::new(),
+        };
+        assert!(
+            coverage_gaps(&manifest).is_empty(),
+            "{:?}",
+            coverage_gaps(&manifest)
+        );
+        manifest.ideas[0].intent = intents[1].statement.clone();
+        let gaps = coverage_gaps(&manifest).join("\n");
+        assert!(gaps.contains("does not match"), "{gaps}");
+
+        let bindings = vec![PrdSourceBinding {
+            id: "src-01".to_string(),
+            filename: "prd.md".to_string(),
+            format: SourceFormat::Markdown,
+            sha256: "x".to_string(),
+        }];
+        let module = generate_prd_evidence_module(
+            "prd-decimals",
+            &bindings,
+            &[source],
+            &intents,
+            &manual_ideas,
+        );
+        assert!(module.contains("statementId := 1"), "{module}");
+        assert!(module.contains("statementId := 2"), "{module}");
+    }
+
+    #[test]
+    fn canonical_statement_key_encodes_literal_and_code_span_boundaries() {
+        assert_ne!(
+            canonical_statement_key("The UI MUST display \"hello world\"."),
+            canonical_statement_key("The UI MUST display \"hello\" world.")
+        );
+        assert_ne!(
+            canonical_statement_key("The UI MUST display `hello world`."),
+            canonical_statement_key("The UI MUST display `hello` world.")
+        );
+        assert_ne!(
+            canonical_statement_key("The UI MUST display \"hello\"."),
+            canonical_statement_key("The UI MUST display `hello`.")
+        );
+        assert_eq!(
+            canonical_statement_key("The UI MUST display \"hello world\"."),
+            canonical_statement_key("THE UI MUST DISPLAY \"hello world\"")
+        );
+
+        let quoted = "The UI MUST display \"hello world\".";
+        let split = "The UI MUST display \"hello\" world.";
+        let code_quoted = "The UI MUST display `hello world`.";
+        let code_split = "The UI MUST display `hello` world.";
+        let intents = vec![
+            intent("src-01-i1", quoted),
+            intent("src-01-i2", split),
+            intent("src-01-i3", code_quoted),
+            intent("src-01-i4", code_split),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        assert_eq!(ideas.len(), 4, "{ideas:?}");
+
+        let manual_ideas = intents
+            .iter()
+            .enumerate()
+            .map(|(index, intent)| IdeaCandidate {
+                id: format!("idea-{}", index + 1),
+                title: format!("Boundary {index}"),
+                intent: intent.statement.clone(),
+                covers: vec![intent.id.clone()],
+                acceptance: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let source = SourceDocument {
+            id: "src-01".to_string(),
+            filename: "prd.md".to_string(),
+            stored_path: "sources/01-prd.md".to_string(),
+            format: SourceFormat::Markdown,
+            sha256: "x".to_string(),
+            byte_len: 1,
+        };
+        let mut manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-boundaries".to_string(),
+            sources: vec![source.clone()],
+            guideline_documents: resolve_guideline_documents(None),
+            document_intents: intents.clone(),
+            ideas: manual_ideas.clone(),
+            proof: None,
+            created_tickets: Vec::new(),
+        };
+        assert!(
+            coverage_gaps(&manifest).is_empty(),
+            "{:?}",
+            coverage_gaps(&manifest)
+        );
+        manifest.ideas[0].intent = split.to_string();
+        let gaps = coverage_gaps(&manifest).join("\n");
+        assert!(gaps.contains("does not match"), "{gaps}");
+
+        let bindings = vec![PrdSourceBinding {
+            id: "src-01".to_string(),
+            filename: "prd.md".to_string(),
+            format: SourceFormat::Markdown,
+            sha256: "x".to_string(),
+        }];
+        let module = generate_prd_evidence_module(
+            "prd-boundaries",
+            &bindings,
+            &[source],
+            &intents,
+            &manual_ideas,
+        );
+        for statement_id in 1..=4 {
+            assert!(
+                module.contains(&format!("statementId := {statement_id}")),
+                "{module}"
+            );
+        }
     }
 
     #[test]
@@ -8811,10 +9216,10 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
              \x20   {{ id := \"src-01\", filename := \"prd.md\", format := .markdown, sha256 := \"x\" }}\n\
              \x20 ],\n\
              \x20 documentIntents := [\n\
-             \x20   {{ id := \"src-01-i1\", sourceId := \"src-01\", locator := \"prd.md:L1\", statement := \"The system SHALL accept A.\", statementId := 1 }}\n\
+             \x20   {{ id := \"src-01-i1\", sourceId := \"src-01\", locator := \"prd.md:L1\", statement := \"The system SHALL accept A.\", statementId := 1, statementKey := \"canonical-a\" }}\n\
              \x20 ],\n\
              \x20 ideas := [\n\
-             \x20   {{ id := \"idea-1\", title := \"Idea\", intent := \"A different statement.\", covers := [\"src-01-i1\"], coverIndexes := [0], coverStatementIds := [1], statementId := 1, acceptance := [] }}\n\
+             \x20   {{ id := \"idea-1\", title := \"Idea\", intent := \"A different statement.\", covers := [\"src-01-i1\"], coverIndexes := [0], coverStatementIds := [1], statementId := 1, intentKey := \"canonical-different\", acceptance := [] }}\n\
              \x20 ]\n\
              }}\n\nend UnicronPrdGenerated\n\nend\n",
             lean_string(discovery_id)

@@ -288,6 +288,41 @@ impl ProjectHandle {
 pub struct ProjectCreationLock {
     lock: Arc<tokio::sync::Mutex<()>>,
     active: std::sync::RwLock<Option<String>>,
+    /// Per-project/per-discovery promotion guards. Weak references let idle
+    /// guards drop out of the map once no promotion holds them.
+    promotion_locks: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    >,
+}
+
+impl ProjectCreationLock {
+    /// Returns the per-discovery promotion mutex for `project` + `discovery_id`.
+    /// Promotions for the same discovery serialize their load/verify/commit
+    /// sequence without holding the global binding lock during verification.
+    fn promotion_lock(&self, project: &Path, discovery_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let canonical = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+        let path = canonical.to_string_lossy();
+        let mut key = String::from("prd-promotion.v1\n");
+        key.push_str(&path.len().to_string());
+        key.push(':');
+        key.push_str(&path);
+        key.push('\n');
+        key.push_str(&discovery_id.len().to_string());
+        key.push(':');
+        key.push_str(discovery_id);
+        let mut locks = self
+            .promotion_locks
+            .lock()
+            .expect("promotion lock map poisoned");
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(existing) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+            existing
+        } else {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            locks.insert(key, Arc::downgrade(&lock));
+            lock
+        }
+    }
 }
 
 struct ProjectCreationActivity<'a> {
@@ -2768,25 +2803,29 @@ impl AppServices {
     /// iterating in manifest implementation order; already-promoted candidates
     /// are skipped idempotently. At most [`MAX_PRD_PROMOTE_IDEAS`] candidates
     /// may be selected per request.
+    ///
+    /// Promotions serialize per `(project, discovery)` rather than on the
+    /// global binding lock, so slow Lean re-verification does not block
+    /// unrelated binding-sensitive operations. After verification completes,
+    /// the global binding lock is acquired briefly to recheck the active
+    /// binding and current manifest/proof inputs before tickets are created.
     pub async fn prd_discovery_promote(
         &self,
         discovery_id: &str,
         idea_ids: Vec<String>,
     ) -> Result<crate::dto::PrdDiscoveryRecordDto, MutationError> {
-        // Promotion reads the manifest, creates tickets (reserving change
-        // directories and publishing triggers), and writes the promotion
-        // markers back to the same manifest. Serializing the whole operation
-        // on the shared binding lock keeps the live project binding stable
-        // and prevents concurrent promotions from loading the same snapshot,
-        // creating duplicate tickets, or overwriting each other's recorded
-        // promotions.
-        let _guard = self.lock_binding().await;
-        let binding = self.project.get().ok_or_else(|| {
-            MutationError::new(
-                "no_project",
-                "no factory project bound — create a project first",
-            )
-        })?;
+        // Snapshot the active binding under a brief global lock. Verification
+        // runs outside that lock, so capture the binding it must verify and
+        // stamp tickets with, then recheck it before committing.
+        let binding = {
+            let _guard = self.lock_binding().await;
+            self.project.get().ok_or_else(|| {
+                MutationError::new(
+                    "no_project",
+                    "no factory project bound — create a project first",
+                )
+            })?
+        };
         if !valid_discovery_id(discovery_id) {
             return Err(MutationError::new(
                 "invalid_input",
@@ -2794,6 +2833,9 @@ impl AppServices {
             ));
         }
         let id = discovery_id.to_string();
+        let promotion_lock = self.binding_lock.promotion_lock(&binding, &id);
+        let _promotion_guard = promotion_lock.lock_owned().await;
+
         let load_binding = binding.clone();
         let load_id = id.clone();
         let mut manifest =
@@ -2815,7 +2857,7 @@ impl AppServices {
 
         // Validate the requested selection before any proof metadata check or
         // verifier invocation so empty, unknown, and over-limit requests fail
-        // fast without holding the binding lock through expensive verification.
+        // fast without waiting on expensive verification.
         let mut selected: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
         for raw in idea_ids {
@@ -2893,6 +2935,7 @@ impl AppServices {
                 .with_gate("prd_discovery")
                 .with_unmet_criteria(unmet));
         }
+        let snapshot = manifest.clone();
         let verify_root = binding.clone();
         let verify_id = id.clone();
         let verifier = self.prd_proof_verifier.clone();
@@ -2925,6 +2968,90 @@ impl AppServices {
                 .with_gate("prd_discovery")
                 .with_unmet_criteria(unmet));
         }
+
+        // Recheck the current manifest/proof inputs and stored sources after
+        // verification, still outside the global binding lock.
+        let recheck_root = binding.clone();
+        let recheck_id = id.clone();
+        let recheck_snapshot = snapshot.clone();
+        let recheck_proof = reverified.clone();
+        let fresh_manifest =
+            tokio::task::spawn_blocking(move || -> Result<PrdDiscoveryManifest, Vec<String>> {
+                recheck_verified_inputs(
+                    &recheck_root,
+                    &recheck_id,
+                    &recheck_snapshot,
+                    &recheck_proof,
+                )
+            })
+            .await
+            .map_err(|error| {
+                MutationError::internal(format!("PRD discovery input recheck panicked: {error}"))
+            })?;
+        let fresh_manifest = match fresh_manifest {
+            Ok(manifest) => manifest,
+            Err(failures) => {
+                let message = failures
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "PRD discovery verified inputs changed".to_string());
+                return Err(MutationError::new("gate_refused", message)
+                    .with_gate("prd_discovery")
+                    .with_unmet_criteria(failures));
+            }
+        };
+
+        // Briefly acquire the global binding lock for the commit phase: verify
+        // the binding did not change while verification ran, reload the
+        // manifest one last time under the lock, then create tickets and
+        // record promotions atomically with respect to other binding-sensitive
+        // operations. The per-discovery guard remains held throughout.
+        let _guard = self.lock_binding().await;
+        let active = self.project.get().ok_or_else(|| {
+            MutationError::new(
+                "no_project",
+                "no factory project bound — create a project first",
+            )
+        })?;
+        if active != binding {
+            return Err(MutationError::new(
+                "wrong_project",
+                format!(
+                    "active project changed during PRD discovery verification: verified `{}` but active project is `{}`",
+                    binding.display(),
+                    active.display()
+                ),
+            ));
+        }
+        let locked_root = binding.clone();
+        let locked_id = id.clone();
+        let locked_manifest =
+            tokio::task::spawn_blocking(move || -> Result<PrdDiscoveryManifest, MutationError> {
+                load_manifest(&locked_root, &locked_id)
+                    .map_err(|error| MutationError::new("storage", error))
+            })
+            .await
+            .map_err(|error| {
+                MutationError::internal(format!("PRD discovery load panicked: {error}"))
+            })??;
+        if locked_manifest != fresh_manifest {
+            return Err(MutationError::new(
+                "gate_refused",
+                "PRD discovery manifest changed before tickets could be created",
+            )
+            .with_gate("prd_discovery")
+            .with_unmet_criteria(vec![
+                "PRD discovery manifest changed before tickets could be created".to_string(),
+            ]));
+        }
+        let locked_proof_failures = reverified_proof_failures(&reverified, &locked_manifest);
+        if !locked_proof_failures.is_empty() {
+            let message = locked_proof_failures[0].clone();
+            return Err(MutationError::new("gate_refused", message)
+                .with_gate("prd_discovery")
+                .with_unmet_criteria(locked_proof_failures));
+        }
+        manifest = locked_manifest;
 
         let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
         let mut promoted: HashSet<String> = manifest
@@ -3107,6 +3234,107 @@ fn promotion_ticket_id(project: &Path, discovery_id: &str, idea_id: &str) -> Tic
     bytes[6] = (bytes[6] & 0x0f) | 0x50;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     TicketId::from_bytes(bytes)
+}
+
+fn expected_source_bindings(manifest: &PrdDiscoveryManifest) -> Vec<PrdSourceBinding> {
+    manifest
+        .sources
+        .iter()
+        .map(|source| PrdSourceBinding {
+            id: source.id.clone(),
+            filename: source.filename.clone(),
+            format: source.format,
+            sha256: source.sha256.clone(),
+        })
+        .collect()
+}
+
+/// Checks that a verifier result actually attests the manifest currently on
+/// disk (identity, source bindings/digests, and intent/idea counts).
+fn reverified_proof_failures(
+    proof: &PrdDiscoveryProofResult,
+    manifest: &PrdDiscoveryManifest,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if !proof.verified {
+        failures.push("PRD discovery coverage proof did not reverify".to_string());
+    }
+    if proof.discovery_id != manifest.discovery_id {
+        failures.push(format!(
+            "reverified proof discovery id `{}` does not match manifest discovery id `{}`",
+            proof.discovery_id, manifest.discovery_id
+        ));
+    }
+    if proof.sources != expected_source_bindings(manifest) {
+        failures.push(
+            "reverified proof source bindings do not match the current manifest sources"
+                .to_string(),
+        );
+    }
+    if proof.document_intents != manifest.document_intents.len() {
+        failures.push(format!(
+            "reverified proof covers {} document intents but the manifest declares {}",
+            proof.document_intents,
+            manifest.document_intents.len()
+        ));
+    }
+    if proof.ideas != manifest.ideas.len() {
+        failures.push(format!(
+            "reverified proof covers {} idea candidates but the manifest declares {}",
+            proof.ideas,
+            manifest.ideas.len()
+        ));
+    }
+    failures
+}
+
+/// Rechecks the current manifest, stored sources, and reverified proof after
+/// verification completes (outside the global binding lock). Returns the fresh
+/// manifest only when it still matches the snapshot and proof bindings.
+fn recheck_verified_inputs(
+    project_root: &Path,
+    discovery_id: &str,
+    snapshot: &PrdDiscoveryManifest,
+    reverified: &PrdDiscoveryProofResult,
+) -> Result<PrdDiscoveryManifest, Vec<String>> {
+    let fresh = match load_manifest(project_root, discovery_id) {
+        Ok(manifest) => manifest,
+        Err(error) => return Err(vec![error]),
+    };
+    let mut failures = Vec::new();
+    if &fresh != snapshot {
+        failures.push("PRD discovery manifest changed during verification".to_string());
+    }
+    failures.extend(reverified_proof_failures(reverified, &fresh));
+    for failure in stale_proof_failures(&fresh) {
+        if !failures.contains(&failure) {
+            failures.push(failure);
+        }
+    }
+    for gap in coverage_gaps(&fresh) {
+        if !failures.contains(&gap) {
+            failures.push(gap);
+        }
+    }
+    if failures.is_empty() {
+        match unicron_core::prd_discovery::validate_sources_and_intents(
+            project_root,
+            discovery_id,
+            &fresh,
+        ) {
+            Ok((bindings, _intents)) => {
+                if bindings != expected_source_bindings(&fresh) {
+                    failures.push("stored source bindings changed after verification".to_string());
+                }
+            }
+            Err(error) => failures.push(error),
+        }
+    }
+    if failures.is_empty() {
+        Ok(fresh)
+    } else {
+        Err(failures)
+    }
 }
 
 /// Declared proof metadata that no longer matches the manifest currently on
