@@ -30,6 +30,7 @@ use crate::pg::{
 };
 use crate::ports::{StorageError, TicketRepository};
 use crate::preflight::EnvironmentPreflight;
+use crate::status::Status;
 use crate::ticket::{
     AtomicityVerdict, BlockInfo, FailureRecord, HumanApproval, Intake, OpenSpecLink, TestResults,
     Ticket, TicketId, check_event_sequences,
@@ -101,6 +102,17 @@ impl TicketRepository for PgTicketRepository {
         let failure_history = to_json(&ticket.failure_history, "failure_history")?;
         let gate_results = to_json(&ticket.gate_results, "gate_results")?;
 
+        let work_order = ticket
+            .work_order
+            .map(|rank| {
+                i64::try_from(rank).map_err(|_| {
+                    StorageError::Backend(format!(
+                        "ticket work_order {rank} does not fit the BIGINT column"
+                    ))
+                })
+            })
+            .transpose()?;
+
         let mut tx = self.pool.begin().await.map_err(storage_error)?;
 
         // Compare-and-swap on the writer's version (design D2): the write
@@ -113,9 +125,10 @@ impl TicketRepository for PgTicketRepository {
         // WHERE clause) and $26 the bumped version (the VALUES list) — they
         // sit out of line so every other bind matches its column position.
         // `project`, `intent_proof`, `verification_plan`,
-        // `environment_preflight`, `browser_verification`, `lifecycle`, and
-        // `environment_preflight_error` are the trailing columns ($21–$25,
-        // $27, $28), appended so the pre-existing binds keep their positions.
+        // `environment_preflight`, `browser_verification`, `lifecycle`,
+        // `environment_preflight_error`, and `work_order` are the trailing
+        // columns ($21–$25, $27–$29), appended so the pre-existing binds keep
+        // their positions.
         let result = sqlx::query(
             r#"
             INSERT INTO tickets (
@@ -125,8 +138,8 @@ impl TicketRepository for PgTicketRepository {
                 blocked, blocked_case, blocked_reason, consecutive_failures,
                 failure_history, gate_results, project, intent_proof,
                 verification_plan, environment_preflight, browser_verification,
-                lifecycle, environment_preflight_error
-            ) VALUES ($1, $2, $3, $4, $5, $26, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $27, $28)
+                lifecycle, environment_preflight_error, work_order
+            ) VALUES ($1, $2, $3, $4, $5, $26, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $27, $28, $29)
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 status = EXCLUDED.status,
@@ -152,6 +165,7 @@ impl TicketRepository for PgTicketRepository {
                 browser_verification = EXCLUDED.browser_verification,
                 lifecycle = EXCLUDED.lifecycle,
                 environment_preflight_error = EXCLUDED.environment_preflight_error,
+                work_order = EXCLUDED.work_order,
                 version = tickets.version + 1
             WHERE tickets.version = $6
             "#,
@@ -184,6 +198,7 @@ impl TicketRepository for PgTicketRepository {
         .bind(next_version)
         .bind(&lifecycle)
         .bind(ticket.environment_preflight_error.as_deref())
+        .bind(work_order)
         .execute(&mut *tx)
         .await
         .map_err(storage_error)?;
@@ -284,7 +299,7 @@ impl TicketRepository for PgTicketRepository {
                    intent_proof, verification_plan, environment_preflight,
                    browser_verification, lifecycle, environment_preflight_error,
                    blocked, blocked_case, blocked_reason, consecutive_failures,
-                   failure_history, gate_results
+                   failure_history, gate_results, work_order
             FROM tickets WHERE id = $1
             "#,
         )
@@ -309,7 +324,7 @@ impl TicketRepository for PgTicketRepository {
                    intent_proof, verification_plan, environment_preflight,
                    browser_verification, lifecycle, environment_preflight_error,
                    blocked, blocked_case, blocked_reason, consecutive_failures,
-                   failure_history, gate_results
+                   failure_history, gate_results, work_order
             FROM tickets ORDER BY id
             "#,
         )
@@ -344,6 +359,78 @@ impl TicketRepository for PgTicketRepository {
                 row.into_ticket(events)
             })
             .collect()
+    }
+
+    async fn max_work_order_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+    ) -> Result<u64, StorageError> {
+        // Project-scoped aggregate only: never materialize ticket rows or
+        // their event histories just to allocate the next rank. NULL ranks
+        // (legacy rows) are ignored by MAX, so COALESCE keeps the baseline 0.
+        let max = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT MAX(work_order) FROM tickets
+             WHERE project = $1 OR ($2::bool AND project IS NULL)",
+        )
+        .bind(project)
+        .bind(include_unstamped)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        match max {
+            None => Ok(0),
+            Some(rank) => u64::try_from(rank).map_err(|_| {
+                StorageError::Backend(format!("stored max work_order {rank} does not fit u64"))
+            }),
+        }
+    }
+
+    async fn earliest_unfinished_ticket_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+    ) -> Result<Option<Ticket>, StorageError> {
+        // Project-scoped, unfinished-only `LIMIT 1` id lookup: only the one
+        // selected aggregate's row and events are loaded, never the board or
+        // historical event trails. `COALESCE(work_order, 0)` mirrors
+        // `Ticket::execution_order_key`, so legacy NULL ranks sort before
+        // ranked work, then creation time and id break ties.
+        let id = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM tickets
+             WHERE status <> $3
+               AND (project = $1 OR ($2::bool AND project IS NULL))
+             ORDER BY COALESCE(work_order, 0) ASC, created_at ASC, id ASC
+             LIMIT 1",
+        )
+        .bind(project)
+        .bind(include_unstamped)
+        .bind(status_name(Status::Done))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        match id {
+            None => Ok(None),
+            Some(id) => self.get(id).await,
+        }
+    }
+
+    async fn linked_change_ids_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+    ) -> Result<Vec<String>, StorageError> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT openspec_change FROM tickets
+             WHERE (project = $1 OR ($2::bool AND project IS NULL))
+               AND openspec_change IS NOT NULL",
+        )
+        .bind(project)
+        .bind(include_unstamped)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(rows)
     }
 }
 
@@ -394,6 +481,7 @@ struct TicketRow {
     consecutive_failures: i32,
     failure_history: Value,
     gate_results: Value,
+    work_order: Option<i64>,
 }
 
 struct EventRow {
@@ -456,6 +544,15 @@ impl TicketRow {
             atomicity,
             self.current_state_doc,
             self.project,
+            self.work_order
+                .map(|rank| {
+                    u64::try_from(rank).map_err(|_| {
+                        StorageError::Backend(format!(
+                            "stored ticket work_order {rank} does not fit u64"
+                        ))
+                    })
+                })
+                .transpose()?,
             intake,
             self.dashboard_facing,
             test_results,

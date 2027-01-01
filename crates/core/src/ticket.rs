@@ -682,6 +682,11 @@ pub struct Ticket {
     /// creation.
     #[serde(default)]
     pub project: Option<String>,
+    /// Persisted work-order sequence within the project (lower runs first).
+    /// PRD-promoted tickets receive sequential ranks in evaluated work order;
+    /// legacy rows without a rank sort before ranked rows by creation time.
+    #[serde(default)]
+    pub work_order: Option<u64>,
     /// The creator's guided intake (design D1); `None` when the creator
     /// supplied nothing (all-empty intake stores as no intake).
     pub intake: Option<Intake>,
@@ -731,6 +736,16 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    /// Deterministic project execution-order key: lower-runs-first work order
+    /// (legacy rows with no rank sort first, by creation time and id).
+    pub fn execution_order_key(&self) -> (u64, i64, TicketId) {
+        (
+            self.work_order.unwrap_or(0),
+            self.created_at.timestamp_nanos_opt().unwrap_or(0),
+            self.id,
+        )
+    }
+
     /// Create a ticket from a raw idea: it enters the idea column and cannot
     /// advance until a proposal exists.
     pub fn new(title: impl Into<String>) -> Self {
@@ -746,6 +761,7 @@ impl Ticket {
             atomicity: None,
             current_state_doc: None,
             project: None,
+            work_order: None,
             intake: None,
             dashboard_facing: false,
             test_results: None,
@@ -1004,6 +1020,7 @@ impl Ticket {
         atomicity: Option<AtomicityVerdict>,
         current_state_doc: Option<String>,
         project: Option<String>,
+        work_order: Option<u64>,
         intake: Option<Intake>,
         dashboard_facing: bool,
         test_results: Option<TestResults>,
@@ -1039,6 +1056,7 @@ impl Ticket {
             atomicity,
             current_state_doc,
             project,
+            work_order,
             intake,
             dashboard_facing,
             test_results,
@@ -1302,6 +1320,7 @@ mod tests {
             ticket.atomicity.clone(),
             ticket.current_state_doc.clone(),
             ticket.project.clone(),
+            ticket.work_order,
             ticket.intake.clone(),
             ticket.dashboard_facing,
             ticket.test_results.clone(),

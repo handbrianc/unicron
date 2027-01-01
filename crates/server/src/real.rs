@@ -542,6 +542,10 @@ pub async fn start(
         host_tools: Some(Arc::new(ServerHostToolProvisioner {
             backend: host_tools,
         })),
+        // Production runners save directly through `PgTicketRepository`, so
+        // their durable Done transition must wake the next ticket in exact
+        // work order immediately instead of waiting for reconcile.
+        done_wake: Some(Arc::new(services.clone())),
         ..RunnerOptions::default()
     };
     let fanout = NatsEventFanout::connect(nats_url)
@@ -869,6 +873,25 @@ pub async fn reconcile_once(
         None => None,
     };
     let tickets = services.tickets.list().await?;
+    // Strict project execution order: only the earliest unfinished ticket of
+    // each project is eligible for automated reconcile work (the order key is
+    // persisted work_order, then legacy creation order). Later tickets are
+    // skipped until every earlier ticket is Done.
+    let mut earliest_by_project: HashMap<PathBuf, (u64, i64, unicron_core::TicketId)> =
+        HashMap::new();
+    for ticket in &tickets {
+        if ticket.status == Status::Done {
+            continue;
+        }
+        let Some(project) = services.ticket_project(ticket) else {
+            continue;
+        };
+        let key = ticket.execution_order_key();
+        let entry = earliest_by_project.entry(project).or_insert(key);
+        if key < *entry {
+            *entry = key;
+        }
+    }
     let interval =
         chrono::Duration::from_std(interval).unwrap_or_else(|_| chrono::Duration::seconds(1));
     let now = chrono::Utc::now();
@@ -883,6 +906,13 @@ pub async fn reconcile_once(
             continue;
         };
         if !services.ticket_in_project(&ticket, &active) {
+            continue;
+        }
+        if earliest_by_project.get(&active).copied() != Some(ticket.execution_order_key()) {
+            debug!(
+                ticket = %ticket.id,
+                "ticket is not earliest unfinished in project work order; skipping"
+            );
             continue;
         }
         // Automatic proposal approval safety net (design D2): when enabled,
@@ -1131,11 +1161,14 @@ pub async fn reconcile_once(
             continue;
         }
         debug!(ticket = %ticket.id, status = %ticket.status, "re-deriving the work trigger");
-        services.publish_status_trigger(&ticket);
+        services.publish_status_trigger(&ticket).await;
         if let Some(pending) = pending_by_role.as_mut() {
             *pending.entry(role).or_insert(0) += 1;
         }
         throttle.record_publish(ticket.id, ticket.status, ticket.updated_at, now);
+    }
+    if let Err(error) = services.auto_promote_prd_discoveries().await {
+        warn!(%error, "auto-promoting verified PRD discoveries failed");
     }
     Ok(())
 }
@@ -1856,60 +1889,79 @@ mod reconcile_auto_approval_reads {
 
     #[tokio::test]
     async fn eligible_tickets_read_the_setting_and_approve_and_resume() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path();
-        let (services, setting_reads) = services(project).await;
+        // Pending ticket scenario.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path();
+            let (services, setting_reads) = services(project).await;
+            let mut pending = stamped(
+                Ticket::for_openspec_change("Pending ticket", "pending-change", "proposal"),
+                project,
+            );
+            let pending_id = pending.id;
+            services.tickets.save(&mut pending).await.unwrap();
 
-        let mut pending = stamped(
-            Ticket::for_openspec_change("Pending ticket", "pending-change", "proposal"),
-            project,
-        );
-        let pending_id = pending.id;
-        services.tickets.save(&mut pending).await.unwrap();
+            reconcile_once(&services, Duration::from_secs(60))
+                .await
+                .unwrap();
 
-        let mut blocked = stamped(
-            Ticket::for_openspec_change("Blocked ticket", "blocked-change", "proposal"),
-            project,
-        );
-        unicron_core::escalate(
-            &mut blocked,
-            Escalation::new(EscalationCase::ProposalApproval, "proposal awaits approval"),
-            Actor::human("dashboard"),
-        )
-        .unwrap();
-        let blocked_id = blocked.id;
-        services.tickets.save(&mut blocked).await.unwrap();
+            assert_eq!(
+                setting_reads.load(Ordering::SeqCst),
+                1,
+                "one eligible ticket reads the setting once per pass"
+            );
+            let pending_stored = stored(&services, pending_id).await;
+            assert_eq!(pending_stored.status, Status::Proposed);
+            assert_eq!(
+                pending_stored
+                    .approval
+                    .as_ref()
+                    .expect("pending approved")
+                    .approved_by,
+                AUTO_APPROVAL_IDENTITY
+            );
+        }
 
-        reconcile_once(&services, Duration::from_secs(60))
-            .await
+        // Blocked proposal-approval scenario (separate project so strict
+        // execution order admits it as the earliest unfinished ticket).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path();
+            let (services, setting_reads) = services(project).await;
+            let mut blocked = stamped(
+                Ticket::for_openspec_change("Blocked ticket", "blocked-change", "proposal"),
+                project,
+            );
+            unicron_core::escalate(
+                &mut blocked,
+                Escalation::new(EscalationCase::ProposalApproval, "proposal awaits approval"),
+                Actor::human("dashboard"),
+            )
             .unwrap();
+            let blocked_id = blocked.id;
+            services.tickets.save(&mut blocked).await.unwrap();
 
-        assert_eq!(
-            setting_reads.load(Ordering::SeqCst),
-            2,
-            "each eligible ticket reads the setting once"
-        );
-        let pending_stored = stored(&services, pending_id).await;
-        assert_eq!(pending_stored.status, Status::Proposed);
-        assert_eq!(
-            pending_stored
-                .approval
-                .as_ref()
-                .expect("pending approved")
-                .approved_by,
-            AUTO_APPROVAL_IDENTITY
-        );
-        let blocked_stored = stored(&services, blocked_id).await;
-        assert_eq!(blocked_stored.status, Status::Proposed);
-        assert!(blocked_stored.blocked.is_none());
-        assert_eq!(
-            blocked_stored
-                .approval
-                .as_ref()
-                .expect("blocked approved")
-                .approved_by,
-            AUTO_APPROVAL_IDENTITY
-        );
+            reconcile_once(&services, Duration::from_secs(60))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                setting_reads.load(Ordering::SeqCst),
+                1,
+                "one eligible ticket reads the setting once per pass"
+            );
+            let blocked_stored = stored(&services, blocked_id).await;
+            assert_eq!(blocked_stored.status, Status::Proposed);
+            assert!(blocked_stored.blocked.is_none());
+            assert_eq!(
+                blocked_stored
+                    .approval
+                    .as_ref()
+                    .expect("blocked approved")
+                    .approved_by,
+                AUTO_APPROVAL_IDENTITY
+            );
+        }
     }
 }
 

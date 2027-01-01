@@ -119,15 +119,32 @@ impl PrdProofVerifier for SocketPrdProofVerifier {
     }
 }
 
-use unicron_core::PrdDiscoveryManifest;
+use std::collections::HashMap;
+
+use unicron_core::{IdeaWorkOrder, PrdDiscoveryManifest, evaluate_work_order};
 
 use crate::dto::{
     PrdDiscoveryIdeaDto, PrdDiscoveryIntentDto, PrdDiscoveryProofDto, PrdDiscoveryRecordDto,
     PrdDiscoverySourceBindingDto, PrdDiscoverySourceDto, PrdDiscoveryTicketDto,
 };
 
-/// Maps a stored discovery manifest into the wire DTO.
+/// Maps a stored discovery manifest into the wire DTO. Idea candidates are
+/// returned in their evaluated work order (computed deterministically from
+/// the stored manifest, including older verified manifests), carrying their
+/// work-order rank, stage, and rationale.
 pub fn record_dto(manifest: &PrdDiscoveryManifest) -> PrdDiscoveryRecordDto {
+    let evaluated = evaluate_work_order(manifest);
+    let by_idea: HashMap<&str, &IdeaWorkOrder> = evaluated
+        .iter()
+        .map(|entry| (entry.idea_id.as_str(), entry))
+        .collect();
+    let mut ordered_ideas: Vec<&unicron_core::IdeaCandidate> = manifest.ideas.iter().collect();
+    ordered_ideas.sort_by_key(|idea| {
+        by_idea
+            .get(idea.id.as_str())
+            .map(|entry| entry.rank)
+            .unwrap_or(u32::MAX)
+    });
     PrdDiscoveryRecordDto {
         discovery_id: manifest.discovery_id.clone(),
         sources: manifest
@@ -153,15 +170,22 @@ pub fn record_dto(manifest: &PrdDiscoveryManifest) -> PrdDiscoveryRecordDto {
                 statement: intent.statement.clone(),
             })
             .collect(),
-        ideas: manifest
-            .ideas
-            .iter()
-            .map(|idea| PrdDiscoveryIdeaDto {
-                id: idea.id.clone(),
-                title: idea.title.clone(),
-                intent: idea.intent.clone(),
-                covers: idea.covers.clone(),
-                acceptance: idea.acceptance.clone(),
+        ideas: ordered_ideas
+            .into_iter()
+            .map(|idea| {
+                let order = by_idea.get(idea.id.as_str());
+                PrdDiscoveryIdeaDto {
+                    id: idea.id.clone(),
+                    title: idea.title.clone(),
+                    intent: idea.intent.clone(),
+                    covers: idea.covers.clone(),
+                    acceptance: idea.acceptance.clone(),
+                    work_order: order.map(|entry| entry.rank).unwrap_or(0),
+                    work_stage: order.map(|entry| entry.stage.clone()).unwrap_or_default(),
+                    work_rationale: order
+                        .map(|entry| entry.rationale.clone())
+                        .unwrap_or_default(),
+                }
             })
             .collect(),
         proof: manifest.proof.as_ref().map(|proof| PrdDiscoveryProofDto {

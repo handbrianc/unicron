@@ -1045,6 +1045,34 @@ fn truncate_excerpt(text: &str) -> String {
     excerpt
 }
 
+/// Production work-admission token: holds the owned project binding guard and
+/// the session ledger so the runner persists an opened session while the
+/// admission lock is still held. A second Planner or Gatekeeper worker then
+/// sees the session in its in-flight check instead of starting duplicate work.
+#[cfg(feature = "ssr")]
+struct ProjectWorkAdmission {
+    _binding_guard: tokio::sync::OwnedMutexGuard<()>,
+    session_store: Arc<dyn crate::state::SessionLedger>,
+}
+
+#[cfg(feature = "ssr")]
+impl unicron_orchestrator::WorkAdmission for ProjectWorkAdmission {
+    fn record_session_opened<'a>(
+        &'a self,
+        handle: &'a unicron_core::SessionHandle,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            // Borrow the guard for the duration of the await so the binding
+            // lock stays held while the opened session is persisted.
+            let _binding_guard = &self._binding_guard;
+            self.session_store
+                .record_opened(handle)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
 /// Adapter making the server's project bootstrapper the orchestrator's
 /// work gate: a role step never runs against a project whose bootstrap
 /// failed, and — through `ensure_ticket_project_bootstrapped`'s active-project
@@ -1060,7 +1088,11 @@ impl unicron_orchestrator::WorkGate for crate::state::AppServices {
                 .admit_ticket_project_bootstrapped(ticket)
                 .await
                 .map_err(|error| format!("{}: {}", error.code, error.message))?;
-            Ok(Box::new(guard) as Box<dyn unicron_orchestrator::WorkAdmission>)
+            Ok(Box::new(ProjectWorkAdmission {
+                _binding_guard: guard,
+                session_store: self.session_store.clone(),
+            })
+                as Box<dyn unicron_orchestrator::WorkAdmission>)
         })
     }
 }

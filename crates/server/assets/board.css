@@ -918,6 +918,52 @@ summary:focus-visible {
   font-size: 0.8rem;
 }
 
+.prd-discovery-progress {
+  margin: 0 0 var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.prd-discovery-progress-text {
+  margin: 0;
+  font-size: 0.8rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.prd-discovery-auto-note {
+  margin: 2px 0 0;
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.prd-discovery-manual {
+  margin: var(--space-2) 0;
+  padding: var(--space-2);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.prd-discovery-manual-summary {
+  cursor: pointer;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.prd-discovery-manual-note {
+  margin: var(--space-2) 0 var(--space-1);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.prd-discovery-manual-candidates {
+  margin: var(--space-2) 0;
+}
+
 .prd-discovery-candidates {
   display: flex;
   flex-direction: column;
@@ -963,7 +1009,35 @@ summary:focus-visible {
   cursor: not-allowed;
 }
 
+.prd-discovery-candidate-order {
+  display: inline-flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.prd-discovery-candidate-rank {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+
+.prd-discovery-candidate-stage {
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--muted);
+  font-size: 0.7rem;
+  overflow-wrap: anywhere;
+}
+
 .prd-discovery-candidate-title {
+  flex: 1 1 200px;
   font-weight: 600;
   overflow-wrap: anywhere;
 }
@@ -1174,6 +1248,12 @@ summary:focus-visible {
   color: var(--blocked);
   border-color: var(--blocked);
   background: var(--blocked-bg);
+}
+
+.card-work-order {
+  color: var(--accent);
+  border-color: var(--accent);
+  font-variant-numeric: tabular-nums;
 }
 
 .badge {

@@ -2175,11 +2175,35 @@ pub trait WorkGate: Send + Sync {
 }
 
 /// Opaque proof that a [`WorkGate`] admitted a ticket; held by the runner
-/// until the role session opens and dropped afterwards. Blanket-implemented
-/// for every `Send + Sync + 'static` value, so tests can return `()` and a
-/// production gate can return a lock guard.
-pub trait WorkAdmission: Send + Sync {}
-impl<T: Send + Sync + 'static> WorkAdmission for T {}
+/// until the role session opens and dropped afterwards. Production gates
+/// implement it to hold a binding lock guard and record the opened session
+/// while that lock is still held, so a second worker's admission check sees
+/// the session instead of starting duplicate work.
+pub trait WorkAdmission: Send + Sync {
+    /// Called by the runner after the role session has opened, while this
+    /// admission token is still alive and before the token is dropped. Gates
+    /// that serialize admission against persisted in-flight checks use it to
+    /// persist the opened session under the admission lock.
+    fn record_session_opened<'a>(
+        &'a self,
+        _handle: &'a SessionHandle,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl WorkAdmission for () {}
+
+/// Called after the runner durably saves a ticket whose status reached
+/// `Done`, so a composition root can immediately wake the next ticket in
+/// exact project work order instead of waiting for its reconcile interval.
+/// Implementations must be idempotent-safe with their own save paths: only
+/// the production runner wires this hook, while dashboard/API saves wake the
+/// next ticket through the server's `save_and_publish_locked`.
+pub trait DoneWake: Send + Sync {
+    fn wake_next<'a>(&'a self, ticket: &'a Ticket) -> BoxFuture<'a, Result<(), String>>;
+}
+
 impl std::fmt::Debug for dyn WorkAdmission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("WorkAdmission(..)")
@@ -2582,6 +2606,11 @@ pub struct RunnerOptions {
     /// Host-side tool provisioning port for `host-tool-missing` verdicts.
     /// `None` turns the missing tool into a failed step.
     pub host_tools: Option<Arc<dyn HostToolProvisioner>>,
+    /// Ordered wake-up after the runner durably saves `Done`: the production
+    /// server wires this to publish the next earliest unfinished ticket's
+    /// trigger immediately instead of waiting for reconcile. `None` leaves
+    /// the hook inert (the in-memory test stacks).
+    pub done_wake: Option<Arc<dyn DoneWake>>,
     /// Shared per-project and per-ticket step locks: every role runner cloned
     /// from the same options serializes mutating work per project (shared
     /// read lock for artifact-only roles, exclusive write lock for mutating
@@ -2624,6 +2653,7 @@ impl std::fmt::Debug for RunnerOptions {
                 "host_tools",
                 &self.host_tools.as_ref().map(|_| "HostToolProvisioner"),
             )
+            .field("done_wake", &self.done_wake.as_ref().map(|_| "DoneWake"))
             .field("step_locks", &self.step_locks)
             .finish()
     }
@@ -2646,6 +2676,7 @@ impl Default for RunnerOptions {
             finalizer: None,
             lifecycle: None,
             host_tools: None,
+            done_wake: None,
             step_locks: Arc::new(ProjectStepLocks::new()),
         }
     }
@@ -2678,6 +2709,7 @@ pub struct RoleRunner<Q, G, R, F> {
     finalizer: Option<Arc<dyn TranscriptFinalizer>>,
     lifecycle: Option<Arc<dyn ProjectLifecycle>>,
     host_tools: Option<Arc<dyn HostToolProvisioner>>,
+    done_wake: Option<Arc<dyn DoneWake>>,
     step_locks: Arc<ProjectStepLocks>,
 }
 
@@ -2717,6 +2749,7 @@ where
             finalizer: options.finalizer,
             lifecycle: options.lifecycle,
             host_tools: options.host_tools,
+            done_wake: options.done_wake,
             step_locks: options.step_locks,
         }
     }
@@ -3141,6 +3174,9 @@ where
                 // A terminal ticket finalizes every open linked session
                 // (snapshot then close) after the successful save (design D3).
                 self.finalize_if_terminal(&ticket).await;
+                // A durable Done save wakes the next earliest unfinished
+                // ticket in exact work order immediately (production runner).
+                self.wake_next_after_done(&ticket).await;
                 // On a completed step, delegate: the new status's role is
                 // invoked via a fresh work trigger ("agents delegate to each
                 // other").
@@ -3824,6 +3860,24 @@ where
         }
     }
 
+    /// Best-effort ordered wake-up after a successful save of a ticket that
+    /// reached `done`: notifies the composition root's hook so the next
+    /// earliest unfinished ticket can start immediately.
+    async fn wake_next_after_done(&self, ticket: &Ticket) {
+        if ticket.status != Status::Done {
+            return;
+        }
+        let Some(hook) = self.done_wake.as_ref() else {
+            return;
+        };
+        if let Err(error) = hook.wake_next(ticket).await {
+            warn!(
+                ticket = %ticket.id,
+                "waking the next ordered ticket after Done failed: {error}"
+            );
+        }
+    }
+
     /// Best-effort finalization of a ticket's open linked sessions after a
     /// successful save when the ticket reached `done` or `blocked`.
     async fn finalize_if_terminal(&self, ticket: &Ticket) {
@@ -3972,10 +4026,48 @@ where
                 outcome,
             );
         }
-        drop(admission);
         let handle = match open_result {
-            Ok(handle) => handle,
+            Ok(handle) => {
+                let admission_failure = match admission.as_deref() {
+                    Some(token) => token.record_session_opened(&handle).await.err(),
+                    None => None,
+                };
+                if let Some(error) = admission_failure {
+                    // The durable in-flight marker is missing: fail the step
+                    // before sending any prompt, and close the just-opened
+                    // unstarted session while admission is still held so no
+                    // worker can admit duplicate work against it.
+                    if let Err(close_error) = self.gateway.close(&handle.session_id).await {
+                        warn!(
+                            ticket = %ticket.id,
+                            role = %role,
+                            session = %handle.session_id,
+                            "closing the unstarted session after an admission-ledger write failed: {close_error}"
+                        );
+                    }
+                    drop(admission);
+                    let summary =
+                        format!("failed to record opened session for work admission: {error}");
+                    let outcome = RoleOutcome::failed(
+                        Some(handle.session_id.clone()),
+                        summary.clone(),
+                        Vec::new(),
+                    );
+                    return failed_step(
+                        audit,
+                        role,
+                        ticket.status,
+                        "session_admission",
+                        Some(handle.session_id),
+                        summary,
+                        outcome,
+                    );
+                }
+                drop(admission);
+                handle
+            }
             Err(error) => {
+                drop(admission);
                 let summary = format!("failed to open the {role} session: {error}");
                 let outcome = RoleOutcome::failed(None, summary.clone(), Vec::new());
                 return failed_step(
@@ -5954,15 +6046,29 @@ mod tests {
     async fn work_gate_admission_is_held_through_session_open() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        struct AdmissionGuard(Arc<AtomicBool>);
+        struct AdmissionGuard {
+            live: Arc<AtomicBool>,
+            recorded: Arc<Mutex<Vec<(SessionHandle, bool)>>>,
+        }
         impl Drop for AdmissionGuard {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
+                self.live.store(false, Ordering::SeqCst);
+            }
+        }
+        impl WorkAdmission for AdmissionGuard {
+            fn record_session_opened<'a>(
+                &'a self,
+                handle: &'a SessionHandle,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                let live = self.live.load(Ordering::SeqCst);
+                self.recorded.lock().unwrap().push((handle.clone(), live));
+                Box::pin(async { Ok(()) })
             }
         }
 
         struct HoldingGate {
             live: Arc<AtomicBool>,
+            recorded: Arc<Mutex<Vec<(SessionHandle, bool)>>>,
         }
         impl WorkGate for HoldingGate {
             fn ensure_ready<'a>(
@@ -5970,9 +6076,10 @@ mod tests {
                 _ticket: &'a Ticket,
             ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>> {
                 let live = self.live.clone();
+                let recorded = self.recorded.clone();
                 Box::pin(async move {
                     live.store(true, Ordering::SeqCst);
-                    Ok(Box::new(AdmissionGuard(live)) as Box<dyn WorkAdmission>)
+                    Ok(Box::new(AdmissionGuard { live, recorded }) as Box<dyn WorkAdmission>)
                 })
             }
         }
@@ -6011,6 +6118,7 @@ mod tests {
 
         let live = Arc::new(AtomicBool::new(false));
         let opened_while_held = Arc::new(AtomicBool::new(false));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
         let gateway = AdmissionCheckingGateway {
             inner: StubSessionGateway::new(),
             live: live.clone(),
@@ -6025,6 +6133,7 @@ mod tests {
             RunnerOptions {
                 work_gate: Some(SharedWorkGate::new(Arc::new(HoldingGate {
                     live: live.clone(),
+                    recorded: recorded.clone(),
                 }))),
                 ..RunnerOptions::default()
             },
@@ -6047,6 +6156,20 @@ mod tests {
             !live.load(Ordering::SeqCst),
             "the admission token drops once the session has opened"
         );
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "the admission callback runs once for the opened session"
+        );
+        assert_eq!(
+            recorded[0].0.ticket_id, id,
+            "the callback receives the opened session handle"
+        );
+        assert!(
+            recorded[0].1,
+            "the admission token is still alive while the callback records the session"
+        );
     }
 
     /// Regression for the auto-approval/mirror race: the runner must persist
@@ -6063,6 +6186,7 @@ mod tests {
                 self.0.store(false, Ordering::SeqCst);
             }
         }
+        impl WorkAdmission for AdmissionGuard {}
 
         struct HoldingGate {
             live: Arc<AtomicBool>,
@@ -6168,6 +6292,7 @@ mod tests {
                 self.0.store(false, Ordering::SeqCst);
             }
         }
+        impl WorkAdmission for AdmissionGuard {}
 
         struct HoldingGate {
             live: Arc<AtomicBool>,
@@ -6336,6 +6461,150 @@ mod tests {
             .expect("audit recorded");
         assert_eq!(audit.outcome, StepOutcome::Failed);
         assert_eq!(audit.failure_stage.as_deref(), Some("session_open"));
+    }
+
+    /// A failed admission-ledger write must fail the step before any prompt
+    /// is sent and close the just-opened unstarted session while the
+    /// admission token is still held, so a restarted worker can never admit
+    /// duplicate work against the remote run.
+    #[tokio::test]
+    async fn failed_admission_ledger_write_fails_step_without_prompts_and_closes_session() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailingAdmission {
+            live: Arc<AtomicBool>,
+        }
+        impl Drop for FailingAdmission {
+            fn drop(&mut self) {
+                self.live.store(false, Ordering::SeqCst);
+            }
+        }
+        impl WorkAdmission for FailingAdmission {
+            fn record_session_opened<'a>(
+                &'a self,
+                _handle: &'a SessionHandle,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Err("admission ledger unavailable".to_string()) })
+            }
+        }
+
+        struct FailingGate {
+            live: Arc<AtomicBool>,
+        }
+        impl WorkGate for FailingGate {
+            fn ensure_ready<'a>(
+                &'a self,
+                _ticket: &'a Ticket,
+            ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>> {
+                let live = self.live.clone();
+                Box::pin(async move {
+                    live.store(true, Ordering::SeqCst);
+                    Ok(Box::new(FailingAdmission { live }) as Box<dyn WorkAdmission>)
+                })
+            }
+        }
+
+        struct CloseTrackingGateway {
+            inner: StubSessionGateway,
+            live: Arc<AtomicBool>,
+            closes: Arc<Mutex<Vec<(String, bool)>>>,
+        }
+        impl SessionGateway for CloseTrackingGateway {
+            async fn open(&self, request: SessionRequest) -> Result<SessionHandle, GatewayError> {
+                SessionGateway::open(&self.inner, request).await
+            }
+
+            async fn send_prompt(
+                &self,
+                session_id: &str,
+                prompt: String,
+            ) -> Result<(), GatewayError> {
+                SessionGateway::send_prompt(&self.inner, session_id, prompt).await
+            }
+
+            async fn transcript(
+                &self,
+                session_id: &str,
+            ) -> Result<Vec<TranscriptEntry>, GatewayError> {
+                SessionGateway::transcript(&self.inner, session_id).await
+            }
+
+            async fn close(&self, session_id: &str) -> Result<(), GatewayError> {
+                self.closes
+                    .lock()
+                    .unwrap()
+                    .push((session_id.to_string(), self.live.load(Ordering::SeqCst)));
+                SessionGateway::close(&self.inner, session_id).await
+            }
+        }
+
+        let live = Arc::new(AtomicBool::new(false));
+        let closes = Arc::new(Mutex::new(Vec::new()));
+        let gateway = CloseTrackingGateway {
+            inner: StubSessionGateway::new(),
+            live: live.clone(),
+            closes: closes.clone(),
+        };
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            gateway,
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                work_gate: Some(SharedWorkGate::new(Arc::new(FailingGate {
+                    live: live.clone(),
+                }))),
+                ..RunnerOptions::default()
+            },
+        );
+        let mut ticket = ticket_in(Status::Verifying);
+        let id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(id, Status::Verifying))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        assert!(
+            !live.load(Ordering::SeqCst),
+            "the admission token drops after the failed step"
+        );
+        assert!(
+            runner.gateway().inner.prompts().is_empty(),
+            "no prompt may be sent when the admission ledger write failed"
+        );
+        {
+            let closes = closes.lock().unwrap();
+            assert_eq!(
+                closes.len(),
+                1,
+                "the newly opened unstarted session is closed once"
+            );
+            assert!(
+                !closes[0].0.is_empty(),
+                "the opened session id is passed to close"
+            );
+            assert!(
+                closes[0].1,
+                "the session is closed while the admission token is still held"
+            );
+        }
+
+        let saved = runner.repo().get(id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Verifying);
+        let audit = latest_step_audit(&saved);
+        assert_eq!(audit.failure_stage.as_deref(), Some("session_admission"));
+        assert_eq!(audit.outcome, StepOutcome::Failed);
+        assert!(
+            saved.failure_history.iter().any(|failure| failure
+                .summary
+                .contains("failed to record opened session for work admission")),
+            "the failed step records a clear admission summary: {:?}",
+            saved.failure_history
+        );
     }
 
     #[tokio::test]
@@ -12344,6 +12613,71 @@ mod tests {
         assert_eq!(report.change_id, "add-login");
         assert!(report.archived);
         assert!(report.committed);
+    }
+
+    #[tokio::test]
+    async fn persisting_done_wakes_next_ordered_ticket_via_completion_hook() {
+        struct RecordingDoneWake {
+            seen: Arc<Mutex<Vec<(TicketId, Status)>>>,
+        }
+        impl DoneWake for RecordingDoneWake {
+            fn wake_next<'a>(&'a self, ticket: &'a Ticket) -> BoxFuture<'a, Result<(), String>> {
+                self.seen.lock().unwrap().push((ticket.id, ticket.status));
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let calls = Arc::new(Mutex::new(0usize));
+        let lifecycle = Arc::new(RecordingLifecycle {
+            calls: calls.clone(),
+            outcome: LifecycleOutcome::Completed,
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        seed_passing_test_results(dir.path());
+        let root = dir.path().to_path_buf();
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            DraftingGateway {
+                inner: StubSessionGateway::new(),
+                root: root.clone(),
+                drafts: Vec::new(),
+            },
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                factory_root: Some(root),
+                proof_verifier: Some(fake_verified_proof),
+                lifecycle: Some(lifecycle),
+                done_wake: Some(Arc::new(RecordingDoneWake { seen: seen.clone() })),
+                ..RunnerOptions::default()
+            },
+        );
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("final check\nunicron-verdict: ok")]);
+        let mut ticket = final_status_ticket();
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::PrivacyComplianceEngineer,
+            ))
+            .await
+            .unwrap();
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Done);
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.as_slice(),
+            &[(ticket_id, Status::Done)],
+            "the completion hook runs once after the Done save"
+        );
     }
 
     #[tokio::test]

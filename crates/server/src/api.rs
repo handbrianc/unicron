@@ -49,6 +49,8 @@ impl ApiError {
             | "project_pending"
             | "no_project"
             | "wrong_project"
+            | "out_of_order"
+            | "step_in_flight"
             | "host_tool_install_failed"
             | "manual_install_required" => StatusCode::CONFLICT,
             "unauthorized" => StatusCode::UNAUTHORIZED,

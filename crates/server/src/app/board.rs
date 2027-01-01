@@ -193,6 +193,7 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
         transcript,
         transcript_refresh.clone(),
     );
+    watch_prd_discovery(board, prd_result);
     // Every project switch — a local activation, a create through "New
     // project", or another tab's switch reflected by a board refetch — must
     // close the old project's panes and invalidate their in-flight requests,
@@ -784,8 +785,12 @@ fn prd_discovery_panel(
                 </h2>
                 <p class="prd-discovery-hint muted">
                     "Upload PRD documents to preview and verify extracted requirements \
-                     and idea candidates before any tickets exist; then select candidates \
-                     below to promote into idea tickets."
+                     and idea candidates before any tickets exist. Verified discoveries \
+                     are promoted automatically into idea tickets in evaluated work order, \
+                     in batches of up to 32 as earlier tickets finish; only the earliest \
+                     unfinished ticket is worked at a time and no selection is required. \
+                     An optional manual batch override (max 32) is available below in the \
+                     result."
                 </p>
             </div>
             <div class="prd-discovery-controls">
@@ -866,7 +871,7 @@ fn run_prd_discovery(
                 pending.set(false);
                 let verified = record.proof.as_ref().is_some_and(|proof| proof.verified);
                 status.set(Some(if verified {
-                    "Proof verified. Select idea candidates below and promote them to create idea tickets."
+                    "Proof verified. Automatic promotion is running in evaluated work order in batches of up to 32; only the earliest unfinished ticket is worked at a time and no selection is required. Progress updates as earlier tickets finish."
                         .to_string()
                 } else {
                     "PRD discovery finished, but the proof is not verified; promotion is disabled."
@@ -1020,6 +1025,22 @@ async fn promote_prd_ideas(
     fetch_prd_record(request, "PRD idea promotion").await
 }
 
+/// Refetch a stored PRD discovery result from the hydrated island so automatic
+/// promotion progress advances without a page reload.
+#[cfg(feature = "hydrate")]
+async fn fetch_prd_discovery(discovery_id: &str) -> Result<PrdDiscoveryRecordDto, MutationError> {
+    let init = web_sys::RequestInit::new();
+    init.set_method("GET");
+    let url = format!("/api/prd/discovery/{discovery_id}");
+    let request = web_sys::Request::new_with_str_and_init(&url, &init).map_err(|error| {
+        MutationError::internal(format!(
+            "could not create PRD discovery refresh request: {}",
+            js_error_text(&error)
+        ))
+    })?;
+    fetch_prd_record(request, "PRD discovery refresh").await
+}
+
 #[cfg(feature = "hydrate")]
 fn js_error_text(error: &wasm_bindgen::JsValue) -> String {
     error
@@ -1135,22 +1156,110 @@ fn prd_discovery_result_view(
         .iter()
         .map(|ticket| (ticket.idea_id.clone(), ticket.clone()))
         .collect();
+    let promoted_count = ideas
+        .iter()
+        .filter(|idea| promoted_by_idea.contains_key(&idea.id))
+        .count();
+    let remaining_count = idea_count.saturating_sub(promoted_count);
     let manifest_idea_ids: Vec<String> = ideas.iter().map(|idea| idea.id.clone()).collect();
     let selected = RwSignal::new(HashSet::<String>::new());
     let board_refresh_for_promote = board_refresh;
     let candidate_rows = ideas
-        .into_iter()
+        .iter()
+        .map(|idea| {
+            let id_text = idea.id.clone();
+            let id_attr = idea.id.clone();
+            let title = idea.title.clone();
+            let intent = idea.intent.clone();
+            let work_order = idea.work_order;
+            let work_stage = idea.work_stage.clone();
+            let work_rationale = idea.work_rationale.clone();
+            let promoted_ticket = promoted_by_idea.get(&idea.id).cloned();
+            let promoted = promoted_ticket.is_some();
+            let promoted_attr = if promoted { "true" } else { "false" };
+            let candidate_class = if promoted {
+                "prd-discovery-candidate prd-discovery-candidate-promoted"
+            } else {
+                "prd-discovery-candidate"
+            };
+            let work_order_view = (work_order > 0 || !work_stage.is_empty()).then(|| {
+                let rationale = work_rationale.clone();
+                let stage_text = work_stage.clone();
+                let stage_attr = work_stage;
+                view! {
+                    <span
+                        class="prd-discovery-candidate-order"
+                        data-testid="prd-discovery-candidate-order"
+                        title=rationale
+                    >
+                        {(work_order > 0).then(|| {
+                            view! {
+                                <span
+                                    class="prd-discovery-candidate-rank"
+                                    data-testid="prd-discovery-candidate-rank"
+                                >
+                                    {format!("#{work_order}")}
+                                </span>
+                            }
+                        })}
+                        {(!stage_text.is_empty()).then(|| {
+                            view! {
+                                <span
+                                    class="prd-discovery-candidate-stage"
+                                    data-testid="prd-discovery-candidate-stage"
+                                    data-stage=stage_attr
+                                >
+                                    {stage_text}
+                                </span>
+                            }
+                        })}
+                    </span>
+                }
+            });
+            view! {
+                <li
+                    class=candidate_class
+                    data-testid="prd-discovery-candidate"
+                    data-idea-id=id_attr
+                    data-promoted=promoted_attr
+                >
+                    {work_order_view}
+                    <span class="prd-discovery-candidate-title">{title}</span>
+                    <code class="prd-discovery-candidate-id">{id_text}</code>
+                    {(!intent.is_empty()).then(|| {
+                        view! {
+                            <span class="prd-discovery-candidate-intent muted">
+                                {intent}
+                            </span>
+                        }
+                    })}
+                    {promoted_ticket.map(|ticket| {
+                        let ticket_id = ticket.id;
+                        view! {
+                            <span
+                                class="prd-discovery-candidate-badge"
+                                data-testid="prd-discovery-candidate-promoted"
+                            >
+                                "Promoted"
+                            </span>
+                            <code class="prd-discovery-ticket-id">{ticket_id}</code>
+                        }
+                    })}
+                </li>
+            }
+        })
+        .collect::<Vec<_>>();
+    let manual_candidate_rows = ideas
+        .iter()
         .map(|idea| {
             let id_text = idea.id.clone();
             let id_attr = idea.id.clone();
             let checkbox_id_attr = idea.id.clone();
             let checked_id = idea.id.clone();
             let disabled_id = idea.id.clone();
-            let change_id = idea.id;
-            let title = idea.title;
-            let intent = idea.intent;
-            let promoted_ticket = promoted_by_idea.get(&id_text).cloned();
-            let promoted = promoted_ticket.is_some();
+            let change_id = idea.id.clone();
+            let title = idea.title.clone();
+            let promoted = promoted_by_idea.contains_key(&idea.id);
             let promoted_attr = if promoted { "true" } else { "false" };
             let candidate_class = if promoted {
                 "prd-discovery-candidate prd-discovery-candidate-promoted"
@@ -1160,7 +1269,7 @@ fn prd_discovery_result_view(
             view! {
                 <li
                     class=candidate_class
-                    data-testid="prd-discovery-candidate"
+                    data-testid="prd-discovery-manual-candidate"
                     data-idea-id=id_attr
                     data-promoted=promoted_attr
                 >
@@ -1201,29 +1310,20 @@ fn prd_discovery_result_view(
                         <span class="prd-discovery-candidate-title">{title}</span>
                     </label>
                     <code class="prd-discovery-candidate-id">{id_text}</code>
-                    {(!intent.is_empty()).then(|| {
+                    {promoted.then(|| {
                         view! {
-                            <span class="prd-discovery-candidate-intent muted">
-                                {intent}
-                            </span>
-                        }
-                    })}
-                    {promoted_ticket.map(|ticket| {
-                        let ticket_id = ticket.id;
-                        view! {
-                            <span
-                                class="prd-discovery-candidate-badge"
-                                data-testid="prd-discovery-candidate-promoted"
-                            >
-                                "Promoted"
-                            </span>
-                            <code class="prd-discovery-ticket-id">{ticket_id}</code>
+                            <span class="prd-discovery-candidate-badge">"Promoted"</span>
                         }
                     })}
                 </li>
             }
         })
         .collect::<Vec<_>>();
+    let auto_note = if verified {
+        "Automatic promotion continues in evaluated work order in batches of up to 32 as earlier tickets finish; only the earliest unfinished ticket is worked at a time and no selection is needed."
+    } else {
+        "Automatic promotion starts after the proof is verified."
+    };
     view! {
         <section
             class="prd-discovery-result"
@@ -1295,73 +1395,115 @@ fn prd_discovery_result_view(
                 <h4 class="prd-discovery-group-title">
                     {format!("Idea candidates ({idea_count})")}
                 </h4>
-                <p
-                    class="prd-discovery-selection-hint muted"
-                    data-testid="prd-discovery-selection-hint"
+                <div
+                    class="prd-discovery-progress"
+                    data-testid="prd-discovery-progress"
+                    data-promoted=promoted_count.to_string()
+                    data-total=idea_count.to_string()
+                    data-remaining=remaining_count.to_string()
                 >
-                    {move || {
-                        format!(
-                            "Select candidates to promote ({} selected, max {})",
-                            selected.with(|set| set.len()),
-                            PRD_PROMOTE_SELECTION_LIMIT,
-                        )
-                    }}
-                </p>
+                    <p
+                        class="prd-discovery-progress-text"
+                        data-testid="prd-discovery-progress-text"
+                    >
+                        {format!(
+                            "Promoted {promoted_count} of {idea_count} candidates; {remaining_count} remaining."
+                        )}
+                    </p>
+                    <p
+                        class="prd-discovery-auto-note muted"
+                        data-testid="prd-discovery-auto-note"
+                    >
+                        {auto_note}
+                    </p>
+                </div>
                 <ul class="prd-discovery-candidates" data-testid="prd-discovery-candidates">
                     {candidate_rows}
                 </ul>
-                <div class="prd-discovery-actions" data-testid="prd-discovery-promote-actions">
-                    <button
-                        type="button"
-                        class="button primary prd-discovery-promote"
-                        data-testid="prd-discovery-promote"
-                        disabled=move || {
-                            pending.get()
-                                || !verified
-                                || idea_count == 0
-                                || selected.with(|set| set.is_empty())
-                        }
-                        on:click=move |_| {
-                            if !verified {
-                                return;
-                            }
-                            let idea_ids: Vec<String> = manifest_idea_ids
-                                .iter()
-                                .filter(|idea_id| selected.with(|set| set.contains(*idea_id)))
-                                .cloned()
-                                .collect();
-                            if idea_ids.is_empty() {
-                                return;
-                            }
-                            run_promote_prd_ideas(
-                                discovery_id_for_promote.clone(),
-                                idea_ids,
-                                pending,
-                                status,
-                                result,
-                                error,
-                                board,
-                                board_refresh_for_promote.clone(),
-                            );
-                        }
+                <details
+                    class="prd-discovery-manual"
+                    data-testid="prd-discovery-manual-override"
+                >
+                    <summary class="prd-discovery-manual-summary">
+                        "Optional manual batch override (max 32)"
+                    </summary>
+                    <p class="prd-discovery-manual-note muted">
+                        "Automatic promotion needs no selection. Use this override only to promote an explicit manual batch of up to 32 selected candidates."
+                    </p>
+                    <p
+                        class="prd-discovery-selection-hint muted"
+                        data-testid="prd-discovery-selection-hint"
                     >
-                        "Promote selected ideas"
-                    </button>
-                    {(!verified).then(|| {
-                        view! {
-                            <span class="prd-discovery-selection-hint muted">
-                                "Promotion is disabled until the proof is verified."
-                            </span>
-                        }
-                    })}
-                    {(verified && idea_count == 0).then(|| {
-                        view! {
-                            <span class="prd-discovery-selection-hint muted">
-                                "No idea candidates can be promoted yet."
-                            </span>
-                        }
-                    })}
-                </div>
+                        {move || {
+                            format!(
+                                "Select candidates for the manual batch ({} selected, max {})",
+                                selected.with(|set| set.len()),
+                                PRD_PROMOTE_SELECTION_LIMIT,
+                            )
+                        }}
+                    </p>
+                    <ul
+                        class="prd-discovery-candidates prd-discovery-manual-candidates"
+                        data-testid="prd-discovery-manual-candidates"
+                    >
+                        {manual_candidate_rows}
+                    </ul>
+                    <div
+                        class="prd-discovery-actions"
+                        data-testid="prd-discovery-promote-actions"
+                    >
+                        <button
+                            type="button"
+                            class="button primary prd-discovery-promote"
+                            data-testid="prd-discovery-promote"
+                            disabled=move || {
+                                pending.get()
+                                    || !verified
+                                    || idea_count == 0
+                                    || selected.with(|set| set.is_empty())
+                            }
+                            on:click=move |_| {
+                                if !verified {
+                                    return;
+                                }
+                                let idea_ids: Vec<String> = manifest_idea_ids
+                                    .iter()
+                                    .filter(|idea_id| selected.with(|set| set.contains(*idea_id)))
+                                    .cloned()
+                                    .collect();
+                                if idea_ids.is_empty() {
+                                    return;
+                                }
+                                run_promote_prd_ideas(
+                                    discovery_id_for_promote.clone(),
+                                    idea_ids,
+                                    pending,
+                                    status,
+                                    result,
+                                    error,
+                                    board,
+                                    board_refresh_for_promote.clone(),
+                                );
+                            }
+                        >
+                            "Promote selected ideas"
+                        </button>
+                        {(!verified).then(|| {
+                            view! {
+                                <span class="prd-discovery-selection-hint muted">
+                                    "Promotion is disabled until the proof is verified."
+                                </span>
+                            }
+                        })}
+                        {(verified && idea_count == 0).then(|| {
+                            view! {
+                                <span class="prd-discovery-selection-hint muted">
+                                    "No idea candidates can be promoted yet."
+                                </span>
+                            }
+                        })}
+                    </div>
+                </details>
             </div>
             <div class="prd-discovery-group">
                 <h4 class="prd-discovery-group-title">
@@ -1861,6 +2003,62 @@ impl BoardRefreshState {
     }
 }
 
+/// Coalesces PRD discovery result refreshes: at most one GET is in flight, and
+/// any board change arriving meanwhile folds into one follow-up fetch.
+#[cfg(feature = "hydrate")]
+#[derive(Default)]
+struct PrdRefreshState {
+    state: Mutex<PrdRefreshStatus>,
+}
+
+#[cfg(feature = "hydrate")]
+#[derive(Default)]
+struct PrdRefreshStatus {
+    in_flight: bool,
+    queued: bool,
+}
+
+#[cfg(feature = "hydrate")]
+impl PrdRefreshState {
+    fn lock(&self) -> MutexGuard<'_, PrdRefreshStatus> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn begin(&self) -> bool {
+        let mut state = self.lock();
+        if state.in_flight {
+            state.queued = true;
+            return false;
+        }
+        state.in_flight = true;
+        state.queued = false;
+        true
+    }
+
+    fn finish(&self) -> bool {
+        let mut state = self.lock();
+        if !state.in_flight {
+            return false;
+        }
+        state.in_flight = false;
+        if state.queued {
+            state.queued = false;
+            state.in_flight = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.lock();
+        state.in_flight = false;
+        state.queued = false;
+    }
+}
+
 /// Coalesces refreshes of the open drill-down, and tracks the latest open
 /// action so a slow open response cannot replace another ticket.
 #[derive(Default)]
@@ -2188,6 +2386,90 @@ fn refetch_board(board: RwSignal<BoardData>, refresh: Arc<BoardRefreshState>) {
     });
 }
 
+/// Watch board refetches after SSE ticket events and refresh a visible verified
+/// PRD discovery result so automatic promotion progress advances live. The
+/// result signal is read untracked so applying a fetched record does not
+/// re-trigger this effect.
+#[cfg(feature = "hydrate")]
+fn watch_prd_discovery(
+    board: RwSignal<BoardData>,
+    result: RwSignal<Option<PrdDiscoveryRecordDto>>,
+) {
+    let refresh = Arc::new(PrdRefreshState::default());
+    Effect::new(move |_| {
+        let _ = board.get();
+        let Some(record) = result.get_untracked() else {
+            return;
+        };
+        if !record.proof.as_ref().is_some_and(|proof| proof.verified) {
+            return;
+        }
+        if refresh.begin() {
+            refresh_prd_discovery(result, refresh.clone());
+        }
+    });
+}
+
+/// Decide whether a fetched PRD discovery record should replace the current
+/// displayed record. Identical responses are skipped so ordinary board
+/// refreshes do not rebuild the result view and clear manual selection or
+/// collapse disclosure state when nothing was promoted.
+#[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+fn should_apply_prd_refresh(
+    current: Option<&PrdDiscoveryRecordDto>,
+    updated: &PrdDiscoveryRecordDto,
+    discovery_id: &str,
+) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    current.discovery_id == discovery_id
+        && updated.created_tickets.len() >= current.created_tickets.len()
+        && current != updated
+}
+
+#[cfg(feature = "hydrate")]
+fn refresh_prd_discovery(
+    result: RwSignal<Option<PrdDiscoveryRecordDto>>,
+    refresh: Arc<PrdRefreshState>,
+) {
+    spawn_local(async move {
+        loop {
+            let Some(record) = result.get_untracked() else {
+                refresh.release();
+                break;
+            };
+            if !record.proof.as_ref().is_some_and(|proof| proof.verified) {
+                refresh.release();
+                break;
+            }
+            let discovery_id = record.discovery_id;
+            match fetch_prd_discovery(&discovery_id).await {
+                Ok(updated) => {
+                    let current = result.get_untracked();
+                    if should_apply_prd_refresh(current.as_ref(), &updated, &discovery_id) {
+                        result.set(Some(updated));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("PRD discovery refresh failed: {error}");
+                }
+            }
+            if !refresh.finish() {
+                break;
+            }
+        }
+    });
+}
+
+/// SSR twin: the live PRD progress refresh is client-only.
+#[cfg(not(feature = "hydrate"))]
+fn watch_prd_discovery(
+    _board: RwSignal<BoardData>,
+    _result: RwSignal<Option<PrdDiscoveryRecordDto>>,
+) {
+}
+
 #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
 fn refetch_transcript(
     ticket_id: &str,
@@ -2353,6 +2635,7 @@ fn card_view(
     message: RwSignal<Option<String>>,
 ) -> impl IntoView {
     let tid = ticket.id.clone();
+    let work_order = ticket.work_order;
     let blocked = ticket.blocked.clone();
     let next = next_column(&ticket.status);
     let blocked_board_refresh = board_refresh.clone();
@@ -2450,6 +2733,17 @@ fn card_view(
         >
             <div class="card-title">{ticket.title.clone()}</div>
             <div class="card-meta">
+                {work_order.map(|rank| {
+                    view! {
+                        <span
+                            class="chip card-work-order"
+                            data-testid="card-work-order"
+                            title=format!("Execution order #{rank}")
+                        >
+                            {format!("#{rank}")}
+                        </span>
+                    }
+                })}
                 {ticket
                     .change_id
                     .clone()
@@ -4430,12 +4724,12 @@ mod tests {
     use super::{
         BoardIsland, BoardRefreshState, DetailRefreshState, PRD_DISCOVERY_ACCEPT,
         TranscriptRefreshState, best_practices_audit_view, board_event_refreshes_detail,
-        browser_verification_view, column_label, creation_step_label,
+        browser_verification_view, card_view, column_label, creation_step_label,
         definition_of_ready_refusal_view, empty_board_hint, environment_preflight_view,
         host_tool_install_view, intent_proof_view, message_view, next_column, normalized_messages,
         opencode_session_link, parse_session_model, prd_discovery_error_view, prd_discovery_panel,
-        prd_discovery_result_view, project_switch_testid, test_results_view, ticket_browser_facing,
-        verification_plan_view,
+        prd_discovery_result_view, project_switch_testid, should_apply_prd_refresh,
+        test_results_view, ticket_browser_facing, verification_plan_view,
     };
     use crate::dto::{
         AttestationWarningInfo, BestPracticesAuditInfo, BlockedInfo, BoardData, BoardEvent,
@@ -4444,8 +4738,8 @@ mod tests {
         KeptPieceInfo, MutationError, OmittedPieceInfo, PlannedSuiteDto, PracticeAttestationInfo,
         PrdDiscoveryIdeaDto, PrdDiscoveryIntentDto, PrdDiscoveryProofDto, PrdDiscoveryRecordDto,
         PrdDiscoverySourceDto, PrdDiscoveryTicketDto, ProbedExecutableDto, ProofArtifactDto,
-        QaAdherenceInfo, SuiteResultDto, TestResultsDto, TranscriptMessage, TranscriptModel,
-        VerificationPlanDto,
+        QaAdherenceInfo, SuiteResultDto, TestResultsDto, TicketSummary, TranscriptMessage,
+        TranscriptModel, VerificationPlanDto,
     };
     use leptos::prelude::*;
 
@@ -5139,6 +5433,23 @@ mod tests {
         })
     }
 
+    fn render_card(ticket: TicketSummary) -> String {
+        Owner::new().with(move || {
+            let board = RwSignal::new(BoardData::default());
+            let detail = RwSignal::new(None);
+            let message = RwSignal::new(None);
+            card_view(
+                ticket,
+                board,
+                Arc::new(BoardRefreshState::default()),
+                detail,
+                Arc::new(DetailRefreshState::default()),
+                message,
+            )
+            .to_html()
+        })
+    }
+
     fn opening_tag<'a>(html: &'a str, marker: &str) -> &'a str {
         let at = html
             .find(marker)
@@ -5194,7 +5505,17 @@ mod tests {
         assert!(html.contains("aria-live=\"polite\""), "{html}");
         assert!(html.contains("preview and verify"), "{html}");
         assert!(html.contains("before any tickets exist"), "{html}");
-        assert!(html.contains("promote into idea tickets"), "{html}");
+        assert!(
+            html.contains("promoted automatically into idea tickets"),
+            "{html}"
+        );
+        assert!(html.contains("evaluated work order"), "{html}");
+        assert!(html.contains("batches of up to 32"), "{html}");
+        assert!(html.contains("as earlier tickets finish"), "{html}");
+        assert!(html.contains("earliest unfinished ticket"), "{html}");
+        assert!(html.contains("no selection is required"), "{html}");
+        assert!(html.contains("optional manual batch override"), "{html}");
+        assert!(html.contains("max 32"), "{html}");
     }
 
     #[test]
@@ -5345,6 +5666,9 @@ mod tests {
                     intent: "Search the catalog".to_string(),
                     covers: vec!["src-1-i0".to_string()],
                     acceptance: vec![],
+                    work_order: 1,
+                    work_stage: "foundation".to_string(),
+                    work_rationale: "foundation stage (matched: schema, model)".to_string(),
                 },
                 PrdDiscoveryIdeaDto {
                     id: "idea-2".to_string(),
@@ -5352,6 +5676,9 @@ mod tests {
                     intent: "Filter the catalog".to_string(),
                     covers: vec!["src-1-i1".to_string()],
                     acceptance: vec![],
+                    work_order: 2,
+                    work_stage: "core".to_string(),
+                    work_rationale: "core stage (matched: search, filter)".to_string(),
                 },
                 PrdDiscoveryIdeaDto {
                     id: "idea-3".to_string(),
@@ -5359,6 +5686,9 @@ mod tests {
                     intent: "Export filtered rows".to_string(),
                     covers: vec!["src-1-i2".to_string()],
                     acceptance: vec![],
+                    work_order: 3,
+                    work_stage: "delivery".to_string(),
+                    work_rationale: "delivery stage (matched: export)".to_string(),
                 },
             ],
             proof: Some(PrdDiscoveryProofDto {
@@ -5380,8 +5710,44 @@ mod tests {
         );
         assert!(html.contains("Idea candidates (3)"), "{html}");
         assert!(
-            html.contains("Select candidates to promote (0 selected, max 32)"),
+            !html.contains("Select candidates to promote"),
+            "default result must not present manual selection as required: {html}"
+        );
+        let progress = opening_tag(&html, "data-testid=\"prd-discovery-progress\"");
+        assert!(progress.contains("data-promoted=\"1\""), "{progress}");
+        assert!(progress.contains("data-total=\"3\""), "{progress}");
+        assert!(progress.contains("data-remaining=\"2\""), "{progress}");
+        assert!(
+            html.contains("Promoted 1 of 3 candidates; 2 remaining."),
             "{html}"
+        );
+        assert!(
+            html.contains(
+                "Automatic promotion continues in evaluated work order in batches of up to 32 as earlier tickets finish"
+            ),
+            "{html}"
+        );
+        assert!(html.contains("no selection is needed"), "{html}");
+        let details = opening_tag(&html, "data-testid=\"prd-discovery-manual-override\"");
+        assert!(details.starts_with("<details"), "{details}");
+        assert!(!details.contains(" open"), "{details}");
+        assert!(
+            html.contains("Optional manual batch override (max 32)"),
+            "{html}"
+        );
+        assert!(
+            html.contains("Select candidates for the manual batch (0 selected, max 32)"),
+            "{html}"
+        );
+        let details_at = html
+            .find("data-testid=\"prd-discovery-manual-override\"")
+            .unwrap();
+        let checkbox_at = html
+            .find("data-testid=\"prd-discovery-candidate-checkbox\"")
+            .unwrap_or_else(|| panic!("missing manual checkbox in {html}"));
+        assert!(
+            details_at < checkbox_at,
+            "manual checkboxes must live inside the collapsed override: {html}"
         );
         assert!(
             html.contains("data-testid=\"prd-discovery-candidate-checkbox\""),
@@ -5404,7 +5770,24 @@ mod tests {
         assert!(promoted.contains("data-promoted=\"true\""), "{promoted}");
         assert!(promoted.contains("Promoted"), "{promoted}");
         assert!(promoted.contains("tkt-9"), "{promoted}");
-        assert!(promoted.contains("disabled"), "{promoted}");
+        assert!(
+            !promoted.contains("prd-discovery-candidate-checkbox"),
+            "visible candidate row must not carry manual checkbox: {promoted}"
+        );
+        assert!(promoted.contains("#1"), "{promoted}");
+        assert!(
+            promoted.contains("data-testid=\"prd-discovery-candidate-rank\""),
+            "{promoted}"
+        );
+        assert!(
+            promoted.contains("data-testid=\"prd-discovery-candidate-stage\""),
+            "{promoted}"
+        );
+        assert!(promoted.contains("data-stage=\"foundation\""), "{promoted}");
+        assert!(
+            promoted.contains("title=\"foundation stage (matched: schema, model)\""),
+            "{promoted}"
+        );
 
         let selectable = candidate_blocks
             .iter()
@@ -5414,7 +5797,183 @@ mod tests {
             selectable.contains("data-promoted=\"false\""),
             "{selectable}"
         );
-        assert!(!selectable.contains("disabled"), "{selectable}");
+        assert!(selectable.contains("#2"), "{selectable}");
+        assert!(selectable.contains("data-stage=\"core\""), "{selectable}");
+        assert!(
+            selectable.contains("title=\"core stage (matched: search, filter)\""),
+            "{selectable}"
+        );
+
+        let manual_blocks: Vec<&str> = html
+            .split("<li")
+            .filter(|block| block.contains("data-testid=\"prd-discovery-manual-candidate\""))
+            .collect();
+        let manual_promoted = manual_blocks
+            .iter()
+            .find(|block| block.contains("data-idea-id=\"idea-1\""))
+            .unwrap_or_else(|| panic!("missing promoted manual candidate in {html}"));
+        assert!(
+            manual_promoted.contains("data-promoted=\"true\""),
+            "{manual_promoted}"
+        );
+        assert!(
+            manual_promoted.contains("data-testid=\"prd-discovery-candidate-checkbox\""),
+            "{manual_promoted}"
+        );
+        assert!(manual_promoted.contains("disabled"), "{manual_promoted}");
+
+        let manual_selectable = manual_blocks
+            .iter()
+            .find(|block| block.contains("data-idea-id=\"idea-2\""))
+            .unwrap_or_else(|| panic!("missing selectable manual candidate in {html}"));
+        assert!(
+            manual_selectable.contains("data-promoted=\"false\""),
+            "{manual_selectable}"
+        );
+        assert!(
+            manual_selectable.contains("data-testid=\"prd-discovery-candidate-checkbox\""),
+            "{manual_selectable}"
+        );
+        assert!(
+            !manual_selectable.contains("disabled"),
+            "{manual_selectable}"
+        );
+    }
+
+    #[test]
+    fn ticket_card_shows_work_order_rank_only_when_present() {
+        let ranked = TicketSummary {
+            id: "tkt-1".to_string(),
+            title: "Ordered ticket".to_string(),
+            status: "ready".to_string(),
+            work_order: Some(2),
+            ..Default::default()
+        };
+        let html = render_card(ranked);
+        assert!(html.contains("data-ticket-id=\"tkt-1\""), "{html}");
+        assert!(html.contains("Ordered ticket"), "{html}");
+        assert!(html.contains("data-testid=\"card-work-order\""), "{html}");
+        assert!(html.contains("#2"), "{html}");
+        assert!(html.contains("title=\"Execution order #2\""), "{html}");
+
+        let unranked = TicketSummary {
+            id: "tkt-2".to_string(),
+            title: "Unranked ticket".to_string(),
+            status: "ready".to_string(),
+            work_order: None,
+            ..Default::default()
+        };
+        let html = render_card(unranked);
+        assert!(html.contains("data-ticket-id=\"tkt-2\""), "{html}");
+        assert!(!html.contains("data-testid=\"card-work-order\""), "{html}");
+        assert!(!html.contains("Execution order"), "{html}");
+    }
+
+    fn prd_refresh_record() -> PrdDiscoveryRecordDto {
+        PrdDiscoveryRecordDto {
+            discovery_id: "disc-refresh".to_string(),
+            document_intents: vec![PrdDiscoveryIntentDto {
+                id: "src-1-i0".to_string(),
+                source_id: "src-1".to_string(),
+                locator: "line 1".to_string(),
+                statement: "The system SHALL search.".to_string(),
+            }],
+            proof: Some(PrdDiscoveryProofDto {
+                verified: true,
+                discovery_id: "disc-refresh".to_string(),
+                theorems: vec!["all_intents_covered".to_string()],
+                ..Default::default()
+            }),
+            created_tickets: vec![PrdDiscoveryTicketDto {
+                id: "tkt-1".to_string(),
+                title: "Search requirements".to_string(),
+                idea_id: "idea-1".to_string(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn prd_refresh_skips_identical_record() {
+        let current = prd_refresh_record();
+        let updated = current.clone();
+        assert!(!should_apply_prd_refresh(
+            Some(&current),
+            &updated,
+            "disc-refresh"
+        ));
+    }
+
+    #[test]
+    fn prd_refresh_applies_changed_tickets_proof_or_intents() {
+        let current = prd_refresh_record();
+
+        let mut more_tickets = current.clone();
+        more_tickets.created_tickets.push(PrdDiscoveryTicketDto {
+            id: "tkt-2".to_string(),
+            title: "Filter requirements".to_string(),
+            idea_id: "idea-2".to_string(),
+        });
+        assert!(should_apply_prd_refresh(
+            Some(&current),
+            &more_tickets,
+            "disc-refresh"
+        ));
+
+        let mut changed_proof = current.clone();
+        changed_proof
+            .proof
+            .as_mut()
+            .unwrap()
+            .theorems
+            .push("coverage_complete".to_string());
+        assert!(should_apply_prd_refresh(
+            Some(&current),
+            &changed_proof,
+            "disc-refresh"
+        ));
+
+        let mut changed_intents = current.clone();
+        changed_intents.document_intents[0].statement = "The system SHALL filter.".to_string();
+        assert!(should_apply_prd_refresh(
+            Some(&current),
+            &changed_intents,
+            "disc-refresh"
+        ));
+    }
+
+    #[test]
+    fn prd_refresh_rejects_regressing_ticket_count() {
+        let current = prd_refresh_record();
+        let mut updated = current.clone();
+        updated.created_tickets.clear();
+        assert!(!should_apply_prd_refresh(
+            Some(&current),
+            &updated,
+            "disc-refresh"
+        ));
+    }
+
+    #[test]
+    fn prd_refresh_rejects_different_discovery_id() {
+        let current = prd_refresh_record();
+        let mut updated = current.clone();
+        updated.created_tickets.push(PrdDiscoveryTicketDto {
+            id: "tkt-2".to_string(),
+            title: "Filter requirements".to_string(),
+            idea_id: "idea-2".to_string(),
+        });
+        assert!(!should_apply_prd_refresh(
+            Some(&current),
+            &updated,
+            "disc-other"
+        ));
+    }
+
+    #[test]
+    fn prd_refresh_requires_current_record() {
+        let updated = prd_refresh_record();
+        assert!(!should_apply_prd_refresh(None, &updated, "disc-refresh"));
     }
 
     #[test]
@@ -5427,6 +5986,7 @@ mod tests {
                 intent: "Search the catalog".to_string(),
                 covers: vec!["src-1-i0".to_string()],
                 acceptance: vec![],
+                ..Default::default()
             }],
             proof: Some(PrdDiscoveryProofDto {
                 verified: false,
@@ -5437,17 +5997,31 @@ mod tests {
         };
         let html = render_prd_result(record);
         assert!(html.contains("Proof not verified"), "{html}");
+        assert!(
+            html.contains("Automatic promotion starts after the proof is verified."),
+            "{html}"
+        );
         let promote = opening_tag(&html, "data-testid=\"prd-discovery-promote\"");
         assert!(promote.contains("disabled"), "{promote}");
         let candidate = html
             .split("<li")
-            .find(|block| block.contains("data-testid=\"prd-discovery-candidate\""))
-            .unwrap_or_else(|| panic!("missing candidate in {html}"));
+            .find(|block| {
+                block.contains("data-testid=\"prd-discovery-manual-candidate\"")
+                    && block.contains("data-idea-id=\"idea-1\"")
+            })
+            .unwrap_or_else(|| panic!("missing manual candidate in {html}"));
+        assert!(
+            candidate.contains("data-testid=\"prd-discovery-candidate-checkbox\""),
+            "{candidate}"
+        );
         assert!(candidate.contains("disabled"), "{candidate}");
         assert!(
             html.contains("Promotion is disabled until the proof is verified."),
             "{html}"
         );
+        let details = opening_tag(&html, "data-testid=\"prd-discovery-manual-override\"");
+        assert!(details.starts_with("<details"), "{details}");
+        assert!(!details.contains(" open"), "{details}");
     }
 
     #[test]

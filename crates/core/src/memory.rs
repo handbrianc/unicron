@@ -92,6 +92,23 @@ impl crate::ports::TicketRepository for InMemoryTicketRepository {
         tickets.sort_by_key(|ticket| ticket.id);
         Ok(tickets)
     }
+
+    async fn earliest_unfinished_ticket_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+    ) -> Result<Option<Ticket>, StorageError> {
+        let tickets = lock(&self.tickets);
+        Ok(tickets
+            .values()
+            .filter(|ticket| {
+                (ticket.project.as_deref() == Some(project)
+                    || (include_unstamped && ticket.project.is_none()))
+                    && ticket.status != crate::status::Status::Done
+            })
+            .min_by_key(|ticket| ticket.execution_order_key())
+            .cloned())
+    }
 }
 
 // --- WorkQueue --------------------------------------------------------------
