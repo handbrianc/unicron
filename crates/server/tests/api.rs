@@ -32,8 +32,8 @@ use unicron_orchestrator::{TranscriptMirror, WorkGate};
 use unicron_server::bootstrap::{
     BootstrapError, BootstrapReport, BootstrapStep, ProjectBootstrapper,
 };
-use unicron_server::dto::BoardEvent;
-use unicron_server::real::reconcile_once;
+use unicron_server::dto::{BoardEvent, ConsumerMetrics, QueueMetrics};
+use unicron_server::real::{RECONCILE_ROLE_PENDING_LIMIT, reconcile_once};
 use unicron_server::state::{AppServices, ProjectHandle, SessionRegistry, TriggerSink};
 use unicron_server::{events::InMemoryFanout, serve::build_router};
 
@@ -75,23 +75,38 @@ impl ProjectBootstrapper for TestBootstrap {
 }
 
 /// Records every published work trigger so tests can assert what reconcile
-/// delegated to the orchestrator lane.
+/// delegated to the orchestrator lane. Its optional queue metrics model a live
+/// broker consumer backlog; default is `None` (guard disabled).
 #[derive(Default)]
-struct RecordingTriggerSink(Mutex<Vec<unicron_core::WorkTrigger>>);
+struct RecordingTriggerSink {
+    triggers: Mutex<Vec<unicron_core::WorkTrigger>>,
+    metrics: Mutex<Option<QueueMetrics>>,
+}
 
 impl RecordingTriggerSink {
     fn triggers(&self) -> Vec<unicron_core::WorkTrigger> {
-        self.0.lock().unwrap().clone()
+        self.triggers.lock().unwrap().clone()
     }
 
     fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        self.triggers.lock().unwrap().clear();
+    }
+
+    fn with_queue_metrics(metrics: QueueMetrics) -> Self {
+        Self {
+            triggers: Mutex::new(Vec::new()),
+            metrics: Mutex::new(Some(metrics)),
+        }
     }
 }
 
 impl TriggerSink for RecordingTriggerSink {
     fn publish_trigger(&self, trigger: unicron_core::WorkTrigger) {
-        self.0.lock().unwrap().push(trigger);
+        self.triggers.lock().unwrap().push(trigger);
+    }
+
+    fn queue_metrics(&self) -> BoxFuture<'_, Result<Option<QueueMetrics>, String>> {
+        Box::pin(async move { Ok(self.metrics.lock().unwrap().clone()) })
     }
 }
 
@@ -6679,6 +6694,106 @@ async fn reconcile_with_positive_interval_publishes_once_for_unchanged_ticket() 
         sink.triggers().len(),
         1,
         "unchanged ticket must not republish before the backoff is due"
+    );
+}
+
+/// Reconcile skips republishing a role's trigger when the broker reports that
+/// role's consumer pending count at or above the pending-backlog limit.
+#[tokio::test]
+async fn reconcile_skips_publish_when_role_consumer_pending_at_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _) = project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, ticket) = post(&app, "/api/tickets", json!({"title": "backlogged idea"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    let ticket_id: unicron_core::TicketId = ticket["id"].as_str().unwrap().parse().unwrap();
+
+    let mut stored = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    stored.updated_at = chrono::Utc::now() - chrono::Duration::seconds(3600);
+    app.services.tickets.save(&mut stored).await.unwrap();
+
+    let metrics = QueueMetrics {
+        consumers: vec![ConsumerMetrics {
+            role: "planner".to_string(),
+            pending: RECONCILE_ROLE_PENDING_LIMIT,
+            ..ConsumerMetrics::default()
+        }],
+        ..QueueMetrics::default()
+    };
+    let sink = Arc::new(RecordingTriggerSink::with_queue_metrics(metrics));
+    let mut services = app.services.clone();
+    services.triggers = Some(sink.clone());
+    reconcile_once(&services, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        sink.triggers().is_empty(),
+        "role backlog at limit must suppress publishes: {:?}",
+        sink.triggers()
+    );
+}
+
+/// A single reconcile pass over many old tickets publishes at most the bounded
+/// per-role pending limit, even when the broker queue starts empty.
+#[tokio::test]
+async fn reconcile_caps_publishes_per_role_per_pass() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _) = project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
+    let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let mut ticket_ids = Vec::new();
+    for index in 0..(RECONCILE_ROLE_PENDING_LIMIT as usize + 4) {
+        let (status, ticket) = post(
+            &app,
+            "/api/tickets",
+            json!({"title": format!("old idea {index}")}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{ticket}");
+        ticket_ids.push(
+            ticket["id"]
+                .as_str()
+                .unwrap()
+                .parse::<unicron_core::TicketId>()
+                .unwrap(),
+        );
+    }
+    for ticket_id in &ticket_ids {
+        let mut stored = app.services.tickets.get(*ticket_id).await.unwrap().unwrap();
+        stored.updated_at = chrono::Utc::now() - chrono::Duration::seconds(3600);
+        app.services.tickets.save(&mut stored).await.unwrap();
+    }
+
+    let sink = Arc::new(RecordingTriggerSink::with_queue_metrics(
+        QueueMetrics::default(),
+    ));
+    let mut services = app.services.clone();
+    services.triggers = Some(sink.clone());
+    reconcile_once(&services, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let triggers = sink.triggers();
+    assert_eq!(
+        triggers.len(),
+        RECONCILE_ROLE_PENDING_LIMIT as usize,
+        "single pass must cap publishes per role: {triggers:?}"
+    );
+    assert!(
+        triggers
+            .iter()
+            .all(|trigger| trigger.role == Some(ActorRole::Planner)),
+        "all old idea tickets target the planner role: {triggers:?}"
+    );
+    let mut published: Vec<_> = triggers.iter().map(|trigger| trigger.ticket_id).collect();
+    published.sort();
+    published.dedup();
+    assert_eq!(
+        published.len(),
+        triggers.len(),
+        "triggers are distinct: {triggers:?}"
     );
 }
 

@@ -350,9 +350,14 @@ const INIT_FILE_HEADER: &str = "\
 # This file configures the unicron instance (the directory it lives in); the
 # factory project it drives is [project] path. Environment variables override
 # these values: DATABASE_URL, NATS_URL, OPENCODE_BASE_URL,
-# UNICRON_BIND, UNICRON_DEFAULT_MODEL,
+# UNICRON_BIND, UNICRON_DEFAULT_MODEL, UNICRON_PLANNER_MODEL (role-scoped
+# planner model override, e.g. litellm/deepseek-ai/DeepSeek-V4-Flash#low),
 # UNICRON_PROJECTS_ROOT (where dashboard-created projects live; a configured
-# root also allows starting without a [project] binding). Re-run
+# root also allows starting without a [project] binding). Environment-only
+# deployment knobs include UNICRON_PLANNER_WORKERS (bounded planner worker
+# count, default 3, range 1..=4) and UNICRON_ROLE_WORKERS (comma-separated
+# role=count overrides; planner bounded 1..=4, other roles 1..=8, default 1;
+# the legacy planner variable still wins for the planner). Re-run
 # `unicron init --force` to regenerate it.
 ";
 

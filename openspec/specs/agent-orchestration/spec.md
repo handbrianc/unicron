@@ -183,7 +183,10 @@ the role has a session for the ticket opened after the ticket's last save.
 Elapsed time alone SHALL NOT make such a session retryable, including after
 a runner restart, because its run or outcome persistence may still be active.
 An orphaned session without a saved outcome requires operator intervention
-after verifying that the run has stopped.
+after verifying that the run has stopped. Reconcile SHALL also treat a
+recently published queued trigger for an unchanged ticket/status as pending
+for a bounded queued-trigger TTL, and SHALL skip re-deriving triggers for a
+role whose consumer already has a pending backlog at or above a bounded limit.
 
 #### Scenario: A multi-minute step does not accumulate duplicate triggers
 - **WHEN** a role's step runs for many reconcile intervals (the completion wait makes minutes normal)
@@ -192,6 +195,18 @@ after verifying that the run has stopped.
 #### Scenario: An old unsaved session remains unconfirmed
 - **WHEN** a role's session opened after the ticket's last save, regardless of its age
 - **THEN** the reconcile does not re-derive the work trigger
+
+#### Scenario: Queued trigger is not immediately republished
+- **WHEN** reconcile published a trigger for an unchanged ticket and the
+  trigger is queued or not yet started
+- **THEN** reconcile preserves the pending-queued mark through its TTL and
+  suppresses immediate republishing, resetting when the ticket is saved or its
+  status changes
+
+#### Scenario: Large role consumer backlog suppresses reconcile publishing
+- **WHEN** the role's durable consumer pending count is at or above the
+  reconcile pending-backlog limit
+- **THEN** reconcile skips re-deriving triggers for tickets in that role
 
 ### Requirement: Verification results reach the Definition of Done gate
 
@@ -1156,7 +1171,12 @@ lifecycle, and commit work. A role runner whose trigger needs a busy lock SHALL
 wait in the fair lock queue without acknowledging-and-dropping the trigger,
 rechecking the ticket status after acquiring the lock. Project memory/lookup
 materialization writes are serialized per project across concurrent artifact
-steps.
+steps. The server SHALL run a bounded, configurable number of workers per role over
+each role's durable queue consumer: defaults are planner 3 and every other role
+1, overridable with `UNICRON_ROLE_WORKERS` (`role=count` entries; planner hard
+maximum 4, other roles hard maximum 8). The legacy `UNICRON_PLANNER_WORKERS`
+remains accepted and takes precedence for the planner role. Every worker of a
+role shares the same project step locks and per-project memory mutex.
 
 #### Scenario: Concurrent ticket waits instead of mutating a project mid-step
 
@@ -1193,6 +1213,24 @@ steps.
   waited for the project lock
 - **THEN** the runner rechecks the ticket, skips the stale trigger, and records
   no step events
+
+#### Scenario: Bounded per-role workers share the artifact lane
+
+- **WHEN** the server starts with `UNICRON_ROLE_WORKERS` naming counts within
+  bounds (planner 1..=4, other roles 1..=8), or with the legacy
+  `UNICRON_PLANNER_WORKERS` set within 1..=4
+- **THEN** it starts the resolved number of runners per role over that role's
+  durable consumer sharing one project step lock set, so artifact sessions
+  overlap under shared read locks up to the configured pool while mutating
+  roles still wait for an exclusive lock
+
+#### Scenario: Role worker bound refused
+
+- **WHEN** `UNICRON_ROLE_WORKERS` is malformed, unknown, duplicated, or names a
+  count outside the role's bound, or the legacy `UNICRON_PLANNER_WORKERS` is
+  unparsable, zero, or greater than 4
+- **THEN** startup refuses with an error naming the violating variable and the
+  offending role or value
 
 ### Requirement: Archived change inputs resolve past residual active directories
 
@@ -1262,7 +1300,7 @@ missing, removed, or renamed, and the ticket SHALL NOT advance to done.
 The reconcile loop SHALL track per-ticket and per-status re-derivation timing
 and SHALL republish a ticket's status trigger only when that ticket is due.
 After publishing a reconcile trigger, the next attempt SHALL back off
-exponentially from a 15-second base to a 10-minute cap, with deterministic
+exponentially from a 15-second base to a 6-hour cap, with deterministic
 jitter derived from ticket identity so a large backlog spreads across time. A
 change to the ticket's status or `updated_at` SHALL reset its schedule so a
 newly saved ticket or new status is eligible immediately. While a step is in

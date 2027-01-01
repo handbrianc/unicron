@@ -11,8 +11,14 @@ use unicron_core::{SessionHandle, Status, TicketId};
 /// Base retry delay for a repeated reconcile publish, doubled per attempt.
 const RECONCILE_BASE_DELAY_SECONDS: u64 = 15;
 
-/// Cap on the exponential base delay before deterministic jitter.
-const RECONCILE_MAX_DELAY_SECONDS: u64 = 600;
+/// Cap on the exponential base delay before deterministic jitter (6 hours).
+const RECONCILE_MAX_DELAY_SECONDS: u64 = 21_600;
+
+/// How long the first publish for an unchanged ticket/status keeps a
+/// pending-queued marker. The queued trigger may still be waiting in the role
+/// consumer behind other work; suppressing republishing for this TTL stops
+/// reconcile from stacking duplicate queued triggers.
+const RECONCILE_QUEUED_TRIGGER_TTL_SECONDS: u64 = 900;
 
 /// Per-ticket/status reconcile publish backoff with deterministic jitter.
 #[derive(Debug, Clone, Default)]
@@ -25,6 +31,11 @@ struct ThrottleEntry {
     ticket_updated_at: DateTime<Utc>,
     attempts: u32,
     next_attempt_at: DateTime<Utc>,
+    /// Recorded on the first publish for an unchanged ticket/status: an
+    /// unchanged ticket is not due again until both this and `next_attempt_at`
+    /// pass. Later attempts keep the original deadline expired and follow
+    /// ordinary exponential backoff.
+    queued_until: DateTime<Utc>,
 }
 
 impl ReconcileThrottle {
@@ -48,15 +59,17 @@ impl ReconcileThrottle {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         match entries.get(&(ticket_id, status)) {
             Some(entry) if entry.ticket_updated_at == ticket_updated_at => {
-                now >= entry.next_attempt_at
+                now >= entry.next_attempt_at && now >= entry.queued_until
             }
             _ => true,
         }
     }
 
     /// Record a publish for the ticket/status pair, scheduling the next
-    /// attempt with exponential backoff plus deterministic jitter. A changed
-    /// `ticket_updated_at` or status resets the attempt count.
+    /// attempt with exponential backoff plus deterministic jitter. The first
+    /// publish for an unchanged ticket/status also records the pending-queued
+    /// deadline; a changed `ticket_updated_at` or status resets the attempt
+    /// count and both deadlines.
     pub fn record_publish(
         &self,
         ticket_id: TicketId,
@@ -66,10 +79,21 @@ impl ReconcileThrottle {
     ) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (ticket_id, status);
-        let attempts = entries
+        let previous = entries
             .get(&key)
-            .filter(|entry| entry.ticket_updated_at == ticket_updated_at)
-            .map_or(1, |entry| entry.attempts.saturating_add(1));
+            .filter(|entry| entry.ticket_updated_at == ticket_updated_at);
+        let (attempts, queued_until) = match previous {
+            Some(entry) => (
+                entry.attempts.saturating_add(1),
+                // Later attempts use ordinary exponential backoff; keep the
+                // first publish's queued deadline instead of extending it.
+                entry.queued_until,
+            ),
+            None => (
+                1,
+                now + chrono::Duration::seconds(RECONCILE_QUEUED_TRIGGER_TTL_SECONDS as i64),
+            ),
+        };
         // Keep only the ticket's latest status so a status change (including
         // returning to a prior status) starts a fresh schedule.
         entries.retain(|&(entry_ticket, entry_status), _| {
@@ -82,12 +106,13 @@ impl ReconcileThrottle {
                 ticket_updated_at,
                 attempts,
                 next_attempt_at,
+                queued_until,
             },
         );
     }
 }
 
-/// Exponential base delay, capped at ten minutes, plus deterministic jitter
+/// Exponential base delay, capped at six hours, plus deterministic jitter
 /// over `0..=base/2` derived from the ticket id, status, and attempt count.
 fn retry_delay(ticket_id: TicketId, status: Status, attempts: u32) -> chrono::Duration {
     let exponent = attempts.saturating_sub(1).min(16);
@@ -330,10 +355,10 @@ mod tests {
         throttle: &ReconcileThrottle,
         ticket_id: TicketId,
         status: Status,
-    ) -> (u32, DateTime<Utc>) {
+    ) -> (u32, DateTime<Utc>, DateTime<Utc>) {
         let entries = throttle.entries.lock().unwrap();
         let entry = entries.get(&(ticket_id, status)).expect("throttle entry");
-        (entry.attempts, entry.next_attempt_at)
+        (entry.attempts, entry.next_attempt_at, entry.queued_until)
     }
 
     #[test]
@@ -354,8 +379,48 @@ mod tests {
         let interval = chrono::Duration::seconds(5);
         throttle.record_publish(ticket_id, status, updated_at, now);
         assert!(!throttle.is_due(ticket_id, status, updated_at, now, interval));
-        let (attempts, next) = next_attempt_at(&throttle, ticket_id, status);
+        let (attempts, next, queued_until) = next_attempt_at(&throttle, ticket_id, status);
         assert_eq!(attempts, 1);
+        assert_eq!(
+            queued_until,
+            now + chrono::Duration::seconds(RECONCILE_QUEUED_TRIGGER_TTL_SECONDS as i64)
+        );
+        assert!(!throttle.is_due(
+            ticket_id,
+            status,
+            updated_at,
+            next - chrono::Duration::milliseconds(1),
+            interval
+        ));
+        // The backoff deadline alone would allow a republish here, but the
+        // pending-queued marker still suppresses it until its TTL passes.
+        assert!(
+            next < queued_until,
+            "first backoff deadline precedes the queued TTL"
+        );
+        assert!(
+            !throttle.is_due(ticket_id, status, updated_at, next, interval),
+            "first queued marker suppresses while backoff alone is due"
+        );
+        assert!(!throttle.is_due(
+            ticket_id,
+            status,
+            updated_at,
+            queued_until - chrono::Duration::milliseconds(1),
+            interval
+        ));
+        assert!(throttle.is_due(ticket_id, status, updated_at, queued_until, interval));
+
+        // A later publish after the queued marker expired follows ordinary
+        // exponential backoff without extending the first queued deadline.
+        throttle.record_publish(ticket_id, status, updated_at, queued_until);
+        let (attempts, next, queued_again) = next_attempt_at(&throttle, ticket_id, status);
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            queued_again, queued_until,
+            "later attempts do not reset the queued marker"
+        );
+        assert!(!throttle.is_due(ticket_id, status, updated_at, queued_until, interval));
         assert!(!throttle.is_due(
             ticket_id,
             status,
@@ -378,13 +443,59 @@ mod tests {
         let new_updated_at = updated_at + chrono::Duration::seconds(1);
         assert!(throttle.is_due(ticket_id, status, new_updated_at, now, interval));
         throttle.record_publish(ticket_id, status, new_updated_at, now);
-        assert_eq!(next_attempt_at(&throttle, ticket_id, status).0, 1);
+        let (attempts, _, queued_until) = next_attempt_at(&throttle, ticket_id, status);
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            queued_until,
+            now + chrono::Duration::seconds(RECONCILE_QUEUED_TRIGGER_TTL_SECONDS as i64)
+        );
 
         let new_status = Status::Proposed;
         assert!(!throttle.is_due(ticket_id, status, new_updated_at, now, interval));
         assert!(throttle.is_due(ticket_id, new_status, new_updated_at, now, interval));
         throttle.record_publish(ticket_id, new_status, new_updated_at, now);
-        assert_eq!(next_attempt_at(&throttle, ticket_id, new_status).0, 1);
+        let (attempts, _, queued_until) = next_attempt_at(&throttle, ticket_id, new_status);
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            queued_until,
+            now + chrono::Duration::seconds(RECONCILE_QUEUED_TRIGGER_TTL_SECONDS as i64)
+        );
+    }
+
+    #[test]
+    fn reconcile_throttle_queued_marker_resets_after_its_deadline() {
+        let (throttle, ticket_id, status, updated_at, now) = throttle_fixture();
+        let interval = chrono::Duration::seconds(5);
+        throttle.record_publish(ticket_id, status, updated_at, now);
+        let (_, _, first_queued_until) = next_attempt_at(&throttle, ticket_id, status);
+
+        // A save before the first marker expires resets both the attempt count
+        // and the queued deadline for the new ticket version.
+        let saved_at = now + chrono::Duration::seconds(10);
+        let new_updated_at = updated_at + chrono::Duration::seconds(11);
+        assert!(throttle.is_due(ticket_id, status, new_updated_at, saved_at, interval));
+        throttle.record_publish(ticket_id, status, new_updated_at, saved_at);
+        let (attempts, _, queued_until) = next_attempt_at(&throttle, ticket_id, status);
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            queued_until,
+            saved_at + chrono::Duration::seconds(RECONCILE_QUEUED_TRIGGER_TTL_SECONDS as i64)
+        );
+        assert!(
+            queued_until > first_queued_until,
+            "save resets the queued marker to a fresh TTL"
+        );
+
+        // A status change resets the queue marker too.
+        let new_status = Status::Proposed;
+        assert!(throttle.is_due(ticket_id, new_status, new_updated_at, saved_at, interval));
+        throttle.record_publish(ticket_id, new_status, new_updated_at, saved_at);
+        let (attempts, _, status_queued_until) = next_attempt_at(&throttle, ticket_id, new_status);
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            status_queued_until,
+            saved_at + chrono::Duration::seconds(RECONCILE_QUEUED_TRIGGER_TTL_SECONDS as i64)
+        );
     }
 
     #[test]
@@ -410,14 +521,14 @@ mod tests {
     fn reconcile_throttle_backoff_is_exponential_capped_and_deterministic() {
         let (throttle, ticket_id, status, updated_at, now) = throttle_fixture();
         let mut previous_base = 0u64;
-        for expected_attempt in 1..=10u32 {
+        for expected_attempt in 1..=14u32 {
             throttle.record_publish(ticket_id, status, updated_at, now);
-            let (attempts, next) = next_attempt_at(&throttle, ticket_id, status);
+            let (attempts, next, _) = next_attempt_at(&throttle, ticket_id, status);
             assert_eq!(attempts, expected_attempt);
             let delay_ms = (next - now).num_milliseconds();
             let base_seconds = 15u64
                 .saturating_mul(1u64 << (expected_attempt - 1).min(16))
-                .min(600);
+                .min(21_600);
             let base_ms = base_seconds * 1_000;
             assert!(
                 delay_ms >= base_ms as i64,
@@ -427,12 +538,12 @@ mod tests {
                 delay_ms <= (base_ms + base_ms / 2) as i64,
                 "attempt {attempts}: delay {delay_ms}ms exceeds jittered base {base_ms}ms"
             );
-            if expected_attempt <= 6 {
+            if expected_attempt <= 11 {
                 assert_eq!(base_seconds, 15 * (1 << (expected_attempt - 1)));
                 assert!(base_seconds >= previous_base);
                 previous_base = base_seconds;
-            } else if expected_attempt >= 7 {
-                assert_eq!(base_seconds, 600, "delay base is capped at ten minutes");
+            } else if expected_attempt >= 12 {
+                assert_eq!(base_seconds, 21_600, "delay base is capped at six hours");
             }
         }
         assert_eq!(

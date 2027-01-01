@@ -1287,6 +1287,15 @@ pub struct PrdDiscoveryTicketDto {
     pub idea_id: String,
 }
 
+/// Request body selecting idea candidates to promote after a verified PRD
+/// discovery preview. `idea_ids` is trimmed/deduplicated by the server; a
+/// missing field selects nothing and is rejected as invalid input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PrdDiscoveryPromoteRequest {
+    #[serde(default)]
+    pub idea_ids: Vec<String>,
+}
+
 /// A stored PRD discovery result: sources, extracted intents, atomic idea
 /// candidates, proof result, and the promoted idea tickets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -908,6 +908,100 @@ summary:focus-visible {
   overflow-wrap: anywhere;
 }
 
+.prd-discovery-promote-group {
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+
+.prd-discovery-selection-hint {
+  margin: 0 0 var(--space-1);
+  font-size: 0.8rem;
+}
+
+.prd-discovery-candidates {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0 0 var(--space-2);
+  padding: 0;
+  list-style: none;
+}
+
+.prd-discovery-candidate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.prd-discovery-candidate-promoted {
+  border-color: var(--ok);
+}
+
+.prd-discovery-candidate-select {
+  display: flex;
+  flex: 1 1 240px;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  cursor: pointer;
+}
+
+.prd-discovery-candidate-promoted .prd-discovery-candidate-select {
+  cursor: default;
+}
+
+.prd-discovery-candidate-checkbox {
+  flex: 0 0 auto;
+}
+
+.prd-discovery-candidate-checkbox:disabled {
+  cursor: not-allowed;
+}
+
+.prd-discovery-candidate-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.prd-discovery-candidate-id {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.prd-discovery-candidate-intent {
+  flex: 1 1 100%;
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.prd-discovery-candidate-badge {
+  padding: 2px 8px;
+  border: 1px solid var(--ok);
+  border-radius: 999px;
+  color: var(--ok);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.prd-discovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.prd-discovery-promote {
+  flex: 0 0 auto;
+}
+
 .prd-discovery-proof-error {
   margin: var(--space-1) 0 0;
   color: var(--blocked);
@@ -963,6 +1057,18 @@ summary:focus-visible {
   }
 
   .prd-discovery-submit {
+    width: 100%;
+  }
+
+  .prd-discovery-candidate-select {
+    flex-basis: 100%;
+  }
+
+  .prd-discovery-actions {
+    align-items: stretch;
+  }
+
+  .prd-discovery-promote {
     width: 100%;
   }
 }

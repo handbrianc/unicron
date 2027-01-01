@@ -89,14 +89,14 @@ pub use ports::{
     redact_sensitive, sanitize_tool_text,
 };
 pub use prd_discovery::{
-    CreatedDiscoveryTicket, DocumentIntent, IdeaCandidate, PRD_DISCOVERY_MANIFEST,
-    PRD_DISCOVERY_ROOT, PRD_SOURCE_EXCERPT_MAX_CHARS, PrdDiscoveryManifest,
-    PrdDiscoveryProofResult, PrdError, PrdFile, PrdSourceBinding, PreparedDiscovery,
-    SourceDocument, SourceFormat, coverage_gaps, discovery_dir, draft_atomic_ideas,
-    extract_document_intents, extract_document_text, load_manifest, new_discovery_id,
-    prepare_discovery, resolve_guideline_documents, sha256_bytes, source_excerpt_for_idea,
-    valid_discovery_id, verify_prd_discovery, verify_prd_discovery_structure,
-    write_discovery_source, write_manifest,
+    CreatedDiscoveryTicket, DocumentIntent, IdeaCandidate, MAX_PRD_IDEA_CANDIDATES,
+    MAX_PRD_PROMOTE_IDEAS, PRD_DISCOVERY_MANIFEST, PRD_DISCOVERY_ROOT,
+    PRD_SOURCE_EXCERPT_MAX_CHARS, PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile,
+    PrdSourceBinding, PreparedDiscovery, SourceDocument, SourceFormat, coverage_gaps,
+    discovery_dir, draft_atomic_ideas, extract_document_intents, extract_document_text,
+    load_manifest, new_discovery_id, prepare_discovery, resolve_guideline_documents, sha256_bytes,
+    source_excerpt_for_idea, valid_discovery_id, verify_prd_discovery,
+    verify_prd_discovery_structure, write_discovery_source, write_manifest,
 };
 pub use preflight::{
     EnvironmentPreflight, ProbedExecutable, command_executable, project_preflight_path,

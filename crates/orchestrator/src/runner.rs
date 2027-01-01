@@ -2022,6 +2022,11 @@ impl std::fmt::Debug for dyn WorkAdmission {
 #[derive(Clone)]
 pub struct SharedWorkGate(Arc<dyn WorkGate>);
 
+type ChangeLockMap = HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>;
+
+/// Shared execution locks for role steps, cloned via `Arc` across every role
+/// worker through `RunnerOptions::step_locks`.
+///
 /// Project work is split into two lock classes: artifact-only roles that write
 /// only their ticket's linked OpenSpec change artifacts hold a shared project
 /// read lock, while roles that mutate project code, tests, shared docs, or
@@ -2037,12 +2042,24 @@ pub struct SharedWorkGate(Arc<dyn WorkGate>);
 /// mutex (keyed by canonical project path plus change scope) is layered inside
 /// the shared lane so same-change artifact steps serialize while independent
 /// changes still run concurrently.
-type ChangeLockMap = HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>;
-
+///
+/// In addition, each ticket has its own async mutex serializing every trigger
+/// for that ticket across role workers. Shared project read locks allow
+/// concurrent planner sessions, so duplicate triggers for one ticket could
+/// otherwise write the same change artifacts simultaneously; the per-ticket
+/// lock makes the load, staleness recheck, step, and outcome persistence one
+/// atomic claim for a ticket while different tickets still run concurrently.
+/// Lock order is always ticket first, then project.
 #[derive(Default)]
 pub struct ProjectStepLocks {
     locks: std::sync::Mutex<HashMap<PathBuf, Arc<ProjectLock>>>,
     change_locks: std::sync::Mutex<ChangeLockMap>,
+    /// Per-ticket execution mutexes keyed by canonical [`TicketId`] (the
+    /// UUID value itself): held from before loading the ticket through the
+    /// whole step, outcome persistence, fanout, and delegation. Kept separate
+    /// from project locks so acquiring a ticket lock never re-enters or
+    /// inverts the project lock order.
+    ticket_locks: std::sync::Mutex<HashMap<TicketId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Default)]
@@ -2109,6 +2126,23 @@ impl ProjectStepLocks {
             .clone()
     }
 
+    fn ticket_lock_entry(&self, ticket_id: TicketId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .ticket_locks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        locks
+            .entry(ticket_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Acquire the per-ticket execution lock. Same-ticket triggers wait here
+    /// (before loading the ticket) and then recheck staleness; different
+    /// ticket ids acquire independently.
+    pub async fn lock_ticket(&self, ticket_id: TicketId) -> tokio::sync::OwnedMutexGuard<()> {
+        self.ticket_lock_entry(ticket_id).lock_owned().await
+    }
     /// Try to take the exclusive lock for `project_root` without waiting.
     /// Returns `None` when any step or lifecycle currently holds or waits for
     /// the project.
@@ -2346,8 +2380,13 @@ pub struct RunnerOptions {
     /// Host-side tool provisioning port for `host-tool-missing` verdicts.
     /// `None` turns the missing tool into a failed step.
     pub host_tools: Option<Arc<dyn HostToolProvisioner>>,
-    /// Shared per-project step locks: every role runner cloned from the same
-    /// options serializes mutating work per project.
+    /// Shared per-project and per-ticket step locks: every role runner cloned
+    /// from the same options serializes mutating work per project (shared
+    /// read lock for artifact-only roles, exclusive write lock for mutating
+    /// roles) and serializes duplicate triggers for the same ticket so two
+    /// workers cannot run a ticket's step or write its change artifacts
+    /// concurrently. Different tickets still run concurrently subject to the
+    /// project lock; the lock order is always ticket first, then project.
     pub step_locks: Arc<ProjectStepLocks>,
 }
 
@@ -2566,6 +2605,13 @@ where
             warn!(ticket = %trigger.ticket_id, %role, "trigger for a non-agent role; ignoring");
             return Ok(());
         };
+        // Atomic per-ticket claim: serialize duplicate triggers for this
+        // ticket across every role worker sharing these locks, held through
+        // the step, outcome persistence, fanout, and delegation. Acquired
+        // before loading the ticket and before the project lock so a waiting
+        // duplicate reloads the fresh ticket below and skips once the first
+        // trigger advanced it. Different tickets remain independent.
+        let _ticket_lock = self.step_locks.lock_ticket(trigger.ticket_id).await;
         let Some(mut ticket) = self.repo.get(trigger.ticket_id).await? else {
             warn!(ticket = %trigger.ticket_id, "trigger for an unknown ticket; dropping");
             return Ok(());
@@ -5000,6 +5046,91 @@ mod tests {
                 for (name, content) in files {
                     std::fs::write(dir.join(name), content).expect("draft file");
                 }
+            }
+            self.inner.send_prompt(session_id, prompt).await
+        }
+
+        async fn switch_model(&self, session_id: &str, model: &str) -> Result<(), GatewayError> {
+            self.inner.switch_model(session_id, model).await
+        }
+
+        async fn transcript(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, GatewayError> {
+            self.inner.transcript(session_id).await
+        }
+
+        async fn close(&self, session_id: &str) -> Result<(), GatewayError> {
+            self.inner.close(session_id).await
+        }
+    }
+
+    /// Drafting gateway whose first task prompt blocks until released, letting
+    /// a test hold the first trigger mid-step while a duplicate arrives.
+    struct BlockingDraftingGateway {
+        inner: DraftingGateway,
+        block_started: tokio::sync::Notify,
+        block_release: tokio::sync::Notify,
+        block_armed: Mutex<bool>,
+    }
+
+    impl BlockingDraftingGateway {
+        fn new(root: &Path, drafts: Vec<(String, Vec<(&'static str, &'static str)>)>) -> Self {
+            Self {
+                inner: DraftingGateway {
+                    inner: StubSessionGateway::new(),
+                    root: root.to_path_buf(),
+                    drafts,
+                },
+                block_started: tokio::sync::Notify::new(),
+                block_release: tokio::sync::Notify::new(),
+                block_armed: Mutex::new(true),
+            }
+        }
+
+        fn set_transcript(&self, transcript: Vec<TranscriptEntry>) {
+            self.inner.set_transcript(transcript);
+        }
+
+        fn requests(&self) -> Vec<SessionRequest> {
+            self.inner.inner.requests()
+        }
+
+        async fn wait_started(&self) {
+            self.block_started.notified().await;
+        }
+
+        fn release(&self) {
+            self.block_release.notify_one();
+        }
+    }
+
+    impl SessionGateway for BlockingDraftingGateway {
+        async fn open(&self, request: SessionRequest) -> Result<SessionHandle, GatewayError> {
+            self.inner.open(request).await
+        }
+
+        async fn send_prompt_without_tools(
+            &self,
+            session_id: &str,
+            prompt: String,
+        ) -> Result<(), GatewayError> {
+            self.inner
+                .send_prompt_without_tools(session_id, prompt)
+                .await
+        }
+
+        async fn send_prompt(&self, session_id: &str, prompt: String) -> Result<(), GatewayError> {
+            let block = {
+                let mut armed = self.block_armed.lock().unwrap();
+                if *armed {
+                    *armed = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if block {
+                self.block_started.notify_one();
+                self.block_release.notified().await;
             }
             self.inner.send_prompt(session_id, prompt).await
         }
@@ -12720,6 +12851,127 @@ mod tests {
             .expect("audit recorded");
         assert_eq!(audit.outcome, StepOutcome::Completed);
         assert_eq!(audit.failure_stage, None);
+    }
+
+    #[test]
+    fn cloned_runner_options_share_project_step_locks() {
+        let options = RunnerOptions::default();
+        let cloned = options.clone();
+        assert!(
+            Arc::ptr_eq(&options.step_locks, &cloned.step_locks),
+            "cloned options must share the same Arc<ProjectStepLocks>"
+        );
+    }
+
+    #[tokio::test]
+    async fn ticket_locks_allow_different_tickets_concurrently_and_serialize_same_ticket() {
+        let locks = Arc::new(ProjectStepLocks::new());
+        let id_a = Ticket::new("ticket a").id;
+        let id_b = Ticket::new("ticket b").id;
+        assert_ne!(id_a, id_b);
+        let guard_a = locks.lock_ticket(id_a).await;
+        let guard_b = tokio::time::timeout(Duration::from_millis(200), locks.lock_ticket(id_b))
+            .await
+            .expect("a different ticket acquires its ticket lock without waiting");
+
+        let waiting_locks = Arc::clone(&locks);
+        let waiting_same = tokio::spawn(async move { waiting_locks.lock_ticket(id_a).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !waiting_same.is_finished(),
+            "a duplicate acquisition for the held ticket waits"
+        );
+        drop(guard_a);
+        let _guard_a_again = tokio::time::timeout(Duration::from_secs(2), waiting_same)
+            .await
+            .expect("same-ticket waiter acquires after release")
+            .expect("waiter task");
+        drop(guard_b);
+    }
+
+    #[tokio::test]
+    async fn duplicate_triggers_for_same_ticket_serialize_and_second_skips_stale() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gateway = BlockingDraftingGateway::new(
+            dir.path(),
+            vec![("planner-draft".to_string(), draft_files())],
+        );
+        gateway.set_transcript(vec![assistant_entry(
+            "drafted the proposal\nunicron-verdict: ok: planner-draft",
+        )]);
+        let runner = Arc::new(RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            gateway,
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                factory_root: Some(dir.path().to_path_buf()),
+                proof_verifier: Some(fake_verified_proof),
+                lifecycle: passing_lifecycle_option(),
+                ..RunnerOptions::default()
+            },
+        ));
+        let mut ticket = Ticket::new("a raw idea");
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        for _ in 0..2 {
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(ticket_id, Status::Idea))
+                .await
+                .unwrap();
+        }
+
+        let first_runner = Arc::clone(&runner);
+        let first = tokio::spawn(async move { first_runner.run_once().await });
+        tokio::time::timeout(Duration::from_secs(3), runner.gateway().wait_started())
+            .await
+            .expect("first trigger reaches its blocked step");
+
+        let second_runner = Arc::clone(&runner);
+        let mut second = tokio::spawn(async move { second_runner.run_once().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut second)
+                .await
+                .is_err(),
+            "duplicate trigger must wait for the per-ticket lock"
+        );
+        assert_eq!(
+            runner.gateway().requests().len(),
+            1,
+            "waiting duplicate must not open a second planner session"
+        );
+        assert!(
+            !first.is_finished(),
+            "first trigger remains blocked mid-step"
+        );
+
+        runner.gateway().release();
+        let first_result = tokio::time::timeout(Duration::from_secs(3), first)
+            .await
+            .expect("first trigger finishes after release")
+            .expect("first task");
+        assert!(first_result.expect("first run_once succeeds"));
+
+        let second_result = tokio::time::timeout(Duration::from_secs(3), second)
+            .await
+            .expect("second trigger finishes after first releases the ticket lock")
+            .expect("second task");
+        assert!(second_result.expect("second run_once succeeds"));
+
+        assert_eq!(
+            runner.gateway().requests().len(),
+            1,
+            "stale duplicate opens no second session"
+        );
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::UxResearcher);
+        assert_eq!(
+            saved.agent_activity().count(),
+            1,
+            "only the first planner step ran for the ticket"
+        );
     }
 
     #[test]

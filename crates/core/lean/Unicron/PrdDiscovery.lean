@@ -24,6 +24,7 @@ structure DocumentIntent where
   locator : String
   statement : String
   statementId : Nat
+  statementKey : String
   deriving DecidableEq
 
 structure IdeaIntent where
@@ -34,6 +35,7 @@ structure IdeaIntent where
   coverIndexes : List Nat
   coverStatementIds : List Nat
   statementId : Nat
+  intentKey : String
   acceptance : List String
   deriving DecidableEq
 
@@ -45,9 +47,11 @@ structure Evidence where
   deriving DecidableEq
 
 -- The evidence generator resolves cover ids to document-intent indexes, groups
--- document intents by idea cover order, and records statement ids once. A
--- single traversal over documents and resolved covers therefore checks the
--- cover-id, statement-string, and statement-id bindings linearly.
+-- document intents by idea cover order, and records both statement ids and the
+-- canonical statement keys. A single traversal over documents and resolved
+-- covers therefore checks the cover-id, canonical-key, and statement-id
+-- bindings linearly, so matching numeric ids cannot substitute for matching
+-- statement strings.
 def pow2 (idx : Nat) : Nat := Nat.pow 2 idx
 
 def testBit (mask idx : Nat) : Bool :=
@@ -100,6 +104,7 @@ def Evidence.allIdeasAtomicNonempty (e : Evidence) : Bool :=
     !idea.covers.isEmpty &&
     !idea.coverIndexes.isEmpty &&
     idea.intent != "" &&
+    idea.intentKey != "" &&
     idea.title != "")
 
 structure CoverScan where
@@ -108,7 +113,7 @@ structure CoverScan where
   ok : Bool
 
 def scanCoverBindings
-    (statementId : Nat) (ideaIntent : String) (startIndex : Nat) :
+    (statementId : Nat) (ideaStatementKey : String) (startIndex : Nat) :
     List DocumentIntent → List Nat → List String → List Nat → CoverScan
   | docs, [], [], [] =>
       { rest := docs, nextIndex := startIndex, ok := true }
@@ -116,11 +121,11 @@ def scanCoverBindings
       if idx != startIndex then
         { rest := doc :: restDocs, nextIndex := startIndex, ok := false }
       else
-        let next := scanCoverBindings statementId ideaIntent (startIndex + 1) restDocs
+        let next := scanCoverBindings statementId ideaStatementKey (startIndex + 1) restDocs
           idxs covers coverStatementIds
         let matches :=
           doc.id == cover &&
-          doc.statement == ideaIntent &&
+          doc.statementKey == ideaStatementKey &&
           doc.statementId == coverStatementId &&
           coverStatementId == statementId
         { next with ok := matches && next.ok }
@@ -129,10 +134,10 @@ def scanCoverBindings
 
 def checkIdeaCovers
     (docs : List DocumentIntent) (startIndex : Nat) (idea : IdeaIntent) : CoverScan :=
-  if idea.coverIndexes.isEmpty || idea.statementId == 0 then
+  if idea.coverIndexes.isEmpty || idea.statementId == 0 || idea.intentKey == "" then
     { rest := docs, nextIndex := startIndex, ok := false }
   else
-    scanCoverBindings idea.statementId idea.intent startIndex docs
+    scanCoverBindings idea.statementId idea.intentKey startIndex docs
       idea.coverIndexes idea.covers idea.coverStatementIds
 
 def ideasMatchDocuments
