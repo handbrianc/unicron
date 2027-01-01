@@ -2226,10 +2226,7 @@ fn is_priority_keyword(text: &str) -> bool {
     // Numeric priority codes (P0–P3, and ranges such as `P0-P3`) are priority
     // metadata too: they must not leak into requirement titles or be mistaken
     // for a metadata value to append.
-    let parts: Vec<&str> = normalized
-        .split(|c| c == '-' || c == '–')
-        .map(str::trim)
-        .collect();
+    let parts: Vec<&str> = normalized.split(['-', '–']).map(str::trim).collect();
     !parts.is_empty()
         && parts.iter().all(|part| {
             let mut chars = part.chars();
@@ -2242,7 +2239,7 @@ fn is_priority_keyword(text: &str) -> bool {
 /// Splits `statement` on delimiters that occur outside inline-code spans and
 /// are not backslash-escaped. Inline-code pipes and clause punctuation are
 /// literal text, not delimiters.
-fn split_outside_code<'a>(statement: &'a str, is_delimiter: impl Fn(char) -> bool) -> Vec<&'a str> {
+fn split_outside_code(statement: &str, is_delimiter: impl Fn(char) -> bool) -> Vec<&str> {
     let mut segments = Vec::new();
     let mut start = 0usize;
     let mut in_code = false;
