@@ -22,6 +22,35 @@ const stubUrl = () => `http://127.0.0.1:${state(stateFile).stubPort!}`;
 
 const api = makeApi(stateFile);
 
+/**
+ * Every test runs against its own freshly activated project so tickets from
+ * earlier tests cannot become earlier unfinished work that blocks strict
+ * work-order admission (`out_of_order`) for the ticket under test.
+ */
+const fixtureProjectDir = path.join(e2eDir, "fixtures/factory");
+let isolatedProjectDir: string | null = null;
+
+test.beforeEach(async () => {
+  const unique = `case-${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 8)}`;
+  const dir = path.join(projectsRoot, unique);
+  fs.cpSync(fixtureProjectDir, dir, { recursive: true });
+  seedSwitchableProject(dir);
+  const activated = await api("POST", `/api/projects/${unique}/activate`, {});
+  expect(activated.status).toBe(200);
+  isolatedProjectDir = dir;
+});
+
+test.afterEach(async () => {
+  const restored = await api("POST", "/api/projects/factory/activate", {});
+  expect(restored.status).toBe(200);
+  if (isolatedProjectDir) {
+    fs.rmSync(isolatedProjectDir, { recursive: true, force: true });
+    isolatedProjectDir = null;
+  }
+});
+
 /** Seed the bootstrap markers a project needs so activating it runs no CLIs. */
 function seedSwitchableProject(project: string): void {
   fs.mkdirSync(path.join(project, ".codegraph"), { recursive: true });
@@ -145,6 +174,10 @@ test.describe("7.3 — live updates over SSE", () => {
     await page.getByTestId("create-title").fill("search bar");
     await page.getByTestId("create-change-id").fill("add-search");
     await page.getByRole("button", { name: "Create ticket" }).click();
+    // Wait for the UI's create request to finish before reading the board.
+    await expect(
+      page.locator('.column[data-column="proposed"] .card', { hasText: "search bar" }),
+    ).toBeVisible();
     const board = await api("GET", "/api/board");
     const tickets = (await board.json()) as {
       tickets: Array<{ id: string; title: string; status: string }>;
@@ -1282,13 +1315,11 @@ test.describe("audit-factory-runs — bestpractices audit", () => {
       "not applicable",
     );
     await expect(kept.nth(1)).toContainText("no UI work in this step");
-    await expect(kept.nth(2).locator(".audit-attestation-missing")).toHaveText(
-      "missing attestation",
-    );
-    await expect(kept.nth(2).locator(".audit-attestation-missing")).toHaveClass(/warn/);
-    await expect(implementer.locator(".audit-missing-flag")).toContainText(
-      "missing attestations",
-    );
+    // Legacy records keep applied/not-applicable attestations but never render
+    // per-piece missing flags; compact records report missing attestations
+    // through their accepted/warning groups instead.
+    await expect(kept.nth(2).locator(".audit-attestation-missing")).toHaveCount(0);
+    await expect(implementer.locator(".audit-missing-flag")).toHaveCount(0);
 
     const omitted = implementer.locator(".audit-omitted-piece");
     await expect(omitted).toHaveCount(2);
@@ -1422,22 +1453,61 @@ test.describe("PRD discovery panel", () => {
     const record = (await response.json()) as {
       discovery_id: string;
       proof: { verified: boolean; theorems: string[] };
+      ideas: Array<{ id: string; title: string }>;
       created_tickets: Array<{ id: string; title: string; idea_id: string }>;
     };
     expect(record.proof.verified).toBe(true);
-    expect(record.created_tickets.length).toBe(2);
+    // Upload stores a verified preview and creates no tickets synchronously;
+    // automatic promotion is the primary flow and the manual override remains
+    // available for an explicit batch.
+    expect(record.created_tickets).toEqual([]);
+    expect(record.ideas).toHaveLength(2);
 
     const result = page.getByTestId("prd-discovery-result");
     await expect(result).toBeVisible();
     await expect(result).toHaveAttribute("data-proof-verified", "true");
     await expect(result).toContainText("coverage_complete");
-    for (const ticket of record.created_tickets) {
-      await expect(result).toContainText(ticket.title);
+    await expect(result.getByTestId("prd-discovery-progress")).toHaveAttribute(
+      "data-promoted",
+      "0",
+    );
+    await expect(result).toContainText("Automatic promotion");
+    for (const idea of record.ideas) {
+      await expect(result.getByTestId("prd-discovery-candidates")).toContainText(
+        idea.title,
+      );
+    }
+
+    // Exercise the optional manual batch override to promote both candidates
+    // (the local test server has no reconcile loop running auto-promotion).
+    await result
+      .getByTestId("prd-discovery-manual-override")
+      .locator("summary")
+      .click();
+    const checkboxes = result.getByTestId("prd-discovery-candidate-checkbox");
+    await expect(checkboxes).toHaveCount(2);
+    await checkboxes.nth(0).check();
+    await checkboxes.nth(1).check();
+    await result.getByTestId("prd-discovery-promote").click();
+    await expect(result.getByTestId("prd-discovery-progress")).toHaveAttribute(
+      "data-promoted",
+      "2",
+    );
+    await expect(result).toContainText("Promoted 2 of 2 candidates; 0 remaining.");
+
+    const detailResponse = await api("GET", `/api/prd/discovery/${record.discovery_id}`);
+    expect(detailResponse.status).toBe(200);
+    const promoted = (await detailResponse.json()) as {
+      created_tickets: Array<{ id: string; title: string; idea_id: string }>;
+    };
+    expect(promoted.created_tickets).toHaveLength(2);
+    for (const ticket of promoted.created_tickets) {
       await expect(cardInColumn(page, ticket.id, "idea")).toBeVisible();
+      await expect(result).toContainText(ticket.title);
     }
     await expect(
-      cardInColumn(page, record.created_tickets[0].id, "idea"),
-    ).toContainText(statement);
+      result.getByTestId("prd-discovery-candidate-promoted"),
+    ).toHaveCount(2);
   });
 
   test("refuses an unsupported upload with the named refusal and adds no cards", async ({
