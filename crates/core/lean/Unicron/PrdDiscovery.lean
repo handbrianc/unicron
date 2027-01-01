@@ -44,9 +44,10 @@ structure Evidence where
   ideas : List IdeaIntent
   deriving DecidableEq
 
--- The evidence generator resolves cover ids to document-intent indexes and
--- records the covered statements once, so kernel checking is linear in the
--- number of covers instead of quadratic string scans.
+-- The evidence generator resolves cover ids to document-intent indexes, groups
+-- document intents by idea cover order, and records statement ids once. A
+-- single traversal over documents and resolved covers therefore checks the
+-- cover-id and statement bindings linearly without full string comparisons.
 def pow2 (idx : Nat) : Nat := Nat.pow 2 idx
 
 def testBit (mask idx : Nat) : Bool :=
@@ -101,37 +102,48 @@ def Evidence.allIdeasAtomicNonempty (e : Evidence) : Bool :=
     idea.intent != "" &&
     idea.title != "")
 
-def getDocumentIntent? (docs : List DocumentIntent) : Nat → Option DocumentIntent
-  | 0 =>
-      match docs with
-      | [] => none
-      | doc :: _ => some doc
-  | idx + 1 =>
-      match docs with
-      | [] => none
-      | _ :: rest => getDocumentIntent? rest idx
+structure CoverScan where
+  rest : List DocumentIntent
+  nextIndex : Nat
+  ok : Bool
 
-def coversMatchDocuments
-    (docs : List DocumentIntent) (intent : String) (statementId : Nat) :
-    List Nat → List String → List Nat → Bool
-  | [], [], [] => true
-  | idx :: idxs, cover :: covers, coverStatementId :: coverStatementIds =>
-      match getDocumentIntent? docs idx with
-      | some doc =>
+def scanCoverBindings
+    (statementId startIndex : Nat) :
+    List DocumentIntent → List Nat → List String → List Nat → CoverScan
+  | docs, [], [], [] =>
+      { rest := docs, nextIndex := startIndex, ok := true }
+  | doc :: restDocs, idx :: idxs, cover :: covers, coverStatementId :: coverStatementIds =>
+      if idx != startIndex then
+        { rest := doc :: restDocs, nextIndex := startIndex, ok := false }
+      else
+        let next := scanCoverBindings statementId (startIndex + 1) restDocs
+          idxs covers coverStatementIds
+        let matches :=
           doc.id == cover &&
-          doc.statement == intent &&
           doc.statementId == coverStatementId &&
-          coverStatementId == statementId &&
-          coversMatchDocuments docs intent statementId idxs covers coverStatementIds
-      | none => false
-  | _, _, _ => false
+          coverStatementId == statementId
+        { next with ok := matches && next.ok }
+  | docs, _, _, _ =>
+      { rest := docs, nextIndex := startIndex, ok := false }
+
+def checkIdeaCovers
+    (docs : List DocumentIntent) (startIndex : Nat) (idea : IdeaIntent) : CoverScan :=
+  if idea.coverIndexes.isEmpty || idea.statementId == 0 then
+    { rest := docs, nextIndex := startIndex, ok := false }
+  else
+    scanCoverBindings idea.statementId startIndex docs
+      idea.coverIndexes idea.covers idea.coverStatementIds
+
+def ideasMatchDocuments
+    (docs : List DocumentIntent) (startIndex : Nat) :
+    List IdeaIntent → Bool
+  | [] => true
+  | idea :: restIdeas =>
+      let scan := checkIdeaCovers docs startIndex idea
+      scan.ok && ideasMatchDocuments scan.rest scan.nextIndex restIdeas
 
 def Evidence.allIdeaIntentsMatchDocuments (e : Evidence) : Bool :=
-  e.ideas.all (fun idea =>
-    !idea.coverIndexes.isEmpty &&
-    idea.statementId != 0 &&
-    coversMatchDocuments e.documentIntents idea.intent idea.statementId
-      idea.coverIndexes idea.covers idea.coverStatementIds)
+  ideasMatchDocuments e.documentIntents 0 e.ideas
 
 def Evidence.proofHolds (e : Evidence) : Bool :=
   e.allDocumentIntentsCovered &&

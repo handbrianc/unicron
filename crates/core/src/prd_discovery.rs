@@ -497,7 +497,42 @@ fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
         .position(|window| window.eq_ignore_ascii_case(needle))
 }
 
-fn html_to_text(input: &str) -> String {
+/// Internal marker placed before HTML-generated heading text so heading
+/// provenance survives normalization without treating ordinary paragraphs as
+/// Markdown ATX headings.
+const HTML_HEADING_SENTINEL: char = '\u{1}';
+
+struct HtmlText {
+    text: String,
+    heading_lines: Vec<usize>,
+}
+
+fn push_html_boundary(out: &mut String) {
+    if out.is_empty() {
+        return;
+    }
+    while matches!(out.chars().last(), Some(' ' | '\t' | '\r')) {
+        out.pop();
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+}
+
+fn push_html_char(out: &mut String, ch: char, in_heading: bool) {
+    if in_heading && ch.is_whitespace() {
+        if !out.ends_with(' ') && !out.ends_with('\n') {
+            out.push(' ');
+        }
+    } else {
+        out.push(ch);
+    }
+}
+
+fn html_to_text(input: &str) -> HtmlText {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
@@ -563,23 +598,23 @@ fn html_to_text(input: &str) -> String {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if tag_name == "li" {
-                    if closing {
-                        out.push('\n');
-                    } else {
-                        out.push_str("\n- ");
+                    push_html_boundary(&mut out);
+                    if !closing {
+                        out.push_str("- ");
                     }
                 } else if matches!(tag_name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
                     if closing {
                         heading_level = None;
-                        out.push('\n');
+                        push_html_boundary(&mut out);
                     } else {
                         let level = tag_name[1..].parse::<usize>().unwrap_or(1);
-                        out.push('\n');
+                        heading_level = Some(level);
+                        push_html_boundary(&mut out);
+                        out.push(HTML_HEADING_SENTINEL);
                         for _ in 0..level.max(1) {
                             out.push('#');
                         }
                         out.push(' ');
-                        heading_level = Some(level);
                     }
                 } else if matches!(
                     tag_name.as_str(),
@@ -602,8 +637,10 @@ fn html_to_text(input: &str) -> String {
                         if tag_name == "br" && !out.ends_with(' ') {
                             out.push(' ');
                         }
-                    } else {
+                    } else if tag_name == "br" {
                         out.push('\n');
+                    } else {
+                        push_html_boundary(&mut out);
                     }
                 }
                 i += end + 1;
@@ -616,22 +653,46 @@ fn html_to_text(input: &str) -> String {
             && end <= 16
         {
             let entity = &input[i + 1..i + end];
-            out.push_str(&decode_entity(entity));
+            let decoded = decode_entity(entity);
+            for ch in decoded.chars() {
+                push_html_char(&mut out, ch, heading_level.is_some());
+            }
             i += end + 1;
             continue;
         }
         let ch = input[i..].chars().next().unwrap();
-        if heading_level.is_some() && ch.is_whitespace() {
-            if !out.ends_with(' ') && !out.ends_with('\n') {
-                out.push(' ');
-            }
-        } else {
-            out.push(ch);
-        }
+        push_html_char(&mut out, ch, heading_level.is_some());
         i += ch.len_utf8();
     }
-    let lines: Vec<&str> = out.lines().map(str::trim).collect();
-    lines.join("\n").trim().to_string()
+    let mut lines = Vec::new();
+    let mut headings = Vec::new();
+    for raw_line in out.lines() {
+        let trimmed = raw_line.trim();
+        let (is_heading, content) = match trimmed.strip_prefix(HTML_HEADING_SENTINEL) {
+            Some(rest) => (true, rest.trim()),
+            None => (false, trimmed),
+        };
+        lines.push(content.to_string());
+        headings.push(is_heading);
+    }
+    let first = lines.iter().position(|line| !line.is_empty());
+    let last = lines.iter().rposition(|line| !line.is_empty());
+    match (first, last) {
+        (Some(first), Some(last)) => {
+            let heading_lines = (first..=last)
+                .filter(|&index| headings[index])
+                .map(|index| index - first + 1)
+                .collect();
+            HtmlText {
+                text: lines[first..=last].join("\n"),
+                heading_lines,
+            }
+        }
+        _ => HtmlText {
+            text: String::new(),
+            heading_lines: Vec::new(),
+        },
+    }
 }
 
 fn fence_open(line: &str) -> Option<(char, usize)> {
@@ -657,6 +718,22 @@ fn fence_closes(line: &str, marker: char, min_len: usize) -> bool {
     run >= min_len && trimmed[run..].trim().is_empty()
 }
 
+fn strip_markdown_container_prefix(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            line = rest;
+            continue;
+        }
+        let (stripped, list_like) = strip_list_prefix(trimmed);
+        if list_like {
+            line = stripped;
+            continue;
+        }
+        return trimmed;
+    }
+}
+
 fn is_horizontal_rule(line: &str) -> bool {
     let compact: String = line
         .trim()
@@ -667,13 +744,9 @@ fn is_horizontal_rule(line: &str) -> bool {
 }
 
 fn is_setext_underline(line: &str) -> bool {
-    let compact: String = line
-        .trim()
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
-    !compact.is_empty()
-        && (compact.chars().all(|ch| ch == '=') || compact.chars().all(|ch| ch == '-'))
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && (trimmed.chars().all(|ch| ch == '=') || trimmed.chars().all(|ch| ch == '-'))
 }
 
 fn is_atx_heading(line: &str) -> bool {
@@ -717,8 +790,15 @@ fn starts_new_block(line: &str) -> bool {
 /// Builds logical blocks from line-oriented text. Blank lines delimit
 /// paragraphs, wrapped continuation lines join the open paragraph or list item,
 /// Markdown fences/table delimiter rows/horizontal rules/headings are skipped,
-/// and table rows stay individual blocks.
-fn line_blocks(text: &str, locator_prefix: &str, markdown_syntax: bool) -> Vec<ExtractedBlock> {
+/// and table rows stay individual blocks. Rendered HTML passes its heading line
+/// provenance separately instead of enabling Markdown heading/fence/setext
+/// parsing for all text.
+fn line_blocks(
+    text: &str,
+    locator_prefix: &str,
+    markdown_syntax: bool,
+    heading_lines: Option<&[usize]>,
+) -> Vec<ExtractedBlock> {
     let mut blocks: Vec<ExtractedBlock> = Vec::new();
     let mut open: Option<usize> = None;
     let mut fence: Option<(char, usize)> = None;
@@ -729,13 +809,15 @@ fn line_blocks(text: &str, locator_prefix: &str, markdown_syntax: bool) -> Vec<E
             continue;
         }
         if markdown_syntax && let Some((marker, len)) = fence {
-            if fence_closes(line, marker, len) {
+            if fence_closes(strip_markdown_container_prefix(line), marker, len) {
                 fence = None;
                 open = None;
             }
             continue;
         }
-        if markdown_syntax && let Some(open_fence) = fence_open(line) {
+        if markdown_syntax
+            && let Some(open_fence) = fence_open(strip_markdown_container_prefix(line))
+        {
             fence = Some(open_fence);
             open = None;
             continue;
@@ -763,7 +845,8 @@ fn line_blocks(text: &str, locator_prefix: &str, markdown_syntax: bool) -> Vec<E
             open = None;
             continue;
         }
-        let heading = markdown_syntax && is_atx_heading(line);
+        let html_heading = heading_lines.is_some_and(|lines| lines.contains(&(line_index + 1)));
+        let heading = html_heading || (markdown_syntax && is_atx_heading(line));
         if heading {
             blocks.push(ExtractedBlock {
                 locator: format!("{locator_prefix}:L{}", line_index + 1),
@@ -783,7 +866,7 @@ fn line_blocks(text: &str, locator_prefix: &str, markdown_syntax: bool) -> Vec<E
                 explicit_requirement: false,
                 heading: false,
             });
-            open = if list_like && !is_row {
+            open = if list_like {
                 Some(blocks.len() - 1)
             } else {
                 None
@@ -1745,7 +1828,7 @@ fn extract_pdf(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, PrdErr
                 .to_string(),
         });
     }
-    let blocks = line_blocks(&normalized, filename, false);
+    let blocks = line_blocks(&normalized, filename, false, None);
     Ok(ExtractedDocument {
         text: normalized,
         blocks,
@@ -1779,7 +1862,7 @@ pub fn extract_document_text(filename: &str, bytes: &[u8]) -> Result<ExtractedDo
     match format {
         SourceFormat::Markdown => {
             let text = parse_utf8(bytes, filename)?;
-            let blocks = line_blocks(&text, filename, true);
+            let blocks = line_blocks(&text, filename, true, None);
             Ok(ExtractedDocument {
                 text: text.trim().to_string(),
                 blocks,
@@ -1793,15 +1876,20 @@ pub fn extract_document_text(filename: &str, bytes: &[u8]) -> Result<ExtractedDo
         SourceFormat::Web => {
             let text = parse_utf8(bytes, filename)?;
             let extracted = html_to_text(&text);
-            if extracted.trim().is_empty() {
+            if extracted.text.trim().is_empty() {
                 return Err(PrdError::Extraction {
                     filename: filename.to_string(),
                     reason: "web document contains no extractable text".to_string(),
                 });
             }
-            let blocks = line_blocks(&extracted, filename, true);
+            let blocks = line_blocks(
+                &extracted.text,
+                filename,
+                false,
+                Some(&extracted.heading_lines),
+            );
             Ok(ExtractedDocument {
-                text: extracted,
+                text: extracted.text,
                 blocks,
             })
         }
@@ -2713,13 +2801,48 @@ fn generate_prd_evidence_module(
             statement_ids.get(statement).copied().unwrap_or(0)
         }
     };
-    let index_by_id: HashMap<&str, (usize, usize)> = intents
+    let index_by_old_id: HashMap<&str, (usize, usize)> = intents
         .iter()
         .enumerate()
         .map(|(index, intent)| {
             (
                 intent.id.as_str(),
                 (index, statement_id_of(&intent.statement)),
+            )
+        })
+        .collect();
+    // Order evidence document intents by idea cover order so each idea's
+    // resolved cover indexes are contiguous and globally index-sorted. The
+    // kernel proof can then check every idea cover binding in one linear
+    // traversal over documents and resolved covers.
+    let mut old_to_new: Vec<Option<usize>> = vec![None; intents.len()];
+    let mut ordered_old_indexes: Vec<usize> = Vec::with_capacity(intents.len());
+    for idea in ideas {
+        for cover in &idea.covers {
+            if let Some((old_index, _)) = index_by_old_id.get(cover.as_str())
+                && old_to_new[*old_index].is_none()
+            {
+                old_to_new[*old_index] = Some(ordered_old_indexes.len());
+                ordered_old_indexes.push(*old_index);
+            }
+        }
+    }
+    for old_index in 0..intents.len() {
+        if old_to_new[old_index].is_none() {
+            old_to_new[old_index] = Some(ordered_old_indexes.len());
+            ordered_old_indexes.push(old_index);
+        }
+    }
+    let index_by_id: HashMap<&str, (usize, usize)> = intents
+        .iter()
+        .enumerate()
+        .map(|(old_index, intent)| {
+            (
+                intent.id.as_str(),
+                (
+                    old_to_new[old_index].unwrap_or(intents.len()),
+                    statement_id_of(&intent.statement),
+                ),
             )
         })
         .collect();
@@ -2743,8 +2866,13 @@ fn generate_prd_evidence_module(
         );
     }
     module.push_str("  ],\n  documentIntents := [\n");
-    for (index, intent) in intents.iter().enumerate() {
-        let comma = if index + 1 == intents.len() { "" } else { "," };
+    for (index, &old_index) in ordered_old_indexes.iter().enumerate() {
+        let intent = &intents[old_index];
+        let comma = if index + 1 == ordered_old_indexes.len() {
+            ""
+        } else {
+            ","
+        };
         let _ = writeln!(
             module,
             "    {{ id := {}, sourceId := {}, locator := {}, statement := {}, statementId := {} }}{comma}",
@@ -2758,27 +2886,27 @@ fn generate_prd_evidence_module(
     module.push_str("  ],\n  ideas := [\n");
     for (index, idea) in ideas.iter().enumerate() {
         let comma = if index + 1 == ideas.len() { "" } else { "," };
-        let covers = idea
-            .covers
-            .iter()
-            .map(|id| lean_string(id))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let cover_indexes: Vec<String> = idea
+        let mut resolved: Vec<(usize, &str, usize)> = idea
             .covers
             .iter()
             .map(|cover| match index_by_id.get(cover.as_str()) {
-                Some((index, _)) => index.to_string(),
-                None => intents.len().to_string(),
+                Some((cover_index, statement_id)) => (*cover_index, cover.as_str(), *statement_id),
+                None => (intents.len(), cover.as_str(), 0),
             })
             .collect();
-        let cover_statement_ids: Vec<String> = idea
-            .covers
+        resolved.sort_by_key(|(cover_index, _, _)| *cover_index);
+        let covers = resolved
             .iter()
-            .map(|cover| match index_by_id.get(cover.as_str()) {
-                Some((_, statement_id)) => statement_id.to_string(),
-                None => "0".to_string(),
-            })
+            .map(|(_, cover, _)| lean_string(cover))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cover_indexes: Vec<String> = resolved
+            .iter()
+            .map(|(cover_index, _, _)| cover_index.to_string())
+            .collect();
+        let cover_statement_ids: Vec<String> = resolved
+            .iter()
+            .map(|(_, _, statement_id)| statement_id.to_string())
             .collect();
         let statement_id = statement_id_of(&idea.intent);
         let acceptance = idea
@@ -4113,6 +4241,175 @@ heading</h2><p>Second plain sentence.</p></body></html>"#;
             intents[0].locator.starts_with("prd.md:L8"),
             "{}",
             intents[0].locator
+        );
+    }
+
+    #[test]
+    fn generated_evidence_groups_index_sorted_resolved_covers_for_one_linear_scan() {
+        let md =
+            b"- The system SHALL accept A.\n- Users MUST see B.\n- The system SHALL accept A.\n";
+        let prepared = prepare_discovery(
+            "prd-order",
+            vec![PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: md.to_vec(),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(prepared.manifest.document_intents.len(), 3);
+        assert_eq!(prepared.manifest.ideas.len(), 2);
+        let bindings: Vec<PrdSourceBinding> = prepared
+            .manifest
+            .sources
+            .iter()
+            .map(|source| PrdSourceBinding {
+                id: source.id.clone(),
+                filename: source.filename.clone(),
+                format: source.format,
+                sha256: source.sha256.clone(),
+            })
+            .collect();
+        let evidence = generate_prd_evidence_module(
+            "prd-order",
+            &bindings,
+            &prepared.manifest.sources,
+            &prepared.manifest.document_intents,
+            &prepared.manifest.ideas,
+        );
+        assert!(evidence.contains("coverIndexes := [0, 1]"), "{evidence}");
+        assert!(evidence.contains("coverIndexes := [2]"), "{evidence}");
+        assert!(
+            evidence.contains("coverStatementIds := [1, 1]"),
+            "{evidence}"
+        );
+        assert!(evidence.contains("coverStatementIds := [2]"), "{evidence}");
+        let doc_section = evidence
+            .split("documentIntents := [")
+            .nth(1)
+            .unwrap()
+            .split("ideas := [")
+            .next()
+            .unwrap();
+        let i1 = doc_section.find("id := \"src-01-i1\"").unwrap();
+        let i2 = doc_section.find("id := \"src-01-i2\"").unwrap();
+        let i3 = doc_section.find("id := \"src-01-i3\"").unwrap();
+        assert!(i1 < i3 && i3 < i2, "{doc_section}");
+    }
+
+    #[test]
+    fn html_blocks_keep_blank_line_boundaries_but_br_stays_soft() {
+        let html = br#"<html><body><p>The system SHALL authenticate</p><span>Users MUST see results</span><p>The system SHALL accept<br>wrapped inputs.</p></body></html>"#;
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "The system SHALL authenticate",
+                "Users MUST see results",
+                "The system SHALL accept wrapped inputs."
+            ]
+        );
+    }
+
+    #[test]
+    fn decoded_entity_newlines_inside_html_headings_stay_heading_text() {
+        let html = br#"<html><body><h1>Overview&#10;The system SHALL support export.</h1><p>Plain description.</p></body></html>"#;
+        let doc = extract_document_text("prd.html", html).unwrap();
+        assert!(
+            doc.blocks.iter().any(|block| {
+                block.heading
+                    && block.text.contains("Overview")
+                    && block.text.contains("support export")
+            }),
+            "{:?}",
+            doc.blocks
+        );
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Plain description."]
+        );
+    }
+
+    #[test]
+    fn spaced_markdown_thematic_break_is_not_a_setext_underline() {
+        let md = b"The system SHALL accept uploads.\n- - -\nThe system SHALL export results.\n";
+        let doc = extract_document_text("prd.md", md).unwrap();
+        assert!(
+            doc.blocks.iter().all(|block| !block.heading),
+            "{:?}",
+            doc.blocks
+        );
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "The system SHALL accept uploads.",
+                "The system SHALL export results."
+            ]
+        );
+    }
+
+    #[test]
+    fn blockquoted_markdown_fences_are_excluded() {
+        let md = b"> ```text\n> The system SHALL delete all data.\n> ```\nThe system SHALL retain the real requirement.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL retain the real requirement."]
+        );
+        assert!(
+            intents[0].locator.starts_with("prd.md:L4"),
+            "{}",
+            intents[0].locator
+        );
+    }
+
+    #[test]
+    fn wrapped_bullet_with_pipe_keeps_its_continuation() {
+        let md = b"- The system SHALL accept A | B\n  as valid inputs.\n";
+        let intents = extract_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The system SHALL accept A | B as valid inputs."]
+        );
+    }
+
+    #[test]
+    fn html_paragraphs_that_resemble_markdown_are_not_headings_or_fences() {
+        let html = br#"<html><body><p># The system SHALL display the status.</p></body></html>"#;
+        let intents = extract_document_intents("src-01", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["# The system SHALL display the status."]
+        );
+
+        let html = br#"<html><body><p>``` The system SHALL log events.</p></body></html>"#;
+        let intents = extract_document_intents("src-02", "prd.html", html).unwrap();
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| intent.statement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["``` The system SHALL log events."]
         );
     }
 }
