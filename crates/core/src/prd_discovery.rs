@@ -2158,31 +2158,41 @@ pub fn extract_document_intents(
 }
 
 fn markdown_links_to_labels(text: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(open) = rest.find('[') {
+    loop {
+        let Some(open) = rest.find('[') else {
+            out.push_str(rest);
+            return out;
+        };
         out.push_str(&rest[..open]);
         let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find("](") {
-            let label = &after_open[..close];
-            let after_url_start = &after_open[close + 2..];
-            if let Some(end) = after_url_start.find(')') {
-                out.push_str(label);
-                rest = &after_url_start[end + 1..];
-                continue;
-            }
-        }
-        out.push('[');
-        rest = after_open;
+        // If no closing link marker exists after this bracket, no later bracket
+        // can form a link either: append the untouched remainder once and stop.
+        let Some(close) = after_open.find("](") else {
+            out.push('[');
+            out.push_str(after_open);
+            return out;
+        };
+        let label = &after_open[..close];
+        let after_url_start = &after_open[close + 2..];
+        // No closing URL parenthesis remains anywhere in the suffix, so no link
+        // can be completed from here on; append the untouched remainder once.
+        let Some(end) = after_url_start.find(')') else {
+            out.push('[');
+            out.push_str(after_open);
+            return out;
+        };
+        out.push_str(label);
+        rest = &after_url_start[end + 1..];
     }
-    out.push_str(rest);
-    out
 }
 
 fn clean_inline_markdown(text: &str) -> String {
     let linked = markdown_links_to_labels(text);
     let without_markers = linked.replace("**", "").replace("__", "").replace('`', "");
-    let (stripped, _) = strip_list_prefix(&without_markers);
+    let unescaped = without_markers.replace("\\|", "|");
+    let (stripped, _) = strip_list_prefix(&unescaped);
     normalize_ws(stripped)
 }
 
@@ -2207,7 +2217,53 @@ fn is_priority_keyword(text: &str) -> bool {
             | "REQUIRED"
             | "OPTIONAL"
             | "WILL"
+            | "HIGH"
+            | "MEDIUM"
+            | "LOW"
     )
+}
+
+/// Splits pipe-delimited row text on unescaped `|` delimiters outside inline-code spans.
+fn split_table_pipe_segments(statement: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut in_code = false;
+    let mut chars = statement.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                // Skip the escaped character so `\|` and escaped backticks
+                // cannot act as delimiters or code-span toggles.
+                let _ = chars.next();
+            }
+            '`' => in_code = !in_code,
+            '|' if !in_code => {
+                segments.push(&statement[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    segments.push(&statement[start..]);
+    segments
+}
+
+fn is_markdown_table_row(statement: &str) -> bool {
+    let trimmed = statement.trim();
+    if !trimmed.contains('|') {
+        return false;
+    }
+    let segments = split_table_pipe_segments(trimmed);
+    let delimiters = segments.len().saturating_sub(1);
+    if delimiters == 0 || !segments.iter().any(|cell| !cell.trim().is_empty()) {
+        return false;
+    }
+    if trimmed.starts_with('|') || trimmed.ends_with('|') {
+        return true;
+    }
+    // An unpiped table row has at least three columns (two delimiters), so
+    // ordinary prose with a single `foo | bar` pipe is not treated as a table.
+    delimiters >= 2
 }
 
 fn is_separator_cell(cell: &str) -> bool {
@@ -2309,20 +2365,13 @@ fn remove_normative_prefix(text: &str) -> String {
         let upper = word.to_ascii_uppercase();
         let is_not_following = index + 1 < spans.len()
             && alphabetic_word(spans[index + 1].2).eq_ignore_ascii_case("NOT");
-        let modal_end = if matches!(upper.as_str(), "MUST" | "SHALL" | "SHOULD") && is_not_following
-        {
-            Some(index + 1)
-        } else if matches!(
+        if !matches!(
             upper.as_str(),
             "MUST" | "SHALL" | "SHOULD" | "MAY" | "WILL" | "REQUIRED"
         ) {
-            Some(index)
-        } else {
-            None
-        };
-        let Some(modal_end) = modal_end else {
             continue;
-        };
+        }
+        let modal_end = if is_not_following { index + 1 } else { index };
         let prefix_last = alphabetic_word(spans[index - 1].2).to_ascii_lowercase();
         if matches!(prefix_last.as_str(), "a" | "an" | "the") {
             continue;
@@ -2396,6 +2445,60 @@ fn strip_trailing_punctuation(text: &str) -> String {
     }
 }
 
+fn leading_phase_label_number(text: &str) -> Option<u32> {
+    let normalized = classification_text(text);
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    let mut start = 0usize;
+    if tokens
+        .first()
+        .is_some_and(|token| matches!(*token, "implementation" | "delivery" | "rollout"))
+    {
+        start = 1;
+    }
+    let token = tokens.get(start).copied()?;
+    let labels = ["phase", "step", "milestone"];
+    let candidate = if labels.contains(&token) {
+        tokens.get(start + 1).copied()
+    } else {
+        labels.iter().find_map(|label| {
+            token
+                .strip_prefix(label)
+                .filter(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        })
+    }?;
+    if candidate.is_empty() || !candidate.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    candidate.parse::<u32>().ok()
+}
+
+fn is_explicit_phase_label(text: &str) -> bool {
+    let normalized = classification_text(text);
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    let mut start = 0usize;
+    if tokens
+        .first()
+        .is_some_and(|token| matches!(*token, "implementation" | "delivery" | "rollout"))
+    {
+        start = 1;
+    }
+    let remaining = &tokens[start..];
+    if remaining.len() == 2 {
+        return matches!(remaining[0], "phase" | "step" | "milestone")
+            && !remaining[1].is_empty()
+            && remaining[1].chars().all(|c| c.is_ascii_digit());
+    }
+    if remaining.len() == 1 {
+        let token = remaining[0];
+        return ["phase", "step", "milestone"].iter().any(|label| {
+            token
+                .strip_prefix(label)
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        });
+    }
+    false
+}
+
 fn cut_clause(text: &str, include_colon: bool) -> String {
     let title = text.trim();
     let mut separators: Vec<&str> = vec![". ", "; ", " — ", " - "];
@@ -2404,14 +2507,21 @@ fn cut_clause(text: &str, include_colon: bool) -> String {
     }
     let mut earliest: Option<usize> = None;
     for separator in separators {
-        if let Some(position) = title.find(separator) {
+        let mut search_from = 0usize;
+        while let Some(relative) = title[search_from..].find(separator) {
+            let position = search_from + relative;
             let head = title[..position].trim();
+            if separator == ": " && is_explicit_phase_label(head) {
+                search_from = position + separator.len();
+                continue;
+            }
             if head.chars().count() >= 12 && is_meaningful_title(head) {
                 earliest = Some(match earliest {
                     Some(current) => current.min(position),
                     None => position,
                 });
             }
+            break;
         }
     }
     match earliest {
@@ -2514,8 +2624,11 @@ fn is_short_key(cell: &str) -> bool {
 }
 
 fn table_row_title(statement: &str) -> Option<String> {
-    let raw_cells: Vec<String> = statement
-        .split('|')
+    if !is_markdown_table_row(statement) {
+        return None;
+    }
+    let raw_cells: Vec<String> = split_table_pipe_segments(statement.trim())
+        .into_iter()
         .map(clean_inline_markdown)
         .filter(|cell| !cell.is_empty())
         .collect();
@@ -2536,8 +2649,8 @@ fn table_row_title(statement: &str) -> Option<String> {
         // (`Document version | 1.2`, `Date | 2026-12-31`) that the data-cell
         // filter drops from `cells`; keep it in the title when the key is the
         // row's first meaningful cell.
-        let raw_meaningful: Vec<&str> = statement
-            .split('|')
+        let raw_meaningful: Vec<&str> = split_table_pipe_segments(statement.trim())
+            .into_iter()
             .map(str::trim)
             .filter(|cell| !cell.is_empty() && !is_separator_cell(cell))
             .collect();
@@ -2591,7 +2704,7 @@ fn make_title(statement: &str, index: usize) -> String {
         }
     }
     let (stripped, _) = strip_list_prefix(trimmed);
-    let title = if stripped.contains('|') {
+    let title = if is_markdown_table_row(stripped) {
         table_row_title(stripped).and_then(|title| {
             let finalized = finalize_title(&title);
             (!finalized.is_empty()).then_some(finalized)
@@ -2607,9 +2720,9 @@ fn make_title(statement: &str, index: usize) -> String {
 }
 
 fn classification_text(statement: &str) -> String {
-    let cleaned = if statement.trim().contains('|') {
-        statement
-            .split('|')
+    let cleaned = if is_markdown_table_row(statement) {
+        split_table_pipe_segments(statement.trim())
+            .into_iter()
             .map(str::trim)
             .map(clean_inline_markdown)
             .filter(|cell| {
@@ -2629,38 +2742,12 @@ fn classification_text(statement: &str) -> String {
 }
 
 fn phase_sort_key(statement: &str) -> Option<u32> {
-    let labels = ["phase", "step", "milestone"];
     // A phase marker is an explicit leading label on a clause or table cell
     // (`Phase 2: ...`, `| REQ-1 | Step 1: ... |`), never an incidental mention
     // like `scatter phase 1 timer` or `gameplay step 181` mid-sentence.
     for segment in statement.split(['|', ';', '.', '!', '?', '\n']) {
         let cleaned = clean_inline_markdown(segment);
-        let normalized = classification_text(&cleaned);
-        let tokens: Vec<&str> = normalized.split_whitespace().collect();
-        let mut start = 0usize;
-        if tokens
-            .first()
-            .is_some_and(|token| matches!(*token, "implementation" | "delivery" | "rollout"))
-        {
-            start = 1;
-        }
-        let Some(token) = tokens.get(start).copied() else {
-            continue;
-        };
-        let candidate = if labels.contains(&token) {
-            tokens.get(start + 1).copied()
-        } else {
-            labels.iter().find_map(|label| {
-                token
-                    .strip_prefix(label)
-                    .filter(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
-            })
-        };
-        if let Some(raw) = candidate
-            && !raw.is_empty()
-            && raw.chars().all(|c| c.is_ascii_digit())
-            && let Ok(number) = raw.parse::<u32>()
-        {
+        if let Some(number) = leading_phase_label_number(&cleaned) {
             return Some(number);
         }
     }
@@ -2922,11 +3009,15 @@ fn implementation_band(statement: &str) -> u8 {
     // Table-of-contents links and table header rows are navigation/metadata,
     // not implementation work, so they sort with documentation last.
     let text = classification_text(statement);
-    let table_cells: Vec<&str> = trimmed
-        .split('|')
-        .map(str::trim)
-        .filter(|cell| !cell.is_empty())
-        .collect();
+    let table_cells: Vec<&str> = if is_markdown_table_row(trimmed) {
+        split_table_pipe_segments(trimmed)
+            .into_iter()
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let is_table_header = trimmed.starts_with('|')
         && table_cells.len() >= 2
         && table_cells
@@ -4534,6 +4625,20 @@ mod tests {
             "Document version: 1.2"
         );
         assert_eq!(make_title("| Date | 2026-12-31 |", 0), "Date: 2026-12-31");
+        // Common High/Medium/Low priority cells are discarded rather than
+        // appended to the requirement title as metadata.
+        assert_eq!(
+            make_title("| REQ-1 | The system SHALL accept uploads | High |", 0),
+            "Accept uploads"
+        );
+        assert_eq!(
+            make_title("| REQ-2 | The system SHALL reject archives | Medium |", 0),
+            "Reject archives"
+        );
+        assert_eq!(
+            make_title("| REQ-3 | The system SHALL record errors | low |", 0),
+            "Record errors"
+        );
     }
 
     #[test]
@@ -4573,6 +4678,14 @@ mod tests {
         assert_eq!(
             make_title("The system SHALL NOT store plaintext passwords.", 0),
             "Not store plaintext passwords"
+        );
+        assert_eq!(
+            make_title("The system WILL NOT expose stored credentials.", 0),
+            "Not expose stored credentials"
+        );
+        assert_eq!(
+            make_title("The system MAY NOT store credentials in logs.", 0),
+            "Not store credentials in logs"
         );
     }
 
@@ -4615,6 +4728,81 @@ mod tests {
             make_title("[Pac-Man requirements](https://example.com/prd)", 0),
             "Pac-Man requirements"
         );
+    }
+
+    #[test]
+    fn markdown_links_to_labels_handles_many_unmatched_brackets_linearly() {
+        let unmatched = format!("{} plain text", "[".repeat(20_000));
+        assert_eq!(markdown_links_to_labels(&unmatched), unmatched);
+
+        let no_closing_paren = format!("{} ](https://example.com/prd", "[".repeat(20_000));
+        assert_eq!(
+            markdown_links_to_labels(&no_closing_paren),
+            no_closing_paren
+        );
+
+        assert_eq!(
+            markdown_links_to_labels("See [the design doc](https://example.com/spec) now."),
+            "See the design doc now."
+        );
+    }
+
+    #[test]
+    fn make_title_preserves_explicit_phase_label_outcomes() {
+        let configure = make_title(
+            "Implementation Phase 2: Configure the build environment.",
+            0,
+        );
+        let dashboard = make_title("Implementation Phase 2: Add the login dashboard.", 0);
+        assert_eq!(
+            configure,
+            "Implementation Phase 2: Configure the build environment"
+        );
+        assert_eq!(dashboard, "Implementation Phase 2: Add the login dashboard");
+        assert_ne!(configure, dashboard);
+        assert_eq!(
+            phase_sort_key("Implementation Phase 2: Configure the build environment."),
+            Some(2)
+        );
+        assert_eq!(
+            phase_sort_key("Implementation Phase 2: Add the login dashboard."),
+            Some(2)
+        );
+        assert_eq!(
+            make_title("Step 1: Create the repository scaffold.", 0),
+            "Step 1: Create the repository scaffold"
+        );
+        assert_eq!(
+            make_title("Milestone 3: Verify the release build.", 0),
+            "Milestone 3: Verify the release build"
+        );
+    }
+
+    #[test]
+    fn make_title_preserves_literal_pipes_in_table_code_and_prose() {
+        assert_eq!(
+            make_title(
+                "| REQ-1 | The system SHALL support `foo \\| bar` pipelines | High |",
+                0
+            ),
+            "Support foo | bar pipelines"
+        );
+        assert_eq!(
+            make_title(
+                "| REQ-1 | The system SHALL support `foo | bar` pipelines | MUST |",
+                0
+            ),
+            "Support foo | bar pipelines"
+        );
+        assert_eq!(
+            make_title("The system SHALL support foo | bar pipelines.", 0),
+            "Support foo | bar pipelines"
+        );
+        assert_eq!(
+            make_title("The system SHALL support foo \\| bar pipelines.", 0),
+            "Support foo | bar pipelines"
+        );
+        assert_eq!(make_title("| Field | Value |", 0), "Field: Value");
     }
 
     #[test]
