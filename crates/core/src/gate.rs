@@ -354,12 +354,12 @@ fn push_environment_preflight_unmet(
         } else {
             EvidenceContext::Container
         };
-        match preflight.tool_for_context(&executable, context) {
+        match preflight.tool_for_context(executable, context) {
             None => unmet.push(format!(
                 "the canonical environment preflight covers the {label} suite executable `{executable}`"
             )),
             Some(tool) => {
-                if preflight.is_missing_for_context(&executable, context) && suite.runnable {
+                if preflight.is_missing_for_context(executable, context) && suite.runnable {
                     let detail = if tool.probe_command.trim().is_empty() {
                         "recorded unavailable".to_string()
                     } else {
@@ -372,7 +372,7 @@ fn push_environment_preflight_unmet(
                         "the {label} verification command is confirmed runnable in the execution environment (preflight: `{executable}` {detail})"
                     ));
                 }
-                if preflight.is_missing_for_context(&executable, context) && !suite.runnable {
+                if preflight.is_missing_for_context(executable, context) && !suite.runnable {
                     let detail = suite.evidence.trim();
                     if detail.is_empty() {
                         unmet.push(format!(

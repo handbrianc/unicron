@@ -227,9 +227,9 @@ fn entry_label(entry: &Value, index: usize) -> String {
     format!("#{index}")
 }
 
-fn parse_probe_source(
-    map: &Map<String, Value>,
-) -> Result<Option<(String, Option<i32>, Option<String>)>, String> {
+type ParsedProbeSource = (String, Option<i32>, Option<String>);
+
+fn parse_probe_source(map: &Map<String, Value>) -> Result<Option<ParsedProbeSource>, String> {
     let Some(command) = first_checked_text(map, &["command"])? else {
         return Ok(None);
     };
@@ -578,7 +578,7 @@ fn tool_name_matches(tool: &ProbedExecutable, requested: &str) -> bool {
     if name.split_whitespace().next() == Some(requested) {
         return true;
     }
-    command_executable(&tool.probe_command).as_deref() == Some(requested)
+    command_executable(&tool.probe_command) == Some(requested)
 }
 
 /// The canonical executable name to report for a tool entry, preferring its
@@ -1260,9 +1260,7 @@ pub const HOST_BRIDGE_SHIM_EXECUTABLES: &[&str] =
 
 /// Whether `executable` is one of the Dockerfile host-tool shims.
 pub fn is_verified_host_shim(executable: &str) -> bool {
-    HOST_BRIDGE_SHIM_EXECUTABLES
-        .iter()
-        .any(|shim| *shim == executable)
+    HOST_BRIDGE_SHIM_EXECUTABLES.contains(&executable)
 }
 
 /// Whether a planned command resolves to an installed Dockerfile host-tool
@@ -1304,10 +1302,10 @@ fn command_uses_host_exec_inner(command: &str, depth: u8) -> bool {
     if executable == "unicron" {
         return words.get(index + 1).copied() == Some("host-exec");
     }
-    if is_posix_shell(executable) {
-        if let Ok(Some(inner)) = shell_command_string(&words[index + 1..]) {
-            return command_uses_host_exec_inner(inner, depth + 1);
-        }
+    if is_posix_shell(executable)
+        && let Ok(Some(inner)) = shell_command_string(&words[index + 1..])
+    {
+        return command_uses_host_exec_inner(inner, depth + 1);
     }
     false
 }
@@ -1333,20 +1331,14 @@ mod tests {
         assert_eq!(preflight.schema, "1");
         assert!(preflight.is_available("cargo"));
         assert!(preflight.is_missing("playwright"));
+        assert_eq!(command_executable("cargo test --unit"), Some("cargo"));
+        assert_eq!(command_executable("CI=1 npx playwright test"), Some("npx"));
         assert_eq!(
-            command_executable("cargo test --unit").as_deref(),
+            command_executable("/usr/bin/cargo test --unit"),
             Some("cargo")
         );
         assert_eq!(
-            command_executable("CI=1 npx playwright test").as_deref(),
-            Some("npx")
-        );
-        assert_eq!(
-            command_executable("/usr/bin/cargo test --unit").as_deref(),
-            Some("cargo")
-        );
-        assert_eq!(
-            command_executable("\"/usr/local/bin/npx\" playwright test").as_deref(),
+            command_executable("\"/usr/local/bin/npx\" playwright test"),
             Some("npx")
         );
     }
@@ -2029,80 +2021,69 @@ mod tests {
 
     #[test]
     fn command_executable_unwraps_host_exec_env_and_shell_scripts() {
+        assert_eq!(command_executable("cargo test --unit"), Some("cargo"));
+        assert_eq!(command_executable("CI=1 npx playwright test"), Some("npx"));
         assert_eq!(
-            command_executable("cargo test --unit").as_deref(),
-            Some("cargo")
-        );
-        assert_eq!(
-            command_executable("CI=1 npx playwright test").as_deref(),
-            Some("npx")
-        );
-        assert_eq!(
-            command_executable("unicron host-exec cargo test --unit").as_deref(),
+            command_executable("unicron host-exec cargo test --unit"),
             Some("cargo")
         );
         // Compound shell syntax is rejected rather than checking only the
         // first executable.
-        assert_eq!(
-            command_executable("cargo test && node --test").as_deref(),
-            None
-        );
+        assert_eq!(command_executable("cargo test && node --test"), None);
         assert_eq!(
             command_executable(
                 "unicron host-exec sh -c 'cargo build && node --test tests/x.test.mjs'"
-            )
-            .as_deref(),
+            ),
             None
         );
         assert_eq!(
-            command_executable("unicron host-exec bash tests/e2e/run.sh").as_deref(),
+            command_executable("unicron host-exec bash tests/e2e/run.sh"),
             Some("bash")
         );
         assert_eq!(
-            command_executable("unicron host-exec bash -lc 'cargo test --all && node --test'")
-                .as_deref(),
+            command_executable("unicron host-exec bash -lc 'cargo test --all && node --test'"),
             None
         );
         assert_eq!(
-            command_executable("unicron host-exec bash -cl 'node --test tests/x.mjs'").as_deref(),
+            command_executable("unicron host-exec bash -cl 'node --test tests/x.mjs'"),
             Some("node")
         );
         assert_eq!(
-            command_executable("unicron host-exec env FOO=1 cargo test").as_deref(),
+            command_executable("unicron host-exec env FOO=1 cargo test"),
             Some("cargo")
         );
         assert_eq!(
-            command_executable("unicron host-exec node --test tests/x.test.mjs").as_deref(),
+            command_executable("unicron host-exec node --test tests/x.test.mjs"),
             Some("node")
         );
         assert_eq!(
-            command_executable("/usr/bin/env FOO=bar /usr/local/bin/cargo test").as_deref(),
+            command_executable("/usr/bin/env FOO=bar /usr/local/bin/cargo test"),
             Some("cargo")
         );
         assert_eq!(
-            command_executable("\"/opt/tools/node\" --test").as_deref(),
+            command_executable("\"/opt/tools/node\" --test"),
             Some("node")
         );
         assert_eq!(
-            command_executable("unicron host-exec sh -c 'node --test' && echo done").as_deref(),
+            command_executable("unicron host-exec sh -c 'node --test' && echo done"),
             None
         );
         assert_eq!(
-            command_executable("unicron host-exec sh -c 'node --test'").as_deref(),
+            command_executable("unicron host-exec sh -c 'node --test'"),
             Some("node")
         );
         assert_eq!(
-            command_executable("unicron host-exec CI=1 cargo test").as_deref(),
+            command_executable("unicron host-exec CI=1 cargo test"),
             None,
             "assignment directly after host-exec is passed as the host tool name"
         );
         assert_eq!(
-            command_executable("unicron host-exec env CI=1 cargo test").as_deref(),
+            command_executable("unicron host-exec env CI=1 cargo test"),
             Some("cargo"),
             "explicit env wrapper after host-exec stays valid"
         );
-        assert_eq!(command_executable("   ").as_deref(), None);
-        assert_eq!(command_executable("unicron host-exec").as_deref(), None);
+        assert_eq!(command_executable("   "), None);
+        assert_eq!(command_executable("unicron host-exec"), None);
     }
 
     #[test]
@@ -2116,21 +2097,21 @@ mod tests {
             "unicron host-exec Rust test",
         ] {
             assert_eq!(
-                command_executable(command).as_deref(),
+                command_executable(command),
                 None,
                 "host bridge rejects invalid tool name: {command}"
             );
         }
         assert_eq!(
-            command_executable("unicron host-exec cargo test").as_deref(),
+            command_executable("unicron host-exec cargo test"),
             Some("cargo")
         );
         assert_eq!(
-            command_executable("unicron host-exec env FOO=1 cargo test").as_deref(),
+            command_executable("unicron host-exec env FOO=1 cargo test"),
             Some("cargo")
         );
         assert_eq!(
-            command_executable("unicron host-exec env FOO=1 /usr/bin/cargo test").as_deref(),
+            command_executable("unicron host-exec env FOO=1 /usr/bin/cargo test"),
             Some("cargo"),
             "absolute executable passed as an env argument stays valid"
         );
