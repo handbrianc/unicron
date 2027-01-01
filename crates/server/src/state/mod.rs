@@ -28,7 +28,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use unicron_config::{
     Config, DEFAULT_OPENCODE_USERNAME, ENV_OPENCODE_PASSWORD, ENV_OPENCODE_SERVER_PASSWORD,
-    ENV_OPENCODE_USERNAME, SidecarLibrary,
+    ENV_OPENCODE_USERNAME, SidecarLibrary, opencode::ENV_HUMAN_CREDENTIALS,
 };
 use unicron_core::memory::{
     InMemoryEscalationStore, InMemoryFactoryStateStore, InMemorySessionGateway,
@@ -158,12 +158,12 @@ impl HumanActionAuth {
     /// Parses `UNICRON_HUMAN_CREDENTIALS` (`actor=credential,...`). Missing or
     /// blank means no human actions are authorized (fail closed).
     pub fn from_env() -> Result<Self, String> {
-        let raw = match std::env::var("UNICRON_HUMAN_CREDENTIALS") {
+        let raw = match std::env::var(ENV_HUMAN_CREDENTIALS) {
             Ok(raw) if !raw.trim().is_empty() => raw,
             Ok(_) => return Ok(Self::default()),
             Err(std::env::VarError::NotPresent) => return Ok(Self::default()),
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err("UNICRON_HUMAN_CREDENTIALS must be valid UTF-8".to_string());
+                return Err(format!("{ENV_HUMAN_CREDENTIALS} must be valid UTF-8"));
             }
         };
         let auth = Self::default();
@@ -173,17 +173,16 @@ impl HumanActionAuth {
                 continue;
             }
             let Some((actor, credential)) = entry.split_once('=') else {
-                return Err(
-                    "UNICRON_HUMAN_CREDENTIALS entries must use `actor=credential`".to_string(),
-                );
+                return Err(format!(
+                    "{ENV_HUMAN_CREDENTIALS} entries must use `actor=credential`"
+                ));
             };
             let actor = actor.trim();
             let credential = credential.trim();
             if actor.is_empty() || credential.len() < 16 {
-                return Err(
-                    "UNICRON_HUMAN_CREDENTIALS requires a non-empty actor and a credential of at least 16 characters"
-                        .to_string(),
-                );
+                return Err(format!(
+                    "{ENV_HUMAN_CREDENTIALS} requires a non-empty actor and a credential of at least 16 characters"
+                ));
             }
             auth.grant(actor, credential);
         }

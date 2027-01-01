@@ -1929,9 +1929,17 @@ pub struct SharedWorkGate(Arc<dyn WorkGate>);
 /// waiting writer from starving behind an endless stream of artifact steps.
 /// Trigger processing waits for its turn instead of acknowledging-and-dropping
 /// on a busy project.
+///
+/// Artifact steps share the project read lock across different changes, but
+/// tickets naming the same change id must not rewrite the same proposal,
+/// verification plan, or preflight concurrently. An exclusive per-change
+/// mutex (keyed by canonical project path plus change scope) is layered inside
+/// the shared lane so same-change artifact steps serialize while independent
+/// changes still run concurrently.
 #[derive(Default)]
 pub struct ProjectStepLocks {
     locks: std::sync::Mutex<HashMap<PathBuf, Arc<ProjectLock>>>,
+    change_locks: std::sync::Mutex<HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Default)]
@@ -1942,12 +1950,16 @@ struct ProjectLock {
     memory: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// The project-step guard held for a role step: shared for artifact-only roles,
-/// exclusive for mutating roles. The guard fields are RAII-held; only the enum
-/// itself is read.
+/// The project-step guard held for a role step: shared for artifact-only roles
+/// (plus the exclusive per-change guard for that change scope), exclusive for
+/// mutating roles. The guard fields are RAII-held; only the enum itself is
+/// read.
 #[allow(dead_code)]
 enum ProjectStepGuard {
-    Shared(tokio::sync::OwnedRwLockReadGuard<()>),
+    Shared {
+        _project: tokio::sync::OwnedRwLockReadGuard<()>,
+        _change: tokio::sync::OwnedMutexGuard<()>,
+    },
     Exclusive(tokio::sync::OwnedRwLockWriteGuard<()>),
 }
 
@@ -1975,6 +1987,22 @@ impl ProjectStepLocks {
         locks
             .entry(key)
             .or_insert_with(|| Arc::new(ProjectLock::default()))
+            .clone()
+    }
+
+    fn change_lock_entry(
+        &self,
+        project_root: &Path,
+        change_scope: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let key = (project_lock_key(project_root), change_scope.to_string());
+        let mut locks = self
+            .change_locks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        locks
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
 
@@ -2015,6 +2043,34 @@ impl ProjectStepLocks {
             .clone()
             .read_owned()
             .await
+    }
+
+    /// Acquire the exclusive per-change guard inside the shared project lane.
+    /// Two artifact steps for the same project and change scope serialize;
+    /// steps for different change scopes proceed independently.
+    pub async fn lock_change_exclusive(
+        &self,
+        project_root: &Path,
+        change_scope: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.change_lock_entry(project_root, change_scope)
+            .lock_owned()
+            .await
+    }
+
+    /// Acquire the full artifact-step guard: the shared project read lock
+    /// followed by the exclusive per-change guard for `change_scope`.
+    pub async fn lock_artifact_step(
+        &self,
+        project_root: &Path,
+        change_scope: &str,
+    ) -> (
+        tokio::sync::OwnedRwLockReadGuard<()>,
+        tokio::sync::OwnedMutexGuard<()>,
+    ) {
+        let project = self.lock_project_shared(project_root).await;
+        let change = self.lock_change_exclusive(project_root, change_scope).await;
+        (project, change)
     }
 
     /// Serialize `.unicron` memory/lookup materialization writes for one
@@ -2428,16 +2484,33 @@ where
         // admission. Waiting in the fair lock queue keeps the trigger instead
         // of acknowledging-and-dropping it on a busy project.
         let locked_root = self.root_for(&ticket);
+        let locked_change = ticket.openspec.as_ref().map(|link| link.change_id.clone());
         let _step_lock = match locked_root.as_deref() {
             Some(root) => Some(if role_uses_shared_project_lock(role) {
-                ProjectStepGuard::Shared(self.step_locks.lock_project_shared(root).await)
+                // A ticket with an explicit or reserved change id gets an
+                // exclusive per-change guard inside the shared project lane;
+                // tickets without a linked change scope by ticket id so they
+                // cannot serialize unrelated artifact work.
+                let change_scope = match &locked_change {
+                    Some(change_id) => format!("change:{change_id}"),
+                    None => format!("ticket:{}", ticket.id),
+                };
+                let (project, change) = self
+                    .step_locks
+                    .lock_artifact_step(root, &change_scope)
+                    .await;
+                ProjectStepGuard::Shared {
+                    _project: project,
+                    _change: change,
+                }
             } else {
                 ProjectStepGuard::Exclusive(self.step_locks.lock_project_exclusive(root).await)
             }),
             None => None,
         };
         // Re-check after waiting: the ticket may have advanced, been blocked,
-        // or changed project while this trigger queued for its lock turn.
+        // or changed project/change scope while this trigger queued for its
+        // lock turn.
         let Some(fresh) = self.repo.get(trigger.ticket_id).await? else {
             warn!(ticket = %trigger.ticket_id, "ticket vanished while waiting for the project lock; dropping the trigger");
             return Ok(());
@@ -2457,6 +2530,15 @@ where
             debug!(
                 ticket = %fresh.id,
                 "ticket project changed while waiting for the project lock; skipping"
+            );
+            return Ok(());
+        }
+        if locked_root.as_deref().is_some()
+            && locked_change != fresh.openspec.as_ref().map(|link| link.change_id.clone())
+        {
+            debug!(
+                ticket = %fresh.id,
+                "ticket change scope changed while waiting for the artifact lock; skipping"
             );
             return Ok(());
         }
@@ -12533,6 +12615,250 @@ mod tests {
             .expect("writer acquires after readers drain")
             .expect("writer task");
         assert!(locks.try_lock_project(dir.path()).is_none());
+    }
+
+    #[tokio::test]
+    async fn artifact_roles_share_project_lock_for_different_changes_but_serialize_same_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let locks = Arc::new(ProjectStepLocks::new());
+        let first = locks.lock_artifact_step(dir.path(), "change-a").await;
+
+        let same_change = locks.lock_artifact_step(dir.path(), "change-a");
+        tokio::pin!(same_change);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut same_change)
+                .await
+                .is_err(),
+            "same-change artifact steps must wait instead of overlapping"
+        );
+        let different_change = tokio::time::timeout(
+            Duration::from_millis(250),
+            locks.lock_artifact_step(dir.path(), "change-b"),
+        )
+        .await
+        .expect("different-change artifact steps share the project lane concurrently");
+
+        drop(first);
+        let same = tokio::time::timeout(Duration::from_secs(2), same_change)
+            .await
+            .expect("same-change step proceeds once the first guard releases");
+        drop(same);
+        drop(different_change);
+
+        let canonical = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let cross_alias_scope = locks.lock_change_exclusive(&canonical, "change-a").await;
+        let same_scope_via_alias = locks.lock_change_exclusive(dir.path(), "change-a");
+        tokio::pin!(same_scope_via_alias);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut same_scope_via_alias)
+                .await
+                .is_err(),
+            "canonical and alias paths share the same per-change lock"
+        );
+        drop(cross_alias_scope);
+        tokio::time::timeout(Duration::from_secs(1), same_scope_via_alias)
+            .await
+            .expect("per-change lock reacquires after release");
+    }
+
+    #[tokio::test]
+    async fn artifact_roles_share_project_lock_end_to_end_but_same_change_steps_serialize() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::mpsc;
+
+        struct BlockingArtifactGateway {
+            inner: StubSessionGateway,
+            roles: Mutex<HashMap<String, ActorRole>>,
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            entered_tx: mpsc::UnboundedSender<()>,
+            released_rx: watch::Receiver<bool>,
+        }
+
+        impl SessionGateway for BlockingArtifactGateway {
+            async fn open(&self, request: SessionRequest) -> Result<SessionHandle, GatewayError> {
+                let handle = self.inner.open(request.clone()).await?;
+                self.roles
+                    .lock()
+                    .unwrap()
+                    .insert(handle.session_id.clone(), request.role);
+                Ok(handle)
+            }
+
+            async fn send_prompt_without_tools(
+                &self,
+                session_id: &str,
+                prompt: String,
+            ) -> Result<(), GatewayError> {
+                let role = self.roles.lock().unwrap().get(session_id).copied();
+                if role.is_some_and(role_uses_shared_project_lock) {
+                    let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_active.fetch_max(active, Ordering::SeqCst);
+                    let _ = self.entered_tx.send(());
+                    let mut released = self.released_rx.clone();
+                    while !*released.borrow_and_update() {
+                        if released.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    self.active.fetch_sub(1, Ordering::SeqCst);
+                }
+                self.inner
+                    .send_prompt_without_tools(session_id, prompt)
+                    .await
+            }
+
+            async fn send_prompt(
+                &self,
+                session_id: &str,
+                prompt: String,
+            ) -> Result<(), GatewayError> {
+                self.inner.send_prompt(session_id, prompt).await
+            }
+
+            async fn switch_model(
+                &self,
+                session_id: &str,
+                model: &str,
+            ) -> Result<(), GatewayError> {
+                self.inner.switch_model(session_id, model).await
+            }
+
+            async fn transcript(
+                &self,
+                session_id: &str,
+            ) -> Result<Vec<TranscriptEntry>, GatewayError> {
+                self.inner.transcript(session_id).await
+            }
+
+            async fn close(&self, session_id: &str) -> Result<(), GatewayError> {
+                self.inner.close(session_id).await
+            }
+        }
+
+        async fn exercise(same_change: bool) -> (usize, Vec<ActorRole>) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+            let (released_tx, released_rx) = watch::channel(false);
+            let gateway = BlockingArtifactGateway {
+                inner: StubSessionGateway::new(),
+                roles: Mutex::new(HashMap::new()),
+                active: AtomicUsize::new(0),
+                max_active: AtomicUsize::new(0),
+                entered_tx,
+                released_rx,
+            };
+            let runner = Arc::new(RoleRunner::new(
+                InMemoryWorkQueue::new(),
+                InMemoryTicketRepository::new(),
+                gateway,
+                CollectorFanout::new(),
+                RoleModels::from_config(&config()).expect("models resolve"),
+                RunnerOptions {
+                    factory_root: Some(dir.path().to_path_buf()),
+                    proof_verifier: Some(fake_verified_proof),
+                    lifecycle: passing_lifecycle_option(),
+                    ..RunnerOptions::default()
+                },
+            ));
+            let root = dir.path().to_string_lossy().into_owned();
+
+            let mut planner = Ticket::new("planner ticket");
+            planner.project = Some(root.clone());
+            planner.openspec = Some(OpenSpecLink {
+                change_id: "shared-change".to_string(),
+                proposal: None,
+                supplemental_docs: Vec::new(),
+            });
+            let planner_id = planner.id;
+            runner.repo().save(&mut planner).await.unwrap();
+
+            let mut gatekeeper = ticket_in(Status::Proposed);
+            gatekeeper.project = Some(root);
+            gatekeeper.openspec = Some(OpenSpecLink {
+                change_id: if same_change {
+                    "shared-change"
+                } else {
+                    "other-change"
+                }
+                .to_string(),
+                proposal: Some("INVEST: add login".to_string()),
+                supplemental_docs: Vec::new(),
+            });
+            let gatekeeper_id = gatekeeper.id;
+            runner.repo().save(&mut gatekeeper).await.unwrap();
+
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(planner_id, Status::Idea))
+                .await
+                .unwrap();
+            let first_runner = Arc::clone(&runner);
+            let first = tokio::spawn(async move { first_runner.run_once().await });
+
+            tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+                .await
+                .expect("first artifact step enters its session")
+                .expect("entry signal");
+
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(gatekeeper_id, Status::Proposed))
+                .await
+                .unwrap();
+            let second_runner = Arc::clone(&runner);
+            let second = tokio::spawn(async move { second_runner.run_once().await });
+
+            if same_change {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(150), entered_rx.recv())
+                        .await
+                        .is_err(),
+                    "second same-change artifact step must not start while the first holds the lock"
+                );
+            } else {
+                tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+                    .await
+                    .expect("different-change artifact step enters concurrently")
+                    .expect("entry signal");
+            }
+
+            released_tx.send(true).expect("release sessions");
+            first.await.unwrap().expect("first trigger");
+            second.await.unwrap().expect("second trigger");
+
+            if !same_change {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), entered_rx.recv())
+                        .await
+                        .is_err(),
+                    "only the two artifact steps were expected"
+                );
+            }
+
+            let max_active = runner.gateway().max_active.load(Ordering::SeqCst);
+            let order = runner
+                .gateway()
+                .roles
+                .lock()
+                .unwrap()
+                .values()
+                .copied()
+                .collect();
+            (max_active, order)
+        }
+
+        let (same_max, _) = exercise(true).await;
+        assert_eq!(
+            same_max, 1,
+            "planner and gatekeeper for the same change must never overlap"
+        );
+
+        let (different_max, _) = exercise(false).await;
+        assert_eq!(
+            different_max, 2,
+            "planner and gatekeeper for different changes share the project lane"
+        );
     }
 
     #[tokio::test]

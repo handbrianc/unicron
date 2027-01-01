@@ -923,8 +923,23 @@ impl LocalHostOperator {
         manager: &str,
         args: &[String],
     ) -> Option<(bool, String, String)> {
+        self.query_command_with_timeout(program, manager, args, CATALOG_QUERY_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::query_command`] with an explicit deadline so tests can verify
+    /// that a timed-out probe also terminates its child process instead of
+    /// leaving it running in the background.
+    async fn query_command_with_timeout(
+        &self,
+        program: &Path,
+        manager: &str,
+        args: &[String],
+        timeout: Duration,
+    ) -> Option<(bool, String, String)> {
         let mut command = host_command(program);
         command
+            .kill_on_drop(true)
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -948,7 +963,7 @@ impl LocalHostOperator {
             }
             _ => {}
         }
-        match tokio::time::timeout(CATALOG_QUERY_TIMEOUT, command.output()).await {
+        match tokio::time::timeout(timeout, command.output()).await {
             Ok(Ok(output)) => Some((
                 output.status.success(),
                 String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -1097,6 +1112,30 @@ impl LocalHostOperator {
         )
     }
 
+    /// Resolve npm's configured global prefix (`npm prefix -g`). A failed or
+    /// empty query is treated as unknown rather than assumed writable.
+    #[cfg(unix)]
+    async fn npm_global_prefix(&self, npm_path: &Path) -> Option<PathBuf> {
+        let args = vec!["prefix".to_string(), "-g".to_string()];
+        let Some((true, stdout, _)) = self.query_command(npm_path, "npm", &args).await else {
+            return None;
+        };
+        let prefix = stdout.trim();
+        (!prefix.is_empty()).then(|| PathBuf::from(prefix))
+    }
+
+    /// Whether `npm install -g` can write to npm's configured global prefix
+    /// without elevation. Unknown prefix state fails closed toward the
+    /// approval/sudo path instead of attempting an install that would fail
+    /// with EACCES.
+    #[cfg(unix)]
+    async fn npm_prefix_is_writable(&self, npm_path: &Path) -> bool {
+        match self.npm_global_prefix(npm_path).await {
+            Some(prefix) => npm_prefix_is_writable(&prefix),
+            None => false,
+        }
+    }
+
     async fn compute_plan(&self, tool: &str) -> Result<HostToolInstallRequest, String> {
         let os_manager = self.detect_package_manager();
         let mut checked: Vec<String> = Vec::new();
@@ -1109,7 +1148,8 @@ impl LocalHostOperator {
                 {
                     let packages = vec![candidate.to_string()];
                     let argv = manager_argv(manager_name, &packages);
-                    let elevation = manager_elevation(self, manager_name).await;
+                    let elevation =
+                        manager_elevation(self, manager_name, manager_path.as_path()).await;
                     let install_command =
                         display_install_command(elevation.sudo_required, manager_name, &argv);
                     return Ok(HostToolInstallRequest {
@@ -1161,22 +1201,28 @@ impl LocalHostOperator {
             if self.npm_package_exists(&npm_path, package).await {
                 let packages = vec![package.to_string()];
                 let argv = manager_argv("npm", &packages);
-                let install_command = display_install_command(false, "npm", &argv);
-                let reason = fallback_reason(
+                let elevation = manager_elevation(self, "npm", npm_path.as_path()).await;
+                let install_command =
+                    display_install_command(elevation.sudo_required, "npm", &argv);
+                let fallback = fallback_reason(
                     tool,
                     os_manager.as_ref().map(|(manager, _)| *manager),
                     &checked,
                     "npm",
                     package,
                 );
+                let reason = match elevation.reason {
+                    Some(elevation_reason) => Some(format!("{fallback}; {elevation_reason}")),
+                    None => Some(fallback),
+                };
                 return Ok(HostToolInstallRequest {
                     tool: tool.to_string(),
                     package_manager: "npm".to_string(),
                     packages,
                     install_command,
-                    requires_approval: false,
-                    sudo_required: false,
-                    reason: Some(reason),
+                    requires_approval: elevation.requires_approval,
+                    sudo_required: elevation.sudo_required,
+                    reason,
                 });
             }
             checked.push(format!("npm:{package}"));
@@ -1228,7 +1274,7 @@ impl LocalHostOperator {
             validate_package_name(package)?;
         }
         let argv = manager_argv(&manager_name, &packages);
-        let elevation = manager_elevation(self, &manager_name).await;
+        let elevation = manager_elevation(self, &manager_name, manager_path.as_path()).await;
         let secret = password.filter(|value| !value.is_empty());
         let command_display =
             display_install_command(elevation.sudo_required, &manager_name, &argv);
@@ -1341,65 +1387,158 @@ struct ManagerElevation {
     reason: Option<String>,
 }
 
+/// Probe whether `path` (or its nearest existing ancestor) can be created in
+/// by the current process. A write probe reflects effective uid/gid, ACLs, and
+/// read-only mounts, unlike inspecting permission bits alone.
 #[cfg(unix)]
-async fn manager_elevation(operator: &LocalHostOperator, manager: &str) -> ManagerElevation {
-    if manager == "cargo" || manager == "npm" {
+fn directory_is_writable(path: &Path) -> bool {
+    let mut candidate = path.to_path_buf();
+    loop {
+        match std::fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_dir() => {
+                for attempt in 0..8 {
+                    let probe = candidate.join(format!(
+                        ".unicron-write-probe-{}-{attempt}",
+                        std::process::id()
+                    ));
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&probe)
+                    {
+                        Ok(_) => {
+                            let _ = std::fs::remove_file(&probe);
+                            return true;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(_) => return false,
+                    }
+                }
+                return false;
+            }
+            Ok(_) => return false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match candidate.parent() {
+                    Some(parent) if parent != candidate => candidate = parent.to_path_buf(),
+                    _ => return false,
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Whether npm's global prefix (and its global `lib/node_modules` directory
+/// when present) is writable by the current user.
+#[cfg(unix)]
+fn npm_prefix_is_writable(prefix: &Path) -> bool {
+    if !directory_is_writable(prefix) {
+        return false;
+    }
+    let global_modules = prefix.join("lib").join("node_modules");
+    match std::fs::metadata(&global_modules) {
+        Ok(metadata) if metadata.is_dir() => directory_is_writable(&global_modules),
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(unix)]
+async fn sudo_elevation(operator: &LocalHostOperator, reason: Option<String>) -> ManagerElevation {
+    if host_uid() == 0 {
         return ManagerElevation {
             sudo_required: false,
             requires_approval: false,
             reason: None,
         };
     }
-    if manager == "brew" {
-        if host_uid() == 0 {
-            ManagerElevation {
-                sudo_required: false,
-                requires_approval: true,
-                reason: Some(
-                    "Homebrew must not run as root; run the host bridge as a regular user"
-                        .to_string(),
+    match operator.resolve_executable("sudo") {
+        Some(sudo) if sudo_passwordless(&sudo).await => ManagerElevation {
+            sudo_required: true,
+            requires_approval: false,
+            reason,
+        },
+        Some(_) => ManagerElevation {
+            sudo_required: true,
+            requires_approval: true,
+            reason,
+        },
+        None => ManagerElevation {
+            sudo_required: true,
+            requires_approval: true,
+            reason: Some(match reason {
+                Some(reason) => format!(
+                    "{reason}; sudo was not found on the host PATH; install the package \
+                     manually or run the host bridge as root"
                 ),
-            }
-        } else {
-            ManagerElevation {
-                sudo_required: false,
-                requires_approval: false,
-                reason: None,
-            }
-        }
-    } else if host_uid() == 0 {
-        ManagerElevation {
+                None => "sudo was not found on the host PATH; install the package manually or \
+                         run the host bridge as root"
+                    .to_string(),
+            }),
+        },
+    }
+}
+
+#[cfg(unix)]
+async fn manager_elevation(
+    operator: &LocalHostOperator,
+    manager: &str,
+    manager_path: &Path,
+) -> ManagerElevation {
+    match manager {
+        "cargo" => ManagerElevation {
             sudo_required: false,
             requires_approval: false,
             reason: None,
+        },
+        "npm" => {
+            if host_uid() == 0 || operator.npm_prefix_is_writable(manager_path).await {
+                ManagerElevation {
+                    sudo_required: false,
+                    requires_approval: false,
+                    reason: None,
+                }
+            } else {
+                sudo_elevation(
+                    operator,
+                    Some(
+                        "the npm global prefix is not writable by the current user; approve a \
+                         sudo install or configure npm to use a user-owned prefix"
+                            .to_string(),
+                    ),
+                )
+                .await
+            }
         }
-    } else {
-        match operator.resolve_executable("sudo") {
-            Some(sudo) if sudo_passwordless(&sudo).await => ManagerElevation {
-                sudo_required: true,
-                requires_approval: false,
-                reason: None,
-            },
-            Some(_) => ManagerElevation {
-                sudo_required: true,
-                requires_approval: true,
-                reason: None,
-            },
-            None => ManagerElevation {
-                sudo_required: true,
-                requires_approval: true,
-                reason: Some(
-                    "sudo was not found on the host PATH; install the package manually or run \
-                     the host bridge as root"
-                        .to_string(),
-                ),
-            },
+        "brew" => {
+            if host_uid() == 0 {
+                ManagerElevation {
+                    sudo_required: false,
+                    requires_approval: true,
+                    reason: Some(
+                        "Homebrew must not run as root; run the host bridge as a regular user"
+                            .to_string(),
+                    ),
+                }
+            } else {
+                ManagerElevation {
+                    sudo_required: false,
+                    requires_approval: false,
+                    reason: None,
+                }
+            }
         }
+        _ => sudo_elevation(operator, None).await,
     }
 }
 
 #[cfg(not(unix))]
-async fn manager_elevation(_operator: &LocalHostOperator, manager: &str) -> ManagerElevation {
+async fn manager_elevation(
+    _operator: &LocalHostOperator,
+    manager: &str,
+    _manager_path: &Path,
+) -> ManagerElevation {
     if manager == "cargo" || manager == "npm" {
         return ManagerElevation {
             sudo_required: false,
@@ -2318,6 +2457,7 @@ fn host_uid() -> u32 {
 async fn sudo_passwordless(sudo: &Path) -> bool {
     let mut command = Command::new(sudo);
     command
+        .kill_on_drop(true)
         .args(["-n", "true"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2926,6 +3066,52 @@ mod tests {
         assert!(bounded.contains("[output truncated at 8000 chars]"));
         assert!(bounded.chars().count() < OUTPUT_LIMIT_CHARS + 100);
         assert_eq!(bound_output("short".to_string()), "short");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timed_out_catalog_query_terminates_the_child_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let script = format!(
+            "#!/bin/sh\n\
+             echo $$ > '{}'\n\
+             exec sleep 30\n",
+            pid_file.display()
+        );
+        let program = write_executable(dir.path(), "stalled-catalog", &script);
+        let operator = LocalHostOperator::new();
+
+        let result = operator
+            .query_command_with_timeout(&program, "apt-get", &[], Duration::from_millis(500))
+            .await;
+        assert!(result.is_none(), "timed-out query reports None");
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("stalled child recorded its pid")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let alive = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => {
+                    let state = stat
+                        .rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.split_whitespace().next());
+                    !matches!(state, Some("Z") | Some("X"))
+                }
+                Err(_) => false,
+            };
+            if !alive {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed-out catalog child {pid} is still running after drop"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[cfg(unix)]
@@ -3817,21 +4003,27 @@ EOF\n\
     #[tokio::test]
     async fn npm_fallback_is_verified_after_apt_candidates_fail() {
         let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("npm-prefix");
+        std::fs::create_dir_all(&prefix).unwrap();
         write_executable(
             dir.path(),
             "apt-get",
             "#!/bin/sh\necho 'E: Unable to locate package' >&2\nexit 100\n",
         );
-        write_executable(
-            dir.path(),
-            "npm",
+        let npm_script = format!(
             "#!/bin/sh\n\
              if [ \"$1\" = \"view\" ]; then\n\
                echo '1.66.1'\n\
                exit 0\n\
              fi\n\
+             if [ \"$1\" = \"prefix\" ]; then\n\
+               echo '{}'\n\
+               exit 0\n\
+             fi\n\
              exit 1\n",
+            prefix.display()
         );
+        write_executable(dir.path(), "npm", &npm_script);
         let operator = LocalHostOperator::new()
             .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
 
@@ -3849,6 +4041,100 @@ EOF\n\
         let reason = plan.reason.expect("reason");
         assert!(reason.contains("apt-get"), "{reason}");
         assert!(reason.contains("npm"), "{reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn npm_prefix_writability_probe_reflects_directory_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            directory_is_writable(dir.path()),
+            "a fresh temporary directory is writable"
+        );
+        let nested = dir.path().join("not-yet-created").join("npm-prefix");
+        assert!(
+            directory_is_writable(&nested),
+            "a missing prefix under a writable ancestor can be created"
+        );
+
+        let readonly = dir.path().join("readonly");
+        std::fs::create_dir_all(&readonly).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if host_uid() == 0 {
+            // Root bypasses mode bits, so the writable probe is expected to
+            // succeed; permissions-based regression coverage needs non-root.
+            assert!(directory_is_writable(&readonly));
+        } else {
+            assert!(
+                !directory_is_writable(&readonly),
+                "a read-only directory is not writable"
+            );
+            assert!(!npm_prefix_is_writable(&readonly));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn npm_unwritable_prefix_plans_approval_gated_sudo_install() {
+        if host_uid() == 0 {
+            eprintln!("skipping: root can write every npm prefix");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("root-owned-prefix");
+        std::fs::create_dir_all(&prefix).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let npm_script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"view\" ]; then\n\
+               echo '1.66.1'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"prefix\" ]; then\n\
+               echo '{}'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            prefix.display()
+        );
+        write_executable(dir.path(), "npm", &npm_script);
+        let operator = LocalHostOperator::new()
+            .with_path_override(vec![dir.path().to_string_lossy().into_owned()]);
+
+        let plan = operator
+            .probe("playwright")
+            .await
+            .unwrap()
+            .plan
+            .expect("npm fallback plan");
+        assert_eq!(plan.package_manager, "npm");
+        assert_eq!(plan.install_command, "sudo npm install -g playwright");
+        assert!(plan.sudo_required);
+        assert!(
+            plan.requires_approval,
+            "without sudo on PATH the unwritable npm prefix must require approval instead of failing with EACCES"
+        );
+        let reason = plan.reason.expect("reason");
+        assert!(reason.contains("npm global prefix"), "{reason}");
+        assert!(reason.contains("not writable"), "{reason}");
+
+        // Passwordless sudo still elevates the npm install but skips the
+        // interactive approval step, matching the other package managers.
+        write_executable(dir.path(), "sudo", fake_sudo_passwordless());
+        let passwordless_plan = operator
+            .probe("playwright")
+            .await
+            .unwrap()
+            .plan
+            .expect("npm fallback plan");
+        assert!(passwordless_plan.sudo_required);
+        assert!(!passwordless_plan.requires_approval);
+        assert_eq!(
+            passwordless_plan.install_command,
+            "sudo npm install -g playwright"
+        );
     }
 
     #[cfg(unix)]

@@ -349,15 +349,286 @@ impl EnvironmentPreflight {
     }
 }
 
-/// Extracts the executable basename from a planned suite command, skipping
-/// leading `VAR=value` assignments.
+/// Extracts the executable basename from a planned suite command.
+///
+/// Supports leading `VAR=value` assignments and common wrappers (`env
+/// VAR=value ...`, `unicron host-exec <tool> ...`, and shell `sh -c`/`bash
+/// -lc` invocations) by resolving the actual command executable. Compound
+/// shell syntax (`&&`, `||`, `;`, `|`, background `&`, subshells, command
+/// substitution, or multiple lines) is rejected (`None`) rather than silently
+/// checking only its first executable; the Definition of Ready gate therefore
+/// refuses such plans as malformed/unsupported instead of accepting a command
+/// whose later toolchain was never verified.
 pub fn command_executable(command: &str) -> Option<&str> {
-    command
-        .split_whitespace()
-        .find(|token| !token.contains('='))
-        .map(|token| token.trim_matches(|ch| matches!(ch, '"' | '\'' | '`')))
-        .map(|token| token.rsplit(['/', '\\']).next().unwrap_or(token))
-        .filter(|token| !token.is_empty())
+    parse_command_executable(command.trim(), 0)
+}
+
+fn parse_command_executable(command: &str, depth: u8) -> Option<&str> {
+    if depth > 8 {
+        return None;
+    }
+    let command = command.trim();
+    if command.is_empty() {
+        return None;
+    }
+    let words = parse_shell_words(command)?;
+    resolve_command_executable(&words, depth)
+}
+
+fn resolve_command_executable<'a>(words: &[&'a str], depth: u8) -> Option<&'a str> {
+    if depth > 8 {
+        return None;
+    }
+    let mut index = 0;
+    while index < words.len() && is_shell_assignment(words[index]) {
+        index += 1;
+    }
+    if index >= words.len() {
+        return None;
+    }
+    let first_base = executable_basename(words[index]);
+    if first_base.is_empty() {
+        return None;
+    }
+    if first_base == "env" {
+        let mut rest_index = index + 1;
+        while rest_index < words.len() {
+            let word = words[rest_index];
+            if word == "--" {
+                rest_index += 1;
+                break;
+            }
+            if word.starts_with("--") {
+                if matches!(
+                    word,
+                    "--unset"
+                        | "--chdir"
+                        | "--block-signal"
+                        | "--default-signal"
+                        | "--ignore-signal"
+                        | "--split-string"
+                ) {
+                    rest_index += 2;
+                } else {
+                    rest_index += 1;
+                }
+                continue;
+            }
+            if word.starts_with('-') && word.len() > 1 {
+                if word == "-u" || word == "-C" {
+                    rest_index += 2;
+                } else {
+                    rest_index += 1;
+                }
+                continue;
+            }
+            if is_shell_assignment(word) {
+                rest_index += 1;
+                continue;
+            }
+            break;
+        }
+        if rest_index >= words.len() {
+            return None;
+        }
+        return resolve_command_executable(&words[rest_index..], depth + 1);
+    }
+    if first_base == "unicron" {
+        let rest = &words[index + 1..];
+        if rest.first().copied() == Some("host-exec") {
+            let mut rest = &rest[1..];
+            if rest.first().copied() == Some("--") {
+                rest = &rest[1..];
+            }
+            return resolve_command_executable(rest, depth + 1);
+        }
+        return Some(first_base);
+    }
+    if is_posix_shell(first_base) {
+        return match shell_command_string(&words[index + 1..]) {
+            Ok(Some(inner)) => parse_command_executable(inner, depth + 1),
+            Ok(None) => Some(first_base),
+            Err(()) => None,
+        };
+    }
+    Some(first_base)
+}
+
+fn executable_basename(word: &str) -> &str {
+    word.rsplit(['/', '\\']).next().unwrap_or(word)
+}
+
+fn is_shell_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+fn is_posix_shell(name: &str) -> bool {
+    matches!(
+        name,
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" | "fish"
+    )
+}
+
+/// Extract the command string passed to `shell -c`/`-lc` style options.
+/// `Ok(None)` means the shell invocation runs a script file rather than a
+/// command string; `Err(())` means `-c` was present without its argument.
+fn shell_command_string<'a>(args: &[&'a str]) -> Result<Option<&'a str>, ()> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        if arg == "--" || arg == "-" || !arg.starts_with('-') {
+            return Ok(None);
+        }
+        if arg.starts_with("--") {
+            index += 1;
+            continue;
+        }
+        let options = &arg[1..];
+        if options.contains('c') {
+            return match args.get(index + 1) {
+                Some(inner) => Ok(Some(*inner)),
+                None => Err(()),
+            };
+        }
+        if options == "o" || options == "O" {
+            if index + 1 >= args.len() {
+                return Err(());
+            }
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(None)
+}
+
+/// Split a simple command into shell words. Returns `None` for compound shell
+/// syntax (separators, pipelines, subshells, command substitution), multiple
+/// lines, or unbalanced quoting so callers refuse rather than validate only a
+/// prefix of the command. Redirection tokens are kept as ordinary words.
+fn parse_shell_words(input: &str) -> Option<Vec<&str>> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut words = Vec::new();
+    let mut index = 0;
+    while index < len {
+        let byte = bytes[index];
+        if matches!(byte, b' ' | b'\t' | b'\r') {
+            index += 1;
+            continue;
+        }
+        if byte == b'\n' {
+            return None;
+        }
+        if matches!(byte, b';' | b'|' | b'(' | b')' | b'`' | b'&') {
+            return None;
+        }
+        if byte == b'$' && bytes.get(index + 1) == Some(&b'(') {
+            return None;
+        }
+        let word_start = index;
+        let first_char_quote = matches!(byte, b'\'' | b'"');
+        let mut quote: Option<u8> = None;
+        let mut outside_quote_chars = !first_char_quote;
+        let mut closing_quote_index: Option<usize> = None;
+        while index < len {
+            let byte = bytes[index];
+            match quote {
+                Some(b'\'') => {
+                    if byte == b'\'' {
+                        quote = None;
+                        closing_quote_index = Some(index);
+                        index += 1;
+                    } else {
+                        index += 1;
+                    }
+                }
+                Some(b'"') => {
+                    if byte == b'\\' {
+                        if index + 1 >= len {
+                            return None;
+                        }
+                        index += 2;
+                    } else if byte == b'"' {
+                        quote = None;
+                        closing_quote_index = Some(index);
+                        index += 1;
+                    } else if byte == b'`' || (byte == b'$' && bytes.get(index + 1) == Some(&b'('))
+                    {
+                        return None;
+                    } else {
+                        index += 1;
+                    }
+                }
+                Some(_) => return None,
+                None => {
+                    if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+                        break;
+                    }
+                    if matches!(byte, b';' | b'|' | b'(' | b')' | b'`') {
+                        break;
+                    }
+                    if byte == b'&' {
+                        let previous = if index > word_start {
+                            Some(bytes[index - 1])
+                        } else {
+                            None
+                        };
+                        let next = bytes.get(index + 1).copied();
+                        if previous == Some(b'>') || next == Some(b'>') {
+                            index += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if byte == b'$' && bytes.get(index + 1) == Some(&b'(') {
+                        return None;
+                    }
+                    if byte == b'\\' {
+                        if index + 1 >= len {
+                            return None;
+                        }
+                        if index > word_start || closing_quote_index.is_some() {
+                            outside_quote_chars = true;
+                        }
+                        index += 2;
+                        continue;
+                    }
+                    if byte == b'\'' || byte == b'"' {
+                        if index != word_start || closing_quote_index.is_some() {
+                            outside_quote_chars = true;
+                        }
+                        quote = Some(byte);
+                        index += 1;
+                        continue;
+                    }
+                    if index != word_start || closing_quote_index.is_some() {
+                        outside_quote_chars = true;
+                    }
+                    index += 1;
+                }
+            }
+        }
+        if quote.is_some() || index == word_start {
+            return None;
+        }
+        let slice =
+            if first_char_quote && !outside_quote_chars && closing_quote_index == Some(index - 1) {
+                &input[word_start + 1..closing_quote_index.unwrap()]
+            } else {
+                &input[word_start..index]
+            };
+        words.push(slice);
+    }
+    Some(words)
 }
 
 #[cfg(test)]
@@ -390,6 +661,114 @@ mod tests {
         assert_eq!(
             command_executable("\"/usr/local/bin/npx\" playwright test"),
             Some("npx")
+        );
+    }
+
+    #[test]
+    fn command_executable_unwraps_env_host_exec_and_shell_wrappers() {
+        assert_eq!(command_executable("env CI=1 cargo test"), Some("cargo"));
+        assert_eq!(
+            command_executable("env -i CI=1 /usr/bin/cargo test"),
+            Some("cargo")
+        );
+        assert_eq!(
+            command_executable("env -u RUST_LOG cargo test"),
+            Some("cargo")
+        );
+        assert_eq!(
+            command_executable("unicron host-exec cargo test --unit"),
+            Some("cargo")
+        );
+        assert_eq!(
+            command_executable("unicron host-exec -- node tests/check.js"),
+            Some("node")
+        );
+        assert_eq!(
+            command_executable("sh -c 'cargo test --unit'"),
+            Some("cargo")
+        );
+        assert_eq!(
+            command_executable("bash -lc \"cargo test --unit\""),
+            Some("cargo")
+        );
+        assert_eq!(
+            command_executable("env CI=1 sh -c 'cargo test --unit'"),
+            Some("cargo")
+        );
+        assert_eq!(command_executable("sh -e -c 'cargo test'"), Some("cargo"));
+    }
+
+    #[test]
+    fn command_executable_rejects_compound_and_unsupported_shell_syntax() {
+        for command in [
+            "cargo test && node tests/check.js",
+            "cargo test || node tests/check.js",
+            "cargo test; node tests/check.js",
+            "cargo test | node tests/check.js",
+            "cargo test & node tests/check.js",
+            "(cargo test)",
+            "cargo $(node tests/check.js)",
+            "cargo `node tests/check.js`",
+            "cargo test\nnode tests/check.js",
+            "sh -c 'cargo test && node tests/check.js'",
+            "bash -lc \"cargo test || node tests/check.js\"",
+            "sh -c",
+            "cargo 'unterminated",
+        ] {
+            assert_eq!(command_executable(command), None, "{command:?}");
+        }
+        // Redirection does not introduce another executable.
+        assert_eq!(command_executable("cargo test 2>&1"), Some("cargo"));
+    }
+
+    #[test]
+    fn gate_validates_the_real_executable_behind_wrappers_and_refuses_compounds() {
+        use crate::gate::check_definition_of_ready;
+        use crate::test_support::{dor_ready_ticket, passing_verification_plan, planned_suite};
+
+        // `env CI=1 cargo test` must validate `cargo`, not `env`.
+        let mut wrapped = dor_ready_ticket();
+        let mut plan = passing_verification_plan(false);
+        let mut unit = planned_suite("unit");
+        unit.command = "env CI=1 cargo test --unit".to_string();
+        plan.unit = Some(unit);
+        wrapped.attach_verification_plan(plan);
+        assert!(check_definition_of_ready(&wrapped).approved);
+
+        // A wrapped command whose real executable is missing from preflight is
+        // refused naming that executable.
+        let mut shell_wrapped = dor_ready_ticket();
+        let mut plan = passing_verification_plan(false);
+        let mut unit = planned_suite("unit");
+        unit.command = "sh -c 'node tests/check.js'".to_string();
+        plan.unit = Some(unit);
+        shell_wrapped.attach_verification_plan(plan);
+        let verdict = check_definition_of_ready(&shell_wrapped);
+        assert!(!verdict.approved, "{verdict:?}");
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("`node`")),
+            "{verdict:?}"
+        );
+
+        // Compound commands are refused rather than checking only their first
+        // executable (here `cargo` is available but `node` was never checked).
+        let mut compound = dor_ready_ticket();
+        let mut plan = passing_verification_plan(false);
+        let mut unit = planned_suite("unit");
+        unit.command = "cargo test && node tests/check.js".to_string();
+        plan.unit = Some(unit);
+        compound.attach_verification_plan(plan);
+        let verdict = check_definition_of_ready(&compound);
+        assert!(!verdict.approved, "{verdict:?}");
+        assert!(
+            verdict
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("unit command")),
+            "{verdict:?}"
         );
     }
 
