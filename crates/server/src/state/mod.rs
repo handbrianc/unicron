@@ -211,6 +211,19 @@ impl Drop for ProjectCreationActivity<'_> {
     }
 }
 
+/// Whether a step for `role` is still in flight: its session opened after
+/// the ticket's last save (the runner saves the ticket only at step end).
+/// Sessions opened before the last save belong to finished steps.
+pub(crate) fn step_is_in_flight(
+    role: ActorRole,
+    last_save: chrono::DateTime<chrono::Utc>,
+    sessions: Vec<SessionHandle>,
+) -> bool {
+    sessions
+        .iter()
+        .any(|handle| handle.role == role && handle.opened_at > last_save)
+}
+
 /// Everything the board needs, behind ports. Cloned freely.
 #[derive(Clone)]
 pub struct AppServices {
@@ -375,6 +388,36 @@ impl AppServices {
     /// non-reentrant mutex is never locked twice on the same future.
     pub(crate) async fn lock_binding(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.binding_lock.lock.clone().lock_owned().await
+    }
+
+    /// The role whose step governs auto-approval for `ticket`: the current
+    /// status's role, or — for a ticket blocked on proposal approval — the
+    /// prior status's role whose step produced the block.
+    fn auto_approval_step_role(ticket: &Ticket) -> Option<ActorRole> {
+        if ticket.status == Status::Blocked {
+            ticket
+                .blocked
+                .as_ref()
+                .filter(|blocked| blocked.case == EscalationCase::ProposalApproval)
+                .and_then(|blocked| blocked.prior_status.default_role())
+        } else {
+            ticket.status.default_role()
+        }
+    }
+
+    /// Whether the ticket's governing step is still in flight. Auto-approval
+    /// must not advance `updated_at` while a step session is open, or a later
+    /// reconcile pass mistakes that still-running session for a finished step
+    /// and queues duplicate work.
+    pub(crate) async fn auto_approval_step_in_flight(
+        &self,
+        ticket: &Ticket,
+    ) -> Result<bool, StorageError> {
+        let Some(role) = Self::auto_approval_step_role(ticket) else {
+            return Ok(false);
+        };
+        let sessions = self.session_store.list_for_ticket(ticket.id).await?;
+        Ok(step_is_in_flight(role, ticket.updated_at, sessions))
     }
 
     /// The effective project a ticket belongs to (design D1): its own project
@@ -1046,6 +1089,10 @@ impl AppServices {
         }
         // Automatic proposal approval (design D2): a ticket created with its
         // proposal already on disk records approval when the setting is on.
+        // Hold the binding lock across the setting read, approval decision,
+        // and save so a concurrent disable cannot complete in between and
+        // leave an automatic approval persisted after the setting is off.
+        let _guard = self.lock_binding().await;
         if ticket.approval.is_none()
             && ticket
                 .openspec
@@ -1060,6 +1107,7 @@ impl AppServices {
             .save(&mut ticket)
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?;
+        drop(_guard);
         self.fanout.publish(BoardEvent::TicketCreated {
             ticket_id: ticket.id.to_string(),
             status: ticket.status.to_string(),
@@ -2063,6 +2111,17 @@ impl AppServices {
                 continue;
             }
             if !blocked_proposal_approval && ticket.approval.is_some() {
+                continue;
+            }
+            if self
+                .auto_approval_step_in_flight(&ticket)
+                .await
+                .map_err(|e| MutationError::new("storage", e.to_string()))?
+            {
+                tracing::debug!(
+                    ticket = %ticket.id,
+                    "deferring automatic proposal approval: a step session is in flight"
+                );
                 continue;
             }
             if ticket.approval.is_none() {

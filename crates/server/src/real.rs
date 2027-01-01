@@ -58,7 +58,6 @@ use unicron_core::pg::{
     PgEscalationStore, PgFactoryStateStore, PgSessionStore, PgTicketRepository, PgTranscriptStore,
     connect, run_migrations,
 };
-use unicron_core::ports::SessionHandle;
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, DEFAULT_FAILURE_THRESHOLD, EscalationCase, EventKind,
     FactoryStateStore, NATS_SUBJECT_PREFIX, Status, Ticket, TicketId, WorkTrigger, machine, resume,
@@ -74,7 +73,9 @@ use crate::bootstrap::{SystemProjectBootstrapper, parse_model_ref};
 use crate::dto::BoardEvent;
 use crate::events::InMemoryFanout;
 use crate::lifecycle::SystemProjectLifecycle;
-use crate::state::{AppServices, FANOUT_CAPACITY, ProjectHandle, SessionRegistry, TriggerSink};
+use crate::state::{
+    AppServices, FANOUT_CAPACITY, ProjectHandle, SessionRegistry, TriggerSink, step_is_in_flight,
+};
 
 /// The reconcile-loop interval override, in milliseconds.
 const ENV_RECONCILE_MS: &str = "UNICRON_RECONCILE_MS";
@@ -713,31 +714,44 @@ pub async fn reconcile_once(
                 || !matches!(ticket.status, Status::Done | Status::Blocked))
                 && has_proposal
             {
-                let mut changed = false;
-                if ticket.approval.is_none() {
-                    ticket.approve_proposal_automatically();
-                    changed = true;
-                }
-                if blocked_proposal_approval {
-                    if let Err(error) = resume(&mut ticket, Actor::system()) {
+                // Defer approval while a step session is still running: the
+                // approval event advances `updated_at`, which would make later
+                // passes mistake this live session for a finished step and
+                // queue duplicate work.
+                if services.auto_approval_step_in_flight(&ticket).await? {
+                    debug!(
+                        ticket = %ticket.id,
+                        "deferring automatic proposal approval: a step session is in flight"
+                    );
+                } else {
+                    let mut changed = false;
+                    if ticket.approval.is_none() {
+                        ticket.approve_proposal_automatically();
+                        changed = true;
+                    }
+                    if blocked_proposal_approval {
+                        if let Err(error) = resume(&mut ticket, Actor::system()) {
+                            warn!(
+                                ticket = %ticket.id,
+                                "resuming an auto-approved blocked ticket failed: {error}"
+                            );
+                            continue;
+                        }
+                        changed = true;
+                    }
+                    if changed
+                        && let Err(error) = services.save_and_publish_locked(&mut ticket).await
+                    {
                         warn!(
                             ticket = %ticket.id,
-                            "resuming an auto-approved blocked ticket failed: {error}"
+                            "auto-approving the proposal during reconcile failed: {error}"
                         );
+                    }
+                    if blocked_proposal_approval {
+                        // The resumed status's trigger was published by the save;
+                        // skip the rest of this pass so it is not published twice.
                         continue;
                     }
-                    changed = true;
-                }
-                if changed && let Err(error) = services.save_and_publish_locked(&mut ticket).await {
-                    warn!(
-                        ticket = %ticket.id,
-                        "auto-approving the proposal during reconcile failed: {error}"
-                    );
-                }
-                if blocked_proposal_approval {
-                    // The resumed status's trigger was published by the save;
-                    // skip the rest of this pass so it is not published twice.
-                    continue;
                 }
             }
         }
@@ -852,19 +866,6 @@ pub async fn reconcile_once(
     Ok(())
 }
 
-/// Whether a step for `role` is still in flight: its session opened after
-/// the ticket's last save (the runner saves the ticket only at step end).
-/// Sessions opened before the last save belong to finished steps.
-fn step_is_in_flight(
-    role: ActorRole,
-    last_save: chrono::DateTime<chrono::Utc>,
-    sessions: Vec<SessionHandle>,
-) -> bool {
-    sessions
-        .iter()
-        .any(|handle| handle.role == role && handle.opened_at > last_save)
-}
-
 /// Whether a refused gate leaves the ticket waiting for human input (the
 /// reconcile loop then skips it). A refused Definition of Done never waits
 /// (record-test-results D6): the refusal is a failed step, so the escalation
@@ -886,6 +887,7 @@ fn gate_criteria_met(gate: GateKind, ticket: &Ticket) -> bool {
 #[cfg(test)]
 mod reconcile_in_flight {
     use super::*;
+    use unicron_core::ports::SessionHandle;
 
     fn handle(role: ActorRole, opened_at: chrono::DateTime<chrono::Utc>) -> SessionHandle {
         SessionHandle {

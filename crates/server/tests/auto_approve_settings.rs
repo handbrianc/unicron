@@ -23,14 +23,17 @@ use unicron_core::memory::{
 };
 use unicron_core::ticket::AUTO_APPROVAL_IDENTITY;
 use unicron_core::{
-    Actor, ActorRole, EscalationCase, EventKind, Status, Ticket, TicketId, WorkTrigger,
+    Actor, ActorRole, EscalationCase, EventKind, SessionHandle, Status, Ticket, TicketId,
+    WorkTrigger,
 };
 use unicron_opencode_client::OpenCodeClient;
 use unicron_server::bootstrap::{BootstrapError, BootstrapReport, ProjectBootstrapper};
 use unicron_server::events::InMemoryFanout;
 use unicron_server::real::reconcile_once;
 use unicron_server::serve::build_router;
-use unicron_server::state::{AppServices, ProjectHandle, SessionRegistry, TriggerSink};
+use unicron_server::state::{
+    AppServices, FactoryStateRecords, ProjectHandle, SessionRegistry, TriggerSink,
+};
 
 #[derive(Default)]
 struct TestBootstrap;
@@ -101,6 +104,59 @@ fn test_app(project: &Path) -> TestApp {
         router,
         services,
         triggers,
+    }
+}
+
+/// A factory-state double that can hold ticket creation's auto-approval
+/// setting read open until the test releases it, so the binding lock's
+/// serialization with the settings setter can be observed deterministically.
+struct BlockingFactoryState {
+    inner: InMemoryFactoryStateStore,
+    read_started: Arc<tokio::sync::Semaphore>,
+    release_read: Arc<tokio::sync::Semaphore>,
+}
+
+impl FactoryStateRecords for BlockingFactoryState {
+    fn get_active(&self) -> BoxFuture<'_, Result<Option<String>, unicron_core::StorageError>> {
+        Box::pin(unicron_core::ports::FactoryStateStore::get_active(
+            &self.inner,
+        ))
+    }
+
+    fn set_active<'a>(
+        &'a self,
+        path: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::ports::FactoryStateStore::set_active(
+            &self.inner,
+            path,
+        ))
+    }
+
+    fn get_auto_approve_proposals(
+        &self,
+    ) -> BoxFuture<'_, Result<bool, unicron_core::StorageError>> {
+        Box::pin(async move {
+            self.read_started.add_permits(1);
+            let _permit = self
+                .release_read
+                .acquire()
+                .await
+                .expect("release semaphore stays open");
+            unicron_core::ports::FactoryStateStore::get_auto_approve_proposals(&self.inner).await
+        })
+    }
+
+    fn set_auto_approve_proposals(
+        &self,
+        enabled: bool,
+    ) -> BoxFuture<'_, Result<(), unicron_core::StorageError>> {
+        Box::pin(
+            unicron_core::ports::FactoryStateStore::set_auto_approve_proposals(
+                &self.inner,
+                enabled,
+            ),
+        )
     }
 }
 
@@ -494,4 +550,183 @@ async fn reconcile_safety_net_approves_and_resumes_when_enabled() {
         }),
         "expected reconcile's resumed ticket to republish its trigger, got {triggers:?}"
     );
+}
+
+#[tokio::test]
+async fn reconcile_defers_auto_approval_while_the_governing_step_is_in_flight() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let (status, updated) = post(
+        &app,
+        "/api/settings",
+        json!({"auto_approve_proposals": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+
+    let mut pending =
+        Ticket::for_openspec_change("In-flight pending", "inflight-pending", "proposal text");
+    pending.project = Some(project.to_string_lossy().into_owned());
+    let old_updated = chrono::Utc::now() - chrono::Duration::minutes(10);
+    pending.updated_at = old_updated;
+    let pending_id = pending.id;
+    app.services.tickets.save(&mut pending).await.unwrap();
+    app.services
+        .session_store
+        .record_opened(&SessionHandle {
+            session_id: "gatekeeper-in-flight".to_string(),
+            ticket_id: pending_id,
+            role: ActorRole::Gatekeeper,
+            model: None,
+            opened_at: chrono::Utc::now() - chrono::Duration::minutes(5),
+        })
+        .await
+        .unwrap();
+
+    app.triggers.clear();
+    reconcile_once(&app.services, Duration::ZERO).await.unwrap();
+    let stored = app.services.tickets.get(pending_id).await.unwrap().unwrap();
+    assert!(
+        stored.approval.is_none(),
+        "auto-approval must wait for the in-flight step"
+    );
+    assert_eq!(
+        stored.updated_at, old_updated,
+        "deferred approval must not advance updated_at"
+    );
+    assert!(
+        app.triggers.triggers().is_empty(),
+        "no duplicate trigger while the step session is in flight"
+    );
+
+    // A later pass still waits on the same unchanged last save.
+    reconcile_once(&app.services, Duration::ZERO).await.unwrap();
+    assert!(app.triggers.triggers().is_empty());
+
+    // The runner's end-of-step save advances updated_at past the session; the
+    // next reconcile passes approve, then re-derive the work trigger once the
+    // approval timestamp is older than the pass clock.
+    let mut finished = stored;
+    finished.updated_at = chrono::Utc::now();
+    app.services.tickets.save(&mut finished).await.unwrap();
+    reconcile_once(&app.services, Duration::ZERO).await.unwrap();
+    let stored = app.services.tickets.get(pending_id).await.unwrap().unwrap();
+    assert_automatic_approval(&stored);
+    reconcile_once(&app.services, Duration::ZERO).await.unwrap();
+    assert!(
+        app.triggers
+            .triggers()
+            .iter()
+            .any(|trigger| trigger.ticket_id == pending_id),
+        "expected the approved ticket's work trigger, got {:?}",
+        app.triggers.triggers()
+    );
+}
+
+#[tokio::test]
+async fn toggle_on_sweep_defers_auto_approval_while_a_step_is_in_flight() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+
+    let mut pending =
+        Ticket::for_openspec_change("In-flight sweep", "inflight-sweep", "proposal text");
+    pending.project = Some(project.to_string_lossy().into_owned());
+    let old_updated = chrono::Utc::now() - chrono::Duration::minutes(10);
+    pending.updated_at = old_updated;
+    let pending_id = pending.id;
+    app.services.tickets.save(&mut pending).await.unwrap();
+    app.services
+        .session_store
+        .record_opened(&SessionHandle {
+            session_id: "sweep-gatekeeper-in-flight".to_string(),
+            ticket_id: pending_id,
+            role: ActorRole::Gatekeeper,
+            model: None,
+            opened_at: chrono::Utc::now() - chrono::Duration::minutes(5),
+        })
+        .await
+        .unwrap();
+
+    app.triggers.clear();
+    let (status, updated) = post(
+        &app,
+        "/api/settings",
+        json!({"auto_approve_proposals": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let stored = app.services.tickets.get(pending_id).await.unwrap().unwrap();
+    assert!(
+        stored.approval.is_none(),
+        "the toggle-on sweep must defer approval for an in-flight step"
+    );
+    assert_eq!(
+        stored.updated_at, old_updated,
+        "the sweep must not advance updated_at for a deferred ticket"
+    );
+
+    // A subsequent reconcile pass must not mistake the still-running session
+    // for a finished step and queue duplicate work.
+    reconcile_once(&app.services, Duration::ZERO).await.unwrap();
+    assert!(
+        app.triggers.triggers().is_empty(),
+        "no duplicate trigger for the deferred in-flight ticket"
+    );
+    let stored = app.services.tickets.get(pending_id).await.unwrap().unwrap();
+    assert!(stored.approval.is_none());
+}
+
+#[tokio::test]
+async fn ticket_creation_serializes_the_auto_approval_read_with_disable() {
+    let (_dir, project) = project();
+    write_proposal(&project, "race-created");
+    let app = test_app(&project);
+
+    let read_started = Arc::new(tokio::sync::Semaphore::new(0));
+    let release_read = Arc::new(tokio::sync::Semaphore::new(0));
+    let inner = InMemoryFactoryStateStore::new();
+    unicron_core::ports::FactoryStateStore::set_auto_approve_proposals(&inner, true)
+        .await
+        .unwrap();
+    let mut services = app.services.clone();
+    services.factory_state = Arc::new(BlockingFactoryState {
+        inner,
+        read_started: read_started.clone(),
+        release_read: release_read.clone(),
+    });
+
+    let create_services = services.clone();
+    let create = tokio::spawn(async move {
+        create_services
+            .create_ticket(
+                "Race created",
+                Some("race-created"),
+                None,
+                Vec::new(),
+                Vec::new(),
+            )
+            .await
+    });
+    read_started.acquire().await.unwrap().forget();
+
+    let disable_services = services.clone();
+    let mut disable =
+        tokio::spawn(async move { disable_services.set_auto_approve_proposals(false).await });
+    let blocked = tokio::time::timeout(Duration::from_millis(100), &mut disable).await;
+    let disable_completed_while_reading = blocked.is_ok();
+    release_read.add_permits(1);
+    let summary = create.await.unwrap().unwrap();
+    let disable_result = if disable_completed_while_reading {
+        blocked.unwrap().unwrap().unwrap()
+    } else {
+        disable.await.unwrap().unwrap()
+    };
+    assert!(
+        !disable_completed_while_reading,
+        "the settings setter completed while ticket creation held the auto-approval read"
+    );
+    assert!(!disable_result.auto_approve_proposals);
+    let id: TicketId = summary.id.parse().expect("ticket id");
+    let stored = services.tickets.get(id).await.unwrap().unwrap();
+    assert_automatic_approval(&stored);
 }

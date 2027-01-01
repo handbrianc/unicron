@@ -2542,8 +2542,15 @@ fn table_row_title(statement: &str) -> Option<String> {
             .filter(|cell| !cell.is_empty() && !is_separator_cell(cell))
             .collect();
         if let [key_raw, value_raw, ..] = raw_meaningful.as_slice() {
-            let key = remove_normative_prefix(&clean_inline_markdown(key_raw));
-            if is_meaningful_title(&key) && !is_id_or_data_cell(&key) {
+            let key_cell = clean_inline_markdown(key_raw);
+            // Preserve a numeric/date-like second cell only for actual
+            // metadata rows. A requirement row whose priority or ID cell was
+            // discarded (`| The system SHALL accept uploads. | P0 |`) must not
+            // re-append that discarded cell to the summarized title.
+            let key = remove_normative_prefix(&key_cell);
+            let metadata_key =
+                (is_header_label(&key_cell) || is_short_key(&key_cell)) && key == key_cell;
+            if metadata_key && is_meaningful_title(&key) && !is_id_or_data_cell(&key) {
                 let value = clean_inline_markdown(value_raw);
                 if !value.is_empty()
                     && !is_priority_keyword(&value)
@@ -2600,7 +2607,20 @@ fn make_title(statement: &str, index: usize) -> String {
 }
 
 fn classification_text(statement: &str) -> String {
-    statement
+    let cleaned = if statement.trim().contains('|') {
+        statement
+            .split('|')
+            .map(str::trim)
+            .map(clean_inline_markdown)
+            .filter(|cell| {
+                !cell.is_empty() && !is_separator_cell(cell) && !is_id_or_data_cell(cell)
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        clean_inline_markdown(statement)
+    };
+    cleaned
         .to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|part| !part.is_empty())
@@ -4497,6 +4517,23 @@ mod tests {
         assert_eq!(make_title("| Field | Value |", 0), "Field: Value");
         let title = make_title("| Document title | Pac-Man maze chase |", 0);
         assert_eq!(title, "Document title: Pac-Man maze chase");
+
+        // Discarded priority/ID cells on requirement rows must not reappear
+        // through the metadata fallback.
+        assert_eq!(
+            make_title("| The system SHALL accept uploads. | P0 |", 0),
+            "Accept uploads"
+        );
+        assert_eq!(
+            make_title("| REQ-1 | The system SHALL accept uploads. |", 0),
+            "Accept uploads"
+        );
+        // Actual metadata rows still keep numeric/date-like values.
+        assert_eq!(
+            make_title("| Document version | 1.2 |", 0),
+            "Document version: 1.2"
+        );
+        assert_eq!(make_title("| Date | 2026-12-31 |", 0), "Date: 2026-12-31");
     }
 
     #[test]
@@ -4532,6 +4569,10 @@ mod tests {
         assert_eq!(
             make_title("Users SHALL NOT bypass verification.", 0),
             "Not bypass verification"
+        );
+        assert_eq!(
+            make_title("The system SHALL NOT store plaintext passwords.", 0),
+            "Not store plaintext passwords"
         );
     }
 
@@ -4650,6 +4691,42 @@ mod tests {
             "unexpected title: {}",
             ideas[0].title
         );
+    }
+
+    #[test]
+    fn table_ids_priority_cells_and_inline_markdown_do_not_skew_band_matching() {
+        assert_eq!(
+            implementation_band(
+                "| DOC-01 | The system SHALL configure foundation build settings. | MUST |"
+            ),
+            0
+        );
+        assert_eq!(
+            implementation_band(
+                "| **DOC-01** | `The system SHALL configure foundation build settings.` | **MUST** |"
+            ),
+            0
+        );
+        assert_eq!(
+            implementation_band(
+                "The system SHALL review [see](/docs/spec) and configure foundation build settings."
+            ),
+            0
+        );
+
+        let intents = vec![
+            intent(
+                "i-docs",
+                "The system SHALL provide documentation metadata and a glossary.",
+            ),
+            intent(
+                "i-foundation",
+                "| DOC-01 | The system SHALL configure foundation build settings. | MUST |",
+            ),
+        ];
+        let ideas = draft_atomic_ideas(&intents);
+        let covers: Vec<&str> = ideas.iter().map(|idea| idea.covers[0].as_str()).collect();
+        assert_eq!(covers, vec!["i-foundation", "i-docs"]);
     }
 
     #[test]
