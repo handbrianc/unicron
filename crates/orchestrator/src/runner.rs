@@ -81,15 +81,16 @@ use unicron_config::{
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, AttestationWarning, AttestationWarningKind,
     BestPracticesAudit, BrowserVerification, CompactAttestation, DEFAULT_FAILURE_THRESHOLD,
-    DomainEvent, EnvironmentPreflight, EventKind, GateKind, HostToolInstallItem, Intake,
-    IntentProofResult, KeptPieceAudit, LifecycleReport, OmittedPieceAudit, PracticeAttestation,
-    PracticeAttestationStatus, QaAdherence, RuleBasedGateDecider, SessionGateway, SessionHandle,
-    SessionRequest, Status, StepOutcome, StorageError, Ticket, TicketId, TicketRepository,
-    TranscriptEntry, TransitionError, TurnLatencySummary, WorkQueue, WorkTrigger,
-    apply_change_artifacts, change_ids_on_disk, check_definition_of_done_without_lifecycle,
-    escalate, machine, proposal_awaiting_approval, read_change_artifacts,
-    read_environment_preflight, read_project_preflight, read_test_results, read_verification_plan,
-    valid_change_id, validate_host_tool_name, write_project_preflight,
+    DomainEvent, EnvironmentPreflight, EventKind, GateKind, GateResult, HostToolInstallItem,
+    Intake, IntentProofResult, KeptPieceAudit, LifecycleReport, OmittedPieceAudit,
+    PracticeAttestation, PracticeAttestationStatus, QaAdherence, RuleBasedGateDecider,
+    SessionGateway, SessionHandle, SessionRequest, Status, StepOutcome, StorageError, Ticket,
+    TicketId, TicketRepository, TranscriptEntry, TransitionError, TurnLatencySummary, WorkQueue,
+    WorkTrigger, apply_change_artifacts, change_ids_on_disk,
+    check_definition_of_done_without_lifecycle, escalate, machine, proposal_awaiting_approval,
+    read_change_artifacts, read_environment_preflight, read_environment_preflight_detailed,
+    read_project_preflight, read_test_results, read_verification_plan, valid_change_id,
+    validate_host_tool_name, write_project_preflight,
 };
 
 use crate::engine::{EscalationEngine, OutcomeKind, RoleOutcome};
@@ -931,6 +932,16 @@ const VERIFICATION_PLAN_SHAPE: &str = r#"Write verification-plan.json in exactly
 {"browser_facing":true,"unit":{"command":"<exact command>","runnable":true,"evidence":"confirmed runnable via environment-preflight.json","test_paths":["<repo-relative test path>"]},"integration":{"command":"<exact command>","runnable":true,"evidence":"confirmed runnable via environment-preflight.json","test_paths":["<repo-relative test path>"]},"host_e2e":{"command":"<exact host harness command>","runnable":true,"evidence":"confirmed runnable via environment-preflight.json","test_paths":["<repo-relative test path>"]},"e2e":{"command":"<exact browser E2E command>","runnable":true,"evidence":"confirmed runnable via environment-preflight.json","test_paths":["<repo-relative test path>"]},"environment":"<plain-string execution environment summary>"}
 Set browser_facing explicitly to true only for browser-delivered behavior and false otherwise. Browser deliverables require a runnable browser `e2e` suite citing the preflight, or a recorded human browser-verification waiver approving manual browser smoke with a manual smoke plan and repository-relative evidence paths. For a non-browser ticket omit e2e or record it with runnable:false and evidence explaining it is not applicable, while any listed test_paths stay repository-relative. Host/fake-DOM harnesses belong under `host_e2e` (optional) or integration, never browser `e2e`. Use snake_case keys (test_paths, evidence, host_e2e, e2e, environment), never camelCase aliases such as testPaths/capabilityEvidence/browser_e2e, and never an object environment."#;
 
+/// The exact canonical `environment-preflight.json` shape the runner parses
+/// (core `EnvironmentPreflight`): snake_case keys, a plain-string environment
+/// summary, canonical `tools` entries (including host-bridge evidence), and
+/// `missing_required`. Agents otherwise invent renamed keys or object
+/// environments that fail-closed validation rejects and stall the Definition
+/// of Ready.
+const ENVIRONMENT_PREFLIGHT_SHAPE: &str = r#"Write environment-preflight.json in exactly this canonical snake_case shape (schema is a string, environment is a plain string summary, tools is an array of entries carrying name, available, path, version, probe_command, exit_code, and bounded probe_output, plus missing_required):
+{"schema":"1","environment":"<plain-string execution environment summary>","tools":[{"name":"<executable basename>","available":true,"path":"/resolved/path","version":"<bounded version>","probe_command":"<exact probe command>","exit_code":0,"probe_output":"<bounded output>"}],"missing_required":["<required executable absent>"]}
+Probe host-only tools through `unicron host-exec <tool> ...` and record that command and its host-bridge evidence in the canonical tools entries. Never rename keys: use schema, environment (a plain string, never an object), tools (never probes, executables, or probed_executables), version (never version_or_bounded_output), and record host-bridge probes inside tools (never a host_bridge_probes key). Never request installation for target triples (such as wasm32-unknown-unknown) or a tool already recorded available in the preflight."#;
+
 const SPECIALIST_PROPORTIONALITY_GUIDANCE: &str = " Scale the deliverable to the ticket's actual risk and blast radius: keep it concise, avoid duplicating proposal, design, or evidence artifacts, cite existing artifacts instead of hardcoding paths that will move on archive, and when no role-specific obligation or surface applies, make no file changes.";
 
 /// Builds a specialist status ask whose deliverable artifacts belong in the
@@ -979,15 +990,19 @@ fn step_ask(status: Status, role: ActorRole, change_id: Option<&str>) -> String 
                  documentation alongside them in that change directory. In tasks.md annotate \
                  every implementation task with exactly one owning role (for example \
                  `Owner: implementer`) and never assign the same file or surface to two roles. \
-                 If a shared project environment preflight summary is present in the prompt, \
-                 copy or adapt it into \
+                 If a linked change environment preflight summary or shared project environment \
+                 preflight cache is present in the prompt (the linked change's canonical \
+                 preflight takes precedence; the cached project preflight is only fallback \
+                 guidance), copy or adapt it into \
                  openspec/changes/{change_id}/environment-preflight.json and run only targeted \
                  read-only probes for missing or stale tool entries; otherwise run read-only \
                  probes in the execution environment (never install packages or \
                  modify the project) and write openspec/changes/{change_id}/environment-preflight.json \
-                 recording schema, environment summary, each probed executable's name, \
-                 availability, path, version or bounded output, exact probe command, and exit \
-                 code, plus missing required executables. Then create \
+                 recording schema, plain-string environment summary, each probed executable's \
+                 name, availability, path, version or bounded output, exact probe command, exit \
+                 code, bounded probe output, and missing required executables. Probe host-only \
+                 tools through `unicron host-exec <tool> ...` and record host-bridge evidence \
+                 in the canonical tools entries. {ENVIRONMENT_PREFLIGHT_SHAPE} Then create \
                  openspec/changes/{change_id}/verification-plan.json naming runnable unit and \
                  integration commands (plus browser E2E when browser_facing is true, and an \
                  optional distinct host_e2e suite for host/fake-DOM harnesses), confirmed \
@@ -1000,11 +1015,12 @@ fn step_ask(status: Status, role: ActorRole, change_id: Option<&str>) -> String 
                 "Draft the OpenSpec proposal for this idea in INVEST format and break it down \
                  atomically so the Definition of Ready can be met. Annotate every implementation \
                  task in tasks.md with exactly one owning role and never assign the same surface \
-                 to two roles. Reuse any shared project environment preflight summary in the \
-                 prompt (targeted probes only for missing or stale entries), otherwise run \
-                 read-only probes, and write environment-preflight.json (schema, \
-                 environment summary, probed executables with probe commands/exit codes and \
-                 missing required executables), then plan repeatable verification in \
+                 to two roles. Reuse any linked change or shared project environment preflight \
+                 summary in the prompt (the linked change preflight takes precedence and the \
+                 shared project cache is fallback guidance; run targeted read-only probes only \
+                 for missing or stale entries), otherwise run read-only probes through the host \
+                 bridge where needed, and write environment-preflight.json in the canonical \
+                 shape. {ENVIRONMENT_PREFLIGHT_SHAPE} Then plan repeatable verification in \
                  verification-plan.json: runnable test commands, capability evidence citing the \
                  preflight, explicit browser_facing, and repository-relative test paths. \
                  {VERIFICATION_PLAN_SHAPE}"
@@ -1021,11 +1037,41 @@ fn step_ask(status: Status, role: ActorRole, change_id: Option<&str>) -> String 
                  missing/stale, or a recorded probe does not match a planned command, and record \
                  refreshed evidence. Never request host installation for a preflight-available \
                  tool or for a non-executable capability/target name such as \
-                 `wasm32-unknown-unknown`. Flag any contradiction with current or past \
-                 requirements; if a required capability cannot be established, end with failed \
-                 naming the blocker instead of passing silently. {VERIFICATION_PLAN_SHAPE}"
+                 `wasm32-unknown-unknown`. Record host-only probes through \
+                 `unicron host-exec <tool> ...` as canonical tools entries. Flag any contradiction \
+                 with current or past requirements; if a required capability cannot be \
+                 established, end with failed naming the blocker instead of passing silently. \
+                 {ENVIRONMENT_PREFLIGHT_SHAPE} {VERIFICATION_PLAN_SHAPE}"
             )
         }
+        (Status::Ready, ActorRole::Gatekeeper) => match change_id {
+            Some(change_id) => format!(
+                "DoR remediation: repair the linked change's verification-plan.json and/or \
+                 environment-preflight.json under openspec/changes/{change_id}/ to satisfy the \
+                 refused Definition of Ready criteria listed in the prompt; do not implement \
+                 application code; use only targeted read-only probes and the host bridge \
+                 (`unicron host-exec <tool> ...`), never install packages or modify application \
+                 code; preserve the recorded human approval (do not clear or re-record it), and \
+                 keep every path repository-relative. Use the canonical environment preflight \
+                 shape and verification plan shape below. {ENVIRONMENT_PREFLIGHT_SHAPE} \
+                 {VERIFICATION_PLAN_SHAPE} End with `{VERDICT_PREFIX} ok` when the artifacts are \
+                 repaired and satisfy the Definition of Ready, or `{VERDICT_PREFIX} failed: \
+                 <summary>` naming the blocker when they cannot be repaired."
+            ),
+            None => format!(
+                "DoR remediation: repair the linked change's verification-plan.json and/or \
+                 environment-preflight.json to satisfy the refused Definition of Ready criteria \
+                 listed in the prompt; do not implement application code; use only targeted \
+                 read-only probes and the host bridge (`unicron host-exec <tool> ...`), never \
+                 install packages or modify application code; preserve the recorded human approval \
+                 (do not clear or re-record it), and keep every path repository-relative. Use the \
+                 canonical environment preflight shape and verification plan shape below. \
+                 {ENVIRONMENT_PREFLIGHT_SHAPE} {VERIFICATION_PLAN_SHAPE} End with \
+                 `{VERDICT_PREFIX} ok` when the artifacts are repaired and satisfy the Definition \
+                 of Ready, or `{VERDICT_PREFIX} failed: <summary>` naming the blocker when they \
+                 cannot be repaired."
+            ),
+        },
         (Status::Ready, ActorRole::Implementer) => {
             "Confirm the Definition of Ready is met — including the runnable verification \
              plan and canonical environment preflight — and begin implementing the proposal, \
@@ -1543,14 +1589,11 @@ fn build_prompt_with_sections(
         .environment_preflight
         .as_ref()
         .map(EnvironmentPreflight::prompt_summary);
-    build_task_prompt(
-        ticket,
-        role,
-        &body,
-        &kept_ids,
-        preflight_summary.as_deref(),
-        None,
-    )
+    let preflight = preflight_summary.as_deref().map(|summary| PromptPreflight {
+        summary,
+        source: PreflightPromptSource::Change,
+    });
+    build_task_prompt_inner(ticket, role, &body, &kept_ids, preflight, None, true)
 }
 
 /// Role-invariant verdict protocol block: the stable leading prefix of every
@@ -1813,6 +1856,22 @@ fn preflight_summary_for_prompt(ticket: &Ticket, root: Option<&Path>) -> Option<
     Some(preflight_for_ticket(ticket, root)?.prompt_summary())
 }
 
+/// Where a planner's preflight summary came from, so the prompt can name its
+/// precedence: the linked change's canonical preflight wins; the shared
+/// project cache is fallback guidance only (design D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreflightPromptSource {
+    Change,
+    ProjectCache,
+}
+
+/// A preflight summary paired with its source for prompt rendering.
+#[derive(Debug, Clone, Copy)]
+struct PromptPreflight<'a> {
+    summary: &'a str,
+    source: PreflightPromptSource,
+}
+
 /// Best-effort refresh of the shared project preflight cache from the change's
 /// canonical `environment-preflight.json`, so later planner tickets reuse it.
 fn cache_project_preflight_from_change(root: &Path, change_id: &str) {
@@ -1847,6 +1906,62 @@ fn project_preflight_summary_for_prompt(root: Option<&Path>) -> Option<String> {
     Some(read_project_preflight(root?)?.prompt_summary())
 }
 
+/// Retry context for a gatekeeper reviewing a Proposed ticket whose latest
+/// Proposal gate review was refused (design D5): the latest refusal's unmet
+/// criteria tell the gatekeeper what to correct.
+fn push_proposed_review_refusal(prompt: &mut String, ticket: &Ticket, role: ActorRole) {
+    if role != ActorRole::Gatekeeper || ticket.status != Status::Proposed {
+        return;
+    }
+    let Some(result) = ticket.latest_gate_result(GateKind::Proposal) else {
+        return;
+    };
+    if result.approved || result.unmet_criteria.is_empty() {
+        return;
+    }
+    let criteria = result
+        .unmet_criteria
+        .iter()
+        .map(|criterion| format!("- {criterion}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    prompt.push_str(&format!(
+        "\n## Previous review refusal\n\
+         Your previous Proposed review refused the proposal with these unmet criteria:\n{criteria}\n\
+         Correct the proposal and/or the linked change's verification-plan.json and \
+         environment-preflight.json (canonical preflight shape) in this attempt so the review \
+         can pass; end with `{VERDICT_PREFIX} ok` when resolved or `{VERDICT_PREFIX} failed: \
+         <summary>` naming the remaining blocker.\n"
+    ));
+}
+
+/// Remediation context for a Ready gatekeeper (design D4): the refused
+/// Definition of Ready criteria the gatekeeper must repair.
+fn push_dor_remediation_context(prompt: &mut String, ticket: &Ticket, role: ActorRole) {
+    if role != ActorRole::Gatekeeper || ticket.status != Status::Ready {
+        return;
+    }
+    let Some(result) = ticket.latest_gate_result(GateKind::DefinitionOfReady) else {
+        return;
+    };
+    if result.approved || result.unmet_criteria.is_empty() {
+        return;
+    }
+    let criteria = result
+        .unmet_criteria
+        .iter()
+        .map(|criterion| format!("- {criterion}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    prompt.push_str(&format!(
+        "\n## Definition of Ready refusal\n\
+         The Definition of Ready gate refused the ticket with these unmet criteria:\n{criteria}\n\
+         Repair the linked change's verification-plan.json and/or environment-preflight.json \
+         to satisfy every criterion; do not implement application code, and preserve the \
+         recorded human approval.\n"
+    ));
+}
+
 /// Shared task-prompt builder. Role-invariant verdict protocol and operating
 /// rules form a stable leading prefix before dynamic content: project-memory
 /// guardrails, canonical preflight summary, ticket context, retry failure
@@ -1869,28 +1984,12 @@ fn build_task_prompt(
         role,
         guardrail_body,
         kept_ids,
-        preflight_summary,
+        preflight_summary.map(|summary| PromptPreflight {
+            summary,
+            source: PreflightPromptSource::ProjectCache,
+        }),
         lookup_path,
         true,
-    )
-}
-
-fn build_task_prompt_after_needfulness(
-    ticket: &Ticket,
-    role: ActorRole,
-    guardrail_body: &str,
-    kept_ids: &[String],
-    preflight_summary: Option<&str>,
-    lookup_path: Option<&str>,
-) -> String {
-    build_task_prompt_inner(
-        ticket,
-        role,
-        guardrail_body,
-        kept_ids,
-        preflight_summary,
-        lookup_path,
-        false,
     )
 }
 
@@ -1899,7 +1998,7 @@ fn build_task_prompt_inner(
     role: ActorRole,
     guardrail_body: &str,
     kept_ids: &[String],
-    preflight_summary: Option<&str>,
+    preflight: Option<PromptPreflight<'_>>,
     lookup_path: Option<&str>,
     include_ticket_context: bool,
 ) -> String {
@@ -1925,17 +2024,26 @@ fn build_task_prompt_inner(
         prompt.push('\n');
     }
     if role == ActorRole::Planner {
-        if let Some(summary) = preflight_summary {
-            prompt.push_str(&format!(
-                "\n## Shared project environment preflight\n\
-                 This cached preflight was recorded for the project by an earlier planner step. Copy or adapt it into this change's `environment-preflight.json` and run only targeted read-only probes for missing or stale entries; do not repeat broad toolchain discovery.\n\n{summary}\n"
-            ));
+        if let Some(preflight) = preflight {
+            match preflight.source {
+                PreflightPromptSource::Change => prompt.push_str(&format!(
+                    "\n## Change environment preflight\n\
+                     This canonical preflight came from this ticket's linked change. Copy or adapt it into this change's `environment-preflight.json` and run only targeted read-only probes for missing or stale entries; do not repeat broad toolchain discovery.\n\n{}\n",
+                    preflight.summary
+                )),
+                PreflightPromptSource::ProjectCache => prompt.push_str(&format!(
+                    "\n## Shared project environment preflight\n\
+                     This is the fallback cached project preflight recorded for the project by an earlier planner step (the linked change has no preflight summary yet). Copy or adapt it into this change's `environment-preflight.json` and run only targeted read-only probes for missing or stale entries; do not repeat broad toolchain discovery.\n\n{}\n",
+                    preflight.summary
+                )),
+            }
         }
     } else if role_consumes_preflight(role) {
-        if let Some(summary) = preflight_summary {
+        if let Some(preflight) = preflight {
             prompt.push_str(&format!(
                 "\n## Canonical environment preflight\n\
-                 Consume this recorded environment evidence instead of repeating broad environment discovery; run only targeted read-only revalidation when the plan changed, the preflight is missing/stale, or a probe does not match a planned command.\n\n{summary}\n"
+                 Consume this recorded environment evidence instead of repeating broad environment discovery; run only targeted read-only revalidation when the plan changed, the preflight is missing/stale, or a probe does not match a planned command.\n\n{}\n",
+                preflight.summary
             ));
         } else {
             prompt.push_str(
@@ -1943,11 +2051,27 @@ fn build_task_prompt_inner(
             );
         }
     }
+    if (role == ActorRole::Planner || role_consumes_preflight(role))
+        && let Some(error) = ticket
+            .environment_preflight_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|error| !error.is_empty())
+    {
+        prompt.push_str(&format!(
+            "\n## Environment preflight parse error\n\
+             The linked change's `environment-preflight.json` exists but failed parse or validation: {error}\n\
+             Repair the artifact rather than assuming no preflight exists; use only targeted read-only probes or the host bridge and write the canonical shape below.\n\
+             {ENVIRONMENT_PREFLIGHT_SHAPE}\n"
+        ));
+    }
     if include_ticket_context {
         prompt.push('\n');
         push_ticket_intro(&mut prompt, ticket, role);
         push_ticket_details(&mut prompt, ticket);
         push_failure_context(&mut prompt, ticket, role);
+        push_proposed_review_refusal(&mut prompt, ticket, role);
+        push_dor_remediation_context(&mut prompt, ticket, role);
         prompt.push_str(&format!(
             "\n## Your step\n{}\n",
             step_ask(
@@ -1962,6 +2086,8 @@ fn build_task_prompt_inner(
             ticket.id, ticket.title, ticket.status
         ));
         push_failure_context(&mut prompt, ticket, role);
+        push_proposed_review_refusal(&mut prompt, ticket, role);
+        push_dor_remediation_context(&mut prompt, ticket, role);
     }
     if role == ActorRole::Planner {
         prompt.push_str(&format!(
@@ -1973,11 +2099,29 @@ fn build_task_prompt_inner(
     if role == ActorRole::Gatekeeper && ticket.status == Status::Proposed {
         prompt.push_str(&format!(
             "\nAs the gatekeeper, review the proposal itself: atomicity, Definition of Ready \
-             inputs, verification-plan runnability, contradictions. Whether a human has \
-             approved is not yours to enforce — when your review passes, end with \
-             `{VERDICT_PREFIX} ok` even though the ticket is not approved yet; the system \
-             blocks it for proposal approval on its own, and a `{VERDICT_PREFIX} failed` line \
-             here records a failed review step.\n"
+             inputs, verification-plan runnability, contradictions, and the canonical \
+             environment-preflight.json shape (`schema`, plain-string `environment`, `tools` \
+             entries carrying `name`, `available`, `path`, `version`, `probe_command`, \
+             `exit_code`, and bounded `probe_output`, and `missing_required`; probe host-only \
+             tools through `unicron host-exec <tool> ...` and record host-bridge evidence in \
+             canonical tools entries). Whether a human has approved is not yours to enforce — \
+             when your review passes, end with `{VERDICT_PREFIX} ok` even though the ticket is \
+             not approved yet; the system blocks it for proposal approval on its own. A \
+             `{VERDICT_PREFIX} failed: <summary>` line records a Proposed review refusal and \
+             leaves the ticket in Proposed for retry without counting as a repeated-failure \
+             block; `{VERDICT_PREFIX} contradictory-requirements: <reason>` still escalates \
+             immediately to blocked.\n"
+        ));
+    }
+    if role == ActorRole::Gatekeeper && ticket.status == Status::Ready {
+        prompt.push_str(&format!(
+            "\nAs the gatekeeper at Ready, repair the linked change's verification-plan.json \
+             and/or environment-preflight.json to satisfy the refused Definition of Ready \
+             criteria above. Do not implement application code; use only targeted read-only \
+             probes and the host bridge, preserve the recorded human approval, and write the \
+             canonical environment preflight shape shown in your step ask. End with \
+             `{VERDICT_PREFIX} ok` when repaired or `{VERDICT_PREFIX} failed: <summary>` naming \
+             the blocker.\n"
         ));
     }
     if role == ActorRole::Verifier && ticket.status == Status::Verifying {
@@ -2234,6 +2378,24 @@ fn role_uses_shared_project_lock(role: ActorRole) -> bool {
     )
 }
 
+/// Whether a completed step is a pre-verification implementation role whose
+/// work must be durably checkpointed before the runner applies the outcome or
+/// delegates toward verification (design D6). The Ready implementer entry
+/// gate has already moved the ticket to Implementing, so it is covered by
+/// `(Implementing, Implementer)`.
+fn is_pre_verification_implementation_step(status: Status, role: ActorRole) -> bool {
+    matches!(
+        (status, role),
+        (Status::Implementing, ActorRole::Implementer)
+            | (Status::FrontendEngineer, ActorRole::FrontendEngineer)
+            | (Status::DataEngineer, ActorRole::DataEngineer)
+            | (Status::AiMlEngineer, ActorRole::AiMlEngineer)
+            | (Status::PlatformEngineer, ActorRole::PlatformEngineer)
+            | (Status::SecurityEngineer, ActorRole::SecurityEngineer)
+            | (Status::TechnicalWriter, ActorRole::TechnicalWriter)
+    )
+}
+
 impl SharedWorkGate {
     pub fn new(gate: Arc<dyn WorkGate>) -> Self {
         Self(gate)
@@ -2284,6 +2446,20 @@ pub trait ProjectLifecycle: Send + Sync {
         ticket: &'a Ticket,
         project_root: &'a Path,
     ) -> BoxFuture<'a, Result<LifecycleReport, String>>;
+
+    /// Durably checkpoint a completed pre-verification implementation step
+    /// (design D6): validate the project repository, stage tracked changes
+    /// excluding `.unicron/**`, and commit them when changes exist. The
+    /// default is a no-op so lifecycle ports that only finalize Done keep
+    /// compiling and existing tests advance unchanged.
+    fn checkpoint_implementation<'a>(
+        &'a self,
+        ticket: &'a Ticket,
+        project_root: &'a Path,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let _ = (ticket, project_root);
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// The result of asking the host to provide a tool a role step reported
@@ -2868,6 +3044,41 @@ where
             );
         }
 
+        // Durable implementation checkpoint (design D6): a completed
+        // pre-verification implementation step must checkpoint through the
+        // lifecycle port before the outcome is applied or delegated. A
+        // checkpoint error turns the outcome into a failed step so escalation
+        // bounds retries and the ticket does not advance with uncommitted
+        // implementation work.
+        if matches!(outcome.kind, OutcomeKind::Completed)
+            && is_pre_verification_implementation_step(ticket.status, role)
+            && let Some(lifecycle) = self.lifecycle.as_ref()
+        {
+            let checkpoint_result = match self.root_for(&ticket) {
+                Some(root) => lifecycle.checkpoint_implementation(&ticket, &root).await,
+                None => {
+                    Err("ticket has no project root for the implementation checkpoint".to_string())
+                }
+            };
+            if let Err(error) = checkpoint_result {
+                let audit = outcome.audit.clone().map(|mut audit| {
+                    audit.outcome = StepOutcome::Failed;
+                    audit.failure_stage = Some("implementation_checkpoint".to_string());
+                    audit
+                });
+                let mut failed = RoleOutcome::failed(
+                    outcome.session_id.clone(),
+                    format!("implementation checkpoint failed: {error}"),
+                    vec![format!("implementation-checkpoint: {error}")],
+                );
+                failed.change_id = outcome.change_id.clone();
+                if let Some(audit) = audit {
+                    failed = failed.with_audit(audit);
+                }
+                outcome = failed;
+            }
+        }
+
         // Snapshot the session transcript after the step, before applying the
         // step outcome (audit-factory-runs design D3). Best-effort: a snapshot
         // failure is logged and never blocks the persisted audit/transition.
@@ -3313,9 +3524,43 @@ where
             false
         };
 
+        // Design D5: a gatekeeper `failed:` verdict at Proposed is a review
+        // refusal, not an ordinary failed step. The audit action above stays
+        // failed; record the refused Proposal gate result and gate-failed
+        // event, leave the ticket in Proposed for retry, and do not feed the
+        // outcome into the escalation engine (so consecutive failures and the
+        // repeated-failure block never count review refusals).
+        let agent_reported_failure = outcome
+            .audit
+            .as_ref()
+            .is_some_and(|audit| audit.failure_stage.is_none());
+        let proposed_review_refusal = role == ActorRole::Gatekeeper
+            && ticket.status == Status::Proposed
+            && matches!(outcome.kind, OutcomeKind::Failed { .. })
+            && agent_reported_failure;
+        if proposed_review_refusal && let OutcomeKind::Failed { summary, .. } = &outcome.kind {
+            let unmet_criteria = vec![summary.clone()];
+            ticket.gate_results.push(GateResult {
+                gate: GateKind::Proposal,
+                approved: false,
+                unmet_criteria: unmet_criteria.clone(),
+                decided_by: actor.name.clone(),
+                at: chrono::Utc::now(),
+            });
+            ticket.emit(
+                actor.clone(),
+                EventKind::GateFailed {
+                    gate: GateKind::Proposal,
+                    unmet_criteria,
+                },
+            );
+        }
+
         // Escalation engine: failures, failing tests, and contradictions move
         // the ticket to blocked through the core state machine.
-        if let Err(error) = self.engine.apply(ticket, outcome, actor.clone()) {
+        if !proposed_review_refusal
+            && let Err(error) = self.engine.apply(ticket, outcome, actor.clone())
+        {
             warn!(
                 ticket = %ticket.id,
                 "escalation engine could not apply the outcome (continuing): {error}"
@@ -3334,14 +3579,18 @@ where
             match (root.as_deref(), change_id.as_deref()) {
                 (Some(root), Some(change_id)) => {
                     ticket.verification_plan = read_verification_plan(root, change_id);
-                    ticket.environment_preflight = read_environment_preflight(root, change_id);
-                    if ticket.environment_preflight.is_some() {
-                        cache_project_preflight_from_change(root, change_id);
+                    match read_environment_preflight_detailed(root, change_id) {
+                        Ok(Some(preflight)) => {
+                            ticket.attach_environment_preflight(preflight);
+                            cache_project_preflight_from_change(root, change_id);
+                        }
+                        Ok(None) => ticket.clear_environment_preflight(None),
+                        Err(error) => ticket.clear_environment_preflight(Some(error)),
                     }
                 }
                 _ => {
                     ticket.verification_plan = None;
-                    ticket.environment_preflight = None;
+                    ticket.clear_environment_preflight(None);
                 }
             }
         }
@@ -3476,6 +3725,36 @@ where
                         warn!(
                             ticket = %ticket.id,
                             "could not record the refused definition of done: {error}"
+                        );
+                    }
+                }
+                Err(TransitionError::GateRefused {
+                    gate: GateKind::DefinitionOfReady,
+                    unmet_criteria,
+                }) if role == ActorRole::Gatekeeper && ticket.status == Status::Ready => {
+                    // Design D4: a Ready gatekeeper remediation whose repaired
+                    // artifacts still fail the Definition of Ready is a failed
+                    // remediation step. Record the failed action and feed the
+                    // failed outcome to the escalation engine so the failure
+                    // threshold bounds retries instead of letting the ticket
+                    // wait forever. Delegation stays false.
+                    ticket.record_agent_action(
+                        actor.clone(),
+                        step_action(role),
+                        ActionOutcome::Failed,
+                    );
+                    let failed = RoleOutcome::failed(
+                        outcome.session_id.clone(),
+                        format!(
+                            "the definition-of-ready gate refused the remediation: {}",
+                            unmet_criteria.join("; ")
+                        ),
+                        unmet_criteria.clone(),
+                    );
+                    if let Err(error) = self.engine.apply(ticket, &failed, actor.clone()) {
+                        warn!(
+                            ticket = %ticket.id,
+                            "could not record the refused definition-of-ready remediation: {error}"
                         );
                     }
                 }
@@ -4146,20 +4425,33 @@ where
         }
 
         let root_for_step = self.root_for(ticket);
-        let preflight_summary = if role == ActorRole::Planner {
-            project_preflight_summary_for_prompt(root_for_step.as_deref())
-                .or_else(|| preflight_summary_for_prompt(ticket, root_for_step.as_deref()))
-        } else {
-            preflight_summary_for_prompt(ticket, root_for_step.as_deref())
-        };
+        let preflight_prompt: Option<(String, PreflightPromptSource)> =
+            if role == ActorRole::Planner {
+                preflight_summary_for_prompt(ticket, root_for_step.as_deref())
+                    .map(|summary| (summary, PreflightPromptSource::Change))
+                    .or_else(|| {
+                        project_preflight_summary_for_prompt(root_for_step.as_deref())
+                            .map(|summary| (summary, PreflightPromptSource::ProjectCache))
+                    })
+            } else {
+                preflight_summary_for_prompt(ticket, root_for_step.as_deref())
+                    .map(|summary| (summary, PreflightPromptSource::Change))
+            };
+        let preflight = preflight_prompt
+            .as_ref()
+            .map(|(summary, source)| PromptPreflight {
+                summary: summary.as_str(),
+                source: *source,
+            });
         let kept_ids = audit.kept_piece_ids();
-        let prompt = build_task_prompt_after_needfulness(
+        let prompt = build_task_prompt_inner(
             ticket,
             role,
             guardrail_body.as_deref().unwrap_or(""),
             &kept_ids,
-            preflight_summary.as_deref(),
+            preflight,
             lookup_path.as_deref(),
+            false,
         );
         if let Err(error) = self
             .gateway
@@ -6437,7 +6729,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_ready_ticket_passes_dor_before_opening_the_implementer_session() {
-        let runner = test_runner();
+        let runner =
+            test_runner_with_factory_root(Some(tempfile::tempdir().expect("tempdir").keep()));
         let mut ticket = ticket_in(Status::Ready);
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
@@ -6473,7 +6766,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_completed_step_advances_the_pipeline_and_delegates() {
-        let runner = test_runner();
+        let runner =
+            test_runner_with_factory_root(Some(tempfile::tempdir().expect("tempdir").keep()));
         let mut ticket = ticket_in(Status::Implementing);
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
@@ -7055,6 +7349,7 @@ mod tests {
                 .map(|preflight| preflight.environment.as_str()),
             Some("reviewed environment preflight")
         );
+        assert!(ticket.environment_preflight_error.is_none());
         machine::advance(
             &mut ticket,
             Status::Implementing,
@@ -7174,6 +7469,24 @@ mod tests {
         assert_eq!(ticket.status, Status::Ready);
         assert_eq!(ticket.verification_plan.as_ref(), Some(&reviewed_plan));
         assert!(ticket.environment_preflight.is_none());
+        let parse_error = ticket
+            .environment_preflight_error
+            .as_deref()
+            .expect("malformed preflight records its parse error detail");
+        assert!(
+            parse_error.contains("environment-preflight.json"),
+            "{parse_error}"
+        );
+        assert!(
+            parse_error.contains("malformed") || parse_error.contains("invalid"),
+            "{parse_error}"
+        );
+        let prompt = build_prompt(&ticket, ActorRole::Gatekeeper);
+        assert!(
+            prompt.contains("## Environment preflight parse error"),
+            "{prompt}"
+        );
+        assert!(prompt.contains(parse_error), "{prompt}");
 
         assert!(matches!(
             machine::advance(
@@ -13523,7 +13836,8 @@ mod tests {
 
     #[tokio::test]
     async fn specialist_completion_advances_to_the_next_column_and_triggers_next_role() {
-        let runner = test_runner();
+        let runner =
+            test_runner_with_factory_root(Some(tempfile::tempdir().expect("tempdir").keep()));
         let mut ticket = ticket_in(Status::FrontendEngineer);
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
@@ -15331,6 +15645,796 @@ mod tests {
             verifier_prompt.contains("## Canonical environment preflight"),
             "{verifier_prompt}"
         );
+    }
+
+    #[tokio::test]
+    async fn planner_live_prompt_prefers_the_linked_change_preflight_over_the_project_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let change_dir = root.join("openspec/changes/add-login");
+        std::fs::create_dir_all(&change_dir).expect("change dir");
+        let mut change_preflight = preflight_with_tool("zip", true);
+        change_preflight.environment = "linked change canonical environment".to_string();
+        std::fs::write(
+            change_dir.join("environment-preflight.json"),
+            serde_json::to_string_pretty(&change_preflight).expect("serialize change preflight"),
+        )
+        .expect("write change preflight");
+        let mut cache_preflight = preflight_with_tool("zip", false);
+        cache_preflight.environment = "stale cached project environment".to_string();
+        write_project_preflight(root, &cache_preflight).expect("write project cache");
+
+        let runner = test_runner_with_factory_root(Some(root.to_path_buf()));
+        let mut ticket = Ticket::new("Ship login");
+        ticket.attach_openspec("add-login", "INVEST proposal", Vec::new());
+        ticket.environment_preflight = None;
+        ticket.environment_preflight_error = None;
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Planner, Role::Planner, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 2, "needfulness and task prompts");
+        let task_prompt = &prompts[1].1;
+        assert!(
+            task_prompt.contains("## Change environment preflight"),
+            "{task_prompt}"
+        );
+        assert!(
+            task_prompt.contains("came from this ticket's linked change"),
+            "{task_prompt}"
+        );
+        assert!(
+            task_prompt.contains("linked change canonical environment"),
+            "{task_prompt}"
+        );
+        assert!(
+            task_prompt.contains("zip: available"),
+            "change preflight wins over stale cache: {task_prompt}"
+        );
+        assert!(
+            !task_prompt.contains("## Shared project environment preflight"),
+            "{task_prompt}"
+        );
+        assert!(
+            !task_prompt.contains("stale cached project environment"),
+            "{task_prompt}"
+        );
+        assert!(
+            task_prompt.contains("targeted read-only probes"),
+            "{task_prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn planner_live_prompt_uses_project_cache_fallback_when_no_change_preflight_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let mut cache_preflight = preflight_with_tool("zip", true);
+        cache_preflight.environment = "fallback project cache environment".to_string();
+        write_project_preflight(root, &cache_preflight).expect("write project cache");
+
+        let runner = test_runner_with_factory_root(Some(root.to_path_buf()));
+        let mut ticket = Ticket::new("Ship login");
+        ticket.attach_openspec("add-login", "INVEST proposal", Vec::new());
+        ticket.environment_preflight = None;
+        ticket.environment_preflight_error = None;
+
+        let outcome = runner
+            .run_step(&ticket, ActorRole::Planner, Role::Planner, None)
+            .await;
+        assert_eq!(outcome.kind, OutcomeKind::Completed);
+
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 2, "needfulness and task prompts");
+        let task_prompt = &prompts[1].1;
+        assert!(
+            task_prompt.contains("## Shared project environment preflight"),
+            "{task_prompt}"
+        );
+        assert!(
+            task_prompt.contains("fallback cached project preflight"),
+            "{task_prompt}"
+        );
+        assert!(
+            task_prompt.contains("fallback project cache environment"),
+            "{task_prompt}"
+        );
+        assert!(
+            !task_prompt.contains("## Change environment preflight"),
+            "{task_prompt}"
+        );
+        assert!(
+            task_prompt.contains("targeted read-only probes"),
+            "{task_prompt}"
+        );
+    }
+
+    #[test]
+    fn canonical_preflight_shape_and_verdict_wording_reach_planner_and_gatekeeper_prompts() {
+        let idea = step_ask(Status::Idea, ActorRole::Planner, Some("add-login"));
+        let unlinked = step_ask(Status::Idea, ActorRole::Planner, None);
+        let proposed = step_ask(Status::Proposed, ActorRole::Gatekeeper, Some("add-login"));
+        let ready = step_ask(Status::Ready, ActorRole::Gatekeeper, Some("add-login"));
+        let unlinked_ready = step_ask(Status::Ready, ActorRole::Gatekeeper, None);
+        for ask in [&idea, &unlinked, &proposed, &ready, &unlinked_ready] {
+            for expected in [
+                "\"schema\"",
+                "\"environment\":\"<plain-string",
+                "\"tools\"",
+                "\"name\"",
+                "\"available\"",
+                "\"path\"",
+                "\"version\"",
+                "\"probe_command\"",
+                "\"exit_code\"",
+                "\"probe_output\"",
+                "\"missing_required\"",
+                "unicron host-exec <tool> ...",
+                "host-bridge evidence",
+                "Never rename keys",
+                "probes",
+                "executables",
+                "probed_executables",
+                "version_or_bounded_output",
+                "host_bridge_probes",
+                "wasm32-unknown-unknown",
+                "Never request installation",
+            ] {
+                assert!(ask.contains(expected), "missing {expected:?}: {ask}");
+            }
+        }
+        assert!(proposed.contains("failed naming the blocker"), "{proposed}");
+        assert!(
+            ready.contains("repair the linked change's verification-plan.json"),
+            "{ready}"
+        );
+        assert!(
+            ready.contains("do not implement application code"),
+            "{ready}"
+        );
+        assert!(
+            ready.contains("targeted read-only probes and the host bridge"),
+            "{ready}"
+        );
+        assert!(
+            ready.contains("preserve the recorded human approval"),
+            "{ready}"
+        );
+        assert!(ready.contains(&format!("`{VERDICT_PREFIX} ok`")), "{ready}");
+        assert!(
+            ready.contains(&format!("`{VERDICT_PREFIX} failed: <summary>`")),
+            "{ready}"
+        );
+
+        let proposed_ticket = ticket_in(Status::Proposed);
+        let proposed_prompt = build_prompt(&proposed_ticket, ActorRole::Gatekeeper);
+        assert!(
+            proposed_prompt.contains("records a Proposed review refusal"),
+            "{proposed_prompt}"
+        );
+        assert!(
+            proposed_prompt
+                .contains("leaves the ticket in Proposed for retry without counting as a repeated-failure block"),
+            "{proposed_prompt}"
+        );
+        assert!(
+            proposed_prompt.contains("still escalates immediately to blocked"),
+            "{proposed_prompt}"
+        );
+    }
+
+    #[test]
+    fn environment_preflight_parse_error_is_surfaced_in_prompts() {
+        let mut ticket = ticket_in(Status::Verifying);
+        ticket.environment_preflight = None;
+        ticket.environment_preflight_error = Some(
+            "environment preflight `openspec/changes/add-login/environment-preflight.json` is \
+             invalid: environment preflight records no probed executables"
+                .to_string(),
+        );
+        for role in [ActorRole::Verifier, ActorRole::Implementer] {
+            let prompt = build_prompt(&ticket, role);
+            assert!(
+                prompt.contains("## Environment preflight parse error"),
+                "{role}: {prompt}"
+            );
+            assert!(
+                prompt.contains("records no probed executables"),
+                "{role}: {prompt}"
+            );
+            assert!(
+                prompt.contains("Repair the artifact rather than assuming no preflight exists"),
+                "{role}: {prompt}"
+            );
+        }
+        let planner = build_prompt(&ticket, ActorRole::Planner);
+        assert!(
+            planner.contains("## Environment preflight parse error"),
+            "{planner}"
+        );
+        assert!(
+            planner.contains("records no probed executables"),
+            "{planner}"
+        );
+    }
+
+    #[tokio::test]
+    async fn proposed_gatekeeper_failed_verdicts_are_review_refusals_without_failure_loop() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Proposed);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+
+        let attempts = DEFAULT_FAILURE_THRESHOLD + 2;
+        for i in 0..attempts {
+            runner
+                .gateway()
+                .set_transcript(vec![assistant_entry(&format!(
+                    "reviewed\nunicron-verdict: failed: review refusal {i}"
+                ))]);
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(ticket_id, Status::Proposed))
+                .await
+                .unwrap();
+            runner.run_once().await.unwrap();
+
+            let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+            assert_eq!(saved.status, Status::Proposed, "attempt {i}");
+            assert_eq!(saved.consecutive_failures, 0, "attempt {i}");
+            assert!(saved.failure_history.is_empty(), "attempt {i}");
+            assert!(saved.blocked.is_none(), "attempt {i}");
+            let refusal = saved
+                .latest_gate_result(GateKind::Proposal)
+                .expect("Proposal gate result recorded");
+            assert!(!refusal.approved, "attempt {i}");
+            assert_eq!(
+                refusal.unmet_criteria,
+                vec![format!("review refusal {i}")],
+                "attempt {i}"
+            );
+            assert!(
+                saved.events.iter().any(|event| matches!(
+                    &event.kind,
+                    EventKind::GateFailed {
+                        gate: GateKind::Proposal,
+                        unmet_criteria,
+                    } if unmet_criteria == &vec![format!("review refusal {i}")]
+                )),
+                "attempt {i}"
+            );
+            assert!(
+                saved.agent_activity().any(|event| matches!(
+                    &event.kind,
+                    EventKind::AgentAction {
+                        action,
+                        outcome: ActionOutcome::Failed,
+                    } if action == step_action(ActorRole::Gatekeeper)
+                )),
+                "attempt {i}"
+            );
+            if i > 0 {
+                let prompts = runner.gateway().prompts();
+                let task_prompt = &prompts.last().expect("task prompt").1;
+                assert!(
+                    task_prompt.contains("## Previous review refusal"),
+                    "attempt {i}: {task_prompt}"
+                );
+                assert!(
+                    task_prompt.contains(&format!("review refusal {}", i - 1)),
+                    "attempt {i}: {task_prompt}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn proposed_gatekeeper_infrastructure_failure_counts_as_a_failed_step() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Proposed);
+        let ticket_id = ticket.id;
+        let gate_results_before = ticket.gate_results.len();
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .gateway()
+            .fail_open(unicron_core::GatewayError::Backend(
+                "opencode is down".into(),
+            ));
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Proposed))
+            .await
+            .unwrap();
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Proposed);
+        assert_eq!(saved.consecutive_failures, 1);
+        assert_eq!(saved.failure_history.len(), 1);
+        assert_eq!(
+            saved.gate_results.len(),
+            gate_results_before,
+            "an infrastructure failure is not a Proposed review refusal"
+        );
+        assert!(!saved.events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::GateFailed {
+                gate: GateKind::Proposal,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn proposed_gatekeeper_contradictory_requirements_still_blocks_immediately() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Proposed);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "reviewed\nunicron-verdict: contradictory-requirements: conflicts with drop-legacy-auth",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Proposed))
+            .await
+            .unwrap();
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Blocked);
+        let blocked = saved.blocked.as_ref().expect("blocked");
+        assert_eq!(blocked.case, EscalationCase::ContradictoryRequirements);
+        assert_eq!(saved.consecutive_failures, 0);
+        assert!(!saved.events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::GateFailed {
+                gate: GateKind::Proposal,
+                ..
+            }
+        )));
+    }
+
+    fn checkpoint_runner(
+        root: PathBuf,
+        lifecycle: Arc<dyn ProjectLifecycle>,
+        failure_threshold: u32,
+        repo_log: Option<Arc<Mutex<Vec<String>>>>,
+    ) -> RoleRunner<InMemoryWorkQueue, StubSessionGateway, LoggingRepo, CollectorFanout> {
+        RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            LoggingRepo {
+                inner: InMemoryTicketRepository::new(),
+                log: repo_log.unwrap_or_else(|| Arc::new(Mutex::new(Vec::new()))),
+            },
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                factory_root: Some(root),
+                proof_verifier: Some(fake_verified_proof),
+                lifecycle: Some(lifecycle),
+                failure_threshold,
+                ..RunnerOptions::default()
+            },
+        )
+    }
+
+    struct CheckpointLifecycle {
+        finalize_calls: Arc<Mutex<usize>>,
+        checkpoint_calls: Arc<Mutex<Vec<(TicketId, PathBuf, Status)>>>,
+        checkpoint_error: Option<String>,
+        log: Option<Arc<Mutex<Vec<String>>>>,
+    }
+
+    impl ProjectLifecycle for CheckpointLifecycle {
+        fn finalize_done<'a>(
+            &'a self,
+            ticket: &'a Ticket,
+            _project_root: &'a Path,
+        ) -> BoxFuture<'a, Result<LifecycleReport, String>> {
+            Box::pin(async move {
+                *self.finalize_calls.lock().unwrap() += 1;
+                let change_id = ticket
+                    .openspec
+                    .as_ref()
+                    .map(|link| link.change_id.clone())
+                    .unwrap_or_default();
+                Ok(unicron_core::test_support::passing_lifecycle(&change_id))
+            })
+        }
+
+        fn checkpoint_implementation<'a>(
+            &'a self,
+            ticket: &'a Ticket,
+            project_root: &'a Path,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                if let Some(log) = &self.log {
+                    log.lock().unwrap().push("checkpoint".to_string());
+                }
+                self.checkpoint_calls.lock().unwrap().push((
+                    ticket.id,
+                    project_root.to_path_buf(),
+                    ticket.status,
+                ));
+                match &self.checkpoint_error {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(()),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn implementation_checkpoint_runs_once_with_root_before_save_and_advance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let finalize_calls = Arc::new(Mutex::new(0));
+        let checkpoint_calls = Arc::new(Mutex::new(Vec::new()));
+        let lifecycle = Arc::new(CheckpointLifecycle {
+            finalize_calls: finalize_calls.clone(),
+            checkpoint_calls: checkpoint_calls.clone(),
+            checkpoint_error: None,
+            log: Some(log.clone()),
+        });
+        let runner = checkpoint_runner(
+            root.clone(),
+            lifecycle,
+            DEFAULT_FAILURE_THRESHOLD,
+            Some(log.clone()),
+        );
+        let mut ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        log.lock().unwrap().clear();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["checkpoint".to_string(), "save".to_string()],
+            "checkpoint runs before the outcome is persisted and status advances"
+        );
+        {
+            let calls = checkpoint_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, ticket_id);
+            assert_eq!(calls[0].1, root);
+            assert_eq!(calls[0].2, Status::Implementing);
+        }
+        assert_eq!(*finalize_calls.lock().unwrap(), 0);
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::FrontendEngineer);
+        let delegated = runner
+            .queue()
+            .receive()
+            .await
+            .unwrap()
+            .expect("delegated trigger");
+        assert_eq!(delegated.status, Status::FrontendEngineer);
+    }
+
+    #[tokio::test]
+    async fn implementation_checkpoint_failure_fails_the_step_and_does_not_advance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let finalize_calls = Arc::new(Mutex::new(0));
+        let checkpoint_calls = Arc::new(Mutex::new(Vec::new()));
+        let lifecycle = Arc::new(CheckpointLifecycle {
+            finalize_calls: finalize_calls.clone(),
+            checkpoint_calls: checkpoint_calls.clone(),
+            checkpoint_error: Some("git commit failed".to_string()),
+            log: None,
+        });
+        let runner = checkpoint_runner(root, lifecycle, DEFAULT_FAILURE_THRESHOLD, None);
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("implemented\nunicron-verdict: ok")]);
+        let mut ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        assert_eq!(checkpoint_calls.lock().unwrap().len(), 1);
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(
+            saved.status,
+            Status::Implementing,
+            "no advance on checkpoint error"
+        );
+        assert_eq!(saved.consecutive_failures, 1);
+        assert_eq!(saved.failure_history.len(), 1);
+        assert!(
+            saved.failure_history[0]
+                .summary
+                .contains("implementation checkpoint failed: git commit failed"),
+            "{:?}",
+            saved.failure_history[0].summary
+        );
+        assert!(saved.events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::AgentAction {
+                action,
+                outcome: ActionOutcome::Failed,
+            } if action == step_action(ActorRole::Implementer)
+        )));
+        let audit = saved
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::BestPracticesAudit { audit } => Some(audit),
+                _ => None,
+            })
+            .expect("audit preserved on failed checkpoint");
+        assert_eq!(audit.outcome, StepOutcome::Failed);
+        assert_eq!(
+            audit.failure_stage.as_deref(),
+            Some("implementation_checkpoint")
+        );
+        assert!(runner.queue().receive().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn skipped_implementation_step_does_not_call_the_checkpoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let finalize_calls = Arc::new(Mutex::new(0));
+        let checkpoint_calls = Arc::new(Mutex::new(Vec::new()));
+        let lifecycle = Arc::new(CheckpointLifecycle {
+            finalize_calls: finalize_calls.clone(),
+            checkpoint_calls: checkpoint_calls.clone(),
+            checkpoint_error: None,
+            log: None,
+        });
+        let runner = checkpoint_runner(root, lifecycle, DEFAULT_FAILURE_THRESHOLD, None);
+        runner
+            .gateway()
+            .set_needfulness_reply("unicron-needfulness: not-needed: already complete");
+        let mut ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        assert!(
+            checkpoint_calls.lock().unwrap().is_empty(),
+            "skipped step must not checkpoint"
+        );
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::FrontendEngineer);
+    }
+
+    #[tokio::test]
+    async fn existing_lifecycle_test_structs_get_the_default_noop_checkpoint() {
+        let ticket = ticket_in(Status::Implementing);
+        let root = Path::new(".");
+        assert!(
+            PassingLifecycle
+                .checkpoint_implementation(&ticket, root)
+                .await
+                .is_ok()
+        );
+        let calls = Arc::new(Mutex::new(0));
+        let recording = RecordingLifecycle {
+            calls: calls.clone(),
+            outcome: LifecycleOutcome::Completed,
+        };
+        assert!(
+            recording
+                .checkpoint_implementation(&ticket, root)
+                .await
+                .is_ok()
+        );
+        assert_eq!(*calls.lock().unwrap(), 0);
+        let archiving = ArchivingLifecycle {
+            calls: Arc::new(Mutex::new(0)),
+            fail_first: false,
+        };
+        assert!(
+            archiving
+                .checkpoint_implementation(&ticket, root)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn ready_gatekeeper_remediation_repairs_dor_and_advances_to_implementing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let change_dir = root.join("openspec/changes/add-login");
+        std::fs::create_dir_all(&change_dir).expect("change dir");
+        let runner = test_runner_with_factory_root(Some(root.to_path_buf()));
+        let mut ticket = ticket_in(Status::Ready);
+        ticket.verification_plan = None;
+        ticket.environment_preflight = None;
+        ticket.environment_preflight_error = None;
+        assert!(matches!(
+            machine::advance(
+                &mut ticket,
+                Status::Implementing,
+                Actor::system(),
+                &RuleBasedGateDecider
+            ),
+            Err(TransitionError::GateRefused {
+                gate: GateKind::DefinitionOfReady,
+                ..
+            })
+        ));
+        std::fs::write(
+            change_dir.join("verification-plan.json"),
+            serde_json::to_vec(&unicron_core::test_support::passing_verification_plan(
+                false,
+            ))
+            .expect("serialize plan"),
+        )
+        .expect("write plan");
+        std::fs::write(
+            change_dir.join("environment-preflight.json"),
+            serde_json::to_vec(&unicron_core::test_support::passing_preflight())
+                .expect("serialize preflight"),
+        )
+        .expect("write preflight");
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger {
+                role: Some(ActorRole::Gatekeeper),
+                ..WorkTrigger::for_status(ticket_id, Status::Ready)
+            })
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Implementing);
+        assert!(
+            saved.approval.is_some(),
+            "recorded human approval preserved"
+        );
+        assert!(saved.verification_plan.is_some());
+        assert!(saved.environment_preflight.is_some());
+        assert!(
+            saved
+                .latest_gate_result(GateKind::DefinitionOfReady)
+                .expect("DoR evaluated")
+                .approved
+        );
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 2, "needfulness and task prompts");
+        let needfulness_prompt = &prompts[0].1;
+        let task_prompt = &prompts[1].1;
+        assert!(
+            needfulness_prompt.contains("repair the linked change's verification-plan.json"),
+            "{needfulness_prompt}"
+        );
+        assert!(
+            needfulness_prompt.contains("do not implement application code"),
+            "{needfulness_prompt}"
+        );
+        assert!(
+            needfulness_prompt.contains("probe_command"),
+            "canonical preflight shape in remediation step ask: {needfulness_prompt}"
+        );
+        assert!(
+            task_prompt.contains("## Definition of Ready refusal"),
+            "{task_prompt}"
+        );
+        assert!(
+            task_prompt.contains("repair the linked change's verification-plan.json"),
+            "{task_prompt}"
+        );
+        assert!(
+            task_prompt.contains("do not implement application code"),
+            "{task_prompt}"
+        );
+        let delegated = runner
+            .queue()
+            .receive()
+            .await
+            .unwrap()
+            .expect("delegated trigger");
+        assert_eq!(delegated.status, Status::Implementing);
+        assert_eq!(delegated.role, Some(ActorRole::Implementer));
+    }
+
+    #[tokio::test]
+    async fn ready_gatekeeper_remediation_still_refused_counts_failure_and_blocks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let change_dir = root.join("openspec/changes/add-login");
+        std::fs::create_dir_all(&change_dir).expect("change dir");
+        let runner: RoleRunner<
+            InMemoryWorkQueue,
+            StubSessionGateway,
+            InMemoryTicketRepository,
+            CollectorFanout,
+        > = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                factory_root: Some(root.to_path_buf()),
+                proof_verifier: Some(fake_verified_proof),
+                lifecycle: passing_lifecycle_option(),
+                failure_threshold: 0,
+                ..RunnerOptions::default()
+            },
+        );
+        let mut ticket = ticket_in(Status::Ready);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger {
+                role: Some(ActorRole::Gatekeeper),
+                ..WorkTrigger::for_status(ticket_id, Status::Ready)
+            })
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Blocked);
+        let blocked = saved.blocked.as_ref().expect("blocked");
+        assert_eq!(blocked.case, EscalationCase::RepeatedlyFailingLoop);
+        assert_eq!(saved.consecutive_failures, 1);
+        assert_eq!(saved.failure_history.len(), 1);
+        assert!(
+            saved.failure_history[0]
+                .summary
+                .contains("the definition-of-ready gate refused the remediation"),
+            "{:?}",
+            saved.failure_history[0].summary
+        );
+        assert!(
+            saved.failure_history[0]
+                .evidence
+                .iter()
+                .any(|item| item.contains("verification plan")
+                    || item.contains("environment preflight")),
+            "{:?}",
+            saved.failure_history[0].evidence
+        );
+        let activity: Vec<_> = saved.agent_activity().collect();
+        assert!(
+            activity.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::AgentAction {
+                    action,
+                    outcome: ActionOutcome::Failed,
+                } if action == step_action(ActorRole::Gatekeeper)
+            )),
+            "failed remediation action recorded"
+        );
+        assert!(runner.queue().receive().await.unwrap().is_none());
     }
 
     #[test]

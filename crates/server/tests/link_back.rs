@@ -993,7 +993,18 @@ async fn reconcile_preserves_reviewer_atomicity_verdicts() {
             Some("Updated design\n")
         );
         assert_eq!(stored.status, Status::Ready);
-        assert_eq!(sink.triggers().len(), triggers_before);
+        let new_triggers = &sink.triggers()[triggers_before..];
+        assert!(
+            !new_triggers.is_empty(),
+            "an approved refused-ready ticket triggers bounded gatekeeper remediation"
+        );
+        assert!(
+            new_triggers
+                .iter()
+                .all(|trigger| trigger.status == Status::Ready
+                    && trigger.role == Some(ActorRole::Gatekeeper)),
+            "reconcile only publishes gatekeeper remediation triggers: {new_triggers:?}"
+        );
         assert_eq!(
             services
                 .advance(id, Status::Implementing)

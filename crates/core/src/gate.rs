@@ -197,10 +197,18 @@ fn push_verification_plan_unmet(ticket: &Ticket, unmet: &mut Vec<String>) {
         if ticket.dashboard_facing {
             unmet.push("the verification plan names a runnable browser E2E command".to_string());
         }
-        unmet.push(
+        let mut criterion =
             "the canonical environment preflight (environment-preflight.json) is recorded"
-                .to_string(),
-        );
+                .to_string();
+        if let Some(detail) = ticket
+            .environment_preflight_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty())
+        {
+            criterion.push_str(&format!(" (parse/validation error: {detail})"));
+        }
+        unmet.push(criterion);
         return;
     };
     let browser_facing = match plan.browser_facing {
@@ -296,11 +304,19 @@ fn push_environment_preflight_unmet(
     unmet: &mut Vec<String>,
 ) {
     let Some(preflight) = ticket.environment_preflight.as_ref() else {
-        unmet.push(
+        let mut criterion =
             "the canonical environment preflight (environment-preflight.json) is recorded and \
              covers every planned suite executable"
-                .to_string(),
-        );
+                .to_string();
+        if let Some(detail) = ticket
+            .environment_preflight_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty())
+        {
+            criterion.push_str(&format!(" (parse/validation error: {detail})"));
+        }
+        unmet.push(criterion);
         return;
     };
     if let Err(reason) = preflight.validate() {
@@ -322,12 +338,12 @@ fn push_environment_preflight_unmet(
             ));
             return;
         };
-        match preflight.tool(executable) {
+        match preflight.tool(&executable) {
             None => unmet.push(format!(
                 "the canonical environment preflight covers the {label} suite executable `{executable}`"
             )),
             Some(tool) => {
-                if preflight.is_missing(executable) && suite.runnable {
+                if preflight.is_missing(&executable) && suite.runnable {
                     let detail = if tool.probe_command.trim().is_empty() {
                         "recorded unavailable".to_string()
                     } else {
@@ -340,7 +356,7 @@ fn push_environment_preflight_unmet(
                         "the {label} verification command is confirmed runnable in the execution environment (preflight: `{executable}` {detail})"
                     ));
                 }
-                if preflight.is_missing(executable) && !suite.runnable {
+                if preflight.is_missing(&executable) && !suite.runnable {
                     let detail = suite.evidence.trim();
                     if detail.is_empty() {
                         unmet.push(format!(
@@ -1462,6 +1478,95 @@ mod tests {
         object.remove("browser_verification");
         let decoded: Ticket = serde_json::from_value(legacy_ticket).unwrap();
         assert!(decoded.environment_preflight.is_none());
+        assert!(decoded.environment_preflight_error.is_none());
         assert!(decoded.browser_verification.is_none());
+    }
+
+    #[test]
+    fn dor_covers_host_exec_wrapped_suite_commands() {
+        let mut ticket = dor_ready_ticket();
+        let mut plan = passing_verification_plan(false);
+        let mut unit = planned_suite("unit");
+        unit.command = "unicron host-exec sh -c 'cargo test --unit && node --test'".to_string();
+        plan.unit = Some(unit);
+        let mut integration = planned_suite("integration");
+        integration.command =
+            "unicron host-exec bash -lc 'cargo test --test integration'".to_string();
+        plan.integration = Some(integration);
+        ticket.attach_verification_plan(plan);
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(verdict.approved, "{verdict:?}");
+    }
+
+    #[test]
+    fn dor_prefers_available_host_bridge_entry_for_duplicate_tool_name() {
+        let preflight = EnvironmentPreflight::parse(
+            r#"{
+              "schema": "unicron.environment-preflight.v1",
+              "environment": "container lacks cargo; host bridge supplies cargo",
+              "probes": [
+                {"name":"cargo","available":false,"path":null,"version":"cargo: command not found","command":"cargo --version","exit_code":127}
+              ],
+              "host_bridge_probes": [
+                {"name":"cargo","available":true,"path":"host bridge (unicron host-exec)","version_or_output":"cargo 1.97.1","probe_command":"unicron host-exec cargo --version","exit_code":0}
+              ],
+              "missing_required_executables": ["cargo"]
+            }"#,
+        )
+        .expect("host bridge preflight parses");
+        let mut ticket = dor_ready_ticket();
+        ticket.attach_environment_preflight(preflight);
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(verdict.approved, "{verdict:?}");
+    }
+
+    #[test]
+    fn dor_surfaces_recorded_preflight_parse_error_in_criterion() {
+        let mut ticket = dor_ready_ticket();
+        ticket.clear_environment_preflight(Some(
+            "environment preflight `openspec/changes/add-login/environment-preflight.json` is \
+             invalid: environment preflight JSON is malformed: expected value at line 1 column 1"
+                .to_string(),
+        ));
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(!verdict.approved, "{verdict:?}");
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(
+            joined.contains(
+                "the canonical environment preflight (environment-preflight.json) is recorded \
+                 and covers every planned suite executable"
+            ),
+            "{joined}"
+        );
+        assert!(joined.contains("(parse/validation error:"), "{joined}");
+        assert!(joined.contains("malformed"), "{joined}");
+    }
+
+    #[test]
+    fn dor_covers_host_exec_commands_with_qualified_live_preflight_entries() {
+        let preflight = EnvironmentPreflight::parse(
+            r#"{
+              "schema": "unicron.environment-preflight.v1",
+              "environment": "container lacks cargo; host bridge supplies cargo",
+              "probes": [
+                {"name":"cargo (container direct)","available":false,"path":null,"version":"cargo: command not found","command":"cargo --version","exit_code":127},
+                {"name":"cargo (host bridge)","available":true,"path":"unicron host-exec cargo","version":"cargo 1.97.1","command":"unicron host-exec cargo --version","exit_code":0}
+              ],
+              "missing_required_executables": []
+            }"#,
+        )
+        .expect("qualified live preflight parses");
+        let mut ticket = dor_ready_ticket();
+        let mut plan = passing_verification_plan(false);
+        let mut unit = planned_suite("unit");
+        unit.command = "unicron host-exec cargo test --unit".to_string();
+        plan.unit = Some(unit);
+        let mut integration = planned_suite("integration");
+        integration.command = "unicron host-exec cargo test --test integration".to_string();
+        plan.integration = Some(integration);
+        ticket.attach_verification_plan(plan);
+        ticket.attach_environment_preflight(preflight);
+        let verdict = check_definition_of_ready(&ticket);
+        assert!(verdict.approved, "{verdict:?}");
     }
 }

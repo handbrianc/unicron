@@ -984,6 +984,32 @@ context: |
     of already promoted candidates, verified-proof gate). The board PRD panel
     lists selectable candidate checkboxes with promoted state and a
     promote-selected action.
+  - DoR gate and host-bridge preflight hardening
+    (fix-dor-gate-and-host-bridge-preflight): `EnvironmentPreflight` parses a
+    canonical normalized JSON shape accepting live aliases (`schema_version`,
+    summary variants, `probes`/`executables`/`probed_executables`/`tools`,
+    `host_bridge_probes`, nested version/path probes and bounded-output keys)
+    while failing closed on malformed/missing required data; tool lookup prefers
+    available probed entries, merges host-bridge probes, and matches effective
+    executable aliases (including qualified names like `cargo (host bridge)` and
+    probe commands like `npx-playwright`). `command_executable` unwraps env
+    assignments, `unicron host-exec`, and shell `-c`/`-lc` wrappers to the real
+    basename. Ticket `environment_preflight_error` persists through migration
+    0013 and is surfaced in DoR refusals, prompts, and ready-input derivation
+    instead of clearing the artifact. Planner prompts prefer the linked change
+    preflight over the project cache, and prompts include the canonical shape
+    and host-bridge probing rules. Proposed gatekeeper `failed:` verdicts from
+    agent-reported failures record a review refusal and retry context without
+    counting toward infrastructure failure loops; `contradictory-requirements`
+    still blocks immediately and infrastructure failures still count. Reconcile
+    publishes bounded gatekeeper remediation for approved refused-ready
+    tickets; a still-refused remediation advance fails/counts as a failed step.
+    Completed pre-verification implementation steps checkpoint through
+    `ProjectLifecycle::checkpoint_implementation`, committing project changes
+    with `unicron: checkpoint <change-id>` while excluding `.unicron/**` and
+    treating clean trees as a no-op. Typed HTTP 404 transcript/session closure
+    is treated as remote-gone in snapshot finalization and public snapshots,
+    preserving durable snapshot rows while non-404 errors remain retryable.
 
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.

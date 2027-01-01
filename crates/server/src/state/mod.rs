@@ -244,6 +244,14 @@ enum TranscriptFetchError {
     Other(String),
 }
 
+impl TranscriptFetchError {
+    /// A typed HTTP 404 means the remote OpenCode session is already gone, not
+    /// that fetching the transcript hit a transient failure (design D7).
+    fn is_remote_gone(&self) -> bool {
+        matches!(self, Self::HttpStatus(404))
+    }
+}
+
 impl std::fmt::Display for TranscriptFetchError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1475,6 +1483,7 @@ impl AppServices {
             ticket.current_state_doc.clone(),
             ticket.verification_plan.clone(),
             ticket.environment_preflight.clone(),
+            ticket.environment_preflight_error.clone(),
         );
         self.derive_ready_inputs(&mut ticket).await;
         let after = (
@@ -1482,6 +1491,7 @@ impl AppServices {
             ticket.current_state_doc.clone(),
             ticket.verification_plan.clone(),
             ticket.environment_preflight.clone(),
+            ticket.environment_preflight_error.clone(),
         );
         if before == after {
             return Ok(None);
@@ -2180,9 +2190,14 @@ impl AppServices {
     /// and terminal-transition finalization.
     pub async fn snapshot_session_transcript(&self, session_id: &str) -> Result<(), String> {
         let _guard = self.registry.finalization_lock.lock().await;
-        self.snapshot_session_transcript_locked(session_id)
-            .await
-            .map_err(|error| error.to_string())
+        match self.snapshot_session_transcript_locked(session_id).await {
+            Ok(()) => Ok(()),
+            // Design D7: a typed 404 means the remote session is already gone.
+            // Best-effort callers treat it as success while any existing
+            // durable rows remain untouched.
+            Err(error) if error.is_remote_gone() => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     async fn snapshot_session_transcript_locked(
@@ -2284,17 +2299,32 @@ impl AppServices {
                 // cannot omit transcript growth after the first snapshot.
                 let snapshot_result = self.snapshot_session_transcript_locked(&session_id).await;
                 if let Err(error) = snapshot_result {
-                    let has_snapshot_marker = closing_phases
-                        .get(&session_id)
-                        .and_then(|phase| phase.as_deref())
-                        == Some("snapshot_saved");
-                    let remote_is_gone = if has_snapshot_marker {
-                        matches!(
-                            self.client.get_session(&session_id).await,
-                            Err(unicron_opencode_client::ClientError::Status { status: 404, .. })
-                        )
+                    let remote_is_gone = if error.is_remote_gone() {
+                        tracing::debug!(
+                            session = %session_id,
+                            "remote session already gone during snapshot; finalizing session record"
+                        );
+                        true
                     } else {
-                        false
+                        // Secondary confirmation for a non-404 snapshot failure
+                        // (for example an empty/unrenderable live list): only a
+                        // prior durable snapshot_saved marker permits probing
+                        // the remote session.
+                        let has_snapshot_marker = closing_phases
+                            .get(&session_id)
+                            .and_then(|phase| phase.as_deref())
+                            == Some("snapshot_saved");
+                        if has_snapshot_marker {
+                            matches!(
+                                self.client.get_session(&session_id).await,
+                                Err(unicron_opencode_client::ClientError::Status {
+                                    status: 404,
+                                    ..
+                                })
+                            )
+                        } else {
+                            false
+                        }
                     };
                     if remote_is_gone {
                         self.registry.mark_remote_closed(&session_id);
@@ -2676,19 +2706,25 @@ impl AppServices {
         match tokio::fs::read_to_string(dir.join("environment-preflight.json")).await {
             Ok(raw) => match unicron_core::EnvironmentPreflight::parse(&raw) {
                 Ok(preflight) => {
-                    if ticket.environment_preflight.as_ref() != Some(&preflight) {
+                    if ticket.environment_preflight.as_ref() != Some(&preflight)
+                        || ticket.environment_preflight_error.is_some()
+                    {
                         ticket.attach_environment_preflight(preflight);
                     }
                 }
-                Err(_) => {
-                    if ticket.environment_preflight.take().is_some() {
-                        ticket.updated_at = chrono::Utc::now();
+                Err(error) => {
+                    if ticket.environment_preflight.is_some()
+                        || ticket.environment_preflight_error.as_deref() != Some(error.as_str())
+                    {
+                        ticket.clear_environment_preflight(Some(error));
                     }
                 }
             },
             Err(_) => {
-                if ticket.environment_preflight.take().is_some() {
-                    ticket.updated_at = chrono::Utc::now();
+                if ticket.environment_preflight.is_some()
+                    || ticket.environment_preflight_error.is_some()
+                {
+                    ticket.clear_environment_preflight(None);
                 }
             }
         }
