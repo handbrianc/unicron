@@ -2317,14 +2317,12 @@ fn canonical_statement_key(text: &str) -> String {
         }
         if ch == '"' || ch == '\'' {
             let is_apostrophe = ch == '\'' && i > 0 && chars[i - 1].is_alphanumeric();
-            if !is_apostrophe {
-                if let Some(offset) = chars[i + 1..].iter().position(|&c| c == ch) {
-                    let end = i + 1 + offset;
-                    let inner: String = chars[i + 1..end].iter().collect();
-                    tokens.push(encode_canonical_token("lit", &inner));
-                    i = end + 1;
-                    continue;
-                }
+            if !is_apostrophe && let Some(offset) = chars[i + 1..].iter().position(|&c| c == ch) {
+                let end = i + 1 + offset;
+                let inner: String = chars[i + 1..end].iter().collect();
+                tokens.push(encode_canonical_token("lit", &inner));
+                i = end + 1;
+                continue;
             }
             i += 1;
             continue;

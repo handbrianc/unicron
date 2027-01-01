@@ -1298,7 +1298,7 @@ async fn slow_promotion_verification_does_not_block_unrelated_binding_operations
     assert!(
         tickets
             .iter()
-            .any(|ticket| ticket.id.to_string() == created.id.to_string()),
+            .any(|ticket| ticket.id.to_string() == created.id),
         "unrelated ticket remains"
     );
     assert!(
