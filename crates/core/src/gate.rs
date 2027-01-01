@@ -11,7 +11,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::preflight::{
-    EvidenceContext, command_executable, command_uses_host_exec, is_verified_host_shim,
+    EvidenceContext, command_executable, command_resolves_to_verified_host_shim,
+    command_uses_host_exec,
 };
 use crate::ticket::{
     BrowserVerification, PlannedSuite, SuiteResult, SuiteStatus, Ticket, is_repo_relative_path,
@@ -343,11 +344,12 @@ fn push_environment_preflight_unmet(
         // Require evidence from the command's actual execution environment:
         // host-bridge commands (`unicron host-exec ...`, including shell/env
         // wrappers) must be supported by host-bridge probe entries, verified
-        // Dockerfile host shims accept host or container evidence, and bare
-        // container commands require container evidence.
+        // Dockerfile host shims (bare names or `/usr/local/bin/<shim>`) accept
+        // host or container evidence, and other container commands require
+        // container evidence.
         let context = if command_uses_host_exec(&suite.command) {
             EvidenceContext::HostBridge
-        } else if is_verified_host_shim(&executable) {
+        } else if command_resolves_to_verified_host_shim(&suite.command) {
             EvidenceContext::Any
         } else {
             EvidenceContext::Container
@@ -1629,6 +1631,88 @@ mod tests {
         ticket.attach_environment_preflight(preflight);
         let verdict = check_definition_of_ready(&ticket);
         assert!(verdict.approved, "{verdict:?}");
+    }
+
+    fn host_only_mvn_preflight() -> EnvironmentPreflight {
+        EnvironmentPreflight::parse(
+            r#"{
+              "schema": "unicron.environment-preflight.v1",
+              "environment": "runtime image shims host tools through host-exec",
+              "tools": [
+                {"name":"mvn","available":true,"path":"host bridge (unicron host-exec)","version":"Apache Maven 3.9","probe_command":"unicron host-exec mvn --version","exit_code":0}
+              ],
+              "missing_required": []
+            }"#,
+        )
+        .expect("host-only mvn preflight parses")
+    }
+
+    fn container_mvn_preflight() -> EnvironmentPreflight {
+        EnvironmentPreflight::parse(
+            r#"{
+              "schema": "unicron.environment-preflight.v1",
+              "environment": "container has maven",
+              "tools": [
+                {"name":"mvn","available":true,"path":"/usr/bin/mvn","version":"Apache Maven 3.9","probe_command":"mvn --version","exit_code":0}
+              ],
+              "missing_required": []
+            }"#,
+        )
+        .expect("container mvn preflight parses")
+    }
+
+    fn ticket_with_mvn_commands(unit_command: &str, integration_command: &str) -> Ticket {
+        let mut ticket = dor_ready_ticket();
+        let mut plan = passing_verification_plan(false);
+        let mut unit = planned_suite("unit");
+        unit.command = unit_command.to_string();
+        plan.unit = Some(unit);
+        let mut integration = planned_suite("integration");
+        integration.command = integration_command.to_string();
+        plan.integration = Some(integration);
+        ticket.attach_verification_plan(plan);
+        ticket
+    }
+
+    #[test]
+    fn dor_shim_exception_allows_only_actual_shim_paths_with_host_bridge_evidence() {
+        for (unit_command, integration_command) in [
+            ("mvn -q test", "mvn -q verify"),
+            ("/usr/local/bin/mvn -q test", "/usr/local/bin/mvn -q verify"),
+        ] {
+            let mut ticket = ticket_with_mvn_commands(unit_command, integration_command);
+            ticket.attach_environment_preflight(host_only_mvn_preflight());
+            let verdict = check_definition_of_ready(&ticket);
+            assert!(
+                verdict.approved,
+                "host shim evidence must accept `{unit_command}`: {verdict:?}"
+            );
+        }
+
+        let mut explicit_other_path =
+            ticket_with_mvn_commands("/usr/bin/mvn -q test", "/usr/bin/mvn -q verify");
+        explicit_other_path.attach_environment_preflight(host_only_mvn_preflight());
+        let verdict = check_definition_of_ready(&explicit_other_path);
+        assert!(!verdict.approved, "{verdict:?}");
+        let joined = verdict.unmet_criteria.join("; ");
+        assert!(
+            joined.contains("covers the unit suite executable `mvn`"),
+            "/usr/bin/mvn must require container evidence: {joined}"
+        );
+
+        for (unit_command, integration_command) in [
+            ("mvn -q test", "mvn -q verify"),
+            ("/usr/local/bin/mvn -q test", "/usr/local/bin/mvn -q verify"),
+            ("/usr/bin/mvn -q test", "/usr/bin/mvn -q verify"),
+        ] {
+            let mut ticket = ticket_with_mvn_commands(unit_command, integration_command);
+            ticket.attach_environment_preflight(container_mvn_preflight());
+            let verdict = check_definition_of_ready(&ticket);
+            assert!(
+                verdict.approved,
+                "container mvn evidence must accept `{unit_command}`: {verdict:?}"
+            );
+        }
     }
 
     #[test]

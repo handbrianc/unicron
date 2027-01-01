@@ -2404,11 +2404,11 @@ fn role_uses_shared_project_lock(role: ActorRole) -> bool {
     )
 }
 
-/// Whether a completed step is a pre-verification implementation role whose
-/// work must be durably checkpointed before the runner applies the outcome or
-/// delegates toward verification (design D6). The Ready implementer entry
-/// gate has already moved the ticket to Implementing, so it is covered by
-/// `(Implementing, Implementer)`.
+/// Whether a completed or skipped step is a pre-verification implementation
+/// role whose work must be durably checkpointed before the runner applies the
+/// outcome or delegates toward verification (design D6). The Ready implementer
+/// entry gate has already moved the ticket to Implementing, so it is covered
+/// by `(Implementing, Implementer)`.
 fn is_pre_verification_implementation_step(status: Status, role: ActorRole) -> bool {
     matches!(
         (status, role),
@@ -2473,11 +2473,11 @@ pub trait ProjectLifecycle: Send + Sync {
         project_root: &'a Path,
     ) -> BoxFuture<'a, Result<LifecycleReport, String>>;
 
-    /// Durably checkpoint a completed pre-verification implementation step
-    /// (design D6): validate the project repository, stage tracked changes
-    /// excluding `.unicron/**`, and commit them when changes exist. The
-    /// default is a no-op so lifecycle ports that only finalize Done keep
-    /// compiling and existing tests advance unchanged.
+    /// Durably checkpoint a completed or skipped pre-verification
+    /// implementation handoff (design D6): validate the project repository,
+    /// stage tracked changes excluding `.unicron/**`, and commit them when
+    /// changes exist. The default is a no-op so lifecycle ports that only
+    /// finalize Done keep compiling and existing tests advance unchanged.
     fn checkpoint_implementation<'a>(
         &'a self,
         ticket: &'a Ticket,
@@ -3070,14 +3070,16 @@ where
             );
         }
 
-        // Durable implementation checkpoint (design D6): a completed
-        // pre-verification implementation step must checkpoint through the
-        // lifecycle port before the outcome is applied or delegated. A
-        // checkpoint error turns the outcome into a failed step so escalation
-        // bounds retries and the ticket does not advance with uncommitted
-        // implementation work.
-        if matches!(outcome.kind, OutcomeKind::Completed)
-            && is_pre_verification_implementation_step(ticket.status, role)
+        // Durable implementation checkpoint (design D6): a completed or
+        // skipped pre-verification implementation handoff must checkpoint
+        // through the lifecycle port before the outcome is applied or
+        // delegated. A checkpoint error turns the outcome into a failed step
+        // so escalation bounds retries and the ticket does not advance with
+        // uncommitted implementation work.
+        if matches!(
+            outcome.kind,
+            OutcomeKind::Completed | OutcomeKind::Skipped { .. }
+        ) && is_pre_verification_implementation_step(ticket.status, role)
             && let Some(lifecycle) = self.lifecycle.as_ref()
         {
             let checkpoint_result = match self.root_for(&ticket) {
@@ -13800,7 +13802,8 @@ mod tests {
 
     #[tokio::test]
     async fn not_needed_skip_advances_without_counting_a_failure() {
-        let runner = test_runner();
+        let runner =
+            test_runner_with_factory_root(Some(tempfile::tempdir().expect("tempdir").keep()));
         let mut ticket = ticket_in(Status::SecurityEngineer);
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
@@ -16369,7 +16372,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skipped_implementation_step_does_not_call_the_checkpoint() {
+    async fn skipped_implementation_handoff_checkpoints_before_advancing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let finalize_calls = Arc::new(Mutex::new(0));
@@ -16395,12 +16398,74 @@ mod tests {
 
         runner.run_once().await.unwrap();
 
-        assert!(
-            checkpoint_calls.lock().unwrap().is_empty(),
-            "skipped step must not checkpoint"
+        assert_eq!(
+            checkpoint_calls.lock().unwrap().len(),
+            1,
+            "skipped implementation handoff must checkpoint before advancing"
         );
         let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
         assert_eq!(saved.status, Status::FrontendEngineer);
+    }
+
+    #[tokio::test]
+    async fn failed_checkpoint_then_skipped_retry_still_checkpoints_and_blocks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let finalize_calls = Arc::new(Mutex::new(0));
+        let checkpoint_calls = Arc::new(Mutex::new(Vec::new()));
+        let lifecycle = Arc::new(CheckpointLifecycle {
+            finalize_calls: finalize_calls.clone(),
+            checkpoint_calls: checkpoint_calls.clone(),
+            checkpoint_error: Some("git commit failed".to_string()),
+            log: None,
+        });
+        let runner = checkpoint_runner(root, lifecycle, DEFAULT_FAILURE_THRESHOLD, None);
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("implemented\nunicron-verdict: ok")]);
+        let mut ticket = ticket_in(Status::Implementing);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+        assert_eq!(checkpoint_calls.lock().unwrap().len(), 1);
+        let after_failure = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(after_failure.status, Status::Implementing);
+
+        // Retry answers not-needed/already-complete. The skipped implementation
+        // handoff must still checkpoint outstanding work, so the checkpoint
+        // failure also blocks the advance.
+        runner
+            .gateway()
+            .set_needfulness_reply("unicron-needfulness: not-needed: already complete");
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+        assert_eq!(checkpoint_calls.lock().unwrap().len(), 2);
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(
+            saved.status,
+            Status::Implementing,
+            "skipped handoff must not advance when the checkpoint fails"
+        );
+        assert_eq!(saved.consecutive_failures, 2);
+        assert!(
+            saved.failure_history.iter().all(|failure| failure
+                .summary
+                .contains("implementation checkpoint failed: git commit failed")),
+            "{:?}",
+            saved.failure_history
+        );
+        assert!(runner.queue().receive().await.unwrap().is_none());
     }
 
     #[tokio::test]

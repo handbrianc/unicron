@@ -180,16 +180,6 @@ fn first_checked_text(obj: &Map<String, Value>, keys: &[&str]) -> Result<Option<
     Ok(None)
 }
 
-fn first_checked_text_opt(
-    obj: Option<&Map<String, Value>>,
-    keys: &[&str],
-) -> Result<Option<String>, String> {
-    match obj {
-        Some(map) => first_checked_text(map, keys),
-        None => Ok(None),
-    }
-}
-
 fn nested_object<'a>(
     obj: &'a Map<String, Value>,
     key: &str,
@@ -235,6 +225,20 @@ fn entry_label(entry: &Value, index: usize) -> String {
         }
     }
     format!("#{index}")
+}
+
+fn parse_probe_source(
+    map: &Map<String, Value>,
+) -> Result<Option<(String, Option<i32>, Option<String>)>, String> {
+    let Some(command) = first_checked_text(map, &["command"])? else {
+        return Ok(None);
+    };
+    let exit_code = match map.get("exit_code") {
+        Some(value) => parse_exit_code(value, "exit_code")?,
+        None => None,
+    };
+    let output = first_checked_text(map, &["output"])?;
+    Ok(Some((command, exit_code, output)))
 }
 
 fn parse_tool_entry(value: &Value, map_name: Option<&str>) -> Result<ProbedExecutable, String> {
@@ -283,65 +287,48 @@ fn parse_tool_entry(value: &Value, map_name: Option<&str>) -> Result<ProbedExecu
         Some(_) => return Err("`probe` must be a string or object".to_string()),
     };
 
-    let mut probe_command = first_checked_text(obj, &["probe_command", "command"])?;
-    if probe_command.is_none()
-        && let Some(Value::String(text)) = obj.get("probe")
-        && !text.trim().is_empty()
-    {
-        probe_command = Some(text.clone());
-    }
-    if probe_command.is_none() {
-        probe_command = first_checked_text_opt(probe_object, &["command"])?;
-    }
-    if probe_command.is_none() {
-        probe_command = first_checked_text_opt(version_probe, &["command"])?;
-    }
-    if probe_command.is_none() {
-        probe_command = first_checked_text_opt(path_probe, &["command"])?;
-    }
-    let probe_command = probe_command.unwrap_or_default();
-
-    let mut exit_code = match obj.get("exit_code") {
+    let top_command = match first_checked_text(obj, &["probe_command", "command"])? {
+        Some(command) => Some(command),
+        None => match obj.get("probe") {
+            Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        },
+    };
+    let top_exit_code = match obj.get("exit_code") {
         Some(value) => parse_exit_code(value, "exit_code")?,
         None => None,
     };
-    if exit_code.is_none() {
-        for nested in [version_probe, probe_object, path_probe] {
-            if let Some(map) = nested
-                && let Some(value) = map.get("exit_code")
-            {
-                exit_code = parse_exit_code(value, "exit_code")?;
-                if exit_code.is_some() {
-                    break;
-                }
-            }
-        }
-    }
+    let top_output = first_checked_text(obj, &["output", "probe_output", "bounded_output"])?;
+
+    // Resolve the command, exit code, and output from the same probe source so
+    // a failed container `probe` cannot inherit a successful host
+    // `version_probe` exit code or output.
+    let (probe_command, exit_code, selected_output) = if let Some(command) = top_command {
+        (command, top_exit_code, top_output)
+    } else if let Some(map) = probe_object
+        && let Some((command, exit_code, output)) = parse_probe_source(map)?
+    {
+        (command, exit_code, output)
+    } else if let Some(map) = version_probe
+        && let Some((command, exit_code, output)) = parse_probe_source(map)?
+    {
+        (command, exit_code, output)
+    } else if let Some(map) = path_probe
+        && let Some((command, exit_code, output)) = parse_probe_source(map)?
+    {
+        (command, exit_code, output)
+    } else {
+        (String::new(), top_exit_code, top_output)
+    };
 
     let explicit_version = first_checked_text(obj, &["version"])?;
     let alias_version =
         first_checked_text(obj, &["version_or_output", "version_or_bounded_output"])?;
-    let top_output = first_checked_text(obj, &["output", "probe_output", "bounded_output"])?;
-    let mut nested_output = None;
-    for nested in [version_probe, probe_object, path_probe] {
-        if let Some(map) = nested
-            && let Some(output) = first_checked_text(map, &["output"])?
-        {
-            nested_output = Some(output);
-            break;
-        }
-    }
 
     let (version, probe_output) = if available {
-        (
-            explicit_version.or(alias_version),
-            top_output.or(nested_output),
-        )
+        (explicit_version.or(alias_version), selected_output)
     } else {
-        (
-            explicit_version,
-            top_output.or(alias_version).or(nested_output),
-        )
+        (explicit_version, selected_output.or(alias_version))
     };
 
     Ok(ProbedExecutable {
@@ -955,10 +942,17 @@ fn bound_summary_field(value: &str, max_chars: usize) -> (String, bool) {
 /// refuses such plans as malformed/unsupported instead of accepting a command
 /// whose later toolchain was never verified.
 pub fn command_executable(command: &str) -> Option<&str> {
-    parse_command_executable(command.trim(), 0)
+    parse_command_invocation(command.trim(), 0).map(|invocation| invocation.executable)
 }
 
-fn parse_command_executable(command: &str, depth: u8) -> Option<&str> {
+struct CommandInvocation<'a> {
+    /// The executable basename used to look up preflight evidence.
+    executable: &'a str,
+    /// The executable word exactly as invoked, preserving an explicit path.
+    invoked: &'a str,
+}
+
+fn parse_command_invocation<'a>(command: &'a str, depth: u8) -> Option<CommandInvocation<'a>> {
     if depth > 8 {
         return None;
     }
@@ -967,7 +961,7 @@ fn parse_command_executable(command: &str, depth: u8) -> Option<&str> {
         return None;
     }
     let words = parse_shell_words(command)?;
-    resolve_command_executable(&words, depth)
+    resolve_command_invocation(&words, depth)
 }
 
 /// Skip leading shell assignments and `env` wrappers to the actual command
@@ -1021,7 +1015,7 @@ fn skip_env_prefix(words: &[&str], mut index: usize) -> usize {
     }
 }
 
-fn resolve_command_executable<'a>(words: &[&'a str], depth: u8) -> Option<&'a str> {
+fn resolve_command_invocation<'a>(words: &[&'a str], depth: u8) -> Option<CommandInvocation<'a>> {
     if depth > 8 {
         return None;
     }
@@ -1029,7 +1023,8 @@ fn resolve_command_executable<'a>(words: &[&'a str], depth: u8) -> Option<&'a st
     if index >= words.len() {
         return None;
     }
-    let first_base = executable_basename(words[index]);
+    let invoked = words[index];
+    let first_base = executable_basename(invoked);
     if first_base.is_empty() {
         return None;
     }
@@ -1046,25 +1041,38 @@ fn resolve_command_executable<'a>(words: &[&'a str], depth: u8) -> Option<&'a st
             if rest.first().is_some_and(|word| is_shell_assignment(word)) {
                 return None;
             }
-            let tool_index = skip_env_prefix(rest, 0);
-            let tool = rest.get(tool_index).copied()?;
+            // The immediate token after `host-exec` is the bridge tool name
+            // the CLI validates and forwards its arguments unchanged. Validate
+            // it before unwrapping any `env` wrapper so a path-like immediate
+            // token such as `/usr/bin/env` is refused, while an absolute path
+            // passed as an `env` argument stays valid.
+            let tool = rest.first().copied()?;
             if crate::host_tool::validate_host_tool_name(tool).is_err() {
                 // The host bridge rejects path-like or otherwise invalid tool
                 // tokens, so such a command can never execute there.
                 return None;
             }
-            return resolve_command_executable(rest, depth + 1);
+            return resolve_command_invocation(rest, depth + 1);
         }
-        return Some(first_base);
+        return Some(CommandInvocation {
+            executable: first_base,
+            invoked,
+        });
     }
     if is_posix_shell(first_base) {
         return match shell_command_string(&words[index + 1..]) {
-            Ok(Some(inner)) => parse_command_executable(inner, depth + 1),
-            Ok(None) => Some(first_base),
+            Ok(Some(inner)) => parse_command_invocation(inner, depth + 1),
+            Ok(None) => Some(CommandInvocation {
+                executable: first_base,
+                invoked,
+            }),
             Err(()) => None,
         };
     }
-    Some(first_base)
+    Some(CommandInvocation {
+        executable: first_base,
+        invoked,
+    })
 }
 
 fn executable_basename(word: &str) -> &str {
@@ -1255,6 +1263,22 @@ pub fn is_verified_host_shim(executable: &str) -> bool {
     HOST_BRIDGE_SHIM_EXECUTABLES
         .iter()
         .any(|shim| *shim == executable)
+}
+
+/// Whether a planned command resolves to an installed Dockerfile host-tool
+/// shim: a bare shim name (resolved from PATH to `/usr/local/bin/<shim>`) or
+/// that exact absolute shim path. Other explicit paths (for example
+/// `/usr/bin/mvn`) do not resolve to the runtime image shim and still require
+/// container evidence.
+pub fn command_resolves_to_verified_host_shim(command: &str) -> bool {
+    let Some(invocation) = parse_command_invocation(command.trim(), 0) else {
+        return false;
+    };
+    if !is_verified_host_shim(invocation.executable) {
+        return false;
+    }
+    invocation.invoked == invocation.executable
+        || invocation.invoked == format!("/usr/local/bin/{}", invocation.executable)
 }
 
 /// Whether a command executes through `unicron host-exec ...`, detecting the
@@ -1862,6 +1886,49 @@ mod tests {
     }
 
     #[test]
+    fn failed_container_probe_does_not_inherit_successful_version_probe_evidence() {
+        let preflight = EnvironmentPreflight::parse(
+            r#"{
+              "schema": "unicron.environment-preflight.v1",
+              "environment": "failed container probe plus successful host version probe",
+              "probes": [
+                {
+                  "name": "cargo",
+                  "available": true,
+                  "path": "/usr/bin/cargo",
+                  "version": "cargo 1.97.1",
+                  "probe": {"command": "cargo --version", "exit_code": 127, "output": "cargo: command not found"},
+                  "version_probe": {"command": "unicron host-exec cargo --version", "exit_code": 0, "output": "cargo 1.97.1"}
+                }
+              ],
+              "missing_required_executables": []
+            }"#,
+        )
+        .expect("mixed probe preflight parses");
+        let container = preflight
+            .tool_for_context("cargo", EvidenceContext::Container)
+            .expect("container probe entry");
+        assert_eq!(container.probe_command, "cargo --version");
+        assert_eq!(container.exit_code, Some(127));
+        assert_eq!(
+            container.probe_output.as_deref(),
+            Some("cargo: command not found")
+        );
+        assert!(!container.is_host_bridge());
+        assert!(
+            !preflight.is_available_for_context("cargo", EvidenceContext::Container),
+            "failed container probe must not inherit version_probe exit 0"
+        );
+        assert!(preflight.is_missing_for_context("cargo", EvidenceContext::Container));
+        assert!(
+            preflight
+                .tool_for_context("cargo", EvidenceContext::HostBridge)
+                .is_none(),
+            "failed container probe is not host-bridge evidence"
+        );
+    }
+
+    #[test]
     fn merges_host_bridge_probes_prefers_available_entry_and_overrides_missing_required() {
         let preflight = EnvironmentPreflight::parse(
             r#"{
@@ -2045,7 +2112,7 @@ mod tests {
             "unicron host-exec ./cargo test",
             "unicron host-exec ../cargo test",
             "unicron host-exec 'tools\\cargo' test",
-            "unicron host-exec env FOO=1 /usr/bin/cargo test",
+            "unicron host-exec /usr/bin/env FOO=1 cargo test",
             "unicron host-exec Rust test",
         ] {
             assert_eq!(
@@ -2061,6 +2128,11 @@ mod tests {
         assert_eq!(
             command_executable("unicron host-exec env FOO=1 cargo test").as_deref(),
             Some("cargo")
+        );
+        assert_eq!(
+            command_executable("unicron host-exec env FOO=1 /usr/bin/cargo test").as_deref(),
+            Some("cargo"),
+            "absolute executable passed as an env argument stays valid"
         );
     }
 
@@ -2165,6 +2237,34 @@ mod tests {
         for non_shim in ["cargo", "node", "npx", "rustc", ""] {
             assert!(!is_verified_host_shim(non_shim), "{non_shim}");
         }
+    }
+
+    #[test]
+    fn verified_host_shim_paths_accept_only_bare_or_usr_local_bin() {
+        for shim in ["tar", "zip", "unzip", "jar", "java", "javac", "mvn"] {
+            assert!(
+                command_resolves_to_verified_host_shim(shim),
+                "bare shim {shim}"
+            );
+            let installed = format!("/usr/local/bin/{shim}");
+            assert!(
+                command_resolves_to_verified_host_shim(&format!("{installed} -q")),
+                "installed shim path {installed}"
+            );
+            let other = format!("/usr/bin/{shim}");
+            assert!(
+                !command_resolves_to_verified_host_shim(&other),
+                "other explicit path {other} must not use the shim exception"
+            );
+            assert!(
+                !command_resolves_to_verified_host_shim(&format!("./{shim}")),
+                "relative shim path ./{shim} must not use the shim exception"
+            );
+        }
+        assert!(command_resolves_to_verified_host_shim(
+            "env CI=1 /usr/local/bin/mvn -q test"
+        ));
+        assert!(!command_resolves_to_verified_host_shim("cargo test"));
     }
 
     #[test]
