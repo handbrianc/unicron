@@ -2737,14 +2737,89 @@ const CONCRETE_ACTION_ROOTS: &[&str] = &[
     "press",
     "pause",
     "resume",
+    "return",
+    "respond",
+    "emit",
 ];
 
-fn has_concrete_action(words: &[String]) -> bool {
-    words.iter().any(|word| {
-        CONCRETE_ACTION_ROOTS
+// Exact concrete request predicates whose simple prefixes would also match
+// nouns/adjectives such as `provider` or `server`/`exposure`.
+const CONCRETE_EXACT_ACTION_WORDS: &[&str] = &[
+    "provide",
+    "provides",
+    "provided",
+    "providing",
+    "serve",
+    "serves",
+    "served",
+    "serving",
+    "expose",
+    "exposes",
+    "exposed",
+    "exposing",
+];
+
+// Additional explicit behavior predicates recognized when an experiential
+// adjective (e.g. `friendly`/`simple`) appears in the same statement. These
+// only override the experiential exclusion for modal/imperative requests.
+const REQUESTED_CONCRETE_PREDICATE_ROOTS: &[&str] = &[
+    "show",
+    "present",
+    "print",
+    "log",
+    "logs",
+    "logg",
+    "track",
+    "save",
+    "saving",
+    "updat",
+    "delet",
+    "remov",
+    "fetch",
+    "load",
+    "search",
+    "filter",
+    "publish",
+    "notif",
+    "register",
+    "subscrib",
+    "redirect",
+    "handl",
+    "process",
+    "execut",
+    "invok",
+    "encrypt",
+    "decrypt",
+    "hash",
+    "encod",
+    "decod",
+    "quer",
+    "convert",
+    "comput",
+    "collect",
+    "maintain",
+    "schedul",
+    "backup",
+    "cach",
+    "sync",
+    "transform",
+    "monitor",
+    "measur",
+    "allow",
+    "enabl",
+    "enforc",
+    "prevent",
+];
+
+fn matches_concrete_action_word(word: &str) -> bool {
+    CONCRETE_EXACT_ACTION_WORDS.contains(&word)
+        || CONCRETE_ACTION_ROOTS
             .iter()
             .any(|root| word_has_root(word, root))
-    })
+}
+
+fn has_concrete_action(words: &[String]) -> bool {
+    words.iter().any(|word| matches_concrete_action_word(word))
 }
 
 fn has_normative_modal(words: &[String]) -> bool {
@@ -2898,6 +2973,70 @@ fn looks_like_behavior_predicate(word: &str) -> bool {
         || (word.len() >= 5 && word.ends_with("en"))
 }
 
+const EXPERIENTIAL_TERMS: &[&str] = &[
+    "fun",
+    "funny",
+    "enjoyable",
+    "enjoyment",
+    "immersive",
+    "immersion",
+    "immersed",
+    "nostalgic",
+    "nostalgia",
+    "engaging",
+    "exciting",
+    "excited",
+    "excitement",
+    "thrilling",
+    "thrill",
+    "joy",
+    "joyful",
+    "satisfying",
+    "satisfaction",
+    "rewarding",
+    "polished",
+    "beautiful",
+    "charming",
+    "delightful",
+    "atmospheric",
+    "addictive",
+    "compelling",
+    "memorable",
+    "pleasant",
+    "captivating",
+    "entertaining",
+    "entertainment",
+    "intuitive",
+    "friendly",
+    "seamless",
+    "smooth",
+    "responsive",
+    "easy",
+    "simple",
+    "feel",
+    "feels",
+    "feeling",
+    "feelings",
+    "felt",
+    "experience",
+    "experiences",
+    "experienced",
+    "experiencing",
+    "happy",
+    "happier",
+    "happiest",
+    "happiness",
+    "happily",
+    "glad",
+    "pleased",
+    "pleasure",
+    "comfortable",
+];
+
+fn is_experiential_term(word: &str) -> bool {
+    EXPERIENTIAL_TERMS.contains(&word)
+}
+
 fn has_active_or_passive_modal_behavior(words: &[String]) -> bool {
     const SKIPPABLE: &[&str] = &[
         "not",
@@ -2942,7 +3081,9 @@ fn has_active_or_passive_modal_behavior(words: &[String]) -> bool {
                 j += 1;
                 continue;
             }
-            if AUXILIARIES.contains(&current) {
+            // Experiential predicates (`feel`, `experience`, ...) do not count
+            // as requested behavior merely because a modal precedes them.
+            if AUXILIARIES.contains(&current) || is_experiential_term(current) {
                 saw_auxiliary = true;
                 j += 1;
                 continue;
@@ -2951,7 +3092,7 @@ fn has_active_or_passive_modal_behavior(words: &[String]) -> bool {
                 if DETERMINERS.contains(&current) {
                     break;
                 }
-                if looks_like_behavior_predicate(current) {
+                if looks_like_behavior_predicate(current) && !is_experiential_term(current) {
                     return true;
                 }
                 j += 1;
@@ -2978,11 +3119,20 @@ fn starts_with_imperative_action_word(words: &[String]) -> bool {
         Some("please") => words.get(1).map(String::as_str),
         other => other,
     };
-    first.is_some_and(|word| {
-        CONCRETE_ACTION_ROOTS
+    first.is_some_and(|word| matches_concrete_action_word(word) || is_behavior_root_word(word))
+}
+
+fn has_requested_concrete_predicate(words: &[String]) -> bool {
+    if has_concrete_action(words) {
+        return true;
+    }
+    if !has_normative_modal(words) && !starts_with_imperative_action_word(words) {
+        return false;
+    }
+    words.iter().any(|word| {
+        REQUESTED_CONCRETE_PREDICATE_ROOTS
             .iter()
             .any(|root| word_has_root(word, root))
-            || is_behavior_root_word(word)
     })
 }
 
@@ -3035,6 +3185,17 @@ fn is_narrative_or_lore_statement(normalized: &str, words: &[String]) -> bool {
         && STRONG_NARRATIVE_PHRASES
             .iter()
             .any(|phrase| normalized.contains(phrase))
+    {
+        return true;
+    }
+    const WEAK_CHARACTER_PHRASES: &[&str] =
+        &["the protagonist", "the hero", "the heroine", "the villain"];
+    if !content_delivery
+        && WEAK_CHARACTER_PHRASES
+            .iter()
+            .any(|phrase| normalized.contains(phrase))
+        && !has_normative_modal(words)
+        && !starts_with_imperative_action_word(words)
     {
         return true;
     }
@@ -3198,54 +3359,16 @@ fn has_measurable_constraint(cleaned: &str, words: &[String]) -> bool {
 }
 
 fn is_aspirational_or_experiential_statement(cleaned: &str, words: &[String]) -> bool {
-    const EXPERIENTIAL: &[&str] = &[
-        "fun",
-        "funny",
-        "enjoyable",
-        "enjoyment",
-        "immersive",
-        "immersion",
-        "immersed",
-        "nostalgic",
-        "nostalgia",
-        "engaging",
-        "exciting",
-        "excited",
-        "excitement",
-        "thrilling",
-        "thrill",
-        "joy",
-        "joyful",
-        "satisfying",
-        "satisfaction",
-        "rewarding",
-        "polished",
-        "beautiful",
-        "charming",
-        "delightful",
-        "atmospheric",
-        "addictive",
-        "compelling",
-        "memorable",
-        "pleasant",
-        "captivating",
-        "entertaining",
-        "entertainment",
-        "intuitive",
-        "friendly",
-        "seamless",
-        "smooth",
-        "responsive",
-        "easy",
-        "simple",
-    ];
-    if !words
-        .iter()
-        .any(|word| EXPERIENTIAL.contains(&word.as_str()))
-    {
+    if !words.iter().any(|word| is_experiential_term(word)) {
         return false;
     }
-    if has_concrete_action(words) || has_measurable_constraint(cleaned, words) {
+    // Explicit concrete requested behavior (including `return`/`provide`/
+    // `respond`/`emit`/`expose`/`serve` and other concrete predicates) takes
+    // precedence over experiential adjectives such as `friendly`/`simple`.
+    if has_concrete_action(words)
+        || has_requested_concrete_predicate(words)
+        || has_measurable_constraint(cleaned, words)
+    {
         return false;
     }
     true
@@ -6002,6 +6125,13 @@ mod tests {
             "Admins MUST approve submitted proposals.",
             "The hero controller MUST implement movement logic in source code.",
             "The game is configurable through a YAML schema.",
+            "The API MUST return user-friendly error messages.",
+            "The service SHALL provide a simple health endpoint.",
+            "The API MUST respond with a simple error payload.",
+            "The system SHALL emit user-friendly diagnostics.",
+            "The CLI MUST expose a simple diagnostic command.",
+            "The service MUST serve a simple health route.",
+            "The UI MUST show a simple error message.",
         ] {
             assert!(
                 is_tangible_outcome(statement),
@@ -6038,6 +6168,14 @@ mod tests {
             "The audio MUST feel nostalgic.",
             "Players SHOULD experience joy.",
             "The application MUST be user-friendly.",
+            "Users SHOULD feel happy.",
+            "Users MAY feel happy.",
+            "Users MUST be happy.",
+            "Users SHOULD experience joy.",
+            "Users SHALL experience happiness.",
+            "Users EXPERIENCE joy",
+            "The system SHOULD feel responsive.",
+            "The provider is friendly.",
             "Just a sentence.",
         ] {
             assert!(
@@ -6098,6 +6236,7 @@ mod tests {
             "The UI MUST be responsive within 100 ms.",
             "The UI MUST be responsive within 100ms.",
             "The dashboard MUST stay responsive at 60 fps.",
+            "The system MUST feel responsive within 100 ms.",
         ] {
             assert!(
                 is_tangible_outcome(statement),
@@ -6165,6 +6304,60 @@ mod tests {
         assert_eq!(intents.len(), 2, "{intents:?}");
         assert_eq!(intents[0].statement, "Latency MUST be below 200 ms.");
         assert_eq!(intents[1].statement, "Memory usage MUST stay under 256 MB.");
+    }
+
+    #[test]
+    fn tangible_extraction_accepts_concrete_requested_predicates_despite_adjectives() {
+        let md = b"The API MUST return user-friendly error messages.\n\
+The service SHALL provide a simple health endpoint.\n";
+        let intents = extract_tangible_document_intents("src-01", "prd.md", md).unwrap();
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        assert_eq!(intents[0].id, "src-01-i1");
+        assert_eq!(
+            intents[0].statement,
+            "The API MUST return user-friendly error messages."
+        );
+        assert_eq!(intents[1].id, "src-01-i2");
+        assert_eq!(
+            intents[1].statement,
+            "The service SHALL provide a simple health endpoint."
+        );
+
+        let prepared = prepare_discovery(
+            "prd-requested",
+            vec![PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: md.to_vec(),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(prepared.manifest.document_intents, intents);
+    }
+
+    #[test]
+    fn aspirational_feel_and_experience_only_uploads_have_no_tangible_intents() {
+        for statement in [
+            "Users SHOULD feel happy.",
+            "Users MAY feel happy",
+            "Users EXPERIENCE joy",
+            "Users SHALL experience happiness.",
+            "The system SHOULD feel responsive.",
+        ] {
+            let md = format!("{statement}\n");
+            let intents =
+                extract_tangible_document_intents("src-01", "prd.md", md.as_bytes()).unwrap();
+            assert!(intents.is_empty(), "{statement}: {intents:?}");
+            let files = vec![PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: md.into_bytes(),
+            }];
+            let err = prepare_discovery("prd-aspirational", files, Vec::new()).unwrap_err();
+            assert!(
+                matches!(err, PrdError::NoTangibleIntents),
+                "{statement}: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -7570,7 +7763,8 @@ mod tests {
 | Owner | Scope |\n\n\
 - Pac-Man is a classic maze-chase game.\n\
 - The game MUST be fun.\n\
-- Players SHOULD feel immersed/nostalgic.\n"
+- Players SHOULD feel immersed/nostalgic.\n\
+- Users SHOULD feel happy.\n"
                 .to_vec(),
         }];
         let err = prepare_discovery("prd-concept", files, Vec::new()).unwrap_err();
