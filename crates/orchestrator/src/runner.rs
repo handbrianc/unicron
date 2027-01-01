@@ -6576,21 +6576,22 @@ mod tests {
             runner.gateway().inner.prompts().is_empty(),
             "no prompt may be sent when the admission ledger write failed"
         );
-        let closes = closes.lock().unwrap();
-        assert_eq!(
-            closes.len(),
-            1,
-            "the newly opened unstarted session is closed once"
-        );
-        assert!(
-            !closes[0].0.is_empty(),
-            "the opened session id is passed to close"
-        );
-        assert!(
-            closes[0].1,
-            "the session is closed while the admission token is still held"
-        );
-        drop(closes);
+        {
+            let closes = closes.lock().unwrap();
+            assert_eq!(
+                closes.len(),
+                1,
+                "the newly opened unstarted session is closed once"
+            );
+            assert!(
+                !closes[0].0.is_empty(),
+                "the opened session id is passed to close"
+            );
+            assert!(
+                closes[0].1,
+                "the session is closed while the admission token is still held"
+            );
+        }
 
         let saved = runner.repo().get(id).await.unwrap().unwrap();
         assert_eq!(saved.status, Status::Verifying);

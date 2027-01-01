@@ -368,6 +368,21 @@ pub(crate) fn step_is_in_flight(
         .any(|handle| handle.role == role && handle.opened_at > last_save)
 }
 
+/// Optional overrides and publication controls for
+/// [`AppServices::create_ticket_with_binding`]: ordinary ticket creation only
+/// supplies an intake and defaults the rest, while PRD promotion supplies a
+/// stable ticket id, a preallocated work rank, and a shared set of reserved
+/// change ids.
+#[derive(Default)]
+struct CreateTicketOptions<'a> {
+    change_id: Option<&'a str>,
+    intake: Option<Intake>,
+    ticket_id: Option<TicketId>,
+    preallocated_work_order: Option<u64>,
+    publish_trigger: bool,
+    taken_change_ids: Option<&'a HashSet<String>>,
+}
+
 /// Everything the board needs, behind ports. Cloned freely.
 #[derive(Clone)]
 pub struct AppServices {
@@ -1268,8 +1283,17 @@ impl AppServices {
             )
         })?;
         let intake = Intake::from_parts(goal, constraints, acceptance);
-        self.create_ticket_with_binding(&binding, title, change_id, intake, None, None, true, None)
-            .await
+        self.create_ticket_with_binding(
+            &binding,
+            title,
+            CreateTicketOptions {
+                change_id,
+                intake,
+                publish_trigger: true,
+                ..CreateTicketOptions::default()
+            },
+        )
+        .await
     }
 
     /// Creates a ticket inside the caller-captured project binding. The
@@ -1288,13 +1312,16 @@ impl AppServices {
         &self,
         binding: &Path,
         title: &str,
-        change_id: Option<&str>,
-        intake: Option<Intake>,
-        ticket_id: Option<TicketId>,
-        preallocated_work_order: Option<u64>,
-        publish_trigger: bool,
-        taken_change_ids: Option<&HashSet<String>>,
+        options: CreateTicketOptions<'_>,
     ) -> Result<TicketSummary, MutationError> {
+        let CreateTicketOptions {
+            change_id,
+            intake,
+            ticket_id,
+            preallocated_work_order,
+            publish_trigger,
+            taken_change_ids,
+        } = options;
         let title = title.trim();
         if title.is_empty() {
             return Err(MutationError::new(
@@ -3475,12 +3502,14 @@ impl AppServices {
                     .create_ticket_with_binding(
                         &binding,
                         &idea.title,
-                        None,
-                        intake,
-                        Some(stable_id),
-                        Some(next_work_order),
-                        !published_first_new,
-                        Some(&taken_change_ids),
+                        CreateTicketOptions {
+                            intake,
+                            ticket_id: Some(stable_id),
+                            preallocated_work_order: Some(next_work_order),
+                            publish_trigger: !published_first_new,
+                            taken_change_ids: Some(&taken_change_ids),
+                            ..CreateTicketOptions::default()
+                        },
                     )
                     .await
                 {
