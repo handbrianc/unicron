@@ -18,7 +18,8 @@ subprocess so the app runtime matches the host identity when those variables
 were unset or empty, while preserving explicit configuration. `.env` values
 interpolated from the runtime identity SHALL resolve under that same effective
 identity environment so the wrapper's projects mount and bridge plan matches
-Compose. Existing host
+Compose, with that initially resolved identity remaining authoritative for the
+final plan. Existing host
 bind-mount directories SHALL NOT be chowned and their existing contents SHALL
 keep their ownership. Selecting the Docker-managed named volume
 (`UNICRON_PROJECTS_HOST_PATH=projects`) SHALL NOT trigger host directory

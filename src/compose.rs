@@ -785,13 +785,16 @@ where
     };
     // `unicron up` exports the resolved runtime identity to Compose, so any
     // `.env` interpolation that reads `UNICRON_UID`/`UNICRON_GID` must resolve
-    // with that same effective identity. Re-parse the dotenv values once the
-    // effective identity is known so the wrapper's projects mount/bridge plan
-    // and the Compose subprocess agree on interpolated paths.
+    // with that same effective identity. Keep the initially resolved identity
+    // authoritative for both re-parsing dotenv values and final plan
+    // resolution so the wrapper's projects mount/bridge plan and the Compose
+    // subprocess agree on interpolated paths.
+    #[cfg(unix)]
+    let runtime_identity = effective_runtime_identity(process_env, &dotenv)?;
     #[cfg(unix)]
     let dotenv = match contents.as_deref() {
         Some(contents) => {
-            let (uid, gid) = effective_runtime_identity(process_env, &dotenv)?;
+            let (uid, gid) = runtime_identity;
             let effective_env = |key: &str| match key {
                 ENV_UNICRON_UID => Some(uid.to_string()),
                 ENV_UNICRON_GID => Some(gid.to_string()),
@@ -802,6 +805,13 @@ where
         }
         None => dotenv,
     };
+    #[cfg(unix)]
+    let lookup = |key: &str| match key {
+        ENV_UNICRON_UID => Some(runtime_identity.0.to_string()),
+        ENV_UNICRON_GID => Some(runtime_identity.1.to_string()),
+        _ => env_value(process_env, &dotenv, key),
+    };
+    #[cfg(not(unix))]
     let lookup = |key: &str| env_value(process_env, &dotenv, key);
     resolve_plan_with(cwd, &lookup, home, unix)
 }
@@ -1520,6 +1530,30 @@ mod tests {
         assert_eq!(
             plan.maps,
             vec![format!("/projects={}", expected_path.display())]
+        );
+
+        // Cross-ID interpolation keeps the initially resolved identity
+        // authoritative even when a later `.env` line would resolve an ID
+        // differently under the exported process environment.
+        let cross = tempfile::tempdir().expect("tempdir");
+        let cross_path = cross.path().join("projects-1000");
+        std::fs::write(
+            cross.path().join(".env"),
+            format!(
+                "UNICRON_GID=${{UNICRON_UID:-1000}}\n\
+                 UNICRON_UID=1001\n\
+                 UNICRON_PROJECTS_HOST_PATH={}/projects-${{UNICRON_GID}}\n",
+                cross.path().display()
+            ),
+        )
+        .expect("write cross-id .env");
+        let plan = resolve_up_plan_with(cross.path(), &|_| None, Some(cross.path()), true)
+            .expect("cross-id plan resolved under effective identity");
+        assert_eq!(plan.runtime_identity, Some((1001, 1000)));
+        assert_eq!(plan.projects_host, Some(cross_path.clone()));
+        assert_eq!(
+            plan.maps,
+            vec![format!("/projects={}", cross_path.display())]
         );
     }
 
