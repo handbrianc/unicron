@@ -810,8 +810,9 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
       title: "changed files work",
       change_id: "add-search",
     });
-    expect(created.status).toBe(201);
-    const { id } = (await created.json()) as { id: string };
+    const createdBody = await created.json();
+    expect(created.status, JSON.stringify(createdBody)).toBe(201);
+    const { id } = createdBody as { id: string };
     await expect(cardInColumn(page, id, "proposed")).toBeVisible();
 
     await card(page, id).locator(".card-title").click();
