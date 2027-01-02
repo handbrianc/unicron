@@ -309,6 +309,38 @@ async fn post_json(app: &TestApp, uri: &str, body: Value) -> (StatusCode, Value)
     (status, value)
 }
 
+async fn delete(app: &TestApp, uri: &str) -> (StatusCode, Value) {
+    let response = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, value)
+}
+
+async fn delete_idea(app: &TestApp, discovery_id: &str, idea_id: &str) -> (StatusCode, Value) {
+    delete(
+        app,
+        &format!("/api/prd/discovery/{discovery_id}/ideas/{idea_id}"),
+    )
+    .await
+}
+
 fn ids(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| value.to_string()).collect()
 }
@@ -2707,4 +2739,443 @@ async fn auto_promotion_batches_groups_within_32_idea_limit() {
         read_manifest(&project, &discovery_id).created_tickets.len(),
         5
     );
+}
+
+#[tokio::test]
+async fn deleting_unpromoted_candidate_omits_it_and_covered_intents_and_is_idempotent() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"# PRD\n\n\
+- The system SHALL accept Markdown uploads.\n\
+- Users MUST see a proof result.\n";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    assert_eq!(preview["ideas"].as_array().unwrap().len(), 2, "{preview}");
+    assert_eq!(preview["document_intents"].as_array().unwrap().len(), 2);
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+    let deleted_idea = preview["ideas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|idea| idea["id"] == "idea-1")
+        .expect("idea-1 preview")
+        .clone();
+    let deleted_covers: Vec<String> = deleted_idea["covers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect();
+    assert!(!deleted_covers.is_empty());
+
+    let (status, record) = delete_idea(&app, &discovery_id, "idea-1").await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert_eq!(record["proof"], preview["proof"]);
+    assert_eq!(record["ideas"].as_array().unwrap().len(), 1, "{record}");
+    assert!(
+        record["ideas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|idea| idea["id"] != "idea-1"),
+        "{record}"
+    );
+    assert_eq!(
+        record["document_intents"].as_array().unwrap().len(),
+        1,
+        "covered document intents are omitted: {record}"
+    );
+    for intent in record["document_intents"].as_array().unwrap() {
+        assert!(
+            !deleted_covers.contains(&intent["id"].as_str().unwrap().to_string()),
+            "{record}"
+        );
+    }
+    assert!(
+        record["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| group["idea_ids"].as_array().unwrap())
+            .all(|idea_id| idea_id != "idea-1"),
+        "{record}"
+    );
+    assert!(record["created_tickets"].as_array().unwrap().is_empty());
+    assert!(app.services.tickets.list().await.unwrap().is_empty());
+    assert!(app.triggers.0.lock().unwrap().is_empty());
+
+    let manifest = read_manifest(&project, &discovery_id);
+    assert_eq!(manifest.deleted_idea_ids, vec!["idea-1".to_string()]);
+    assert_eq!(manifest.ideas.len(), 2, "raw ideas stay intact");
+    assert_eq!(
+        manifest.document_intents.len(),
+        2,
+        "raw document intents stay intact"
+    );
+    assert!(manifest.proof.as_ref().unwrap().verified);
+
+    let (status, detail) = get(&app, &format!("/api/prd/discovery/{discovery_id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail, record);
+
+    let (status, repeated) = delete_idea(&app, &discovery_id, "idea-1").await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    assert_eq!(repeated, record);
+    let manifest = read_manifest(&project, &discovery_id);
+    assert_eq!(manifest.deleted_idea_ids, vec!["idea-1".to_string()]);
+}
+
+#[tokio::test]
+async fn delete_idea_rejects_unknown_empty_missing_unsafe_and_unbound_requests() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"The system SHALL accept Markdown uploads.";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+
+    let (status, error) = delete_idea(&app, &discovery_id, "idea-404").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], "invalid_input", "{error}");
+
+    let (status, error) = delete(
+        &app,
+        &format!("/api/prd/discovery/{discovery_id}/ideas/%20"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], "invalid_input", "{error}");
+    let empty_error = match app
+        .services
+        .prd_discovery_delete_idea(&discovery_id, "")
+        .await
+    {
+        Ok(_) => panic!("empty idea id must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(empty_error.code, "invalid_input");
+
+    let (status, error) = delete_idea(&app, "prd-missing", "idea-1").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    assert_eq!(error["code"], "not_found", "{error}");
+
+    let (status, error) = delete_idea(&app, "bad..id", "idea-1").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], "invalid_input", "{error}");
+
+    let manifest = read_manifest(&project, &discovery_id);
+    assert!(manifest.deleted_idea_ids.is_empty());
+    assert!(manifest.created_tickets.is_empty());
+
+    let unbound = test_app_with_verifier(None, Some(Arc::new(StructuralPrdProofVerifier)));
+    let (status, error) = delete_idea(&unbound, &discovery_id, "idea-1").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "no_project", "{error}");
+}
+
+#[tokio::test]
+async fn deleting_promoted_candidate_or_member_of_promoted_group_is_refused() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"# PRD\n\n\
+- The system SHALL implement player movement and collision rules in code.\n\
+- The system SHALL implement player movement and collision detection in code.\n\
+- The QA suite MUST verify every requirement with deterministic tests.\n";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+    let groups = preview["groups"].as_array().unwrap();
+    let related_group = groups
+        .iter()
+        .find(|group| group["idea_ids"].as_array().unwrap().len() == 2)
+        .expect("related group");
+    let related_ids: Vec<String> = related_group["idea_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect();
+
+    let (status, record) = promote(&app, &discovery_id, vec![related_ids[0].clone()]).await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert_eq!(record["created_tickets"].as_array().unwrap().len(), 1);
+    let before = read_manifest(&project, &discovery_id);
+
+    // Both the promoted candidate and its unpromoted group sibling are refused.
+    for idea_id in [&related_ids[0], &related_ids[1]] {
+        let (status, error) = delete_idea(&app, &discovery_id, idea_id).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["code"], "invalid_input", "{error}");
+    }
+    let after = read_manifest(&project, &discovery_id);
+    assert_eq!(
+        after, before,
+        "refused deletions leave the manifest unchanged"
+    );
+    assert!(after.deleted_idea_ids.is_empty());
+}
+
+#[tokio::test]
+async fn deleting_candidate_then_promoting_remaining_keeps_proof_valid() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"# PRD\n\n\
+- The system SHALL accept Markdown uploads.\n\
+- Users MUST see a proof result.\n\
+- The system SHALL accept XML documents.\n";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+    assert_eq!(preview["ideas"].as_array().unwrap().len(), 3);
+
+    let (status, record) = delete_idea(&app, &discovery_id, "idea-1").await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert_eq!(record["proof"]["verified"], true);
+
+    let (status, error) = promote(&app, &discovery_id, ids(&["idea-1"])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], "invalid_input", "{error}");
+    let (status, error) = promote(&app, &discovery_id, ids(&["idea-1", "idea-2"])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], "invalid_input", "{error}");
+    assert!(app.services.tickets.list().await.unwrap().is_empty());
+
+    let (status, promoted) = promote(&app, &discovery_id, ids(&["idea-2", "idea-3"])).await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    assert_eq!(promoted["proof"]["verified"], true);
+    assert_eq!(promoted["ideas"].as_array().unwrap().len(), 2);
+    let created = promoted["created_tickets"].as_array().unwrap();
+    assert_eq!(created.len(), 2, "{promoted}");
+    let promoted_ids: Vec<&str> = created
+        .iter()
+        .flat_map(|ticket| ticket["idea_ids"].as_array().unwrap())
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert_eq!(promoted_ids, vec!["idea-2", "idea-3"]);
+    assert!(
+        created
+            .iter()
+            .flat_map(|ticket| ticket["idea_ids"].as_array().unwrap())
+            .all(|idea_id| idea_id != "idea-1"),
+        "{promoted}"
+    );
+    let tickets = app.services.tickets.list().await.unwrap();
+    assert_eq!(tickets.len(), 2);
+    for ticket in &tickets {
+        let intake = ticket.intake.as_ref().expect("ticket intake");
+        let goal = intake.goal.as_deref().unwrap_or_default();
+        assert!(
+            !goal.contains("accept Markdown uploads"),
+            "deleted candidate intent must not be promoted: {goal}"
+        );
+    }
+
+    let manifest = read_manifest(&project, &discovery_id);
+    assert_eq!(manifest.deleted_idea_ids, vec!["idea-1".to_string()]);
+    assert_eq!(manifest.ideas.len(), 3);
+    assert_eq!(manifest.document_intents.len(), 3);
+    assert_eq!(manifest.created_tickets.len(), 2);
+    assert!(manifest.proof.as_ref().unwrap().verified);
+    let reverified = unicron_core::verify_prd_discovery_structure(&project, &discovery_id);
+    assert!(reverified.verified, "{:?}", reverified.error);
+}
+
+#[tokio::test]
+async fn automatic_promotion_skips_deleted_candidates_and_skips_all_deleted_discoveries() {
+    let (_dir, active_project) = project();
+    let app = test_app(&active_project);
+    let md = b"# PRD\n\n\
+- The system SHALL accept Markdown uploads.\n\
+- Users MUST see a proof result.\n\
+- The system SHALL accept XML documents.\n";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+    let (status, record) = delete_idea(&app, &discovery_id, "idea-1").await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+
+    assert_eq!(
+        app.services.auto_promote_prd_discoveries().await.unwrap(),
+        2
+    );
+    let manifest = read_manifest(&active_project, &discovery_id);
+    assert_eq!(manifest.created_tickets.len(), 2);
+    let promoted_ids: Vec<String> = manifest
+        .created_tickets
+        .iter()
+        .flat_map(|ticket| ticket.promoted_idea_ids())
+        .collect();
+    assert_eq!(
+        promoted_ids,
+        vec!["idea-2".to_string(), "idea-3".to_string()]
+    );
+    assert!(
+        promoted_ids.iter().all(|idea_id| idea_id != "idea-1"),
+        "deleted candidate must never be promoted"
+    );
+    let tickets = app.services.tickets.list().await.unwrap();
+    assert_eq!(tickets.len(), 2);
+
+    // An all-deleted discovery yields an empty batch and is skipped.
+    let (_empty_dir, empty_project) = project();
+    let empty_app = test_app(&empty_project);
+    let md = b"The system SHALL accept Markdown uploads.";
+    let (status, preview) = post_multipart(&empty_app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let empty_id = preview["discovery_id"].as_str().unwrap().to_string();
+    let (status, record) = delete_idea(&empty_app, &empty_id, "idea-1").await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert_eq!(
+        empty_app
+            .services
+            .auto_promote_prd_discoveries()
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(empty_app.services.tickets.list().await.unwrap().is_empty());
+    assert!(
+        read_manifest(&empty_project, &empty_id)
+            .created_tickets
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn group_ids_stay_stable_after_deleting_earlier_group_and_partial_group_member() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let md = b"# PRD\n\n\
+- The system SHALL provide the foundation scaffold toolchain and build system.\n\
+- The system SHALL implement player movement and collision rules in code.\n\
+- The system SHALL implement player movement and collision detection in code.\n\
+- The QA suite MUST verify every requirement with deterministic tests.\n";
+    let (status, preview) = post_multipart(&app, &[("files", "prd.md", md.as_slice())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    let discovery_id = preview["discovery_id"].as_str().unwrap().to_string();
+    let preview_groups = preview["groups"].as_array().unwrap();
+    assert_eq!(preview_groups.len(), 3, "{preview}");
+    let foundation_group = preview_groups
+        .iter()
+        .find(|group| {
+            group["covers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|cover| cover == "src-01-i1")
+        })
+        .expect("foundation group");
+    let core_group = preview_groups
+        .iter()
+        .find(|group| group["idea_ids"].as_array().unwrap().len() == 2)
+        .expect("core group");
+    let verify_group = preview_groups
+        .iter()
+        .find(|group| group["id"] != foundation_group["id"] && group["id"] != core_group["id"])
+        .expect("verification group");
+    let foundation_idea_id = foundation_group["idea_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let foundation_group_id = foundation_group["id"].as_str().unwrap().to_string();
+    let core_group_id = core_group["id"].as_str().unwrap().to_string();
+    let verify_group_id = verify_group["id"].as_str().unwrap().to_string();
+    let core_ids: Vec<String> = core_group["idea_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect();
+    // Delete the earlier foundation group entirely and one member of the core group.
+    let deleted_core_idea = core_ids[0].clone();
+    let remaining_core_idea = core_ids[1].clone();
+
+    let (status, record) = delete_idea(&app, &discovery_id, &foundation_idea_id).await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert!(
+        record["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|group| group["id"] != foundation_group_id.as_str()),
+        "{record}"
+    );
+    let (status, record) = delete_idea(&app, &discovery_id, &deleted_core_idea).await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    let groups = record["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{record}");
+    let active_core = groups
+        .iter()
+        .find(|group| group["id"] == core_group_id.as_str())
+        .expect("core group id stays stable");
+    assert_eq!(
+        active_core["idea_ids"],
+        json!([remaining_core_idea.clone()]),
+        "{record}"
+    );
+    assert!(
+        active_core["covers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|cover| cover != "src-01-i2"),
+        "deleted member covers are removed: {record}"
+    );
+    let active_verify = groups
+        .iter()
+        .find(|group| group["id"] == verify_group_id.as_str())
+        .expect("later group id stays stable");
+    assert_eq!(
+        active_verify["idea_ids"],
+        json!([verify_group["idea_ids"][0].as_str().unwrap().to_string()]),
+        "{record}"
+    );
+    let work_orders: Vec<u64> = groups
+        .iter()
+        .map(|group| group["work_order"].as_u64().unwrap())
+        .collect();
+    assert_eq!(work_orders, vec![1, 2]);
+
+    let (status, error) = promote(&app, &discovery_id, vec![deleted_core_idea.clone()]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], "invalid_input", "{error}");
+
+    let (status, promoted) = promote(&app, &discovery_id, vec![remaining_core_idea.clone()]).await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    let created = promoted["created_tickets"].as_array().unwrap();
+    assert_eq!(created.len(), 1, "{promoted}");
+    assert_eq!(created[0]["group_id"], core_group_id.as_str());
+    assert_eq!(created[0]["idea_id"], remaining_core_idea.as_str());
+    assert_eq!(
+        created[0]["idea_ids"],
+        json!([remaining_core_idea.clone()]),
+        "{promoted}"
+    );
+    let manifest = read_manifest(&project, &discovery_id);
+    assert_eq!(manifest.created_tickets.len(), 1);
+    assert_eq!(
+        manifest.created_tickets[0].group_id.as_deref(),
+        Some(core_group_id.as_str())
+    );
+    assert_eq!(
+        manifest.created_tickets[0].idea_ids,
+        vec![remaining_core_idea.clone()]
+    );
+    let tickets = app.services.tickets.list().await.unwrap();
+    assert_eq!(tickets.len(), 1);
+    let intake = tickets[0].intake.as_ref().expect("ticket intake");
+    let goal = intake.goal.as_deref().unwrap_or_default();
+    assert!(
+        !goal.contains("collision rules"),
+        "deleted member intent must not appear in promoted ticket: {goal}"
+    );
+    assert!(goal.contains("collision detection"), "{goal}");
+
+    // Promoting the later group uses its original stable id.
+    let verify_idea_id = verify_group["idea_ids"][0].as_str().unwrap().to_string();
+    let (status, promoted) = promote(&app, &discovery_id, vec![verify_idea_id]).await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    let created = promoted["created_tickets"].as_array().unwrap();
+    assert_eq!(created.len(), 2, "{promoted}");
+    assert_eq!(created[1]["group_id"], verify_group_id.as_str());
 }

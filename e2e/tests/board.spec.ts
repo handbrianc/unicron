@@ -1578,6 +1578,122 @@ test.describe("PRD discovery panel", () => {
     ).toHaveCount(2);
   });
 
+  test("deletes an unpromoted intent candidate before manual promotion", async ({ page }) => {
+    await gotoHydratedBoard(page);
+    const tag = `e2e-delete-${Date.now()}`;
+    const statement = `The system SHALL delete PRD discovery candidates ${tag}.`;
+    const markdown = `# PRD ${tag}\n\n${statement}\n\n- Users MUST delete an unwanted candidate.\n`;
+
+    const uploadResponsePromise = page.waitForResponse(
+      (response) =>
+        response.url().includes("/api/prd/discovery") &&
+        response.request().method() === "POST",
+    );
+    await page.getByTestId("prd-discovery-files").setInputFiles([
+      {
+        name: `prd-${tag}.md`,
+        mimeType: "text/markdown",
+        buffer: Buffer.from(markdown, "utf8"),
+      },
+    ]);
+    await page.getByRole("button", { name: "Run PRD discovery" }).click();
+    const uploadResponse = await uploadResponsePromise;
+    expect(uploadResponse.status()).toBe(201);
+    const record = (await uploadResponse.json()) as {
+      discovery_id: string;
+      proof: { verified: boolean };
+      ideas: Array<{ id: string; title: string }>;
+      created_tickets: Array<unknown>;
+    };
+    expect(record.proof.verified).toBe(true);
+    expect(record.created_tickets).toEqual([]);
+    expect(record.ideas).toHaveLength(2);
+
+    const result = page.getByTestId("prd-discovery-result");
+    await expect(result).toBeVisible();
+    await expect(result).toHaveAttribute("data-proof-verified", "true");
+
+    const candidates = result.getByTestId("prd-discovery-candidates");
+    await expect(candidates.getByTestId("prd-discovery-candidate")).toHaveCount(2);
+    const deleteButtons = result.getByTestId("prd-discovery-candidate-delete");
+    await expect(deleteButtons).toHaveCount(2);
+    const deleteButton = deleteButtons.first();
+    const deletedIdeaId = await deleteButton.getAttribute("data-idea-id");
+    expect(deletedIdeaId).toBeTruthy();
+    const remainingIdeas = record.ideas.filter((idea) => idea.id !== deletedIdeaId);
+    expect(remainingIdeas).toHaveLength(1);
+
+    const deleteResponsePromise = page.waitForResponse(
+      (response) =>
+        response.url().includes(`/api/prd/discovery/${record.discovery_id}/ideas/`) &&
+        response.request().method() === "DELETE",
+    );
+    await deleteButton.click();
+    const deleteResponse = await deleteResponsePromise;
+    expect(deleteResponse.status()).toBe(200);
+    const updatedRecord = (await deleteResponse.json()) as {
+      ideas: Array<{ id: string }>;
+      created_tickets: Array<unknown>;
+    };
+    expect(updatedRecord.ideas).toHaveLength(1);
+    expect(updatedRecord.ideas.map((idea) => idea.id)).not.toContain(deletedIdeaId);
+    expect(updatedRecord.ideas.map((idea) => idea.id)).toContain(remainingIdeas[0].id);
+    expect(updatedRecord.created_tickets).toEqual([]);
+
+    await expect(result.getByTestId("prd-discovery-idea-count")).toHaveText("1");
+    await expect(candidates.getByTestId("prd-discovery-candidate")).toHaveCount(1);
+    await expect(candidates.locator(`[data-idea-id="${deletedIdeaId}"]`)).toHaveCount(0);
+    await expect(candidates.getByTestId("prd-discovery-candidate")).toContainText(
+      remainingIdeas[0].title,
+    );
+    await expect(result.getByTestId("prd-discovery-candidate-delete")).toHaveCount(1);
+    await expect(page.getByTestId("prd-discovery-status")).toContainText(
+      "Deleted intent candidate; it will not become an idea ticket.",
+    );
+
+    // Promote only the remaining candidate; the deleted one must create no
+    // ticket. The local test server has no reconcile loop running auto-promotion.
+    await result
+      .getByTestId("prd-discovery-manual-override")
+      .locator("summary")
+      .click();
+    const checkboxes = result.getByTestId("prd-discovery-candidate-checkbox");
+    await expect(checkboxes).toHaveCount(1);
+    await checkboxes.first().check();
+    await result.getByTestId("prd-discovery-promote").click();
+    await expect(result.getByTestId("prd-discovery-progress")).toHaveAttribute(
+      "data-promoted",
+      "1",
+    );
+    await expect(result.getByTestId("prd-discovery-progress")).toHaveAttribute(
+      "data-total",
+      "1",
+    );
+    await expect(result.getByTestId("prd-discovery-progress")).toHaveAttribute(
+      "data-remaining",
+      "0",
+    );
+    await expect(result).toContainText("Promoted 1 of 1 candidates; 0 remaining.");
+    await expect(result.getByTestId("prd-discovery-candidate-delete")).toHaveCount(0);
+    await expect(result.getByTestId("prd-discovery-candidate-promoted")).toHaveCount(1);
+
+    const detailResponse = await api("GET", `/api/prd/discovery/${record.discovery_id}`);
+    expect(detailResponse.status).toBe(200);
+    const promoted = (await detailResponse.json()) as {
+      created_tickets: Array<{
+        id: string;
+        title: string;
+        idea_id: string;
+        idea_ids?: string[];
+      }>;
+    };
+    expect(promoted.created_tickets).toHaveLength(1);
+    const ticket = promoted.created_tickets[0];
+    expect(ticket.idea_ids ?? [ticket.idea_id]).toEqual([remainingIdeas[0].id]);
+    await expect(cardInColumn(page, ticket.id, "idea")).toBeVisible();
+    await expect(result.getByTestId("prd-discovery-tickets")).toContainText(ticket.title);
+  });
+
   test("refuses an unsupported upload with the named refusal and adds no cards", async ({
     page,
   }) => {

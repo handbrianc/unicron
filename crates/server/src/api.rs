@@ -740,3 +740,16 @@ pub async fn prd_discovery_detail(
             .map_err(ApiError::from_action)?,
     ))
 }
+
+/// Delete an unpromoted idea candidate (and its covered document intents)
+/// from a stored PRD discovery before it becomes an idea ticket.
+pub async fn prd_discovery_delete_idea(
+    State(services): State<AppServices>,
+    Path((id, idea_id)): Path<(String, String)>,
+) -> ApiResult<PrdDiscoveryRecordDto> {
+    let record = services
+        .prd_discovery_delete_idea(&id, &idea_id)
+        .await
+        .map_err(ApiError::from_action)?;
+    Ok(Json(record))
+}

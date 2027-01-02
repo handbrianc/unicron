@@ -237,6 +237,12 @@ pub struct PrdDiscoveryManifest {
     pub proof: Option<PrdDiscoveryProofResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub created_tickets: Vec<CreatedDiscoveryTicket>,
+    /// Idea candidate ids deleted from the active preview before promotion.
+    /// Deletion is an overlay on the proof-bound partition: `document_intents`,
+    /// `ideas`, and `proof` remain intact so the original coverage proof stays
+    /// valid and re-verifiable against the stored sources.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_idea_ids: Vec<String>,
 }
 
 /// One idea ticket promoted after proof success.
@@ -6460,6 +6466,130 @@ pub fn group_coverage_gaps(manifest: &PrdDiscoveryManifest, groups: &[IdeaGroup]
     gaps
 }
 
+/// Derives the active view of a discovery manifest. Idea candidates listed in
+/// `deleted_idea_ids` are removed together with the document intents they
+/// cover (atomic partition guarantees covers are unique). Sources, proof,
+/// created tickets, and manifest metadata stay unchanged so the stored
+/// proof-bound partition remains intact and re-verifiable.
+pub fn active_manifest(manifest: &PrdDiscoveryManifest) -> PrdDiscoveryManifest {
+    let deleted_ids: HashSet<&str> = manifest
+        .deleted_idea_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if deleted_ids.is_empty() {
+        return manifest.clone();
+    }
+    let mut deleted_covers: HashSet<&str> = HashSet::new();
+    let mut ideas = Vec::with_capacity(manifest.ideas.len());
+    for idea in &manifest.ideas {
+        if deleted_ids.contains(idea.id.as_str()) {
+            for cover in &idea.covers {
+                deleted_covers.insert(cover.as_str());
+            }
+        } else {
+            ideas.push(idea.clone());
+        }
+    }
+    let document_intents = manifest
+        .document_intents
+        .iter()
+        .filter(|intent| !deleted_covers.contains(intent.id.as_str()))
+        .cloned()
+        .collect();
+    PrdDiscoveryManifest {
+        discovery_id: manifest.discovery_id.clone(),
+        extraction_version: manifest.extraction_version,
+        sources: manifest.sources.clone(),
+        guideline_documents: manifest.guideline_documents.clone(),
+        document_intents,
+        ideas,
+        proof: manifest.proof.clone(),
+        created_tickets: manifest.created_tickets.clone(),
+        deleted_idea_ids: manifest.deleted_idea_ids.clone(),
+    }
+}
+
+/// Derives promotion groups for the active manifest view while preserving the
+/// original derived group ids. Raw groups are computed from the full manifest
+/// partition and then deleted members are filtered out; empty groups are
+/// dropped, remaining member metadata is rebuilt, work stages/rationales are
+/// recomputed from each group's first active member in the active work order,
+/// and work order ranks are compacted to `1..=N`. Preserving original group ids
+/// keeps already-promoted ticket group identities stable when earlier or
+/// sibling groups are deleted.
+pub fn group_active_ideas(manifest: &PrdDiscoveryManifest) -> Vec<IdeaGroup> {
+    let raw_groups = group_atomic_ideas(manifest);
+    let active = active_manifest(manifest);
+    let active_idea_by_id: HashMap<&str, &IdeaCandidate> = active
+        .ideas
+        .iter()
+        .map(|idea| (idea.id.as_str(), idea))
+        .collect();
+    if active_idea_by_id.len() == manifest.ideas.len() {
+        return raw_groups;
+    }
+    let work_order = evaluate_work_order(&active);
+    let work_by_idea: HashMap<&str, &IdeaWorkOrder> = work_order
+        .iter()
+        .map(|entry| (entry.idea_id.as_str(), entry))
+        .collect();
+    let mut groups: Vec<IdeaGroup> = raw_groups
+        .into_iter()
+        .filter_map(|group| {
+            let idea_ids: Vec<String> = group
+                .idea_ids
+                .into_iter()
+                .filter(|idea_id| active_idea_by_id.contains_key(idea_id.as_str()))
+                .collect();
+            if idea_ids.is_empty() {
+                return None;
+            }
+            let members: Vec<&IdeaCandidate> = idea_ids
+                .iter()
+                .filter_map(|idea_id| active_idea_by_id.get(idea_id.as_str()).copied())
+                .collect();
+            let first = *members.first()?;
+            let mut covers = Vec::new();
+            let mut seen_covers = HashSet::new();
+            for member in &members {
+                for cover in &member.covers {
+                    if seen_covers.insert(cover.as_str()) {
+                        covers.push(cover.clone());
+                    }
+                }
+            }
+            let mut acceptance = Vec::new();
+            let mut seen_acceptance = HashSet::new();
+            for member in &members {
+                for item in &member.acceptance {
+                    if seen_acceptance.insert(item.as_str()) {
+                        acceptance.push(item.clone());
+                    }
+                }
+            }
+            let work = work_by_idea.get(first.id.as_str());
+            Some(IdeaGroup {
+                id: group.id,
+                title: first.title.clone(),
+                idea_ids,
+                covers,
+                intents: members.iter().map(|member| member.intent.clone()).collect(),
+                acceptance,
+                work_order: 0,
+                work_stage: work.map(|entry| entry.stage.clone()).unwrap_or_default(),
+                work_rationale: work
+                    .map(|entry| entry.rationale.clone())
+                    .unwrap_or_default(),
+            })
+        })
+        .collect();
+    for (index, group) in groups.iter_mut().enumerate() {
+        group.work_order = index as u32 + 1;
+    }
+    groups
+}
+
 /// Drafts atomic idea candidates partitioning the document intents.
 pub fn draft_atomic_ideas(intents: &[DocumentIntent]) -> Vec<IdeaCandidate> {
     let mut groups: Vec<(String, Vec<String>, usize)> = Vec::new();
@@ -6906,6 +7036,7 @@ pub fn prepare_discovery(
         ideas,
         proof: None,
         created_tickets: Vec::new(),
+        deleted_idea_ids: Vec::new(),
     };
     Ok(PreparedDiscovery {
         manifest,
@@ -8639,6 +8770,7 @@ The service SHALL provide a simple health endpoint.\n";
             ideas,
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         assert!(
             coverage_gaps(&manifest).is_empty(),
@@ -8848,6 +8980,7 @@ The service SHALL provide a simple health endpoint.\n";
             ideas: manual_ideas.clone(),
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         assert!(
             coverage_gaps(&manifest).is_empty(),
@@ -8935,6 +9068,7 @@ The service SHALL provide a simple health endpoint.\n";
             ideas: manual_ideas.clone(),
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         assert!(
             coverage_gaps(&manifest).is_empty(),
@@ -9005,6 +9139,7 @@ The service SHALL provide a simple health endpoint.\n";
             ideas: ideas.clone(),
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         assert!(
             coverage_gaps(&manifest).is_empty(),
@@ -9222,6 +9357,7 @@ The service SHALL provide a simple health endpoint.\n";
             ideas,
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         let gaps = coverage_gaps(&manifest);
         assert!(
@@ -9829,6 +9965,7 @@ The service SHALL provide a simple health endpoint.\n";
             ideas: Vec::new(),
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         let idea = IdeaCandidate {
             id: "idea-1".to_string(),
@@ -9887,6 +10024,7 @@ The service SHALL provide a simple health endpoint.\n";
             ideas: Vec::new(),
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         let idea = IdeaCandidate {
             id: "idea-1".to_string(),
@@ -9950,6 +10088,7 @@ The service SHALL provide a simple health endpoint.\n";
             ],
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         let gaps = coverage_gaps(&manifest).join("\n");
         assert!(gaps.contains("src-01-i2"), "{gaps}");
@@ -11257,6 +11396,7 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
             ideas,
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         let first = evaluate_work_order(&manifest);
         let second = evaluate_work_order(&manifest);
@@ -11336,6 +11476,7 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
             ideas,
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         // Deliberately shuffle the stored idea array to prove evaluation does
         // not depend on manifest iteration order.
@@ -11388,6 +11529,7 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
             ideas,
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         let order = evaluate_work_order(&manifest);
         assert_eq!(order.len(), 1);
@@ -11551,6 +11693,7 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
             ideas,
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         let noisy_title = "Pause game Acceptance test plan and traceability matrix".to_string();
         manifest.ideas[0].title = noisy_title.clone();
@@ -11680,6 +11823,7 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
             ideas,
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         let before = manifest.clone();
         let order = evaluate_work_order(&manifest);
@@ -11758,6 +11902,7 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
             ideas,
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         }
     }
 
@@ -11866,6 +12011,205 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
             assert!(!other.covers.iter().any(|cover| cover == "i-core-a"));
             assert!(!other.covers.iter().any(|cover| cover == "i-core-b"));
         }
+    }
+
+    #[test]
+    fn active_manifest_removes_deleted_ideas_and_their_covered_intents() {
+        let intents = vec![
+            intent("i-1", "The system SHALL accept Markdown uploads."),
+            intent("i-2", "Users MUST see a proof result."),
+            intent("i-3", "The system SHALL accept XML documents."),
+        ];
+        let mut manifest = manifest_from_intents("prd-active-manifest", intents);
+        let deleted_idea = manifest
+            .ideas
+            .iter()
+            .find(|idea| idea.covers.iter().any(|cover| cover == "i-2"))
+            .unwrap()
+            .clone();
+        manifest.deleted_idea_ids = vec![deleted_idea.id.clone()];
+        manifest.extraction_version = 2;
+        manifest.proof = Some(PrdDiscoveryProofResult::verified(
+            "prd-active-manifest",
+            Vec::new(),
+            Vec::new(),
+            3,
+            3,
+            None,
+            None,
+        ));
+        manifest.created_tickets.push(CreatedDiscoveryTicket {
+            id: "T-1".to_string(),
+            title: "Ticket".to_string(),
+            idea_id: "i-1".to_string(),
+            idea_ids: Vec::new(),
+            group_id: None,
+        });
+        let before = manifest.clone();
+        let active = active_manifest(&manifest);
+        assert_eq!(
+            manifest, before,
+            "derivation must not mutate the raw manifest"
+        );
+        assert_eq!(active.discovery_id, "prd-active-manifest");
+        assert_eq!(active.extraction_version, 2);
+        assert_eq!(active.sources, manifest.sources);
+        assert_eq!(active.guideline_documents, manifest.guideline_documents);
+        assert_eq!(active.proof, manifest.proof);
+        assert_eq!(active.created_tickets, manifest.created_tickets);
+        assert_eq!(active.deleted_idea_ids, manifest.deleted_idea_ids);
+        assert_eq!(active.ideas.len(), 2);
+        assert!(!active.ideas.iter().any(|idea| idea.id == deleted_idea.id));
+        let excluded: HashSet<&str> = deleted_idea.covers.iter().map(String::as_str).collect();
+        assert!(
+            active
+                .document_intents
+                .iter()
+                .all(|intent| !excluded.contains(intent.id.as_str()))
+        );
+        assert_eq!(active.document_intents.len(), 2);
+        assert!(
+            coverage_gaps(&active).is_empty(),
+            "{:?}",
+            coverage_gaps(&active)
+        );
+    }
+
+    #[test]
+    fn active_groups_preserve_ids_partition_and_rebuild_remaining_members() {
+        let intents = vec![
+            intent(
+                "i-foundation",
+                "The system SHALL provide foundation scaffold toolchain and build system.",
+            ),
+            intent(
+                "i-core-a",
+                "The system SHALL implement player movement and collision rules in code.",
+            ),
+            intent(
+                "i-core-b",
+                "The system SHALL implement player movement and collision detection in code.",
+            ),
+            intent(
+                "i-experience",
+                "The system SHALL render visual sprite presentation and audio cues.",
+            ),
+            intent(
+                "i-docs",
+                "The system SHALL provide documentation and a glossary appendix.",
+            ),
+        ];
+        let mut manifest = manifest_from_intents("prd-active-groups", intents);
+        let raw_groups = group_atomic_ideas(&manifest);
+        assert!(raw_groups.len() >= 3, "{raw_groups:?}");
+        let core_group = raw_groups
+            .iter()
+            .find(|group| {
+                group.covers.iter().any(|cover| cover == "i-core-a")
+                    && group.covers.iter().any(|cover| cover == "i-core-b")
+            })
+            .expect("merged core group");
+        assert_eq!(core_group.idea_ids.len(), 2);
+        let foundation_group = raw_groups
+            .iter()
+            .find(|group| group.covers.iter().any(|cover| cover == "i-foundation"))
+            .expect("foundation group");
+        assert_ne!(foundation_group.id, core_group.id);
+        let deleted_foundation_ids = foundation_group.idea_ids.clone();
+        let deleted_core_idea = core_group
+            .idea_ids
+            .iter()
+            .find(|idea_id| {
+                manifest
+                    .ideas
+                    .iter()
+                    .find(|idea| &idea.id == *idea_id)
+                    .is_some_and(|idea| idea.covers.iter().any(|cover| cover == "i-core-a"))
+            })
+            .expect("core-a idea")
+            .clone();
+        let remaining_core_idea = core_group
+            .idea_ids
+            .iter()
+            .find(|idea_id| **idea_id != deleted_core_idea)
+            .expect("core-b idea")
+            .clone();
+        manifest.deleted_idea_ids = deleted_foundation_ids
+            .iter()
+            .cloned()
+            .chain(std::iter::once(deleted_core_idea.clone()))
+            .collect();
+        let active = active_manifest(&manifest);
+        let groups = group_active_ideas(&manifest);
+        assert_eq!(
+            groups,
+            group_active_ideas(&manifest),
+            "active grouping must be deterministic"
+        );
+        let gaps = group_coverage_gaps(&active, &groups);
+        assert!(gaps.is_empty(), "{gaps:?}");
+        assert!(
+            !groups.iter().any(|group| group.id == foundation_group.id),
+            "fully deleted group must be dropped"
+        );
+        let active_core = groups
+            .iter()
+            .find(|group| group.id == core_group.id)
+            .expect("core group preserves its original id");
+        assert_eq!(active_core.idea_ids, vec![remaining_core_idea.clone()]);
+        let remaining_idea = active
+            .ideas
+            .iter()
+            .find(|idea| idea.id == remaining_core_idea)
+            .expect("remaining core idea");
+        assert_eq!(active_core.title, remaining_idea.title);
+        assert_eq!(active_core.covers, remaining_idea.covers);
+        assert_eq!(active_core.intents, vec![remaining_idea.intent.clone()]);
+        assert_eq!(active_core.acceptance, remaining_idea.acceptance);
+        let work = evaluate_work_order(&active);
+        let entry = work
+            .iter()
+            .find(|entry| entry.idea_id == remaining_core_idea)
+            .expect("remaining idea work order");
+        assert_eq!(active_core.work_stage, entry.stage);
+        assert_eq!(active_core.work_rationale, entry.rationale);
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| group.work_order)
+                .collect::<Vec<_>>(),
+            (1..=groups.len() as u32).collect::<Vec<_>>()
+        );
+        for raw in &raw_groups {
+            if raw.id == foundation_group.id {
+                continue;
+            }
+            let surviving = groups
+                .iter()
+                .find(|group| group.id == raw.id)
+                .unwrap_or_else(|| panic!("group id {} must stay stable", raw.id));
+            assert!(!surviving.idea_ids.is_empty());
+        }
+        let mut assigned: Vec<&str> = groups
+            .iter()
+            .flat_map(|group| group.idea_ids.iter().map(String::as_str))
+            .collect();
+        let mut expected: Vec<&str> = active.ideas.iter().map(|idea| idea.id.as_str()).collect();
+        assigned.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(assigned, expected);
+
+        let mut all_deleted = manifest.clone();
+        all_deleted.deleted_idea_ids = all_deleted
+            .ideas
+            .iter()
+            .map(|idea| idea.id.clone())
+            .collect();
+        let empty_active = active_manifest(&all_deleted);
+        assert!(empty_active.ideas.is_empty());
+        assert!(empty_active.document_intents.is_empty());
+        assert!(group_active_ideas(&all_deleted).is_empty());
+        assert!(group_coverage_gaps(&empty_active, &[]).is_empty());
     }
 
     #[test]
@@ -12299,6 +12643,7 @@ The key words \"MUST\", \"MUST NOT\", \"SHALL\", \"SHALL NOT\", \"SHOULD\", \"SH
             ideas: legacy_ideas,
             proof: None,
             created_tickets: Vec::new(),
+            deleted_idea_ids: Vec::new(),
         };
         write_discovery_source(root.path(), "prd-v1-legacy", "sources/01-prd.md", md).unwrap();
         write_manifest(root.path(), &legacy_manifest).unwrap();

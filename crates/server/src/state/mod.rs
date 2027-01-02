@@ -36,7 +36,7 @@ use unicron_core::memory::{
 };
 use unicron_core::ports::StoredSession;
 use unicron_core::prd_discovery::{
-    group_atomic_ideas, group_coverage_gaps, source_excerpt_for_group,
+    active_manifest, group_active_ideas, group_coverage_gaps, source_excerpt_for_group,
 };
 use unicron_core::{
     Actor, ActorRole, CreatedDiscoveryTicket, DocumentIntent, Escalation, EscalationCase, GateKind,
@@ -3499,9 +3499,11 @@ impl AppServices {
                 MutationError::internal(format!("PRD discovery load panicked: {error}"))
             })??;
 
-        // Validate the requested selection before any proof metadata check or
-        // verifier invocation so empty, unknown, and over-limit requests fail
-        // fast without waiting on expensive verification.
+        // Validate the requested selection against the active manifest view
+        // (deleted candidates are unknown/invalid) before any proof metadata
+        // check or verifier invocation so empty, unknown, deleted, and
+        // over-limit requests fail fast without waiting on expensive
+        // verification.
         let mut selected: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
         for raw in idea_ids {
@@ -3528,8 +3530,8 @@ impl AppServices {
                 ),
             ));
         }
-        let known_ideas: HashSet<&str> =
-            manifest.ideas.iter().map(|idea| idea.id.as_str()).collect();
+        let active = active_manifest(&manifest);
+        let known_ideas: HashSet<&str> = active.ideas.iter().map(|idea| idea.id.as_str()).collect();
         let unknown: Vec<&str> = selected
             .iter()
             .map(String::as_str)
@@ -3697,11 +3699,14 @@ impl AppServices {
         }
         manifest = locked_manifest;
 
-        // Derive deterministic promotion groups only after the locked manifest
-        // has been reverified, and fail before creating any ticket if grouping
-        // no longer partitions the atomic ideas and intents cleanly.
-        let groups = group_atomic_ideas(&manifest);
-        let grouping_gaps = group_coverage_gaps(&manifest, &groups);
+        // Derive deterministic promotion groups over the active manifest view
+        // only after the locked manifest has been reverified, and fail before
+        // creating any ticket if grouping no longer partitions the active
+        // atomic ideas and intents cleanly. Deleted candidates remain absent
+        // while original group ids stay stable for promoted ticket identity.
+        let active = active_manifest(&manifest);
+        let groups = group_active_ideas(&manifest);
+        let grouping_gaps = group_coverage_gaps(&active, &groups);
         if !grouping_gaps.is_empty() {
             let message = grouping_gaps.first().cloned().unwrap_or_else(|| {
                 "PRD discovery promotion grouping failed coverage validation".to_string()
@@ -3717,8 +3722,8 @@ impl AppServices {
             .iter()
             .flat_map(|ticket| ticket.promoted_idea_ids())
             .collect();
-        // Selecting any idea selects its whole group. Groups containing any
-        // already-promoted idea are skipped idempotently, including legacy
+        // Selecting any idea selects its whole active group. Groups containing
+        // any already-promoted idea are skipped idempotently, including legacy
         // promoted tickets carrying only their anchor idea id.
         let selected_groups: Vec<&unicron_core::prd_discovery::IdeaGroup> = groups
             .iter()
@@ -3733,12 +3738,12 @@ impl AppServices {
                         .any(|idea_id| promoted.contains(idea_id))
             })
             .collect();
-        let source_by_id: HashMap<&str, &SourceDocument> = manifest
+        let source_by_id: HashMap<&str, &SourceDocument> = active
             .sources
             .iter()
             .map(|source| (source.id.as_str(), source))
             .collect();
-        let intent_by_id: HashMap<&str, &DocumentIntent> = manifest
+        let intent_by_id: HashMap<&str, &DocumentIntent> = active
             .document_intents
             .iter()
             .map(|intent| (intent.id.as_str(), intent))
@@ -3776,7 +3781,7 @@ impl AppServices {
                 .then(|| group.intents.join("\n\n"))
                 .filter(|goal| !goal.trim().is_empty());
             let source_excerpt =
-                source_excerpt_for_group(&manifest, group, PRD_SOURCE_EXCERPT_MAX_CHARS);
+                source_excerpt_for_group(&active, group, PRD_SOURCE_EXCERPT_MAX_CHARS);
             let intake = match Intake::from_parts(goal, constraints, group.acceptance.clone()) {
                 Some(intake) => Some(intake.with_source_excerpt(source_excerpt)),
                 None => source_excerpt.and_then(|excerpt| {
@@ -4001,8 +4006,9 @@ impl AppServices {
                 .iter()
                 .flat_map(|ticket| ticket.promoted_idea_ids())
                 .collect();
-            let groups = group_atomic_ideas(&manifest);
-            let grouping_gaps = group_coverage_gaps(&manifest, &groups);
+            let active = active_manifest(&manifest);
+            let groups = group_active_ideas(&manifest);
+            let grouping_gaps = group_coverage_gaps(&active, &groups);
             if !grouping_gaps.is_empty() {
                 tracing::warn!(
                     discovery = %discovery_id,
@@ -4091,6 +4097,119 @@ impl AppServices {
             .map_err(|error| {
                 MutationError::internal(format!("PRD discovery load panicked: {error}"))
             })??;
+        Ok(crate::prd::record_dto(&manifest))
+    }
+
+    /// Deletes an unpromoted PRD discovery idea candidate before it becomes an
+    /// idea ticket. Deletion is persisted as an overlay in `deleted_idea_ids`;
+    /// `document_intents`, `ideas`, and `proof` stay untouched so the original
+    /// verified coverage proof remains valid and re-verifiable. Serializes with
+    /// manual and automatic promotion on the same per-`(project, discovery)`
+    /// promotion lock, acquiring that lock before the brief global binding lock
+    /// used for the load/validate/write commit. Refuses candidates already
+    /// promoted or belonging to an already-promoted promotion group; repeated
+    /// deletion of the same candidate is idempotent.
+    pub async fn prd_discovery_delete_idea(
+        &self,
+        discovery_id: &str,
+        idea_id: &str,
+    ) -> Result<crate::dto::PrdDiscoveryRecordDto, MutationError> {
+        if !valid_discovery_id(discovery_id) {
+            return Err(MutationError::new(
+                "invalid_input",
+                format!("invalid PRD discovery id `{discovery_id}`"),
+            ));
+        }
+        let binding = {
+            let _guard = self.lock_binding().await;
+            self.project.get().ok_or_else(|| {
+                MutationError::new(
+                    "no_project",
+                    "no factory project bound — create a project first",
+                )
+            })?
+        };
+        let promotion_lock = self.binding_lock.promotion_lock(&binding, discovery_id);
+        let _promotion_guard = promotion_lock.lock_owned().await;
+        let _guard = self.lock_binding().await;
+        let active = self.project.get().ok_or_else(|| {
+            MutationError::new(
+                "no_project",
+                "no factory project bound — create a project first",
+            )
+        })?;
+        if active != binding {
+            return Err(MutationError::new(
+                "wrong_project",
+                format!(
+                    "active project changed during PRD discovery deletion: targeted `{}` but active project is `{}`",
+                    binding.display(),
+                    active.display()
+                ),
+            ));
+        }
+        let trimmed = idea_id.trim();
+        if trimmed.is_empty() {
+            return Err(MutationError::new(
+                "invalid_input",
+                "idea candidate id must not be empty",
+            ));
+        }
+        let trimmed = trimmed.to_string();
+        let load_root = binding.clone();
+        let load_id = discovery_id.to_string();
+        let mut manifest =
+            tokio::task::spawn_blocking(move || -> Result<PrdDiscoveryManifest, MutationError> {
+                let dir = discovery_dir(&load_root, &load_id).map_err(map_prd_error)?;
+                if !dir.join(unicron_core::PRD_DISCOVERY_MANIFEST).is_file() {
+                    return Err(MutationError::new(
+                        "not_found",
+                        format!("PRD discovery `{load_id}` not found"),
+                    ));
+                }
+                load_manifest(&load_root, &load_id)
+                    .map_err(|error| MutationError::new("storage", error))
+            })
+            .await
+            .map_err(|error| {
+                MutationError::internal(format!("PRD discovery load panicked: {error}"))
+            })??;
+        if !manifest.ideas.iter().any(|idea| idea.id == trimmed) {
+            return Err(MutationError::new(
+                "invalid_input",
+                format!("unknown idea candidate `{trimmed}`"),
+            ));
+        }
+        if manifest.deleted_idea_ids.iter().any(|id| id == &trimmed) {
+            return Ok(crate::prd::record_dto(&manifest));
+        }
+        let promoted: HashSet<String> = manifest
+            .created_tickets
+            .iter()
+            .flat_map(|ticket| ticket.promoted_idea_ids())
+            .collect();
+        let group_idea_ids: Vec<String> = group_active_ideas(&manifest)
+            .into_iter()
+            .find(|group| group.idea_ids.iter().any(|id| id == &trimmed))
+            .map(|group| group.idea_ids)
+            .unwrap_or_else(|| vec![trimmed.clone()]);
+        if promoted.contains(&trimmed) || group_idea_ids.iter().any(|id| promoted.contains(id)) {
+            return Err(MutationError::new(
+                "invalid_input",
+                format!(
+                    "idea candidate `{trimmed}` belongs to a promotion group that is already promoted"
+                ),
+            ));
+        }
+        manifest.deleted_idea_ids.push(trimmed);
+        let write_root = binding.clone();
+        let written = manifest.clone();
+        tokio::task::spawn_blocking(move || write_manifest(&write_root, &written))
+            .await
+            .map_err(|error| {
+                MutationError::internal(format!("PRD discovery manifest write panicked: {error}"))
+            })?
+            .map_err(map_prd_error)?;
         Ok(crate::prd::record_dto(&manifest))
     }
 

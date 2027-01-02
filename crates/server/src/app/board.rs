@@ -1151,6 +1151,26 @@ async fn promote_prd_ideas(
     fetch_prd_record(request, "PRD idea promotion").await
 }
 
+/// Delete an unpromoted idea candidate (and its covered document intents) from
+/// a PRD discovery preview from the hydrated island.
+#[cfg(feature = "hydrate")]
+async fn delete_prd_idea(
+    discovery_id: &str,
+    idea_id: &str,
+) -> Result<PrdDiscoveryRecordDto, MutationError> {
+    let encoded_idea_id = String::from(web_sys::js_sys::encode_uri_component(idea_id));
+    let init = web_sys::RequestInit::new();
+    init.set_method("DELETE");
+    let url = format!("/api/prd/discovery/{discovery_id}/ideas/{encoded_idea_id}");
+    let request = web_sys::Request::new_with_str_and_init(&url, &init).map_err(|error| {
+        MutationError::internal(format!(
+            "could not create PRD intent deletion request: {}",
+            js_error_text(&error)
+        ))
+    })?;
+    fetch_prd_record(request, "PRD intent deletion").await
+}
+
 /// Refetch a stored PRD discovery result from the hydrated island so automatic
 /// promotion progress advances without a page reload.
 #[cfg(feature = "hydrate")]
@@ -1210,6 +1230,17 @@ async fn promote_prd_ideas(
     ))
 }
 
+/// The SSR twin: intent deletion requires the hydrated island.
+#[cfg(not(feature = "hydrate"))]
+async fn delete_prd_idea(
+    _discovery_id: &str,
+    _idea_id: &str,
+) -> Result<PrdDiscoveryRecordDto, MutationError> {
+    Err(MutationError::internal(
+        "PRD intent deletion requires the hydrated dashboard",
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_promote_prd_ideas(
     discovery_id: String,
@@ -1243,6 +1274,39 @@ fn run_promote_prd_ideas(
                 // from the response so the new cards appear even if the stream
                 // reconnects or lags.
                 refetch_board(board, board_refresh);
+            }
+            Err(failure) => {
+                pending.set(false);
+                status.set(None);
+                error.set(Some(failure));
+            }
+        }
+    });
+}
+
+fn run_delete_prd_idea(
+    discovery_id: String,
+    idea_id: String,
+    pending: RwSignal<bool>,
+    status: RwSignal<Option<String>>,
+    result: RwSignal<Option<PrdDiscoveryRecordDto>>,
+    error: RwSignal<Option<MutationError>>,
+) {
+    spawn_local(async move {
+        if pending.get_untracked() {
+            return;
+        }
+        error.set(None);
+        pending.set(true);
+        status.set(Some("Deleting intent candidate…".to_string()));
+        match delete_prd_idea(&discovery_id, &idea_id).await {
+            Ok(record) => {
+                pending.set(false);
+                status.set(Some(
+                    "Deleted intent candidate; it will not become an idea ticket.".to_string(),
+                ));
+                result.set(Some(record));
+                // Deletion creates no ticket, so the board itself does not change.
             }
             Err(failure) => {
                 pending.set(false);
@@ -1456,6 +1520,10 @@ fn prd_discovery_result_view(
             } else {
                 "prd-discovery-candidate"
             };
+            let delete_label = format!("Delete intent {title}");
+            let delete_idea_id_attr = idea.id.clone();
+            let delete_idea_id_click = idea.id.clone();
+            let delete_discovery_id = discovery_id.clone();
             let work_order_view = (work_order > 0 || !work_stage.is_empty()).then(|| {
                 let rationale = work_rationale.clone();
                 let stage_text = work_stage.clone();
@@ -1537,6 +1605,35 @@ fn prd_discovery_result_view(
                                 "Promoted"
                             </span>
                             <code class="prd-discovery-ticket-id">{ticket_id}</code>
+                        }
+                    })}
+                    {(!promoted).then(move || {
+                        let discovery_id_for_click = delete_discovery_id.clone();
+                        let idea_id_for_click = delete_idea_id_click.clone();
+                        view! {
+                            <button
+                                type="button"
+                                class="button prd-discovery-candidate-delete"
+                                data-testid="prd-discovery-candidate-delete"
+                                data-idea-id=delete_idea_id_attr
+                                aria-label=delete_label
+                                disabled=move || pending.get() || !verified
+                                on:click=move |_| {
+                                    if pending.get_untracked() || !verified {
+                                        return;
+                                    }
+                                    run_delete_prd_idea(
+                                        discovery_id_for_click.clone(),
+                                        idea_id_for_click.clone(),
+                                        pending,
+                                        status,
+                                        result,
+                                        error,
+                                    );
+                                }
+                            >
+                                "Delete"
+                            </button>
                         }
                     })}
                 </li>
@@ -6271,12 +6368,19 @@ mod tests {
     }
 
     fn render_prd_result(record: PrdDiscoveryRecordDto) -> String {
+        render_prd_result_with_pending(record, false)
+    }
+
+    fn render_prd_result_with_pending(
+        record: PrdDiscoveryRecordDto,
+        pending_value: bool,
+    ) -> String {
         Owner::new().with(|| {
             let board = RwSignal::new(BoardData {
                 project: Some("/tmp/project".to_string()),
                 ..Default::default()
             });
-            let pending = RwSignal::new(false);
+            let pending = RwSignal::new(pending_value);
             let status = RwSignal::new(None::<String>);
             let result = RwSignal::new(None::<PrdDiscoveryRecordDto>);
             let error = RwSignal::new(None::<MutationError>);
@@ -6827,6 +6931,113 @@ mod tests {
         assert!(
             !manual_selectable.contains("disabled"),
             "{manual_selectable}"
+        );
+    }
+
+    #[test]
+    fn prd_discovery_result_delete_controls_only_for_unpromoted_candidates() {
+        let record = PrdDiscoveryRecordDto {
+            discovery_id: "disc-delete".to_string(),
+            ideas: vec![
+                PrdDiscoveryIdeaDto {
+                    id: "idea-1".to_string(),
+                    title: "Search requirements".to_string(),
+                    intent: "Search the catalog".to_string(),
+                    covers: vec!["src-1-i0".to_string()],
+                    acceptance: vec![],
+                    work_order: 1,
+                    work_stage: "foundation".to_string(),
+                    work_rationale: "foundation stage".to_string(),
+                    group_id: None,
+                },
+                PrdDiscoveryIdeaDto {
+                    id: "idea-2".to_string(),
+                    title: "Filter results".to_string(),
+                    intent: "Filter the catalog".to_string(),
+                    covers: vec!["src-1-i1".to_string()],
+                    acceptance: vec![],
+                    work_order: 2,
+                    work_stage: "core".to_string(),
+                    work_rationale: "core stage".to_string(),
+                    group_id: None,
+                },
+            ],
+            proof: Some(PrdDiscoveryProofDto {
+                verified: true,
+                discovery_id: "disc-delete".to_string(),
+                ..Default::default()
+            }),
+            created_tickets: vec![PrdDiscoveryTicketDto {
+                id: "tkt-1".to_string(),
+                title: "Search requirements".to_string(),
+                idea_id: "idea-1".to_string(),
+                idea_ids: vec!["idea-1".to_string()],
+                group_id: None,
+            }],
+            ..Default::default()
+        };
+        let html = render_prd_result(record.clone());
+        let candidate_blocks: Vec<&str> = html
+            .split("<li")
+            .filter(|block| block.contains("data-testid=\"prd-discovery-candidate\""))
+            .collect();
+        let promoted = candidate_blocks
+            .iter()
+            .find(|block| block.contains("data-idea-id=\"idea-1\""))
+            .unwrap_or_else(|| panic!("missing promoted candidate in {html}"));
+        assert!(
+            !promoted.contains("data-testid=\"prd-discovery-candidate-delete\""),
+            "promoted candidate must not offer deletion: {promoted}"
+        );
+
+        let unpromoted = candidate_blocks
+            .iter()
+            .find(|block| block.contains("data-idea-id=\"idea-2\""))
+            .unwrap_or_else(|| panic!("missing unpromoted candidate in {html}"));
+        assert!(
+            unpromoted.contains("data-testid=\"prd-discovery-candidate-delete\""),
+            "unpromoted candidate must offer deletion: {unpromoted}"
+        );
+        let delete_button =
+            opening_tag(unpromoted, "data-testid=\"prd-discovery-candidate-delete\"");
+        assert!(delete_button.contains("type=\"button\""), "{delete_button}");
+        assert!(
+            delete_button.contains("data-idea-id=\"idea-2\""),
+            "{delete_button}"
+        );
+        assert!(
+            delete_button.contains("aria-label=\"Delete intent Filter results\""),
+            "{delete_button}"
+        );
+        assert!(!delete_button.contains("disabled"), "{delete_button}");
+        assert!(unpromoted.contains(">Delete</button>"), "{unpromoted}");
+        assert_eq!(
+            html.matches("data-testid=\"prd-discovery-candidate-delete\"")
+                .count(),
+            1,
+            "exactly one delete control should render for the single unpromoted candidate: {html}"
+        );
+
+        let pending_html = render_prd_result_with_pending(record.clone(), true);
+        let pending_delete = opening_tag(
+            &pending_html,
+            "data-testid=\"prd-discovery-candidate-delete\"",
+        );
+        assert!(
+            pending_delete.contains("disabled"),
+            "delete control must be disabled while pending: {pending_delete}"
+        );
+
+        let mut unverified = record;
+        unverified.proof.as_mut().unwrap().verified = false;
+        let unverified_html = render_prd_result(unverified);
+        let unverified_delete = opening_tag(
+            &unverified_html,
+            "data-testid=\"prd-discovery-candidate-delete\"",
+        );
+        assert!(
+            unverified_delete.contains("disabled"),
+            "delete control must be disabled for an unverified record: {unverified_delete}"
         );
     }
 

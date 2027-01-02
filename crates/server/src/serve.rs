@@ -10,7 +10,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use leptos_axum::{LeptosRoutes, generate_route_list};
 use tower::Layer;
 use unicron_config::{Config, OpenCodeProvisioned};
@@ -181,6 +181,10 @@ pub fn build_router(services: AppServices) -> Router {
         .route(
             "/api/prd/discovery/{id}/promote",
             post(crate::api::prd_discovery_promote),
+        )
+        .route(
+            "/api/prd/discovery/{id}/ideas/{idea_id}",
+            delete(crate::api::prd_discovery_delete_idea),
         )
         .route("/api/tickets/{id}", get(crate::api::ticket_detail))
         .route("/api/tickets/{id}/changes", get(crate::api::ticket_changes))
