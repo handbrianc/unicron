@@ -20,8 +20,10 @@
 //! range 1..=8), `UNICRON_TERMINAL` (host terminal, enabled by default;
 //! explicit false-like values disable it), and
 //! `UNICRON_TERMINAL_ALLOWED_HOSTS` (extra trusted Host/Origin hosts beyond
-//! loopback defaults); an unparsable value for any is a startup error naming
-//! the variable.
+//! loopback defaults), and `UNICRON_SESSION_SCOPE` (`ticket` default — one
+//! shared session per ticket reused across statuses with agent/model
+//! switching — or `role` for the legacy per-role reuse fallback); an
+//! unparsable value for any is a startup error naming the variable.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -108,6 +110,77 @@ pub const ENV_ACTIVE_TICKETS: &str = "UNICRON_ACTIVE_TICKETS";
 pub const DEFAULT_ACTIVE_TICKETS: usize = 3;
 /// Hard maximum active-ticket window size.
 pub const MAX_ACTIVE_TICKETS: usize = 8;
+
+/// Environment knob selecting how agent sessions are scoped: `ticket` (the
+/// default) reuses one shared session per ticket across statuses with
+/// agent/model switching; `role` keeps the legacy `(ticket, role)` reuse.
+/// Environment-only; unset or blank means `ticket`, and any other value than
+/// `ticket`/`role` refuses startup naming the variable.
+pub const ENV_SESSION_SCOPE: &str = "UNICRON_SESSION_SCOPE";
+
+/// Whether agent sessions are reused per ticket (shared across roles) or per
+/// `(ticket, role)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionScope {
+    /// One session per ticket, reused across statuses with agent/model
+    /// switching.
+    #[default]
+    Ticket,
+    /// Legacy reuse per `(ticket_id, role)`.
+    Role,
+}
+
+impl SessionScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ticket => "ticket",
+            Self::Role => "role",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ticket" => Some(Self::Ticket),
+            "role" => Some(Self::Role),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for SessionScope {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw).ok_or_else(|| format!("unknown session scope `{raw}`"))
+    }
+}
+
+impl std::fmt::Display for SessionScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The session reuse scope: `UNICRON_SESSION_SCOPE` when set (and non-blank),
+/// else [`SessionScope::Ticket`]. Accepted values are `ticket` and `role`
+/// (case-insensitive); any other value is a startup error naming the
+/// variable.
+pub fn session_scope(env: &dyn EnvSource) -> Result<SessionScope, ConfigError> {
+    let Some(raw) = env.get(ENV_SESSION_SCOPE) else {
+        return Ok(SessionScope::Ticket);
+    };
+    if raw.trim().is_empty() {
+        return Ok(SessionScope::Ticket);
+    }
+    SessionScope::parse(&raw).ok_or_else(|| {
+        invalid_env_value(
+            ENV_SESSION_SCOPE,
+            &raw,
+            "`ticket` (one shared session per ticket, default) or `role` (per-role reuse)",
+        )
+    })
+}
 
 /// Environment knob for the Postgres connection-pool size. Environment-only
 /// (there is no `unicron.toml` section for it); the built-in default is
@@ -1192,7 +1265,8 @@ pub fn terminal_env_override(env: &dyn EnvSource) -> Result<Option<bool>, Config
 /// Additional trusted hostnames/IPs for the opt-in host terminal
 /// (`UNICRON_TERMINAL_ALLOWED_HOSTS`), parsed from a comma-separated list.
 /// Blank entries are ignored; an unset or empty variable yields no extra
-/// entries (the server still trusts loopback names/IPs by default).
+/// entries (the server still trusts loopback names/IPs and any IP-literal host
+/// by default).
 pub fn terminal_allowed_hosts(env: &dyn EnvSource) -> Vec<String> {
     let Some(raw) = env.get(ENV_TERMINAL_ALLOWED_HOSTS) else {
         return Vec::new();
@@ -1898,6 +1972,42 @@ source = \"/tmp/bestpractices\"
                 .find(|(name, value)| *name == key && !value.is_empty())
                 .map(|(_, value)| value.to_string())
         }
+    }
+
+    #[test]
+    fn session_scope_knob_defaults_to_ticket_and_accepts_role() {
+        assert_eq!(
+            session_scope(&StaticEnv(&[])).expect("unset"),
+            SessionScope::Ticket
+        );
+        assert_eq!(
+            session_scope(&StaticEnv(&[(ENV_SESSION_SCOPE, "")])).expect("empty"),
+            SessionScope::Ticket
+        );
+        assert_eq!(
+            session_scope(&OneEnv(ENV_SESSION_SCOPE, "   ")).expect("blank"),
+            SessionScope::Ticket
+        );
+        for (raw, expected) in [
+            ("ticket", SessionScope::Ticket),
+            ("ROLE", SessionScope::Role),
+            (" Role ", SessionScope::Role),
+            ("TICKET", SessionScope::Ticket),
+        ] {
+            assert_eq!(
+                session_scope(&OneEnv(ENV_SESSION_SCOPE, raw))
+                    .unwrap_or_else(|error| panic!("`{raw}`: {error}")),
+                expected
+            );
+        }
+        let error = session_scope(&OneEnv(ENV_SESSION_SCOPE, "per-ticket"))
+            .expect_err("invalid session scope");
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains(ENV_SESSION_SCOPE), "{message}");
+        assert!(message.contains("per-ticket"), "{message}");
+        assert!(message.contains("ticket"), "{message}");
+        assert!(message.contains("role"), "{message}");
     }
 
     #[test]

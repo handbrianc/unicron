@@ -259,6 +259,72 @@ async fn session_step_marker_and_latest_open_lookup_follow_reuse_rules() {
 }
 
 #[tokio::test]
+async fn sessions_track_directory_current_role_and_switch_history() {
+    let Some((db, pool, ticket)) = scratch("sessions_ticket_scope").await else {
+        return;
+    };
+    let store = PgSessionStore::new(pool.clone());
+    let opened = handle(ticket.id, ActorRole::Planner, "sess-shared", Utc::now());
+    store
+        .record_opened_in(&opened, Some("/projects/alpha"))
+        .await
+        .unwrap();
+    // Idempotent re-bind with the same opening role fills/keeps directory.
+    store
+        .record_opened_in(&opened, Some("/projects/other"))
+        .await
+        .unwrap();
+    store
+        .record_switch("sess-shared", ActorRole::Implementer, Some("p/impl#low"))
+        .await
+        .unwrap();
+    let latest = store
+        .latest_open_for_ticket(ticket.id)
+        .await
+        .unwrap()
+        .expect("open ticket session");
+    assert_eq!(latest.directory.as_deref(), Some("/projects/alpha"));
+    assert_eq!(latest.handle.role, ActorRole::Planner, "opening role stays");
+    assert_eq!(latest.current_role(), ActorRole::Implementer);
+    assert_eq!(latest.handle.model.as_deref(), Some("p/impl#low"));
+    let roles: Vec<ActorRole> = latest.role_history.iter().map(|s| s.role).collect();
+    assert_eq!(roles, vec![ActorRole::Planner, ActorRole::Implementer]);
+    assert_eq!(latest.role_history[1].model.as_deref(), Some("p/impl#low"));
+
+    // Listing attaches history for every ticket session.
+    let records = store
+        .list_session_records_for_ticket(ticket.id)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].role_history.len(), 2);
+
+    // A second role session for the same ticket is refused as a double bind.
+    let conflicting_role = handle(ticket.id, ActorRole::Verifier, "sess-shared", Utc::now());
+    assert!(
+        store.record_opened(&conflicting_role).await.is_err(),
+        "opening role mismatch remains refused"
+    );
+
+    store.record_closed("sess-shared").await.unwrap();
+    assert!(
+        store
+            .latest_open_for_ticket(ticket.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .record_switch("sess-shared", ActorRole::Verifier, None)
+            .await
+            .is_err()
+    );
+
+    db.dispose(pool).await;
+}
+
+#[tokio::test]
 async fn sessions_require_a_known_ticket() {
     let Some((db, pool, _ticket)) = scratch("sessions_fk").await else {
         return;

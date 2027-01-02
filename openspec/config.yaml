@@ -1087,6 +1087,23 @@ context: |
     glossary/RFC/meta boilerplate while version-1 manifests revalidate
     unchanged.
 
+  ## Ticket-scoped sessions (ticket-scoped-sessions)
+  - One OpenCode session per ticket is reused across statuses by default:
+    migration `0017` adds `sessions.directory`, `sessions.current_role`, and
+    `session_roles` history; `SessionStore::record_opened_in` records the
+    project directory, `record_switch` updates current role/model and appends
+    history, and `latest_open_for_ticket` selects the shared session. The
+    runner switches agent (`POST /api/session/{id}/agent`) and model
+    (`POST /api/session/{id}/model`) before the needfulness prompt when they
+    differ, records the switch in the ledger, opens a fresh session once on a
+    typed remote-gone 404, and fails the step on agent/model switch failures
+    with named stages. Work admission/in-flight checks are ticket-wide in
+    ticket-scoped mode; strict project work order is unchanged. Manual session
+    opening reuses the shared session unless `fresh: true`. Session DTOs and
+    the board show the current role and role history; durable/live transcripts
+    render `agent-switched` entries. `UNICRON_SESSION_SCOPE=ticket` is the
+    default and `role` preserves the legacy `(ticket, role)` reuse fallback.
+
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.
   - MANDATORY change lifecycle — every change MUST have: its own branch or worktree

@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
+use unicron_config::SessionScope;
 use unicron_core::{SessionHandle, Status, TicketId};
 
 /// Base retry delay for a repeated reconcile publish, doubled per attempt.
@@ -157,6 +158,8 @@ pub struct SessionEntry {
     pub closed: bool,
     /// When the session was closed, when known.
     pub closed_at: Option<DateTime<Utc>>,
+    /// Chronological roles that drove this session (ticket-scoped history).
+    pub role_history: Vec<unicron_core::ActorRole>,
 }
 
 /// Live session registry (shared mutable state, mutex-guarded).
@@ -176,6 +179,8 @@ pub struct SessionRegistry {
     working_tickets: Arc<Mutex<HashSet<TicketId>>>,
     /// Reconcile republish backoff keyed by `(ticket_id, status)`.
     reconcile_throttle: ReconcileThrottle,
+    /// Session reuse scope resolved from configuration (`ticket` default).
+    session_scope: SessionScope,
 }
 
 impl Default for SessionRegistry {
@@ -186,6 +191,7 @@ impl Default for SessionRegistry {
             remote_closed: Arc::new(Mutex::new(HashSet::new())),
             working_tickets: Arc::new(Mutex::new(HashSet::new())),
             reconcile_throttle: ReconcileThrottle::default(),
+            session_scope: SessionScope::Ticket,
         }
     }
 }
@@ -207,6 +213,17 @@ impl SessionRegistry {
         Self::default()
     }
 
+    pub fn with_scope(scope: SessionScope) -> Self {
+        Self {
+            session_scope: scope,
+            ..Self::default()
+        }
+    }
+
+    pub fn session_scope(&self) -> SessionScope {
+        self.session_scope
+    }
+
     pub fn insert(&self, handle: SessionHandle) {
         let mut entries = lock(&self.entries);
         if entries
@@ -224,7 +241,26 @@ impl SessionRegistry {
             active: false,
             closed: false,
             closed_at: None,
+            role_history: vec![handle.role],
         });
+    }
+
+    /// Updates the current role/model of a ticket-scoped session after an
+    /// agent/model switch and appends the role to its history.
+    pub fn update_role(
+        &self,
+        session_id: &str,
+        role: unicron_core::ActorRole,
+        model: Option<&str>,
+    ) {
+        let mut entries = lock(&self.entries);
+        if let Some(entry) = entries.iter_mut().find(|e| e.session_id == session_id) {
+            entry.role = role;
+            entry.model = model.map(str::to_string);
+            if entry.role_history.last() != Some(&role) {
+                entry.role_history.push(role);
+            }
+        }
     }
 
     /// Update the generating flag; returns whether the state changed (so the

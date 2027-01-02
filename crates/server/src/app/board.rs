@@ -5181,6 +5181,20 @@ fn detail_view(
                             view! {
                                 <li class="session">
                                     <span class="chip">{session.role.clone()}</span>
+                                    {session
+                                        .role_history
+                                        .len()
+                                        .gt(&1)
+                                        .then(|| {
+                                            view! {
+                                                <span
+                                                    class="muted session-history"
+                                                    title="agent history for this shared session"
+                                                >
+                                                    {session.role_history.join(" → ")}
+                                                </span>
+                                            }
+                                        })}
                                     <span class="muted session-id">{session.session_id.clone()}</span>
                                     {model_view}
                                     {session
@@ -5223,7 +5237,7 @@ fn detail_view(
                     class="button"
                     on:click=move |_| {
                         run_action(
-                            crate::app::fns::open_session(ticket_id.clone(), None, None),
+                            crate::app::fns::open_session(ticket_id.clone(), None, None, None),
                             board,
                             session_board_refresh.clone(),
                             detail,
@@ -5652,6 +5666,23 @@ mod tests {
             .collect();
         assert_eq!(roles, vec!["model-switched", "assistant", "user", "system"]);
         assert!(message_view(&messages[1]).is_none());
+    }
+
+    #[test]
+    fn agent_switched_transcript_entries_render_with_a_dedicated_class() {
+        let entry = TranscriptMessage {
+            role: "agent-switched".to_string(),
+            text: "Agent changed from planner to implementer".to_string(),
+            at: Some("2026-01-01T00:00:05+00:00".to_string()),
+            ..Default::default()
+        };
+        let html = Owner::new()
+            .with(|| message_view(&entry).expect("agent-switched view"))
+            .to_html();
+        assert!(html.contains("msg-agent-switched"), "{html}");
+        assert!(html.contains("agent-switched"), "{html}");
+        assert!(html.contains("planner"), "{html}");
+        assert!(html.contains("implementer"), "{html}");
     }
 
     #[test]

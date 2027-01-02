@@ -13,6 +13,9 @@
 //! - `GET    /api/session/{id}` — the session detail (`time.busy`/`time.idle`
 //!   the runner's prompt completion poll reads),
 //! - `PATCH  /api/session/{id}` — replace the session's permission rules,
+//! - `POST   /api/session/{id}/agent` — switch the session's agent (updates
+//!   the detail's `agent` and appends an `agent-switched` transcript message;
+//!   unknown sessions answer 404),
 //! - `POST   /api/session/{id}/model` — switch the session's model (updates
 //!   the detail's `model`; unknown sessions answer 404),
 //! - `DELETE /api/session/{id}` — closes a session (emits `session.deleted`),
@@ -223,6 +226,11 @@ struct SwitchModelBody {
 }
 
 #[derive(Debug, Deserialize)]
+struct SwitchAgentBody {
+    agent: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct LocationBody {
     #[serde(default)]
     directory: Option<String>,
@@ -288,6 +296,10 @@ fn app(state: StubState) -> axum::Router {
         .route(
             "/api/session/{session_id}/command",
             axum::routing::post(run_command),
+        )
+        .route(
+            "/api/session/{session_id}/agent",
+            axum::routing::post(switch_agent),
         )
         .route(
             "/api/session/{session_id}/model",
@@ -609,6 +621,43 @@ async fn update_session(
         info["permissions"] = json!(permissions);
     }
     StatusCode::NO_CONTENT
+}
+
+async fn switch_agent(
+    State(state): State<StubState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<SwitchAgentBody>,
+) -> Response {
+    let previous = {
+        let mut details = lock(&state.details);
+        let Some(info) = details.get_mut(&session_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": format!("session {session_id} not found")})),
+            )
+                .into_response();
+        };
+        let previous = info
+            .get("agent")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        info["agent"] = json!(body.agent);
+        previous
+    };
+    let mut message = json!({
+        "id": format!("msg_switch_{}", nanos()),
+        "type": "agent-switched",
+        "time": { "created": now_ms() },
+        "agent": body.agent,
+    });
+    if let Some(previous) = previous {
+        message["previous"] = json!(previous);
+    }
+    lock(&state.messages)
+        .entry(session_id)
+        .or_default()
+        .push(message);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn switch_model(
@@ -1108,6 +1157,81 @@ mod tests {
             error.get("error").is_some(),
             "the 404 carries a JSON error body: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn agent_switch_updates_session_detail_and_unknown_is_not_found() {
+        let state = stub_state();
+        let router = app(state.clone());
+        let created = create_session(
+            State(state),
+            Json(CreateSessionBody {
+                title: Some("agent switch".into()),
+                agent: Some("planner".into()),
+                model: None,
+                location: None,
+                permissions: None,
+            }),
+        )
+        .await;
+        let id = created.0["data"]["id"].as_str().unwrap().to_string();
+        let agent_path = format!("/api/session/{id}/agent");
+        let detail_path = format!("/api/session/{id}");
+        let switch = |uri: &str, body: Value| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let response = router
+            .clone()
+            .oneshot(switch(&agent_path, json!({"agent": "implementer"})))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&detail_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let detail: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail["data"]["agent"], "implementer");
+
+        let messages_path = format!("/api/session/{id}/message");
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&messages_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let messages: Value = serde_json::from_slice(&body).unwrap();
+        let switched_message = &messages["data"][0];
+        assert_eq!(switched_message["type"], "agent-switched");
+        assert_eq!(switched_message["agent"], "implementer");
+        assert_eq!(switched_message["previous"], "planner");
+
+        let missing = router
+            .oneshot(switch(
+                "/api/session/ses_missing/agent",
+                json!({"agent": "implementer"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

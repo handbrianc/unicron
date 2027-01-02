@@ -118,6 +118,10 @@ pub struct SessionInfo {
     /// When the persisted session was closed, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<String>,
+    /// Chronological role slugs that drove this session (ticket-scoped
+    /// agent history, oldest first, consecutive duplicates collapsed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_history: Vec<String>,
 }
 
 /// Split a session's task model string (`<provider>/<model>[#variant]`) into

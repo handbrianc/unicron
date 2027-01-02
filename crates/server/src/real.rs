@@ -267,10 +267,18 @@ impl TranscriptFinalizer for ServerTranscriptFinalizer {
         &'a self,
         handle: &'a unicron_core::SessionHandle,
     ) -> BoxFuture<'a, Result<(), String>> {
+        self.record_opened_in(handle, None)
+    }
+
+    fn record_opened_in<'a>(
+        &'a self,
+        handle: &'a unicron_core::SessionHandle,
+        directory: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             self.services
                 .session_store
-                .record_opened(handle)
+                .record_opened_in(handle, directory)
                 .await
                 .map_err(|error| error.to_string())?;
             self.services
@@ -278,6 +286,23 @@ impl TranscriptFinalizer for ServerTranscriptFinalizer {
                 .mark_step_started(&handle.session_id, chrono::Utc::now())
                 .await
                 .map_err(|error| error.to_string())
+        })
+    }
+
+    fn record_session_switch<'a>(
+        &'a self,
+        session_id: &'a str,
+        role: unicron_core::ActorRole,
+        model: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.services
+                .session_store
+                .record_switch(session_id, role, model)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.services.registry.update_role(session_id, role, model);
+            Ok(())
         })
     }
 
@@ -329,6 +354,8 @@ pub async fn start(
     let max_connections = pg_max_connections(&ProcessEnv)?;
     let poll_interval = runner_poll_ms(&ProcessEnv, DEFAULT_RUNNER_POLL_MS)?;
     let role_worker_counts = role_workers(&ProcessEnv)?;
+    let session_scope = unicron_config::session_scope(&ProcessEnv)
+        .map_err(|error| anyhow::anyhow!("resolving session scope configuration: {error}"))?;
     let terminal_env_override = config.terminal_env_override()?;
     let terminal_allowed_hosts = crate::state::terminal_host_allowlist(config);
     let sidecar = load_sidecar(config.sidecar_source())
@@ -420,7 +447,7 @@ pub async fn start(
         factory_state: Arc::new(factory_state),
         fanout: InMemoryFanout::shared(FANOUT_CAPACITY),
         client,
-        registry: SessionRegistry::new(),
+        registry: SessionRegistry::with_scope(session_scope),
         // The live binding is the handle (design D3); the runner keeps the
         // boot-time value as its legacy fallback (design D4).
         project: ProjectHandle::new(binding.clone()),
@@ -567,6 +594,7 @@ pub async fn start(
         // their durable Done transition must wake the next ticket in exact
         // work order immediately instead of waiting for reconcile.
         done_wake: Some(Arc::new(services.clone())),
+        session_scope,
         ..RunnerOptions::default()
     };
     let fanout = NatsEventFanout::connect(nats_url)
@@ -1502,6 +1530,9 @@ mod reconcile_in_flight {
             closing: false,
             closing_phase: None,
             last_step_at,
+            directory: None,
+            current_role: None,
+            role_history: Vec::new(),
         }
     }
 

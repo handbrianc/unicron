@@ -331,6 +331,13 @@ impl SessionGateway for OpenCodeSessionGateway {
         Ok(())
     }
 
+    async fn switch_agent(&self, session_id: &str, agent: &str) -> Result<(), GatewayError> {
+        self.client
+            .switch_agent(session_id, agent)
+            .await
+            .map_err(|error| client_error(error, session_id))
+    }
+
     async fn switch_model(&self, session_id: &str, model: &str) -> Result<(), GatewayError> {
         let model = model_ref(model)?;
         self.client

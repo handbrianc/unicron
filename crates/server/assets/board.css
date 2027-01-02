@@ -2064,6 +2064,16 @@ summary:focus-visible {
   padding-left: var(--space-2);
 }
 
+.msg-agent-switched {
+  border-left: 3px solid var(--accent);
+  padding-left: var(--space-2);
+}
+
+.session-history {
+  font-size: 0.68rem;
+  white-space: nowrap;
+}
+
 /* System prompts render as a collapsed detail block rather than a raw row. */
 .msg-system summary {
   cursor: pointer;
