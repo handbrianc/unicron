@@ -3758,6 +3758,35 @@ where
             );
         }
 
+        // Verification-failure rework routing: an explicit verifier-reported
+        // `failed:` verdict in `verifying` that did not trip the repeated-
+        // failure escalation is an implementation defect report, not a
+        // verifier retry. Return the ticket to the implementer for rework; the
+        // failure record stays on the ticket so the next attempt's prompt
+        // carries its summary and the threshold keeps counting across cycles.
+        let mut delegated = false;
+        if role == ActorRole::Verifier
+            && ticket.status == Status::Verifying
+            && agent_reported_failure
+            && matches!(outcome.kind, OutcomeKind::Failed { .. })
+        {
+            match machine::return_verification_for_rework(ticket, actor.clone()) {
+                Ok(_) => {
+                    info!(
+                        ticket = %ticket.id,
+                        "verifier reported failure; returning to implementing for rework"
+                    );
+                    delegated = true;
+                }
+                Err(error) => {
+                    warn!(
+                        ticket = %ticket.id,
+                        "could not return a verification failure to implementing: {error}"
+                    );
+                }
+            }
+        }
+
         // The gatekeeper may update the linked change's verification plan and
         // canonical preflight during review. Reload both before the
         // Definition-of-Ready advance so the gate sees the reviewed inputs,
@@ -3878,7 +3907,6 @@ where
         // recorded on the ticket and wait for a human or later gate input —
         // except a refused Definition of Done, which fails the final-status
         // step.
-        let mut delegated = false;
         if handoff
             && !ticket.is_blocked()
             && let Some(next) = ticket.status.next_status()
@@ -6747,8 +6775,11 @@ mod tests {
         let mut ticket = ticket_in(Status::Verifying);
         let ticket_id = ticket.id;
         runner.repo().save(&mut ticket).await.unwrap();
+        // A protocol failure (no verdict line) keeps the verifier retry path
+        // in `verifying`; an explicit agent-reported `failed:` verdict routes
+        // back to the implementer instead.
         runner.gateway().set_transcript(vec![assistant_entry(
-            "unicron-verdict: failed: retry the verifier step",
+            "verifier step ended without a verdict",
         )]);
         runner
             .queue()
@@ -8739,6 +8770,196 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verifier_failed_verdict_routes_back_to_implementer_with_failure_context() {
+        let runner =
+            test_runner_with_factory_root(Some(tempfile::tempdir().expect("tempdir").keep()));
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        let summary = "the legal clearance check still exits 0 when expires_on is missing";
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry(&format!(
+                "verification failed\nunicron-verdict: failed: {summary}"
+            ))]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+
+        let after_failure = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(after_failure.status, Status::Implementing);
+        assert_eq!(after_failure.consecutive_failures, 1);
+        assert_eq!(after_failure.failure_history.len(), 1);
+        assert!(after_failure.failure_history[0].summary.contains(summary));
+        assert!(after_failure.events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::StatusChanged {
+                from: Status::Verifying,
+                to: Status::Implementing,
+            }
+        )));
+        let requests = runner.gateway().requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].role, ActorRole::Verifier);
+
+        // The delegated implementing trigger runs the implementer, whose
+        // prompt carries the verifier's failure summary as previous-attempt
+        // context.
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "repaired the clearance check\nunicron-verdict: ok",
+        )]);
+        assert!(runner.run_once().await.unwrap());
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::FrontendEngineer);
+        let requests = runner.gateway().requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].role, ActorRole::Implementer);
+        let retry_prompt = runner
+            .gateway()
+            .prompts()
+            .into_iter()
+            .find(|(_, prompt)| prompt.contains("## Previous attempt failed"))
+            .expect("implementer retry prompt carries prior failure context")
+            .1;
+        assert!(retry_prompt.contains(summary), "{retry_prompt}");
+        assert!(
+            !retry_prompt.contains("## Previous verification attempt failed"),
+            "{retry_prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_verifier_failures_route_through_implementer_then_block() {
+        let inner = InMemoryTicketRepository::new();
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        inner.save(&mut ticket).await.unwrap();
+        let runner = RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            inner,
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                factory_root: Some(tempfile::tempdir().expect("tempdir").keep()),
+                failure_threshold: 2,
+                proof_verifier: Some(fake_verified_proof),
+                lifecycle: passing_lifecycle_option(),
+                ..RunnerOptions::default()
+            },
+        );
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "verification failed\nunicron-verdict: failed: clearance defect remains",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        // First failure: back to implementing for rework, failure counted.
+        assert!(runner.run_once().await.unwrap());
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Implementing);
+        assert_eq!(saved.consecutive_failures, 1);
+        assert!(!saved.is_blocked());
+
+        // The implementer fixes and advances; run the ungated chain up to the
+        // verifier trigger, then fail verification a second time.
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("fixed it\nunicron-verdict: ok")]);
+        for _ in 0..8 {
+            let current = runner.repo().get(ticket_id).await.unwrap().unwrap();
+            if current.status == Status::Verifying {
+                break;
+            }
+            assert!(runner.run_once().await.unwrap());
+        }
+        assert_eq!(
+            runner.repo().get(ticket_id).await.unwrap().unwrap().status,
+            Status::Verifying
+        );
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "verification failed again\nunicron-verdict: failed: clearance defect remains",
+        )]);
+        assert!(runner.run_once().await.unwrap());
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Implementing);
+        assert_eq!(saved.consecutive_failures, 2);
+
+        // Third failed verification exceeds the threshold of 2: the escalation
+        // blocks the ticket and no rework trigger is delegated.
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("fixed it\nunicron-verdict: ok")]);
+        for _ in 0..8 {
+            let current = runner.repo().get(ticket_id).await.unwrap().unwrap();
+            if current.status == Status::Verifying {
+                break;
+            }
+            assert!(runner.run_once().await.unwrap());
+        }
+        assert_eq!(
+            runner.repo().get(ticket_id).await.unwrap().unwrap().status,
+            Status::Verifying
+        );
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "verification failed a third time\nunicron-verdict: failed: clearance defect remains",
+        )]);
+        assert!(runner.run_once().await.unwrap());
+        let blocked = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(blocked.status, Status::Blocked);
+        assert_eq!(
+            blocked.blocked.as_ref().map(|block| block.case),
+            Some(EscalationCase::RepeatedlyFailingLoop)
+        );
+        assert_eq!(blocked.consecutive_failures, 3);
+        assert!(
+            runner.queue().receive().await.unwrap().is_none(),
+            "no rework trigger is delegated once escalation blocks the ticket"
+        );
+    }
+
+    #[tokio::test]
+    async fn verifier_protocol_failure_stays_in_verifying_without_rework() {
+        let runner = test_runner();
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![
+            assistant_entry("partial verification"),
+            idle_entry("run failed: provider.free-limit: usage limit reached"),
+        ]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Verifying);
+        assert_eq!(saved.consecutive_failures, 1);
+        assert!(!saved.events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::StatusChanged {
+                from: Status::Verifying,
+                to: Status::Implementing,
+            }
+        )));
+        assert!(
+            runner.queue().receive().await.unwrap().is_none(),
+            "the verifier retry waits for a fresh trigger instead of delegating rework"
+        );
+    }
+
+    #[tokio::test]
     async fn an_errored_run_records_the_provider_error_as_a_failure() {
         let runner = test_runner();
         let mut ticket = ticket_in(Status::Implementing);
@@ -9524,8 +9745,10 @@ mod tests {
             let results = change.join("test-results.json");
             std::fs::write(&results, honest_results_pass_with("passed")).unwrap();
             let runner = drafting_runner(dir.path(), Vec::new());
+            // A protocol failure (no verdict line) keeps the verifier in
+            // `verifying` for the retry that must reload or clear results.
             runner.gateway().set_transcript(vec![assistant_entry(
-                "incomplete verification\nunicron-verdict: failed: incomplete",
+                "incomplete verification without a verdict",
             )]);
             let mut ticket = ticket_in(Status::Verifying);
             let ticket_id = ticket.id;
