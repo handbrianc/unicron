@@ -52,6 +52,23 @@ async fn the_active_project_round_trips_through_the_single_row() {
     store.set_auto_approve_proposals(false).await.unwrap();
     assert!(!store.get_auto_approve_proposals().await.unwrap());
 
+    // The terminal UI opt-out defaults off (terminal enabled by default),
+    // round-trips, and preserves the active project binding.
+    assert!(!store.get_terminal_opt_out().await.unwrap());
+    store.set_terminal_opt_out(true).await.unwrap();
+    assert!(store.get_terminal_opt_out().await.unwrap());
+    assert_eq!(
+        store.get_active().await.unwrap().as_deref(),
+        Some("/projects/pet-shop"),
+        "changing the terminal opt-out preserves the active project"
+    );
+    store.set_terminal_opt_out(false).await.unwrap();
+    assert!(!store.get_terminal_opt_out().await.unwrap());
+    assert!(
+        !store.get_auto_approve_proposals().await.unwrap(),
+        "changing the terminal opt-out preserves auto-approval"
+    );
+
     // Clearing unbinds (`set_active(None)` keeps the port honest, design
     // D6) — and the upsert never grows the table beyond its one row.
     store.set_active(None).await.unwrap();

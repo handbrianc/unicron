@@ -996,3 +996,177 @@ async fn earliest_unfinished_ticket_in_project_orders_and_scopes_legacy_rows() {
 
     db.dispose(_pool).await;
 }
+
+/// The active-ticket window selects only unfinished, non-blocked ticket ids
+/// for one project, in deterministic execution order (legacy NULL ranks
+/// before ranked work, then creation time and id), capped by the requested
+/// limit, with `include_unstamped` controlling legacy rows that belong to the
+/// boot project. Done and Blocked tickets never occupy window slots.
+#[tokio::test]
+async fn active_unfinished_window_excludes_done_and_blocked() {
+    let Some((db, _pool, repo)) = setup("ticket_active_window").await else {
+        return;
+    };
+    let base = chrono::Utc::now().trunc_subsecs(6);
+    let at = |seconds: i64| base - chrono::Duration::seconds(seconds);
+
+    let save = |title: &str,
+                project: Option<&str>,
+                work_order: Option<u64>,
+                status: Status,
+                created_at: chrono::DateTime<chrono::Utc>|
+     -> Ticket {
+        let mut ticket = Ticket::new(title);
+        ticket.project = project.map(str::to_string);
+        ticket.work_order = work_order;
+        ticket.status = status;
+        ticket.created_at = created_at;
+        ticket.updated_at = created_at;
+        microsecond_precision(&mut ticket);
+        ticket
+    };
+
+    let mut done = save(
+        "project a done",
+        Some("/projects/a"),
+        Some(0),
+        Status::Done,
+        at(60),
+    );
+    let mut blocked = save(
+        "project a blocked",
+        Some("/projects/a"),
+        Some(1),
+        Status::Blocked,
+        at(55),
+    );
+    let mut legacy_earlier = save(
+        "project a legacy earlier",
+        Some("/projects/a"),
+        None,
+        Status::Idea,
+        at(30),
+    );
+    let mut legacy_later = save(
+        "project a legacy later",
+        Some("/projects/a"),
+        None,
+        Status::Idea,
+        at(20),
+    );
+    let mut blocked_legacy = save(
+        "project a blocked legacy",
+        Some("/projects/a"),
+        None,
+        Status::Blocked,
+        at(10),
+    );
+    let mut ranked_two = save(
+        "project a ranked two",
+        Some("/projects/a"),
+        Some(2),
+        Status::Idea,
+        at(40),
+    );
+    let mut ranked_three = save(
+        "project a ranked three",
+        Some("/projects/a"),
+        Some(3),
+        Status::UxResearcher,
+        at(5),
+    );
+    let mut ranked_four = save(
+        "project a ranked four",
+        Some("/projects/a"),
+        Some(4),
+        Status::Proposed,
+        at(4),
+    );
+    let mut other_project = save(
+        "project b legacy",
+        Some("/projects/b"),
+        None,
+        Status::Idea,
+        at(2),
+    );
+    let mut unstamped = save("unstamped legacy", None, None, Status::Idea, at(100));
+
+    for ticket in [
+        &mut done,
+        &mut blocked,
+        &mut legacy_earlier,
+        &mut legacy_later,
+        &mut blocked_legacy,
+        &mut ranked_two,
+        &mut ranked_three,
+        &mut ranked_four,
+        &mut other_project,
+        &mut unstamped,
+    ] {
+        repo.save(ticket).await.unwrap();
+    }
+
+    assert_eq!(
+        repo.active_unfinished_ticket_ids_in_project("/projects/a", false, 3)
+            .await
+            .unwrap(),
+        vec![legacy_earlier.id, legacy_later.id, ranked_two.id],
+        "first three non-Done/non-Blocked tickets in work order"
+    );
+    assert_eq!(
+        repo.active_unfinished_ticket_ids_in_project("/projects/a", false, 1)
+            .await
+            .unwrap(),
+        vec![legacy_earlier.id],
+        "limit truncates the ordered window"
+    );
+    assert_eq!(
+        repo.active_unfinished_ticket_ids_in_project("/projects/a", false, 10)
+            .await
+            .unwrap(),
+        vec![
+            legacy_earlier.id,
+            legacy_later.id,
+            ranked_two.id,
+            ranked_three.id,
+            ranked_four.id,
+        ],
+        "Done and Blocked rows are excluded and blocked tickets do not stall later work"
+    );
+    assert_eq!(
+        repo.active_unfinished_ticket_ids_in_project("/projects/a", true, 2)
+            .await
+            .unwrap(),
+        vec![unstamped.id, legacy_earlier.id],
+        "include_unstamped includes legacy NULL-project rows in work order"
+    );
+    assert_eq!(
+        repo.active_unfinished_ticket_ids_in_project("/projects/b", false, 3)
+            .await
+            .unwrap(),
+        vec![other_project.id],
+        "the window is project-scoped"
+    );
+    assert!(
+        repo.active_unfinished_ticket_ids_in_project("/projects/missing", false, 3)
+            .await
+            .unwrap()
+            .is_empty(),
+        "an empty project has an empty active window"
+    );
+
+    // Blocking a currently active ticket removes it from the window so the
+    // next unfinished ticket moves into the slot.
+    let mut later = repo.get(ranked_two.id).await.unwrap().unwrap();
+    later.status = Status::Blocked;
+    repo.save(&mut later).await.unwrap();
+    assert_eq!(
+        repo.active_unfinished_ticket_ids_in_project("/projects/a", false, 3)
+            .await
+            .unwrap(),
+        vec![legacy_earlier.id, legacy_later.id, ranked_three.id],
+        "a blocked active ticket frees its slot for the next unfinished ticket"
+    );
+
+    db.dispose(_pool).await;
+}

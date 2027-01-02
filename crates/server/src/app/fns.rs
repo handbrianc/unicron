@@ -12,7 +12,8 @@ use leptos::prelude::*;
 use unicron_core::TicketId;
 
 use crate::dto::{
-    BoardData, MutationError, ProjectData, SessionInfo, TicketDetail, TicketSummary, TranscriptData,
+    BoardData, FileDiffDto, MutationError, ProjectData, SessionInfo, SettingsDto, TicketChangesDto,
+    TicketDetail, TicketSummary, TranscriptData,
 };
 #[cfg(feature = "ssr")]
 use crate::state::{AppServices, DASHBOARD_ACTOR};
@@ -41,6 +42,20 @@ pub async fn get_board() -> Result<BoardData, MutationError> {
 pub async fn get_ticket_detail(id: String) -> Result<TicketDetail, MutationError> {
     let id = parse_ticket_id(&id)?;
     services()?.ticket_detail(id).await
+}
+
+/// Changed files for one ticket relative to its lifecycle/change baseline.
+#[server(prefix = "/fn", endpoint = "ticket_changes")]
+pub async fn get_ticket_changes(id: String) -> Result<TicketChangesDto, MutationError> {
+    let id = parse_ticket_id(&id)?;
+    services()?.ticket_changes(id).await
+}
+
+/// Bounded unified diff for one changed file of a ticket.
+#[server(prefix = "/fn", endpoint = "file_diff")]
+pub async fn get_file_diff(id: String, path: String) -> Result<FileDiffDto, MutationError> {
+    let id = parse_ticket_id(&id)?;
+    services()?.ticket_file_diff(id, &path).await
 }
 
 /// Create a ticket from a raw idea or an OpenSpec change. The change id is
@@ -222,4 +237,11 @@ pub async fn set_auto_approve_proposals(enabled: bool) -> Result<bool, MutationE
         .set_auto_approve_proposals(enabled)
         .await?
         .auto_approve_proposals)
+}
+
+/// Persist the host-terminal UI opt-out and return the resolved settings
+/// (effective state, persisted opt-out, and any environment override).
+#[server(prefix = "/fn", endpoint = "set_terminal_opt_out")]
+pub async fn set_terminal_opt_out(opt_out: bool) -> Result<SettingsDto, MutationError> {
+    services()?.set_terminal_opt_out(opt_out).await
 }

@@ -573,6 +573,11 @@ pub struct LifecycleReport {
     pub committed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<String>,
+    /// Repository baseline commit sha for this ticket's changes: the parent of
+    /// the earliest `unicron: checkpoint/complete <change-id>` commit, or HEAD
+    /// before the final lifecycle commit when no matching commit exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(default)]
@@ -584,6 +589,10 @@ pub struct LifecycleReport {
     /// Change ids whose Lean intent proofs verified during this lifecycle run.
     #[serde(default)]
     pub proofs_verified: Vec<String>,
+    /// Advisory proof failures for unrelated active or archived changes; they
+    /// are recorded without failing the ticket's lifecycle.
+    #[serde(default)]
+    pub proof_failures: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub at: DateTime<Utc>,
@@ -600,11 +609,13 @@ impl LifecycleReport {
             specs_synced: Vec::new(),
             committed: false,
             commit_sha: None,
+            base_commit_sha: None,
             branch: None,
             cleaned: Vec::new(),
             guidance_updated: false,
             codegraph_updated: false,
             proofs_verified: Vec::new(),
+            proof_failures: Vec::new(),
             error: None,
             at: now(),
         }
@@ -620,11 +631,13 @@ impl LifecycleReport {
             specs_synced: Vec::new(),
             committed: false,
             commit_sha: None,
+            base_commit_sha: None,
             branch: None,
             cleaned: Vec::new(),
             guidance_updated: false,
             codegraph_updated: false,
             proofs_verified: Vec::new(),
+            proof_failures: Vec::new(),
             error: Some(error.into()),
             at: now(),
         }

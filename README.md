@@ -598,24 +598,29 @@ roles keep the instance default `UNICRON_DEFAULT_MODEL` or their own
 `[roles.<role>]` model. `UNICRON_DEFAULT_MODEL` accepts the same `#low`
 variant suffix; setting it to the low variant lowers turn latency for every
 role that does not have its own override.
-`UNICRON_TERMINAL=1` (also `true`, `yes`, or `on`; any other value refuses
-startup naming the variable) opts into the dashboard's **Host shell** terminal:
-the topbar terminal control opens an interactive `bash` PTY in the environment
-of the Unicron server process itself — the local machine for `unicron serve`,
-or the `app` container under Compose — as the Unicron user, inheriting its
-working directory and environment. It is off by default and requires a
+`UNICRON_TERMINAL` controls the dashboard's **Host shell** terminal and is
+enabled by default when unset or blank; accepted values are case-insensitive
+`1`/`true`/`yes`/`on` to force-enable and `0`/`false`/`no`/`off` to
+force-disable, and any other value refuses startup naming the variable. When
+no explicit environment value applies, the persisted dashboard **Host shell
+opt-out** setting applies (default off/not opted out, so the terminal stays
+enabled); an explicit environment value takes precedence over the persisted
+setting. The topbar terminal control opens an interactive `bash` PTY in the
+environment of the Unicron server process itself — the local machine for
+`unicron serve`, or the `app` container under Compose — as the Unicron user,
+inheriting its working directory and environment. The terminal requires a
 same-origin browser WebSocket (``/api/terminal``) whose `Host` and `Origin`
 are in the server's trusted-host allowlist: loopback names/IPs (and the
 configured bind IP) by default, plus comma-separated hosts from
 `UNICRON_TERMINAL_ALLOWED_HOSTS` when the dashboard is reached through a LAN
 hostname/IP. When the dashboard binds a non-loopback address, startup warns
 that anyone reaching it can execute arbitrary commands as the Unicron user.
-The dashboard has no authentication in v0, so enable this only on a
-trusted/loopback deployment. The terminal panel
-uses locally vendored xterm.js assets served by the dashboard (no external
-network); closing the panel terminates its shell. This is not a shell on the
-Docker host outside the container — use the host tool bridge, the host
-toolchain, or the host OpenCode route above for host commands.
+The dashboard has no authentication in v0, so explicitly disable the terminal
+(persisted opt-out or `UNICRON_TERMINAL=0`) on untrusted networks. The
+terminal panel uses locally vendored xterm.js assets served by the dashboard
+(no external network); closing the panel terminates its shell. This is not a
+shell on the Docker host outside the container — use the host tool bridge, the
+host toolchain, or the host OpenCode route above for host commands.
 `UNICRON_LEAN_VERIFIER_SOCKET` points the app to the verifier's private Unix
 socket; it is required to accept intent proofs. The worker's
 `UNICRON_LEAN_BIN` selects the Lean binary (the Compose image pins Lean 4.37.0
@@ -641,7 +646,9 @@ under `openspec/changes/<change-id>/`, and a retry after a refused Definition
 of Done carries the previous failure summary so the agent can fix the
 missing or misplaced artifact. The prompt also requires each claim's
 `theorem` field to hold only the bare Lean identifier declared inside
-`namespace UnicronProofs` (never a namespace-qualified name), and directs the
+`namespace UnicronProofs` (never a namespace-qualified name), clarifies that
+multiple claims may share one `outcome_id` when they prove distinct aspects
+of that outcome and have unique claim ids and theorem names, and directs the
 proof module to set `set_option maxRecDepth 100000` after the imports and
 before the namespace so `by decide` over long statements/evidence does not hit
 Lean's default recursion-depth limit; an invalid theorem field fails closed
@@ -792,32 +799,34 @@ files (or `test-results.json`, `intent-proof.json`, `verification-plan.json`,
 markdown documentation and non-protected artifacts under the ticket's linked
 change directory.
 
-When the final non-terminal status step (`privacy_compliance_engineer`)
-completes or skips with every Definition-of-Done input except the project
-lifecycle satisfied, Unicron runs an idempotent post-Done lifecycle before
-advancing into `done`: it removes verified ELF core-dump files under the
-project root (never evidence), runs `openspec archive <change-id> --yes
---json` and verifies the archived change/synced specs, verifies every Lean
-intent proof in the project (active and dated archived changes carrying
-intent-proof artifacts), updates the project's CodeGraph index (`codegraph
-sync`, or `codegraph init --yes` when absent), refreshes project guidance by
-running OpenCode `/init` against the project root and
+Before opening the final-status role session (`privacy_compliance_engineer`),
+the runner refreshes `test-results.json` and the intent proof from the
+ticket's project root and checks the non-lifecycle Definition of Done inputs;
+when they fail, it records the DoD refusal and failed step without opening a
+privacy session or recording a skipped privacy action. When the final
+non-terminal status step completes or skips with every Definition-of-Done
+input except the project lifecycle satisfied, Unicron runs an idempotent
+post-Done lifecycle before advancing into `done`: it removes verified ELF
+core-dump files under the project root (never evidence), runs `openspec
+archive <change-id> --yes --json` and verifies the archived change/synced
+specs, verifies project Lean intent proofs (the ticket's linked change proof
+is mandatory; unrelated active/archived proof failures are recorded as
+advisory `proof_failures` without blocking this ticket, and unchanged proof
+inputs are cached by change fingerprint), updates the project's CodeGraph
+index (`codegraph sync`, or `codegraph init --yes` when absent), refreshes
+project guidance by running OpenCode `/init` against the project root and
 preserving/updating the managed `<!-- unicron:lifecycle:start -->` block in
-`AGENTS.md`, and commits the result with the Unicron identity. While this
-server-side lifecycle runs after the final role session is idle, the ticket's
-board card keeps the pulsing active-work indicator so the final status does not
-look stuck while archive, proof, guidance, and commit work is in progress. The
-lifecycle report is stored on the ticket, shown in the drill-down (including
-verified
-proof change ids and the CodeGraph update state), and any failure refuses
-`done` and becomes a failed final-status step. The verifier step in
-`verifying` attaches recorded suite results and verifies the change's intent
-proof before handing off along the chain; every completed or skipped final
-status step refreshes `test-results.json` and re-verifies the intent proof from
-the ticket's project root before lifecycle and the Definition of Done gate,
-so repaired artifacts unblock final-status retries and human resumes and
-missing or invalid inputs fail closed. The Definition of Done gate evaluates
-those refreshed inputs at the final transition into `done`. The instance
+`AGENTS.md`, and commits the result with the Unicron identity. The lifecycle
+report records the baseline commit sha, verified/proof failure change ids,
+and committed head sha, is stored on the ticket, shown in the drill-down, and
+any failure refuses `done` and becomes a failed final-status step. The verifier
+step in `verifying` attaches recorded suite results and verifies the change's
+intent proof before handing off along the chain; every completed or skipped
+final status step refreshes `test-results.json` and re-verifies the intent
+proof from the ticket's project root before lifecycle and the Definition of
+Done gate, so repaired artifacts unblock final-status retries and human
+resumes and missing or invalid inputs fail closed. The Definition of Done gate
+evaluates those refreshed inputs at the final transition into `done`. The instance
 default model is a third: `UNICRON_DEFAULT_MODEL` overrides `[defaults]`
 `model` in `unicron.toml` (an empty value means unset); `unicron config
 check` reports which layer — environment, file, or built-in default —
@@ -1015,16 +1024,24 @@ as multipart form data with file parts named `files`; `GET
 /api/prd/discovery/{id}` returns a stored discovery. The upload request
 verifies the proof and stores the manifest as a preview without creating
 tickets synchronously; the reconcile loop then automatically promotes
-unpromoted candidates in evaluated work order, in controlled batches of at
-most 32, refilling only while the active project has at most eight unfinished
-tickets and broker role queues are below the pending guard. The board shows
-evaluated rank/stage, live-refreshing promotion progress, and that processing
+unpromoted groups in evaluated work order, in controlled batches whose
+constituent idea count is at most 32, refilling only while the active project
+has at most eight unfinished tickets and broker role queues are below the
+pending guard. Atomic idea candidates remain the Lean proof layer; the server
+derives deterministic broader ticket groups over them (bounded to at most 8
+related ideas with compatible phase/stage scope), exposes each group and its
+member relationships on the discovery API/board, and promotes one `idea`
+ticket per group carrying every member intent statement, all covered intent
+constraints, all acceptance criteria, and a bounded group source excerpt.
+Selecting any idea member selects and promotes its whole group. The board
+shows evaluated rank/stage, grouped promotion progress, and that processing
 continues automatically with no selection required. An optional collapsed
 manual override still lets the operator select candidates and `POST
 /api/prd/discovery/{id}/promote` with a JSON body `{"idea_ids":["…"]}` to
-promote an explicit batch and get the updated discovery record (at most 32
-selected candidates per request; empty, unknown, or unverified selections are
-refused, and re-promoting already promoted ids is idempotent). Uploads are
+promote the selected groups and get the updated discovery record (at most 32
+selected candidate ids per request; empty, unknown, or unverified selections
+are refused, and re-promoting already promoted ids/groups or legacy tickets
+recorded without group fields is idempotent). Uploads are
 bounded (at most 20 files, 20 MiB per file, 64 MiB total, 2000 extracted
 document intents, and 512 drafted idea candidates) and fail closed with a
 named reason for unsupported or legacy formats (`.doc`/`.ppt`/`.xls`), empty
@@ -1044,7 +1061,12 @@ rows, acceptance-test scenario fragments (`Scenario:`, `Given …`, `When …`,
 "The game MUST be fun" or "Players SHOULD feel immersed") are excluded;
 Markdown table rows are retained only when they carry an uppercase normative
 modal (`MUST`, `MUST NOT`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`,
-`MAY`). Markdown and extracted office/web/PDF text are
+`MAY`). New uploads use extraction version 2, which additionally excludes
+glossary definitions, RFC-2119/meta-language explanations, reference-only and
+metadata rows before tangible filtering while retaining concrete implementable
+requirements that mention standards/RFCs; stored manifests carry their
+extraction version so version-1 manifests still re-extract/verify unchanged.
+Markdown and extracted office/web/PDF text are
 reconstructed into logical blocks before atomization: wrapped paragraphs and
 list continuations join, blank lines keep paragraphs separate, common bullet
 markers (including Unicode bullets) are recognised, and fenced code blocks,
@@ -1096,22 +1118,28 @@ missing/refused proof, unavailable Lean verifier, or timeout fails closed.
 The proof result (with theorem names, source bindings, and any failure
 reason) is persisted in the manifest.
 
-Verified candidates are promoted to `idea` tickets automatically in evaluated
-work order (batches of at most 32 as admission capacity allows) or through
-explicit selection; promotion skips ids already recorded as promoted. Each
-promoted ticket carries the idea intent as its intake goal, the covered source
-references (file, locator, intent id) as constraints, the idea acceptance
-criteria as acceptance, a reserved OpenSpec change id, and a persisted
-project `work_order` rank matching the promoted sequence. Tickets persist
+Verified groups are promoted to `idea` tickets automatically in evaluated
+work order (batches whose constituent idea count is at most 32 as admission
+capacity allows) or through explicit selection; promotion skips groups
+containing ids/legacy anchors already recorded as promoted. Each promoted
+ticket carries all member idea intents as its intake goal, all covered source
+references (file, locator, intent id) as constraints, all group acceptance
+criteria as acceptance, a bounded group source excerpt, a reserved OpenSpec
+change id, a persisted project `work_order` rank matching the promoted
+sequence, and legacy anchor `idea_id` plus `idea_ids`/`group_id` in created
+ticket records. Tickets persist
 `work_order` (migration `0014`, exposed on ticket summaries; legacy rows fall
-back to creation order). Only the earliest unfinished ticket in a project's
-work order may run: status-trigger publication suppresses later tickets, the
-server work gate refuses non-earliest tickets with `out_of_order` and
-duplicate in-flight steps with `step_in_flight`, manual session opening
-refuses later tickets, and reconcile only processes the earliest unfinished
-ticket. When the earliest ticket reaches `done`, the next one is triggered;
-a `blocked` earliest ticket pauses the queue until a human resumes it. A
-refused proof creates no tickets and returns a `prd_discovery` gate refusal
+back to creation order). Up to `UNICRON_ACTIVE_TICKETS` unfinished, non-blocked
+tickets in a project's work order form the active window (default 3;
+environment-only, accepted range 1..=8). Status-trigger publication, server
+work admission (which refuses tickets outside the window with `out_of_order`
+and duplicate in-flight steps with `step_in_flight`), manual session opening,
+and reconcile all use the same active window; a `blocked` ticket does not
+occupy a slot or pause later tickets. When a slot frees (a ticket reaches
+`done` or leaves `blocked`), the next eligible ticket(s) are triggered. The
+project write lock still serializes mutating role steps until per-ticket
+worktree isolation lands; artifact roles can overlap on different changes.
+A refused proof creates no tickets and returns a `prd_discovery` gate refusal
 with the unmet criteria. In the production stack the proof runs through the
 isolated Lean verifier worker socket (`UNICRON_LEAN_VERIFIER_SOCKET`,
 protocol kind `prd_discovery`) and refuses when that socket is not configured;
@@ -1142,6 +1170,13 @@ above the bounded limit (8) while capping publishes per pass. The default
 bounded (256 MiB, 500,000 messages, 24 h) on creation and is tightened in
 place for an older unbounded stream.
 
+Role steps reuse the latest open OpenCode session for the same `(ticket,
+role)` across retries and status reappearance when its model matches; a
+persisted `last_step_at` marker tracks in-flight work (legacy rows fall back
+to `opened_at`). Closed, closing, model-mismatched, or remote-gone sessions
+open a fresh session instead; each step snapshots the transcript and terminal
+`done`/`blocked` finalization closes a reused session once. Manual session
+opening still creates a fresh session.
 Each role session receives the full deduplicated ticket context (including a
 bounded PRD source excerpt carried on verified PRD-promoted tickets and the
 step ask) once in the tool-free needfulness prompt; the follow-up task prompt
@@ -1206,11 +1241,13 @@ commits and post-verification snapshots skip `.unicron`, and tracked lookup or
 memory files are refused.
 
 On each needed run Unicron resolves the current bestpractices library
-(reloading a local sidecar, or checking a remote sidecar's HEAD revision and
-reusing the cached library until it changes), resolves and validates the
-bundles, and builds or reuses base + role memory deterministically with no
-LLM selection turn and no selection-model switch; the entire role step runs
-on the configured task model. Bundle, memory-write, memory-root, or
+(re-checking local source metadata/content digest and reusing the parsed
+library and resolved bundles until a document or `bundles.json` changes, or
+checking a remote sidecar's HEAD revision and reusing the cached library and
+bundles until it changes), resolves and validates the bundles, and builds or
+reuses base + role memory deterministically with no LLM selection turn and no
+selection-model switch; the entire role step runs on the configured task
+model. Bundle, memory-write, memory-root, or
 bestpractices-refresh failures fail the step with their named stage, deliver
 no task prompt, and preserve valid memory. Task prompts carry the full ticket
 context once (identical current-state and supplemental documentation

@@ -199,7 +199,6 @@ fn validate_manifest(
         return Err("manifest declares no claims".to_string());
     }
     let mut ids = HashSet::new();
-    let mut outcomes = HashSet::new();
     let mut theorems = HashSet::new();
     let mut safe_ids = HashSet::new();
     for claim in &manifest.claims {
@@ -231,12 +230,6 @@ fn validate_manifest(
         }
         if !ids.insert(claim.id.clone()) {
             return Err(format!("duplicate claim id `{}`", claim.id));
-        }
-        if !outcomes.insert(claim.outcome_id.clone()) {
-            return Err(format!(
-                "duplicate outcome_id `{}` in claim `{label}`",
-                claim.outcome_id
-            ));
         }
         if !theorems.insert(claim.theorem.clone()) {
             return Err(format!(
@@ -1642,6 +1635,62 @@ end UnicronProofs
         )
     }
 
+    fn two_claim_manifest() -> IntentProofManifest {
+        let base = sample_manifest().claims[0].clone();
+        let mut first = base.clone();
+        first.id = "demo-a".to_string();
+        first.outcome_id = "outcome-1".to_string();
+        first.statement = "The built code realizes aspect A.".to_string();
+        first.theorem = "demo_a".to_string();
+        let mut second = base;
+        second.id = "demo-b".to_string();
+        second.outcome_id = "outcome-1".to_string();
+        second.statement = "The test code realizes aspect B.".to_string();
+        second.theorem = "demo_b".to_string();
+        IntentProofManifest {
+            change_id: "demo-change".to_string(),
+            claims: vec![first, second],
+        }
+    }
+
+    fn two_claim_proof_source() -> String {
+        let claim_type = |safe: &str, id: &str, outcome: &str, statement: &str| {
+            format!(
+                "(UnicronGenerated.claim_{safe}).id = \"{id}\" ∧\n  \
+                 (UnicronGenerated.claim_{safe}).outcomeId = \"{outcome}\" ∧\n  \
+                 (UnicronGenerated.claim_{safe}).statement = \"{statement}\" ∧\n  \
+                 (UnicronGenerated.claim_{safe}).holds UnicronGenerated.evidence"
+            )
+        };
+        format!(
+            r#"import Unicron.Intent
+import UnicronGenerated
+set_option maxRecDepth 100000
+namespace UnicronProofs
+open Unicron.Intent
+theorem demo_a :
+  {}
+  := by decide
+theorem demo_b :
+  {}
+  := by decide
+end UnicronProofs
+"#,
+            claim_type(
+                "demo_a",
+                "demo-a",
+                "outcome-1",
+                "The built code realizes aspect A."
+            ),
+            claim_type(
+                "demo_b",
+                "demo-b",
+                "outcome-1",
+                "The test code realizes aspect B."
+            )
+        )
+    }
+
     fn write_sample_change(root: &Path, manifest: &IntentProofManifest, proof: &str) {
         let change_dir = root.join("openspec/changes/demo-change");
         write_artifact(
@@ -1795,6 +1844,84 @@ end UnicronProofs
         assert!(
             error.contains("UnicronProofs.claim_demo_outcome"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn manifest_validation_allows_multiple_claims_sharing_one_outcome_id() {
+        let manifest = two_claim_manifest();
+        validate_manifest(&manifest, "demo-change")
+            .expect("multiple claims may share one outcome id when ids/theorems are unique");
+        let checker = generate_check_module("demo-change", &manifest.claims);
+        assert!(checker.contains("UnicronGenerated.claim_demo_a"));
+        assert!(checker.contains("UnicronGenerated.claim_demo_b"));
+        let evidence = generate_evidence_module(
+            "demo-change",
+            "digest",
+            &[
+                (
+                    manifest.claims[0].artifacts[0].clone(),
+                    "digest".to_string(),
+                ),
+                (
+                    manifest.claims[0].artifacts[1].clone(),
+                    "digest".to_string(),
+                ),
+                (
+                    manifest.claims[0].artifacts[2].clone(),
+                    "digest".to_string(),
+                ),
+            ],
+            &manifest.claims,
+            &[],
+            None,
+        );
+        assert!(evidence.contains("id := \"demo-a\""));
+        assert!(evidence.contains("id := \"demo-b\""));
+    }
+
+    #[test]
+    fn manifest_validation_still_rejects_duplicate_claim_id_theorem_and_safe_id() {
+        let manifest = two_claim_manifest();
+
+        let mut duplicate_id = manifest.clone();
+        duplicate_id.claims[1].id = "demo-a".to_string();
+        let error = validate_manifest(&duplicate_id, "demo-change").unwrap_err();
+        assert!(error.contains("duplicate claim id"), "{error}");
+
+        let mut duplicate_theorem = manifest.clone();
+        duplicate_theorem.claims[1].theorem = "demo_a".to_string();
+        let error = validate_manifest(&duplicate_theorem, "demo-change").unwrap_err();
+        assert!(error.contains("duplicate theorem name"), "{error}");
+
+        let mut duplicate_safe = manifest;
+        duplicate_safe.claims[0].id = "demo-a".to_string();
+        duplicate_safe.claims[1].id = "demo_a".to_string();
+        let error = validate_manifest(&duplicate_safe, "demo-change").unwrap_err();
+        assert!(error.contains("Lean identifier normalization"), "{error}");
+    }
+
+    #[test]
+    fn real_lean_verifies_multiple_claims_sharing_one_outcome_id() {
+        let Some(lean) = lean_bin() else {
+            eprintln!("skipping real-Lean multi-claim intent proof test: no Lean binary available");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = two_claim_manifest();
+        write_sample_change(dir.path(), &manifest, &two_claim_proof_source());
+        let result = verify_intent_proof(dir.path(), "demo-change", &lean);
+        assert!(
+            result.verified,
+            "error: {:?}, output: {:?}",
+            result.error, result.output
+        );
+        assert_eq!(result.claims.len(), 2);
+        assert!(
+            result
+                .claims
+                .iter()
+                .all(|claim| claim.outcome_id == "outcome-1")
         );
     }
 

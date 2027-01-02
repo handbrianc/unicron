@@ -23,6 +23,10 @@ NOT complete.
 - **WHEN** the linked change's evidence-binding Lean intent proof is missing, malformed, or fails Lean verification
 - **THEN** the ticket does not reach done and the Definition of Done refusal names the unmet proof criterion
 
+#### Scenario: Final-status prerequisite failure opens no privacy session
+- **WHEN** a ticket enters the final status with failing test-results or intent proof
+- **THEN** the runner records the refusal and failed step without opening a privacy role session
+
 #### Scenario: Browser-facing ticket without browser verification blocks completion
 - **WHEN** a browser-facing ticket has no executed browser E2E pass and no
   recorded human manual-smoke sign-off or waiver

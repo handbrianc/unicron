@@ -168,7 +168,8 @@ fn services_with(
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         prd_proof_verifier: Some(Arc::new(unicron_server::prd::StructuralPrdProofVerifier)),
         best_practices_library: None,
-        terminal_enabled: false,
+        active_ticket_limit: 3,
+        terminal_env_override: Some(false),
         terminal_allowed_hosts: Vec::new(),
         host_tools: Arc::new(unicron_server::hosttools::DirectHostToolBackend::new()),
     }
@@ -433,11 +434,14 @@ async fn reconcile_attaches_the_drafted_proposal_and_delegates_to_ux_researcher(
 
     let repo = SharedRepo(Arc::new(InMemoryTicketRepository::new()));
     let queue = Arc::new(InMemoryWorkQueue::new());
-    let services = services_with(
+    let mut services = services_with(
         dir.path(),
         repo.clone(),
         Some(Arc::new(QueueBridge(queue.clone()))),
     );
+    // Single active-window slot keeps the later control ticket waiting while
+    // the drafted ticket is worked, the old single-lane ordering scenario.
+    services.active_ticket_limit = 1;
 
     let gateway = StubSessionGateway::new();
     gateway.set_transcript(planner_transcript());

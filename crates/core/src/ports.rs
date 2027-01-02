@@ -101,6 +101,68 @@ pub trait TicketRepository: Send + Sync {
         }
     }
 
+    /// The active-ticket window of `project`: the first `limit` unfinished,
+    /// non-blocked ticket ids in deterministic execution order — persisted
+    /// work-order rank (legacy rows with no rank sort first, matching
+    /// [`Ticket::execution_order_key`]), creation time, then id. `Done` and
+    /// `Blocked` tickets are excluded so neither occupies an active slot and a
+    /// blocked ticket never stalls later work. `include_unstamped` includes
+    /// legacy rows whose project stamp is `NULL` (they belong to the boot
+    /// binding). The default falls back to [`Self::list`] so existing test
+    /// repositories keep compiling; Postgres overrides it with a project-scoped
+    /// ordered id query.
+    fn active_unfinished_ticket_ids_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<TicketId>, StorageError>> + Send {
+        async move {
+            let mut tickets: Vec<Ticket> = self
+                .list()
+                .await?
+                .into_iter()
+                .filter(|ticket| {
+                    (ticket.project.as_deref() == Some(project)
+                        || (include_unstamped && ticket.project.is_none()))
+                        && !matches!(ticket.status, Status::Done | Status::Blocked)
+                })
+                .collect();
+            tickets.sort_by_key(Ticket::execution_order_key);
+            tickets.truncate(limit);
+            Ok(tickets.into_iter().map(|ticket| ticket.id).collect())
+        }
+    }
+
+    /// Ticket ids in `project` blocked specifically on proposal approval,
+    /// used by reconcile's automatic-approval safety net so those tickets can
+    /// be resumed even though `Blocked` never occupies an active-window slot.
+    /// `include_unstamped` includes legacy rows whose project stamp is `NULL`.
+    /// The default falls back to [`Self::list`]; Postgres overrides it with a
+    /// project-scoped column query.
+    fn blocked_proposal_approval_ticket_ids_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+    ) -> impl Future<Output = Result<Vec<TicketId>, StorageError>> + Send {
+        async move {
+            let tickets = self.list().await?;
+            Ok(tickets
+                .into_iter()
+                .filter(|ticket| {
+                    (ticket.project.as_deref() == Some(project)
+                        || (include_unstamped && ticket.project.is_none()))
+                        && ticket.status == Status::Blocked
+                        && ticket
+                            .blocked
+                            .as_ref()
+                            .is_some_and(|blocked| blocked.case == EscalationCase::ProposalApproval)
+                })
+                .map(|ticket| ticket.id)
+                .collect())
+        }
+    }
+
     /// The OpenSpec change ids already linked by tickets in `project`, used
     /// to de-collide newly derived change ids without loading full ticket
     /// aggregates and event histories. The default falls back to
@@ -751,6 +813,10 @@ pub struct StoredSession {
     /// closure state without deleting again.
     #[serde(default)]
     pub closing_phase: Option<String>,
+    /// When the latest role step started on this session (design D4). `None`
+    /// for legacy rows, whose in-flight check falls back to `opened_at`.
+    #[serde(default)]
+    pub last_step_at: Option<DateTime<Utc>>,
 }
 
 /// Session persistence port (design D8 `sessions`): which agent session was
@@ -782,6 +848,39 @@ pub trait SessionStore: Send + Sync {
         session_id: &str,
     ) -> impl Future<Output = Result<(), StorageError>> + Send;
 
+    /// Record the start of a role step on an open session (design D4). The
+    /// Postgres and in-memory stores persist the timestamp; the default is a
+    /// no-op so simple test doubles keep compiling.
+    fn mark_step_started(
+        &self,
+        session_id: &str,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send {
+        let _ = (session_id, at);
+        async { Ok(()) }
+    }
+
+    /// The latest open, not-closing session for `(ticket_id, role)` (design
+    /// D4), or `None` when no reusable session exists. The default scans
+    /// [`Self::list_session_records_for_ticket`] so test stores inherit the
+    /// same reuse semantics; stores that can query directly override it.
+    fn latest_open_for_ticket_role(
+        &self,
+        ticket_id: TicketId,
+        role: ActorRole,
+    ) -> impl Future<Output = Result<Option<StoredSession>, StorageError>> + Send {
+        async move {
+            let records = self.list_session_records_for_ticket(ticket_id).await?;
+            Ok(records
+                .into_iter()
+                .filter(|record| !record.closed && !record.closing && record.handle.role == role)
+                .max_by(|left, right| {
+                    (left.handle.opened_at, left.handle.session_id.as_str())
+                        .cmp(&(right.handle.opened_at, right.handle.session_id.as_str()))
+                }))
+        }
+    }
+
     /// The sessions recorded for a ticket, oldest first (open and closed).
     fn list_for_ticket(
         &self,
@@ -808,6 +907,7 @@ pub trait SessionStore: Send + Sync {
                     closed_at: None,
                     closing: false,
                     closing_phase: None,
+                    last_step_at: None,
                 })
                 .collect())
         }
@@ -885,6 +985,22 @@ pub trait FactoryStateStore: Send + Sync {
     fn set_auto_approve_proposals(
         &self,
         _enabled: bool,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Whether the operator opted out of the host terminal in the persisted
+    /// UI settings. Defaulted off (terminal enabled by default) so existing
+    /// stores and test doubles keep compiling.
+    fn get_terminal_opt_out(&self) -> impl Future<Output = Result<bool, StorageError>> + Send {
+        async { Ok(false) }
+    }
+
+    /// Persist the host-terminal UI opt-out. Defaulted no-op so existing
+    /// stores and test doubles keep compiling.
+    fn set_terminal_opt_out(
+        &self,
+        _opt_out: bool,
     ) -> impl Future<Output = Result<(), StorageError>> + Send {
         async { Ok(()) }
     }

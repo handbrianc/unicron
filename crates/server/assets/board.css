@@ -1359,6 +1359,250 @@ summary:focus-visible {
   padding: var(--space-3);
 }
 
+/* Changed files and side-by-side diff (drill-down). */
+.changed-files {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.changed-files-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.changed-files-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.changed-files-results {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.changes-range {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+}
+
+.changed-file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.changed-file {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  text-align: left;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-2);
+  cursor: pointer;
+}
+
+.changed-file:hover {
+  border-color: var(--accent);
+}
+
+.changed-file:focus-visible,
+.changed-files-load:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.changed-file.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.changed-file-path {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.changed-file-old,
+.diff-old-path {
+  font-size: 0.72rem;
+}
+
+.changed-file-stats {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.file-status {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 var(--space-1);
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  background: var(--surface);
+}
+
+.file-status-added {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.file-status-deleted {
+  color: var(--blocked);
+  border-color: var(--blocked);
+}
+
+.file-status-modified,
+.file-status-renamed,
+.file-status-typechange {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.file-badge {
+  font-size: 0.68rem;
+}
+
+.diff-view {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.diff-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  background: var(--surface-muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.diff-path {
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.diff-notice {
+  margin: var(--space-2);
+}
+
+.diff-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.diff-table {
+  width: 100%;
+  min-width: 32rem;
+  border-collapse: collapse;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  color: var(--text);
+}
+
+.diff-table th {
+  text-align: left;
+  padding: var(--space-1) var(--space-2);
+  background: var(--surface-muted);
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  font-weight: 600;
+}
+
+.diff-table td {
+  vertical-align: top;
+  padding: 1px var(--space-2);
+  white-space: pre;
+}
+
+.diff-old {
+  width: 50%;
+  border-right: 1px solid var(--border);
+}
+
+.diff-new {
+  width: 50%;
+}
+
+.diff-line-num {
+  width: 3.5ch;
+  text-align: right;
+  color: var(--muted);
+  background: var(--surface-muted);
+  user-select: none;
+  white-space: nowrap;
+}
+
+.diff-line-text {
+  overflow-wrap: normal;
+  white-space: pre;
+}
+
+.diff-line-added {
+  background: color-mix(in srgb, var(--ok) 16%, var(--surface));
+}
+
+.diff-line-deleted {
+  background: color-mix(in srgb, var(--blocked) 14%, var(--surface));
+}
+
+.diff-line-context {
+  background: var(--surface);
+}
+
+.diff-line-empty {
+  background: var(--surface-muted);
+}
+
+.diff-hunk-header {
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+  white-space: pre;
+}
+
+.diff-empty,
+.diff-loading,
+.diff-error,
+.diff-placeholder {
+  margin: var(--space-2) 0;
+}
+
+@media (max-width: 640px) {
+  .diff-table {
+    min-width: 38rem;
+    font-size: 0.7rem;
+  }
+
+  .changed-file-stats {
+    margin-left: 0;
+  }
+}
+
 /* Intake (design D1): the creator's guided details in the drill-down. */
 .intake-goal {
   margin: 0 0 var(--space-2);

@@ -18,8 +18,9 @@ use unicron_core::{
 };
 
 use crate::dto::{
-    BoardData, MutationError, PrdDiscoveryPromoteRequest, PrdDiscoveryRecordDto, ProjectData,
-    RuntimeMetricsDto, SessionInfo, SettingsDto, TicketDetail, TicketSummary, TranscriptData,
+    BoardData, FileDiffDto, MutationError, PrdDiscoveryPromoteRequest, PrdDiscoveryRecordDto,
+    ProjectData, RuntimeMetricsDto, SessionInfo, SettingsDto, TicketChangesDto, TicketDetail,
+    TicketSummary, TranscriptData,
 };
 use crate::state::{self, AppServices, DASHBOARD_ACTOR};
 
@@ -170,15 +171,26 @@ pub async fn get_settings(State(services): State<AppServices>) -> ApiResult<Sett
     ))
 }
 
-/// Update instance settings and return the persisted values. Turning on
-/// proposal auto-approval sweeps the active project's pending proposals.
+/// Partial settings update body: absent fields stay unchanged so older
+/// clients that only send `auto_approve_proposals` do not reset the persisted
+/// terminal opt-out (and vice versa). Turning on proposal auto-approval
+/// sweeps the active project's pending proposals.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateSettingsRequest {
+    #[serde(default)]
+    pub auto_approve_proposals: Option<bool>,
+    #[serde(default)]
+    pub terminal_opt_out: Option<bool>,
+}
+
+/// Update instance settings and return the persisted resolved values.
 pub async fn set_settings(
     State(services): State<AppServices>,
-    Json(settings): Json<SettingsDto>,
+    Json(settings): Json<UpdateSettingsRequest>,
 ) -> ApiResult<SettingsDto> {
     Ok(Json(
         services
-            .set_auto_approve_proposals(settings.auto_approve_proposals)
+            .update_settings(settings.auto_approve_proposals, settings.terminal_opt_out)
             .await
             .map_err(ApiError::from_action)?,
     ))
@@ -252,6 +264,32 @@ pub async fn ticket_detail(
     Ok(Json(
         services
             .ticket_detail(id)
+            .await
+            .map_err(ApiError::from_action)?,
+    ))
+}
+
+pub async fn ticket_changes(
+    State(services): State<AppServices>,
+    Path(id): Path<String>,
+) -> ApiResult<TicketChangesDto> {
+    let id = parse_ticket_id(&id)?;
+    Ok(Json(
+        services
+            .ticket_changes(id)
+            .await
+            .map_err(ApiError::from_action)?,
+    ))
+}
+
+pub async fn ticket_file_diff(
+    State(services): State<AppServices>,
+    Path((id, path)): Path<(String, String)>,
+) -> ApiResult<FileDiffDto> {
+    let id = parse_ticket_id(&id)?;
+    Ok(Json(
+        services
+            .ticket_file_diff(id, &path)
             .await
             .map_err(ApiError::from_action)?,
     ))

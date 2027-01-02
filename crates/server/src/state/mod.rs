@@ -35,15 +35,17 @@ use unicron_core::memory::{
     InMemorySessionStore, InMemoryTicketRepository, InMemoryTranscriptStore,
 };
 use unicron_core::ports::StoredSession;
+use unicron_core::prd_discovery::{
+    group_atomic_ideas, group_coverage_gaps, source_excerpt_for_group,
+};
 use unicron_core::{
     Actor, ActorRole, CreatedDiscoveryTicket, DocumentIntent, Escalation, EscalationCase, GateKind,
-    GatewayError, HostToolInstallItem, IdeaCandidate, Intake, MAX_PRD_PROMOTE_IDEAS,
-    PRD_SOURCE_EXCERPT_MAX_CHARS, PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile,
-    PrdSourceBinding, RuleBasedGateDecider, SessionHandle, SessionRequest, SourceDocument, Status,
-    StorageError, Ticket, TicketId, TranscriptEntry, WorkTrigger, advance, coverage_gaps,
-    discovery_dir, escalate, evaluate_work_order, load_manifest, new_discovery_id,
-    prepare_discovery, resolve_guideline_documents, resume, source_excerpt_for_idea,
-    valid_discovery_id, write_discovery_source, write_manifest,
+    GatewayError, HostToolInstallItem, Intake, MAX_PRD_PROMOTE_IDEAS, PRD_SOURCE_EXCERPT_MAX_CHARS,
+    PrdDiscoveryManifest, PrdDiscoveryProofResult, PrdError, PrdFile, PrdSourceBinding,
+    RuleBasedGateDecider, SessionHandle, SessionRequest, SourceDocument, Status, StorageError,
+    Ticket, TicketId, TranscriptEntry, WorkTrigger, advance, coverage_gaps, discovery_dir,
+    escalate, load_manifest, new_discovery_id, prepare_discovery, resolve_guideline_documents,
+    resume, valid_discovery_id, write_discovery_source, write_manifest,
 };
 use unicron_opencode_client::{MessageListQuery, OpenCodeClient};
 
@@ -52,9 +54,9 @@ use crate::bootstrap::{
     pending_project_marker_name, project_creation_step,
 };
 use crate::dto::{
-    BoardData, BoardEvent, Doc, GateRefusalDto, MutationError, ProjectCreationProgress,
-    ProjectData, SessionInfo, SettingsDto, TestResultsDto, TicketDetail, TicketSummary,
-    TranscriptData, compare_transcript_timestamps,
+    BoardData, BoardEvent, Doc, FileDiffDto, GateRefusalDto, MutationError,
+    ProjectCreationProgress, ProjectData, SessionInfo, SettingsDto, TestResultsDto,
+    TicketChangesDto, TicketDetail, TicketSummary, TranscriptData, compare_transcript_timestamps,
 };
 use crate::events::{EventFanout, InMemoryFanout};
 use mapping::{
@@ -79,6 +81,16 @@ pub trait SessionLedger: Send + Sync {
         &'a self,
         session_id: &'a str,
     ) -> BoxFuture<'a, Result<(), StorageError>>;
+    fn mark_step_started<'a>(
+        &'a self,
+        session_id: &'a str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+    fn latest_open_for_ticket_role(
+        &self,
+        ticket_id: TicketId,
+        role: ActorRole,
+    ) -> BoxFuture<'_, Result<Option<StoredSession>, StorageError>>;
     fn list_for_ticket(
         &self,
         ticket_id: TicketId,
@@ -117,6 +129,26 @@ impl<S: unicron_core::SessionStore> SessionLedger for S {
         ticket_id: TicketId,
     ) -> BoxFuture<'_, Result<Vec<SessionHandle>, StorageError>> {
         Box::pin(unicron_core::SessionStore::list_for_ticket(self, ticket_id))
+    }
+
+    fn mark_step_started<'a>(
+        &'a self,
+        session_id: &'a str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(unicron_core::SessionStore::mark_step_started(
+            self, session_id, at,
+        ))
+    }
+
+    fn latest_open_for_ticket_role(
+        &self,
+        ticket_id: TicketId,
+        role: ActorRole,
+    ) -> BoxFuture<'_, Result<Option<StoredSession>, StorageError>> {
+        Box::pin(unicron_core::SessionStore::latest_open_for_ticket_role(
+            self, ticket_id, role,
+        ))
     }
 
     fn list_session_records_for_ticket(
@@ -355,17 +387,29 @@ impl Drop for ProjectCreationActivity<'_> {
     }
 }
 
-/// Whether a step for `role` is still in flight: its session opened after
-/// the ticket's last save (the runner saves the ticket only at step end).
-/// Sessions opened before the last save belong to finished steps.
+/// Whether a single stored session's latest step began after `last_save`.
+/// Closed/closing rows never hold work; legacy rows without a step marker
+/// fall back to `opened_at` (design D4).
+pub(crate) fn session_step_is_in_flight(
+    session: &StoredSession,
+    last_save: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    !session.closed
+        && !session.closing
+        && session.last_step_at.unwrap_or(session.handle.opened_at) > last_save
+}
+
+/// Whether a step for `role` is still in flight: its session's latest step
+/// marker (or `opened_at` for legacy rows) is after the ticket's last save
+/// (the runner saves the ticket only at step end).
 pub(crate) fn step_is_in_flight(
     role: ActorRole,
     last_save: chrono::DateTime<chrono::Utc>,
-    sessions: Vec<SessionHandle>,
+    sessions: Vec<StoredSession>,
 ) -> bool {
     sessions
         .iter()
-        .any(|handle| handle.role == role && handle.opened_at > last_save)
+        .any(|session| session.handle.role == role && session_step_is_in_flight(session, last_save))
 }
 
 /// Optional overrides and publication controls for
@@ -443,8 +487,15 @@ pub struct AppServices {
     /// requirements-to-epics/story-mapping guideline documents it applies).
     /// `None` in the in-memory harness, which still records canonical ids.
     pub best_practices_library: Option<Arc<SidecarLibrary>>,
-    /// Whether the opt-in host terminal (`UNICRON_TERMINAL`) is enabled.
-    pub terminal_enabled: bool,
+    /// The configured per-project active-ticket window: the first
+    /// `active_ticket_limit` unfinished, non-blocked tickets in work order are
+    /// admissible and publishable; `Done` and `Blocked` do not occupy slots.
+    pub active_ticket_limit: usize,
+    /// Explicit `UNICRON_TERMINAL` environment override captured from the
+    /// loaded config at startup: `Some(true)`/`Some(false)` when explicitly
+    /// set, `None` when unset or blank. Precedence: this override wins over
+    /// the persisted UI opt-out, which wins over the default-enabled state.
+    pub terminal_env_override: Option<bool>,
     /// Server-configured trusted Host/Origin authorities for the host terminal
     /// allowlist (`UNICRON_TERMINAL_ALLOWED_HOSTS` plus the configured bind
     /// host). Loopback names/IPs are always trusted in addition to these.
@@ -456,6 +507,15 @@ pub struct AppServices {
     /// Human-authorized credentials for sensitive manual actions. Empty by
     /// default in tests; production loads `UNICRON_HUMAN_CREDENTIALS`.
     pub human_actions: HumanActionAuth,
+}
+
+/// The result of work admission under the project binding lock: the owned
+/// binding guard kept until the runner starts/reuses the role session, plus
+/// the latest reusable open session for `(ticket, role)` whose step marker
+/// has already been claimed (design D4).
+pub(crate) struct TicketWorkAdmission {
+    pub(crate) guard: tokio::sync::OwnedMutexGuard<()>,
+    pub(crate) reusable: Option<StoredSession>,
 }
 
 /// Resolves the terminal Host/Origin allowlist from the environment plus the
@@ -481,10 +541,10 @@ impl AppServices {
     pub fn in_memory(config: &Config, opencode_password: Option<&str>) -> anyhow::Result<Self> {
         let client = OpenCodeClient::new(config.opencode_base_url())?;
         let client = apply_opencode_auth(client, opencode_password);
-        // Resolve the opt-in host terminal gate the same way `serve` does so
-        // the example test server honors `UNICRON_TERMINAL`; tests can still
-        // overwrite the public field after construction.
-        let terminal_enabled = unicron_config::terminal_enabled(&unicron_config::ProcessEnv)?;
+        // Resolve the host-terminal environment override the same way `serve`
+        // does so the example test server honors `UNICRON_TERMINAL`; tests
+        // can still overwrite the public field after construction.
+        let terminal_env_override = config.terminal_env_override()?;
         let terminal_allowed_hosts = terminal_host_allowlist(config);
         let project_bootstrapper: crate::bootstrap::SharedProjectBootstrapper = Arc::new(
             SystemProjectBootstrapper::from_config(config, client.clone())
@@ -516,7 +576,8 @@ impl AppServices {
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
             prd_proof_verifier: Some(Arc::new(crate::prd::StructuralPrdProofVerifier)),
             best_practices_library: None,
-            terminal_enabled,
+            active_ticket_limit: config.active_ticket_limit().unwrap_or(3),
+            terminal_env_override,
             terminal_allowed_hosts,
             host_tools: Arc::new(crate::hosttools::DirectHostToolBackend::new()),
             human_actions: HumanActionAuth::from_env().map_err(|error| anyhow::anyhow!(error))?,
@@ -579,8 +640,32 @@ impl AppServices {
         let Some(role) = Self::auto_approval_step_role(ticket) else {
             return Ok(false);
         };
-        let sessions = self.session_store.list_for_ticket(ticket.id).await?;
+        let sessions = self
+            .session_store
+            .list_session_records_for_ticket(ticket.id)
+            .await?;
         Ok(step_is_in_flight(role, ticket.updated_at, sessions))
+    }
+
+    /// Whether the ticket's governing step currently has an in-flight marker
+    /// after the ticket's last save. Used by ordered wake-up so an already
+    /// in-flight active ticket is not handed a duplicate trigger.
+    async fn ticket_step_in_flight(&self, ticket: &Ticket) -> Result<bool, StorageError> {
+        let Some(role) = ticket.status.default_role() else {
+            return Ok(false);
+        };
+        let mut roles = vec![role];
+        if ticket.status == Status::Ready {
+            roles.push(ActorRole::Gatekeeper);
+        }
+        let sessions = self
+            .session_store
+            .list_session_records_for_ticket(ticket.id)
+            .await?;
+        Ok(sessions.iter().any(|session| {
+            roles.contains(&session.handle.role)
+                && session_step_is_in_flight(session, ticket.updated_at)
+        }))
     }
 
     /// The effective project a ticket belongs to (design D1): its own project
@@ -601,25 +686,29 @@ impl AppServices {
         self.ticket_project(ticket).as_deref() == Some(project)
     }
 
-    /// The earliest unfinished ticket of a project in deterministic execution
-    /// order (persisted work order, then legacy creation order). `Done` is the
-    /// only finished status; `Blocked` stays unfinished so a blocked earlier
-    /// ticket pauses all later tickets until a human resumes it. Delegates to
-    /// the repository's project-scoped `LIMIT 1` query so admission and status
-    /// publication never load the whole board and its event histories.
-    pub(crate) async fn earliest_unfinished_ticket_in_project(
+    /// The active-ticket window ids of a project: the first configured
+    /// `active_ticket_limit` unfinished, non-blocked tickets in deterministic
+    /// execution order (persisted work order, then legacy creation order).
+    /// Delegates to the repository's project-scoped query so admission and
+    /// status publication never load the whole board and its event histories.
+    pub(crate) async fn active_unfinished_ticket_ids_in_project(
         &self,
         project: &Path,
-    ) -> Result<Option<Ticket>, StorageError> {
+    ) -> Result<Vec<TicketId>, StorageError> {
         let project_key = project.to_string_lossy();
         let include_unstamped = self.boot_binding.as_deref() == Some(project);
         self.tickets
-            .earliest_unfinished_ticket_in_project(&project_key, include_unstamped)
+            .active_unfinished_ticket_ids_in_project(
+                &project_key,
+                include_unstamped,
+                self.active_ticket_limit,
+            )
             .await
     }
 
-    /// Refuses a ticket that is not the earliest unfinished ticket of its
-    /// project (the strict execution-order gate). Returns `None` when eligible.
+    /// Refuses a ticket outside its project's active-ticket window (the first
+    /// configured unfinished, non-blocked tickets in work order). Returns
+    /// `None` when the ticket's id is in the active window.
     pub(crate) async fn order_refusal_for_ticket(
         &self,
         ticket: &Ticket,
@@ -630,10 +719,10 @@ impl AppServices {
                 format!("ticket {} belongs to no project", ticket.id),
             )));
         };
-        let Some(earliest) = self.earliest_unfinished_ticket_in_project(&project).await? else {
-            return Ok(None);
-        };
-        if earliest.id == ticket.id {
+        let window = self
+            .active_unfinished_ticket_ids_in_project(&project)
+            .await?;
+        if window.contains(&ticket.id) {
             return Ok(None);
         }
         let order = |ticket: &Ticket| {
@@ -642,14 +731,24 @@ impl AppServices {
                 .map(|rank| format!("work order {rank}"))
                 .unwrap_or_else(|| "legacy creation order".to_string())
         };
+        let window_ids = if window.is_empty() {
+            "empty".to_string()
+        } else {
+            window
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         Ok(Some(MutationError::new(
             "out_of_order",
             format!(
-                "ticket {} ({}) is not yet eligible: ticket {} ({}) is earlier in this project's work order",
+                "ticket {} ({}) is outside this project's active-ticket window of {} ticket(s) (the first {} unfinished, non-blocked tickets in work order; current active window: [{}]); earlier active-window tickets block later work",
                 ticket.id,
                 order(ticket),
-                earliest.id,
-                order(&earliest),
+                self.active_ticket_limit,
+                self.active_ticket_limit,
+                window_ids,
             ),
         )))
     }
@@ -712,13 +811,33 @@ impl AppServices {
 
     /// Work admission for the orchestrator's [`WorkGate`]: holds the binding
     /// lock from the active-project check through bootstrap preparation and
-    /// returns the owned guard as the admission token. The runner keeps the
-    /// token until the role session has opened, so activation cannot swap the
-    /// binding between the check and session start.
+    /// returns the owned guard plus any reusable session for the status's
+    /// default role. The runner keeps the token until the role session has
+    /// opened or been reused, so activation cannot swap the binding between
+    /// the check and session start.
     pub(crate) async fn admit_ticket_project_bootstrapped(
         &self,
         ticket: &Ticket,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>, MutationError> {
+    ) -> Result<TicketWorkAdmission, MutationError> {
+        let Some(role) = ticket.status.default_role() else {
+            return Err(MutationError::new(
+                "invalid_state",
+                format!("status {} invokes no agent role", ticket.status),
+            ));
+        };
+        self.admit_ticket_project_bootstrapped_for_role(ticket, role)
+            .await
+    }
+
+    /// Role-aware work admission used by the orchestrator (for example a
+    /// Ready Gatekeeper remediation whose trigger role is not the status's
+    /// default Implementer role). Resolves and claims the latest reusable
+    /// open session for `(ticket, role)` under the binding lock (design D4).
+    pub(crate) async fn admit_ticket_project_bootstrapped_for_role(
+        &self,
+        ticket: &Ticket,
+        role: ActorRole,
+    ) -> Result<TicketWorkAdmission, MutationError> {
         let guard = self.lock_binding().await;
         self.ensure_ticket_project_bootstrapped_locked(ticket)
             .await?;
@@ -729,7 +848,7 @@ impl AppServices {
         {
             return Err(refusal);
         }
-        let Some(role) = ticket.status.default_role() else {
+        let Some(default_role) = ticket.status.default_role() else {
             return Err(MutationError::new(
                 "invalid_state",
                 format!("status {} invokes no agent role", ticket.status),
@@ -738,28 +857,56 @@ impl AppServices {
         // At Ready the default role is Implementer, but remediation triggers
         // run Gatekeeper; both roles can have an open step for the ticket and
         // either duplicate must be refused.
-        let mut eligible_roles = vec![role];
+        let mut eligible_roles = vec![default_role];
         if ticket.status == Status::Ready {
             eligible_roles.push(ActorRole::Gatekeeper);
         }
+        if !eligible_roles.contains(&role) {
+            eligible_roles.push(role);
+        }
         let sessions = self
             .session_store
-            .list_for_ticket(ticket.id)
+            .list_session_records_for_ticket(ticket.id)
             .await
             .map_err(|error| MutationError::new("storage", error.to_string()))?;
-        if let Some(open) = sessions.iter().find(|handle| {
-            eligible_roles.contains(&handle.role) && handle.opened_at > ticket.updated_at
+        if let Some(open) = sessions.iter().find(|session| {
+            eligible_roles.contains(&session.handle.role)
+                && session_step_is_in_flight(session, ticket.updated_at)
         }) {
             return Err(MutationError::new(
                 "step_in_flight",
                 format!(
                     "a {} step for ticket {} is already open; refusing duplicate work",
-                    role_slug(open.role),
+                    role_slug(open.handle.role),
                     ticket.id
                 ),
             ));
         }
-        Ok(guard)
+
+        // Reuse the latest open, not-closing session for this exact
+        // ticket+role. Model compatibility is checked by the runner when it
+        // has resolved the role's current model; directory compatibility is
+        // uncertain from the ledger row, so an open non-closing session is
+        // the latest reusable candidate. Claiming the step persists the
+        // marker while the admission lock is still held.
+        let reusable = match self
+            .session_store
+            .latest_open_for_ticket_role(ticket.id, role)
+            .await
+            .map_err(|error| MutationError::new("storage", error.to_string()))?
+        {
+            Some(mut session) if !session.closed && !session.closing => {
+                let at = chrono::Utc::now();
+                self.session_store
+                    .mark_step_started(&session.handle.session_id, at)
+                    .await
+                    .map_err(|error| MutationError::new("storage", error.to_string()))?;
+                session.last_step_at = Some(at);
+                Some(session)
+            }
+            _ => None,
+        };
+        Ok(TicketWorkAdmission { guard, reusable })
     }
 
     /// The body of [`Self::ensure_ticket_project_bootstrapped`] for callers
@@ -820,6 +967,7 @@ impl AppServices {
         });
         let projects = self.available_projects().await?;
         let auto_approve_proposals = self.auto_approve_enabled().await?;
+        let terminal_opt_out = self.terminal_opt_out().await?;
         Ok(BoardData {
             // The active binding's path; `None` while unbound — the board
             // renders the create-project form then (design D7).
@@ -827,15 +975,45 @@ impl AppServices {
             tickets: summaries,
             project_creation,
             projects,
-            terminal_enabled: self.terminal_enabled,
+            terminal_enabled: self.effective_terminal_enabled_for(terminal_opt_out),
+            terminal_opt_out,
+            terminal_env_override: self.terminal_env_override,
             auto_approve_proposals,
         })
     }
 
-    /// Reads the persisted auto-approval setting (design D1).
+    /// Resolves the effective terminal state from an already-read persisted
+    /// opt-out and the startup environment override (precedence: explicit
+    /// environment override > persisted UI opt-out > default enabled).
+    fn effective_terminal_enabled_for(&self, terminal_opt_out: bool) -> bool {
+        self.terminal_env_override.unwrap_or(!terminal_opt_out)
+    }
+
+    /// Reads the persisted host-terminal UI opt-out setting.
+    pub async fn terminal_opt_out(&self) -> Result<bool, MutationError> {
+        self.factory_state
+            .get_terminal_opt_out()
+            .await
+            .map_err(|e| MutationError::new("storage", e.to_string()))
+    }
+
+    /// The effective host-terminal state: explicit `UNICRON_TERMINAL`
+    /// override if present, otherwise the inverse of the persisted UI opt-out
+    /// (default enabled).
+    pub async fn effective_terminal_enabled(&self) -> Result<bool, MutationError> {
+        let terminal_opt_out = self.terminal_opt_out().await?;
+        Ok(self.effective_terminal_enabled_for(terminal_opt_out))
+    }
+
+    /// Reads the persisted instance settings (design D1).
     pub async fn settings(&self) -> Result<SettingsDto, MutationError> {
+        let auto_approve_proposals = self.auto_approve_enabled().await?;
+        let terminal_opt_out = self.terminal_opt_out().await?;
         Ok(SettingsDto {
-            auto_approve_proposals: self.auto_approve_enabled().await?,
+            auto_approve_proposals,
+            terminal_enabled: self.effective_terminal_enabled_for(terminal_opt_out),
+            terminal_opt_out,
+            terminal_env_override: self.terminal_env_override,
         })
     }
 
@@ -855,9 +1033,51 @@ impl AppServices {
         if enabled {
             self.sweep_auto_approve_locked().await?;
         }
+        let terminal_opt_out = self.terminal_opt_out().await?;
         Ok(SettingsDto {
             auto_approve_proposals: enabled,
+            terminal_enabled: self.effective_terminal_enabled_for(terminal_opt_out),
+            terminal_opt_out,
+            terminal_env_override: self.terminal_env_override,
         })
+    }
+
+    /// Persists the host-terminal UI opt-out setting, publishes a board
+    /// refresh, and returns the resolved settings. The endpoint reads the
+    /// effective state per request, so a persisted opt-out (or its reversal)
+    /// takes effect immediately; an explicit environment override still wins.
+    pub async fn set_terminal_opt_out(&self, opt_out: bool) -> Result<SettingsDto, MutationError> {
+        let _guard = self.lock_binding().await;
+        self.factory_state
+            .set_terminal_opt_out(opt_out)
+            .await
+            .map_err(|e| MutationError::new("storage", e.to_string()))?;
+        self.fanout.publish(BoardEvent::Refresh);
+        let auto_approve_proposals = self.auto_approve_enabled().await?;
+        Ok(SettingsDto {
+            auto_approve_proposals,
+            terminal_enabled: self.effective_terminal_enabled_for(opt_out),
+            terminal_opt_out: opt_out,
+            terminal_env_override: self.terminal_env_override,
+        })
+    }
+
+    /// Updates any subset of the persisted settings in one call: absent
+    /// fields stay unchanged, while provided fields are persisted and
+    /// returned resolved. Preserves the auto-approval sweep when turning it
+    /// on and the persisted terminal opt-out otherwise.
+    pub async fn update_settings(
+        &self,
+        auto_approve_proposals: Option<bool>,
+        terminal_opt_out: Option<bool>,
+    ) -> Result<SettingsDto, MutationError> {
+        if let Some(enabled) = auto_approve_proposals {
+            self.set_auto_approve_proposals(enabled).await?;
+        }
+        if let Some(opt_out) = terminal_opt_out {
+            return self.set_terminal_opt_out(opt_out).await;
+        }
+        self.settings().await
     }
 
     /// Reads the auto-approval setting without mapping the storage error.
@@ -1025,6 +1245,7 @@ impl AppServices {
                 .map(mapping::browser_verification),
             lifecycle: ticket.lifecycle.as_ref().map(mapping::lifecycle),
             best_practices_audit: best_practices_audit_records(&ticket),
+            current_state_doc: ticket.current_state_doc.clone(),
             proposal,
             supplemental_docs,
             proposal_missing,
@@ -1044,6 +1265,44 @@ impl AppServices {
             sessions,
             opencode_base: self.client.base_url().to_string(),
         })
+    }
+
+    /// The ticket's changed files relative to its lifecycle/change baseline.
+    /// Ticket lookup, active-project enforcement, and repo/git errors follow
+    /// the same contracts as the rest of the state layer; a missing linked
+    /// OpenSpec change is reported in the DTO's `error` field.
+    pub async fn ticket_changes(
+        &self,
+        ticket_id: TicketId,
+    ) -> Result<TicketChangesDto, MutationError> {
+        let ticket = self.ticket(ticket_id).await?;
+        let project = self.ensure_ticket_in_active_project(&ticket)?;
+        if ticket.openspec.is_none() {
+            return Ok(TicketChangesDto {
+                error: Some("ticket has no linked OpenSpec change".to_string()),
+                ..Default::default()
+            });
+        }
+        Ok(crate::changes::list_ticket_changes(&project, &ticket).await)
+    }
+
+    /// The bounded unified diff for one path in the ticket's changed-file
+    /// listing. Traversal, absolute/internal paths, symlink escapes, and paths
+    /// outside the listing are refused before any content is read.
+    pub async fn ticket_file_diff(
+        &self,
+        ticket_id: TicketId,
+        path: &str,
+    ) -> Result<FileDiffDto, MutationError> {
+        let ticket = self.ticket(ticket_id).await?;
+        let project = self.ensure_ticket_in_active_project(&ticket)?;
+        if ticket.openspec.is_none() {
+            return Err(MutationError::new(
+                "not_found",
+                "ticket has no linked OpenSpec change",
+            ));
+        }
+        crate::changes::ticket_file_diff(&project, &ticket, path).await
     }
 
     /// The transcript of a linked session, read passively from OpenCode
@@ -1444,9 +1703,9 @@ impl AppServices {
         });
         // Delegate to the status's role (a proposed ticket's gatekeeper
         // review starts without a human nudge), but only when this ticket is
-        // the earliest unfinished ticket in its project. Batch callers can
-        // suppress repeated order checks and publish once for the first new
-        // ticket (later ranks cannot be earlier).
+        // inside its project's active-ticket window. Batch callers can
+        // suppress publication for promotions that need no trigger, while
+        // active-window promotions publish each eligible ticket.
         if publish_trigger {
             self.publish_status_trigger(&ticket).await;
         }
@@ -2739,17 +2998,21 @@ impl AppServices {
         });
         // A fresh ticket has no prior status: its trigger is published
         // directly by `create_ticket`. A repeated trigger for an unchanged
-        // status would run the same step twice. When the earliest ticket
-        // finishes, wake the next ticket in exact work order.
+        // status would run the same step twice. When a ticket reaches Done or
+        // Blocked, its active-window slot frees (neither status occupies a
+        // slot), so wake the next eligible ticket(s) in work order. A resumed
+        // ticket leaving Blocked publishes its own status trigger when it is
+        // inside the active window.
         if prior_status.is_some() && prior_status != Some(ticket.status) {
-            if ticket.status == Status::Done {
+            if matches!(ticket.status, Status::Done | Status::Blocked) {
                 if let Err(error) = self
                     .wake_next_ordered_ticket_after_done_locked(ticket, false)
                     .await
                 {
                     tracing::warn!(
                         ticket = %ticket.id,
-                        "waking the next ordered ticket after Done failed: {error}"
+                        status = %ticket.status,
+                        "waking the next eligible tickets after a terminal status failed: {error}"
                     );
                 }
             } else {
@@ -2759,12 +3022,13 @@ impl AppServices {
         Ok(())
     }
 
-    /// Ordered wake-up for a ticket durably saved as `Done` by a caller that
-    /// does not hold the binding lock. The production runner's completion
-    /// hook calls this after its direct repository save. Respects the live
-    /// active project binding, the completed ticket's project, exact work
-    /// order, whether the next status invokes a role, and the trigger sink;
-    /// returns the woken ticket id when a trigger was published.
+    /// Ordered wake-up for a ticket durably saved as `Done` (or `Blocked`) by
+    /// a caller that does not hold the binding lock. The production runner's
+    /// completion hook calls this after its direct repository save. Respects
+    /// the live active project binding, the completed ticket's project, the
+    /// project's active-ticket window, whether each status invokes a role, and
+    /// the trigger sink; publishes triggers for every eligible active-window
+    /// ticket not already in flight and returns the first woken ticket id.
     pub async fn wake_next_ordered_ticket_after_done(
         &self,
         completed: &Ticket,
@@ -2784,7 +3048,7 @@ impl AppServices {
         completed: &Ticket,
         require_active_project: bool,
     ) -> Result<Option<TicketId>, MutationError> {
-        if completed.status != Status::Done {
+        if !matches!(completed.status, Status::Done | Status::Blocked) {
             return Ok(None);
         }
         let Some(project) = self.ticket_project(completed) else {
@@ -2793,18 +3057,39 @@ impl AppServices {
         if require_active_project && self.project.get().as_deref() != Some(project.as_path()) {
             return Ok(None);
         }
-        let next = self
-            .earliest_unfinished_ticket_in_project(&project)
+        let window = self
+            .active_unfinished_ticket_ids_in_project(&project)
             .await
             .map_err(|error| MutationError::new("storage", error.to_string()))?;
-        let Some(next) = next else {
-            return Ok(None);
-        };
-        if next.status.default_role().is_none() || self.triggers.is_none() {
+        if window.is_empty() || self.triggers.is_none() {
             return Ok(None);
         }
-        self.publish_trigger_raw(&next);
-        Ok(Some(next.id))
+        let mut first_woken = None;
+        for id in window {
+            let Some(ticket) = self
+                .tickets
+                .get(id)
+                .await
+                .map_err(|error| MutationError::new("storage", error.to_string()))?
+            else {
+                continue;
+            };
+            if ticket.status.default_role().is_none() {
+                continue;
+            }
+            let in_flight = self
+                .ticket_step_in_flight(&ticket)
+                .await
+                .map_err(|error| MutationError::new("storage", error.to_string()))?;
+            if in_flight {
+                continue;
+            }
+            self.publish_trigger_raw(&ticket);
+            if first_woken.is_none() {
+                first_woken = Some(ticket.id);
+            }
+        }
+        Ok(first_woken)
     }
 
     fn publish_trigger_raw(&self, ticket: &Ticket) {
@@ -2819,7 +3104,8 @@ impl AppServices {
 
     /// Delegates a status to the orchestrator lane: publishes the work
     /// trigger for the status's configured role, but only when the ticket is
-    /// the earliest unfinished ticket in its project. No-op without a trigger
+    /// inside its project's active-ticket window (the first configured
+    /// unfinished, non-blocked tickets in work order). No-op without a trigger
     /// sink (the in-memory stack has no lane) and for statuses that invoke no
     /// agent role (idea delegates to the planner, done/blocked to nobody).
     pub async fn publish_status_trigger(&self, ticket: &Ticket) {
@@ -3126,10 +3412,11 @@ impl AppServices {
     }
 
     /// Promotes explicitly selected idea candidates from a verified PRD
-    /// discovery into `idea` tickets. Only selected candidates are created,
-    /// iterating in manifest implementation order; already-promoted candidates
-    /// are skipped idempotently. At most [`MAX_PRD_PROMOTE_IDEAS`] candidates
-    /// may be selected per request.
+    /// discovery into `idea` tickets. Selecting any candidate selects its
+    /// whole derived promotion group, iterating selected groups in evaluated
+    /// work order; groups containing any already-promoted idea are skipped
+    /// idempotently. At most [`MAX_PRD_PROMOTE_IDEAS`] candidates may be
+    /// selected per request.
     ///
     /// Promotions serialize per `(project, discovery)` rather than on the
     /// global binding lock, so slow Lean re-verification does not block
@@ -3410,11 +3697,41 @@ impl AppServices {
         }
         manifest = locked_manifest;
 
+        // Derive deterministic promotion groups only after the locked manifest
+        // has been reverified, and fail before creating any ticket if grouping
+        // no longer partitions the atomic ideas and intents cleanly.
+        let groups = group_atomic_ideas(&manifest);
+        let grouping_gaps = group_coverage_gaps(&manifest, &groups);
+        if !grouping_gaps.is_empty() {
+            let message = grouping_gaps.first().cloned().unwrap_or_else(|| {
+                "PRD discovery promotion grouping failed coverage validation".to_string()
+            });
+            return Err(MutationError::new("gate_refused", message)
+                .with_gate("prd_discovery")
+                .with_unmet_criteria(grouping_gaps));
+        }
+
         let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
         let mut promoted: HashSet<String> = manifest
             .created_tickets
             .iter()
-            .map(|ticket| ticket.idea_id.clone())
+            .flat_map(|ticket| ticket.promoted_idea_ids())
+            .collect();
+        // Selecting any idea selects its whole group. Groups containing any
+        // already-promoted idea are skipped idempotently, including legacy
+        // promoted tickets carrying only their anchor idea id.
+        let selected_groups: Vec<&unicron_core::prd_discovery::IdeaGroup> = groups
+            .iter()
+            .filter(|group| {
+                group
+                    .idea_ids
+                    .iter()
+                    .any(|idea_id| selected_set.contains(idea_id.as_str()))
+                    && !group
+                        .idea_ids
+                        .iter()
+                        .any(|idea_id| promoted.contains(idea_id))
+            })
             .collect();
         let source_by_id: HashMap<&str, &SourceDocument> = manifest
             .sources
@@ -3426,23 +3743,9 @@ impl AppServices {
             .iter()
             .map(|intent| (intent.id.as_str(), intent))
             .collect();
-        let ideas_by_id: HashMap<&str, &IdeaCandidate> = manifest
-            .ideas
-            .iter()
-            .map(|idea| (idea.id.as_str(), idea))
-            .collect();
-        let mut ideas: Vec<IdeaCandidate> = Vec::new();
-        for work in evaluate_work_order(&manifest) {
-            if !selected_set.contains(work.idea_id.as_str()) || promoted.contains(&work.idea_id) {
-                continue;
-            }
-            if let Some(idea) = ideas_by_id.get(work.idea_id.as_str()) {
-                ideas.push((*idea).clone());
-            }
-        }
         // Allocate the batch's ranks and change-id collision set from one
         // lightweight project-scoped read each instead of re-listing the
-        // whole repository for every candidate.
+        // whole repository for every promotion group.
         let project_key = binding.to_string_lossy();
         let include_unstamped = self.boot_binding.as_deref() == Some(binding.as_path());
         let mut next_work_order = self
@@ -3452,30 +3755,29 @@ impl AppServices {
             .map_err(|error| MutationError::new("storage", error.to_string()))?
             .saturating_add(1);
         let taken_change_ids = self.linked_change_ids(&binding).await?;
-        let mut published_first_new = false;
-        for idea in ideas {
-            let constraints: Vec<String> = idea
-                .covers
-                .iter()
-                .map(|intent_id| {
-                    let intent = intent_by_id.get(intent_id.as_str());
-                    let source =
-                        intent.and_then(|intent| source_by_id.get(intent.source_id.as_str()));
-                    match (intent, source) {
-                        (Some(intent), Some(source)) => {
-                            format!("{}:{} ({})", source.filename, intent.locator, intent.id)
-                        }
-                        _ => format!("document intent {intent_id}"),
-                    }
-                })
-                .collect();
+        for group in selected_groups {
+            let mut constraints = Vec::new();
+            let mut seen_covers = HashSet::new();
+            for intent_id in &group.covers {
+                if !seen_covers.insert(intent_id.as_str()) {
+                    continue;
+                }
+                let intent = intent_by_id.get(intent_id.as_str());
+                let source = intent.and_then(|intent| source_by_id.get(intent.source_id.as_str()));
+                match (intent, source) {
+                    (Some(intent), Some(source)) => constraints.push(format!(
+                        "{}:{} ({})",
+                        source.filename, intent.locator, intent.id
+                    )),
+                    _ => constraints.push(format!("document intent {intent_id}")),
+                }
+            }
+            let goal = (!group.intents.is_empty())
+                .then(|| group.intents.join("\n\n"))
+                .filter(|goal| !goal.trim().is_empty());
             let source_excerpt =
-                source_excerpt_for_idea(&manifest, &idea, PRD_SOURCE_EXCERPT_MAX_CHARS);
-            let intake = match Intake::from_parts(
-                Some(idea.intent.clone()),
-                constraints,
-                idea.acceptance.clone(),
-            ) {
+                source_excerpt_for_group(&manifest, group, PRD_SOURCE_EXCERPT_MAX_CHARS);
+            let intake = match Intake::from_parts(goal, constraints, group.acceptance.clone()) {
                 Some(intake) => Some(intake.with_source_excerpt(source_excerpt)),
                 None => source_excerpt.and_then(|excerpt| {
                     let excerpt = excerpt.trim();
@@ -3487,7 +3789,7 @@ impl AppServices {
                     })
                 }),
             };
-            let stable_id = promotion_ticket_id(&binding, discovery_id, &idea.id);
+            let stable_id = promotion_ticket_id(&binding, discovery_id, &group.id);
             let existing_ticket = match self.tickets.get(stable_id).await {
                 Ok(existing) => existing,
                 Err(error) => return Err(MutationError::new("storage", error.to_string())),
@@ -3496,47 +3798,69 @@ impl AppServices {
                 Some(existing) => CreatedDiscoveryTicket {
                     id: existing.id.to_string(),
                     title: existing.title,
-                    idea_id: idea.id.clone(),
+                    idea_id: group.idea_ids.first().cloned().unwrap_or_default(),
+                    idea_ids: group.idea_ids.clone(),
+                    group_id: Some(group.id.clone()),
                 },
-                None => match self
-                    .create_ticket_with_binding(
-                        &binding,
-                        &idea.title,
-                        CreateTicketOptions {
-                            intake,
-                            ticket_id: Some(stable_id),
-                            preallocated_work_order: Some(next_work_order),
-                            publish_trigger: !published_first_new,
-                            taken_change_ids: Some(&taken_change_ids),
-                            ..CreateTicketOptions::default()
-                        },
-                    )
-                    .await
-                {
-                    Ok(summary) => {
-                        next_work_order = next_work_order.saturating_add(1);
-                        published_first_new = true;
-                        CreatedDiscoveryTicket {
-                            id: summary.id,
-                            title: summary.title,
-                            idea_id: idea.id.clone(),
+                None => {
+                    let title = if group.title.trim().is_empty() {
+                        let fallback = group
+                            .intents
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or(group.id.as_str())
+                            .trim();
+                        if fallback.is_empty() {
+                            group.id.clone()
+                        } else {
+                            fallback.chars().take(120).collect()
+                        }
+                    } else {
+                        group.title.clone()
+                    };
+                    match self
+                        .create_ticket_with_binding(
+                            &binding,
+                            &title,
+                            CreateTicketOptions {
+                                intake,
+                                ticket_id: Some(stable_id),
+                                preallocated_work_order: Some(next_work_order),
+                                publish_trigger: true,
+                                taken_change_ids: Some(&taken_change_ids),
+                                ..CreateTicketOptions::default()
+                            },
+                        )
+                        .await
+                    {
+                        Ok(summary) => {
+                            next_work_order = next_work_order.saturating_add(1);
+                            CreatedDiscoveryTicket {
+                                id: summary.id,
+                                title: summary.title,
+                                idea_id: group.idea_ids.first().cloned().unwrap_or_default(),
+                                idea_ids: group.idea_ids.clone(),
+                                group_id: Some(group.id.clone()),
+                            }
+                        }
+                        Err(error) => {
+                            if !manifest.created_tickets.is_empty() {
+                                let root = binding.clone();
+                                let partial = manifest.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    write_manifest(&root, &partial)
+                                })
+                                .await;
+                            }
+                            return Err(error);
                         }
                     }
-                    Err(error) => {
-                        if !manifest.created_tickets.is_empty() {
-                            let root = binding.clone();
-                            let partial = manifest.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                write_manifest(&root, &partial)
-                            })
-                            .await;
-                        }
-                        return Err(error);
-                    }
-                },
+                }
             };
+            for idea_id in &group.idea_ids {
+                promoted.insert(idea_id.clone());
+            }
             manifest.created_tickets.push(created);
-            promoted.insert(idea.id);
             let root = binding.clone();
             let snapshot = manifest.clone();
             tokio::task::spawn_blocking(move || write_manifest(&root, &snapshot))
@@ -3552,11 +3876,12 @@ impl AppServices {
     }
 
     /// Controlled automatic processing of verified PRD discoveries: promotes
-    /// the next batch of unpromoted candidates (at most
-    /// [`PRD_AUTO_PROMOTE_BATCH`]) in evaluated work order when the active
-    /// project has at most [`PRD_AUTO_REFILL_BELOW`] unfinished tickets and the
-    /// broker role queues are not backlogged. Returns the number of tickets
-    /// created in this pass (0 when admission control defers).
+    /// the next batch of unpromoted promotion groups in evaluated work order
+    /// while admitting whole groups keeps the constituent idea count at most
+    /// [`PRD_AUTO_PROMOTE_BATCH`], when the active project has at most
+    /// [`PRD_AUTO_REFILL_BELOW`] unfinished tickets and the broker role queues
+    /// are not backlogged. Returns the number of tickets created in this pass
+    /// (0 when admission control defers).
     pub async fn auto_promote_prd_discoveries(&self) -> Result<usize, MutationError> {
         // Snapshot the active binding under a brief global lock, then scan and
         // select candidates outside it. Each discovery promotion acquires its
@@ -3674,15 +3999,38 @@ impl AppServices {
             let promoted: HashSet<String> = manifest
                 .created_tickets
                 .iter()
-                .map(|ticket| ticket.idea_id.clone())
+                .flat_map(|ticket| ticket.promoted_idea_ids())
                 .collect();
+            let groups = group_atomic_ideas(&manifest);
+            let grouping_gaps = group_coverage_gaps(&manifest, &groups);
+            if !grouping_gaps.is_empty() {
+                tracing::warn!(
+                    discovery = %discovery_id,
+                    gaps = ?grouping_gaps,
+                    "skipping PRD discovery automatic promotion: grouping failed coverage validation"
+                );
+                continue;
+            }
             let mut batch = Vec::new();
-            for entry in evaluate_work_order(&manifest) {
-                if promoted.contains(&entry.idea_id) {
+            let mut batch_idea_count = 0usize;
+            for group in &groups {
+                if group
+                    .idea_ids
+                    .iter()
+                    .any(|idea_id| promoted.contains(idea_id))
+                {
                     continue;
                 }
-                batch.push(entry.idea_id);
-                if batch.len() >= PRD_AUTO_PROMOTE_BATCH {
+                let group_size = group.idea_ids.len();
+                if group_size == 0 {
+                    continue;
+                }
+                if batch_idea_count.saturating_add(group_size) > PRD_AUTO_PROMOTE_BATCH {
+                    break;
+                }
+                batch_idea_count += group_size;
+                batch.extend(group.idea_ids.iter().cloned());
+                if batch_idea_count >= PRD_AUTO_PROMOTE_BATCH {
                     break;
                 }
             }

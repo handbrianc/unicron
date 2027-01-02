@@ -16,12 +16,12 @@ use std::{
 
 use crate::dto::{
     AttestationWarningInfo, BestPracticesAuditInfo, BlockedInfo, BoardData, BrowserVerificationDto,
-    COLUMNS, CompactAttestationInfo, EnvironmentPreflightDto, GateRefusalDto,
-    HostToolInstallItemInfo, IntakeInfo, IntentClaimDto, IntentProofDto, KeptPieceInfo,
-    LifecycleDto, MutationError, OmittedPieceInfo, PIPELINE, PlannedSuiteDto,
+    COLUMNS, ChangedFileDto, CompactAttestationInfo, EnvironmentPreflightDto, FileDiffDto,
+    GateRefusalDto, HostToolInstallItemInfo, IntakeInfo, IntentClaimDto, IntentProofDto,
+    KeptPieceInfo, LifecycleDto, MutationError, OmittedPieceInfo, PIPELINE, PlannedSuiteDto,
     PrdDiscoveryRecordDto, PrdDiscoveryTicketDto, ProofArtifactDto, QaAdherenceInfo,
-    SuiteResultDto, TestResultsDto, TicketDetail, TicketSummary, TranscriptData, TranscriptMessage,
-    TranscriptModel, TranscriptPart, VerificationPlanDto, parse_session_model,
+    SuiteResultDto, TestResultsDto, TicketChangesDto, TicketDetail, TicketSummary, TranscriptData,
+    TranscriptMessage, TranscriptModel, TranscriptPart, VerificationPlanDto, parse_session_model,
 };
 
 /// Accessible theme toggle in the topbar. Its first render is deterministic on
@@ -180,6 +180,9 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     // Instance-level auto-approval setting (kanban-board spec): a second lock
     // keeps a click from racing a duplicate server call while persisting.
     let auto_approve_pending = RwSignal::new(false);
+    // Persisted host-terminal UI opt-out setting: same duplicate-call lock;
+    // disabled while an explicit UNICRON_TERMINAL environment override wins.
+    let terminal_opt_out_pending = RwSignal::new(false);
     let project_bound = Memo::new(move |_| board.get().project.is_some());
 
     // --- live updates (client only; a no-op while rendering on the server) ---
@@ -526,6 +529,12 @@ pub fn BoardIsland(initial: BoardData) -> impl IntoView {
                 })
             }}
 
+            {move || {
+                project_bound.get().then(|| {
+                    terminal_opt_out_toggle(board, terminal_opt_out_pending, message)
+                })
+            }}
+
             <div class="board-toolbar">
                 <input
                     class="input"
@@ -750,6 +759,95 @@ fn toggle_auto_approve_action(
     });
 }
 
+/// Accessible toggle for the persisted `terminal_opt_out` setting. Shows the
+/// effective state and its source: an explicit `UNICRON_TERMINAL` environment
+/// override takes precedence and disables the control, otherwise the persisted
+/// opt-out (default off = host shell enabled by default) decides. Clicking
+/// persists the desired opt-out through the settings server fn and applies the
+/// returned resolved settings to the board signal.
+fn terminal_opt_out_toggle(
+    board: RwSignal<BoardData>,
+    pending: RwSignal<bool>,
+    message: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let is_opt_out = move || board.get().terminal_opt_out;
+    let env_override = move || board.get().terminal_env_override;
+    let env_locked = move || env_override().is_some();
+    view! {
+        <div class="auto-approve-setting terminal-opt-out-setting" data-testid="terminal-opt-out-setting">
+            <button
+                type="button"
+                class="button auto-approve-toggle terminal-opt-out-toggle"
+                data-testid="terminal-opt-out-toggle"
+                aria-pressed=move || if is_opt_out() { "true" } else { "false" }.to_string()
+                aria-describedby="terminal-opt-out-hint"
+                title="Toggle the persisted host shell opt-out"
+                disabled=move || pending.get() || env_locked()
+                on:click=move |_| toggle_terminal_opt_out_action(board, pending, message)
+            >
+                <span class="auto-approve-track" aria-hidden="true"></span>
+                <span class="auto-approve-label">"Host shell opt-out"</span>
+                <span class="auto-approve-state" aria-hidden="true">
+                    {move || if is_opt_out() { "On" } else { "Off" }}
+                </span>
+            </button>
+            <p
+                id="terminal-opt-out-hint"
+                class="auto-approve-hint muted"
+                data-testid="terminal-opt-out-hint"
+            >
+                {move || match (env_override(), is_opt_out()) {
+                    (Some(true), _) => {
+                        "Environment override UNICRON_TERMINAL=1 takes precedence: the host \
+                         shell is effectively enabled and the persisted opt-out is ignored."
+                    }
+                    (Some(false), _) => {
+                        "Environment override UNICRON_TERMINAL=0 takes precedence: the host \
+                         shell is effectively disabled and the persisted opt-out is ignored."
+                    }
+                    (None, true) => {
+                        "Effective: disabled — persisted host shell opt-out is on (no \
+                         environment override). The terminal endpoint refuses connections."
+                    }
+                    (None, false) => {
+                        "Effective: enabled — enabled by default (no environment override). \
+                         Turn on this opt-out to persist disabling the host shell until \
+                         re-enabled."
+                    }
+                }}
+            </p>
+        </div>
+    }
+}
+
+fn toggle_terminal_opt_out_action(
+    board: RwSignal<BoardData>,
+    pending: RwSignal<bool>,
+    message: RwSignal<Option<String>>,
+) {
+    spawn_local(async move {
+        if pending.get_untracked() || board.get_untracked().terminal_env_override.is_some() {
+            return;
+        }
+        let next = !board.get_untracked().terminal_opt_out;
+        pending.set(true);
+        let result = crate::app::fns::set_terminal_opt_out(next).await;
+        pending.set(false);
+        match result {
+            Ok(settings) => {
+                board.update(|data| {
+                    data.terminal_enabled = settings.terminal_enabled;
+                    data.terminal_opt_out = settings.terminal_opt_out;
+                    data.terminal_env_override = settings.terminal_env_override;
+                    data.auto_approve_proposals = settings.auto_approve_proposals;
+                });
+                message.set(None);
+            }
+            Err(error) => message.set(Some(error.to_string())),
+        }
+    });
+}
+
 // --- PRD discovery panel (prd-discovery design D6) ------------------------------
 
 /// The supported file extensions offered by the native PRD file picker.
@@ -787,10 +885,11 @@ fn prd_discovery_panel(
                     "Upload PRD documents to preview and verify extracted requirements \
                      and idea candidates before any tickets exist. Verified discoveries \
                      are promoted automatically into idea tickets in evaluated work order, \
-                     in batches of up to 32 as earlier tickets finish; only the earliest \
-                     unfinished ticket is worked at a time and no selection is required. \
-                     An optional manual batch override (max 32) is available below in the \
-                     result."
+                     in batches of up to 32 as earlier tickets finish; up to the configured \
+                     active-ticket window is worked at a time and no selection is required. \
+                     Related ideas are promoted together as a group; an optional manual \
+                     batch override (max 32) below promotes the whole group of any selected \
+                     member."
                 </p>
             </div>
             <div class="prd-discovery-controls">
@@ -871,7 +970,7 @@ fn run_prd_discovery(
                 pending.set(false);
                 let verified = record.proof.as_ref().is_some_and(|proof| proof.verified);
                 status.set(Some(if verified {
-                    "Proof verified. Automatic promotion is running in evaluated work order in batches of up to 32; only the earliest unfinished ticket is worked at a time and no selection is required. Progress updates as earlier tickets finish."
+                    "Proof verified. Automatic promotion is running in evaluated work order in batches of up to 32; up to the configured active-ticket window is worked at a time and no selection is required. Progress updates as earlier tickets finish."
                         .to_string()
                 } else {
                     "PRD discovery finished, but the proof is not verified; promotion is disabled."
@@ -1102,11 +1201,16 @@ fn run_promote_prd_ideas(
         let promoted_count = idea_ids.len();
         error.set(None);
         pending.set(true);
-        status.set(Some("Promoting selected idea candidates…".to_string()));
+        status.set(Some(
+            "Promoting selected idea candidates; selecting one member promotes its whole group…"
+                .to_string(),
+        ));
         match promote_prd_ideas(&discovery_id, idea_ids).await {
             Ok(record) => {
                 pending.set(false);
-                status.set(Some(format!("Promoted {promoted_count} selected idea(s).")));
+                status.set(Some(format!(
+                    "Promoted {promoted_count} selected idea candidate(s); selecting one member promotes its whole group."
+                )));
                 result.set(Some(record));
                 // Promoted tickets publish SSE events, but refetch immediately
                 // from the response so the new cards appear even if the stream
@@ -1120,6 +1224,14 @@ fn run_promote_prd_ideas(
             }
         }
     });
+}
+
+fn ticket_covered_idea_ids(ticket: &PrdDiscoveryTicketDto) -> Vec<String> {
+    if ticket.idea_ids.is_empty() {
+        vec![ticket.idea_id.clone()]
+    } else {
+        ticket.idea_ids.clone()
+    }
 }
 
 fn prd_discovery_result_view(
@@ -1144,6 +1256,8 @@ fn prd_discovery_result_view(
     let intent_count = record.document_intents.len();
     let ideas = record.ideas;
     let idea_count = ideas.len();
+    let groups = record.groups;
+    let group_count = groups.len();
     let proof = record.proof;
     let theorems = proof
         .as_ref()
@@ -1152,18 +1266,143 @@ fn prd_discovery_result_view(
     let proof_error = proof.as_ref().and_then(|proof| proof.error.clone());
     let lean_version = proof.as_ref().and_then(|proof| proof.lean_version.clone());
     let created_tickets = record.created_tickets;
-    let promoted_by_idea: HashMap<String, PrdDiscoveryTicketDto> = created_tickets
+    let created_ticket_count = created_tickets.len();
+    let idea_group_by_id: HashMap<String, String> = groups
         .iter()
-        .map(|ticket| (ticket.idea_id.clone(), ticket.clone()))
+        .flat_map(|group| {
+            group
+                .idea_ids
+                .iter()
+                .map(move |idea_id| (idea_id.clone(), group.id.clone()))
+        })
         .collect();
+    let group_member_counts: HashMap<String, usize> = groups
+        .iter()
+        .map(|group| (group.id.clone(), group.idea_ids.len()))
+        .collect();
+    let mut promoted_by_idea: HashMap<String, PrdDiscoveryTicketDto> = HashMap::new();
+    let mut ticket_by_group: HashMap<String, PrdDiscoveryTicketDto> = HashMap::new();
+    for ticket in &created_tickets {
+        let covered = ticket_covered_idea_ids(ticket);
+        for idea_id in &covered {
+            promoted_by_idea
+                .entry(idea_id.clone())
+                .or_insert_with(|| ticket.clone());
+            if let Some(group_id) = idea_group_by_id.get(idea_id) {
+                ticket_by_group
+                    .entry(group_id.clone())
+                    .or_insert_with(|| ticket.clone());
+            }
+        }
+        if let Some(group_id) = &ticket.group_id {
+            ticket_by_group
+                .entry(group_id.clone())
+                .or_insert_with(|| ticket.clone());
+        }
+    }
+    let promoted_ticket_for_idea = |idea: &crate::dto::PrdDiscoveryIdeaDto| {
+        if let Some(ticket) = promoted_by_idea.get(&idea.id) {
+            return Some(ticket.clone());
+        }
+        let group_id = idea
+            .group_id
+            .clone()
+            .or_else(|| idea_group_by_id.get(&idea.id).cloned())?;
+        ticket_by_group.get(&group_id).cloned()
+    };
     let promoted_count = ideas
         .iter()
-        .filter(|idea| promoted_by_idea.contains_key(&idea.id))
+        .filter(|idea| promoted_ticket_for_idea(idea).is_some())
         .count();
     let remaining_count = idea_count.saturating_sub(promoted_count);
+    let promoted_group_count = groups
+        .iter()
+        .filter(|group| {
+            ticket_by_group.contains_key(&group.id)
+                || group
+                    .idea_ids
+                    .iter()
+                    .any(|idea_id| promoted_by_idea.contains_key(idea_id))
+        })
+        .count();
     let manifest_idea_ids: Vec<String> = ideas.iter().map(|idea| idea.id.clone()).collect();
     let selected = RwSignal::new(HashSet::<String>::new());
     let board_refresh_for_promote = board_refresh;
+    let group_rows = groups
+        .iter()
+        .map(|group| {
+            let group_id_text = group.id.clone();
+            let group_id_attr = group.id.clone();
+            let title = group.title.clone();
+            let member_count = group.idea_ids.len();
+            let member_ids = group.idea_ids.join(", ");
+            let intents_count = group.intents.len();
+            let covers_count = group.covers.len();
+            let work_order = group.work_order;
+            let work_stage = group.work_stage.clone();
+            let work_stage_attr = group.work_stage.clone();
+            let work_rationale = group.work_rationale.clone();
+            let promoted = ticket_by_group.contains_key(&group.id)
+                || group
+                    .idea_ids
+                    .iter()
+                    .any(|idea_id| promoted_by_idea.contains_key(idea_id));
+            let promoted_attr = if promoted { "true" } else { "false" };
+            let relation = format!(
+                "{intents_count} intent(s), {covers_count} source reference(s): {member_ids}"
+            );
+            view! {
+                <li
+                    class="prd-discovery-group-item"
+                    data-testid="prd-discovery-group"
+                    data-group-id=group_id_attr
+                    data-idea-count=member_count.to_string()
+                    data-work-order=work_order.to_string()
+                    data-promoted=promoted_attr
+                    title=work_rationale
+                >
+                    {(work_order > 0).then(|| {
+                        view! {
+                            <span class="prd-discovery-candidate-rank">
+                                {format!("#{work_order}")}
+                            </span>
+                        }
+                    })}
+                    <span class="prd-discovery-group-item-title">{title}</span>
+                    <code class="prd-discovery-group-id">{group_id_text}</code>
+                    <span
+                        class="prd-discovery-group-members muted"
+                        data-testid="prd-discovery-group-members"
+                    >
+                        {format!("{member_count} member idea(s)")}
+                    </span>
+                    <span class="prd-discovery-group-relation muted">
+                        {relation}
+                    </span>
+                    {(!work_stage.is_empty()).then(|| {
+                        view! {
+                            <span
+                                class="prd-discovery-candidate-stage"
+                                data-stage=work_stage_attr
+                            >
+                                {work_stage}
+                            </span>
+                        }
+                    })}
+                    {promoted.then(|| {
+                        view! {
+                            <span
+                                class="prd-discovery-candidate-badge"
+                                data-testid="prd-discovery-group-promoted"
+                            >
+                                "Promoted"
+                            </span>
+                        }
+                    })}
+                </li>
+            }
+        })
+        .collect::<Vec<_>>();
     let candidate_rows = ideas
         .iter()
         .map(|idea| {
@@ -1174,7 +1413,15 @@ fn prd_discovery_result_view(
             let work_order = idea.work_order;
             let work_stage = idea.work_stage.clone();
             let work_rationale = idea.work_rationale.clone();
-            let promoted_ticket = promoted_by_idea.get(&idea.id).cloned();
+            let group_id = idea
+                .group_id
+                .clone()
+                .or_else(|| idea_group_by_id.get(&idea.id).cloned());
+            let group_attr = group_id.clone().unwrap_or_default();
+            let group_member_count = group_id
+                .as_ref()
+                .and_then(|group_id| group_member_counts.get(group_id).copied());
+            let promoted_ticket = promoted_ticket_for_idea(idea);
             let promoted = promoted_ticket.is_some();
             let promoted_attr = if promoted { "true" } else { "false" };
             let candidate_class = if promoted {
@@ -1222,10 +1469,30 @@ fn prd_discovery_result_view(
                     data-testid="prd-discovery-candidate"
                     data-idea-id=id_attr
                     data-promoted=promoted_attr
+                    data-group-id=group_attr
                 >
                     {work_order_view}
                     <span class="prd-discovery-candidate-title">{title}</span>
                     <code class="prd-discovery-candidate-id">{id_text}</code>
+                    {group_id.map(|group_id| {
+                        let group_title = match group_member_count {
+                            Some(count) => {
+                                format!("Promotion group {group_id} ({count} member ideas)")
+                            }
+                            None => format!("Promotion group {group_id}"),
+                        };
+                        let group_id_attr = group_id.clone();
+                        view! {
+                            <span
+                                class="prd-discovery-candidate-badge prd-discovery-group-badge"
+                                data-testid="prd-discovery-candidate-group"
+                                data-group-id=group_id_attr
+                                title=group_title
+                            >
+                                {group_id}
+                            </span>
+                        }
+                    })}
                     {(!intent.is_empty()).then(|| {
                         view! {
                             <span class="prd-discovery-candidate-intent muted">
@@ -1259,7 +1526,12 @@ fn prd_discovery_result_view(
             let disabled_id = idea.id.clone();
             let change_id = idea.id.clone();
             let title = idea.title.clone();
-            let promoted = promoted_by_idea.contains_key(&idea.id);
+            let group_id = idea
+                .group_id
+                .clone()
+                .or_else(|| idea_group_by_id.get(&idea.id).cloned());
+            let group_attr = group_id.clone().unwrap_or_default();
+            let promoted = promoted_ticket_for_idea(idea).is_some();
             let promoted_attr = if promoted { "true" } else { "false" };
             let candidate_class = if promoted {
                 "prd-discovery-candidate prd-discovery-candidate-promoted"
@@ -1272,6 +1544,7 @@ fn prd_discovery_result_view(
                     data-testid="prd-discovery-manual-candidate"
                     data-idea-id=id_attr
                     data-promoted=promoted_attr
+                    data-group-id=group_attr
                 >
                     <label class="prd-discovery-candidate-select">
                         <input
@@ -1310,6 +1583,18 @@ fn prd_discovery_result_view(
                         <span class="prd-discovery-candidate-title">{title}</span>
                     </label>
                     <code class="prd-discovery-candidate-id">{id_text}</code>
+                    {group_id.map(|group_id| {
+                        let group_id_attr = group_id.clone();
+                        view! {
+                            <span
+                                class="prd-discovery-candidate-badge prd-discovery-group-badge"
+                                data-testid="prd-discovery-manual-candidate-group"
+                                data-group-id=group_id_attr
+                            >
+                                {group_id}
+                            </span>
+                        }
+                    })}
                     {promoted.then(|| {
                         view! {
                             <span class="prd-discovery-candidate-badge">"Promoted"</span>
@@ -1319,11 +1604,58 @@ fn prd_discovery_result_view(
             }
         })
         .collect::<Vec<_>>();
+    let created_ticket_rows = created_tickets
+        .iter()
+        .map(|ticket| {
+            let ticket_id_attr = ticket.id.clone();
+            let ticket_id_text = ticket.id.clone();
+            let title = ticket.title.clone();
+            let idea_ids = ticket_covered_idea_ids(ticket);
+            let ticket_idea_count = idea_ids.len();
+            let group_id = ticket.group_id.clone();
+            let group_attr = group_id.clone().unwrap_or_default();
+            let idea_ids_text = idea_ids.join(", ");
+            view! {
+                <li
+                    class="prd-discovery-ticket"
+                    data-testid="prd-discovery-ticket"
+                    data-ticket-id=ticket_id_attr
+                    data-group-id=group_attr
+                    data-idea-count=ticket_idea_count.to_string()
+                >
+                    <span class="prd-discovery-ticket-title">{title}</span>
+                    <code class="prd-discovery-ticket-id">{ticket_id_text}</code>
+                    {group_id.map(|group_id| {
+                        let group_id_attr = group_id.clone();
+                        view! {
+                            <span
+                                class="prd-discovery-candidate-badge prd-discovery-group-badge"
+                                data-testid="prd-discovery-ticket-group"
+                                data-group-id=group_id_attr
+                            >
+                                {group_id}
+                            </span>
+                        }
+                    })}
+                    <span
+                        class="prd-discovery-ticket-count muted"
+                        data-testid="prd-discovery-ticket-idea-count"
+                    >
+                        {format!("{ticket_idea_count} idea(s)")}
+                    </span>
+                    <span class="prd-discovery-ticket-ideas muted">
+                        {idea_ids_text}
+                    </span>
+                </li>
+            }
+        })
+        .collect::<Vec<_>>();
     let auto_note = if verified {
-        "Automatic promotion continues in evaluated work order in batches of up to 32 as earlier tickets finish; only the earliest unfinished ticket is worked at a time and no selection is needed."
+        "Automatic promotion continues in evaluated work order in batches of up to 32 as earlier tickets finish; up to the configured active-ticket window is worked at a time and no selection is needed."
     } else {
         "Automatic promotion starts after the proof is verified."
     };
+    let has_groups = !groups.is_empty();
     view! {
         <section
             class="prd-discovery-result"
@@ -1356,6 +1688,10 @@ fn prd_discovery_result_view(
                 <div>
                     <dt>"Ideas"</dt>
                     <dd data-testid="prd-discovery-idea-count">{idea_count}</dd>
+                </div>
+                <div>
+                    <dt>"Promotion groups"</dt>
+                    <dd data-testid="prd-discovery-group-count">{group_count}</dd>
                 </div>
                 <div>
                     <dt>"Proof"</dt>
@@ -1391,6 +1727,28 @@ fn prd_discovery_result_view(
                     view! { <p class="prd-discovery-meta muted">{format!("Lean {version}")}</p> }
                 })}
             </div>
+            <div class="prd-discovery-group">
+                <h4 class="prd-discovery-group-title">
+                    {format!("Promotion groups ({group_count})")}
+                </h4>
+                {(!has_groups).then(|| {
+                    view! {
+                        <p
+                            class="prd-discovery-meta muted"
+                            data-testid="prd-discovery-groups-empty"
+                        >
+                            "No promotion groups are derived for this discovery; each idea is promoted individually."
+                        </p>
+                    }
+                })}
+                {has_groups.then(move || {
+                    view! {
+                        <ul class="prd-discovery-groups" data-testid="prd-discovery-groups">
+                            {group_rows}
+                        </ul>
+                    }
+                })}
+            </div>
             <div class="prd-discovery-group prd-discovery-promote-group">
                 <h4 class="prd-discovery-group-title">
                     {format!("Idea candidates ({idea_count})")}
@@ -1411,6 +1769,14 @@ fn prd_discovery_result_view(
                         )}
                     </p>
                     <p
+                        class="prd-discovery-group-progress muted"
+                        data-testid="prd-discovery-group-progress"
+                    >
+                        {format!(
+                            "Promoted {promoted_group_count} of {group_count} promotion groups; grouped tickets carry all member ideas together."
+                        )}
+                    </p>
+                    <p
                         class="prd-discovery-auto-note muted"
                         data-testid="prd-discovery-auto-note"
                     >
@@ -1428,7 +1794,7 @@ fn prd_discovery_result_view(
                         "Optional manual batch override (max 32)"
                     </summary>
                     <p class="prd-discovery-manual-note muted">
-                        "Automatic promotion needs no selection. Use this override only to promote an explicit manual batch of up to 32 selected candidates."
+                        "Automatic promotion needs no selection. Use this override only to promote an explicit manual batch of up to 32 selected candidates; selecting one member promotes its whole promotion group."
                     </p>
                     <p
                         class="prd-discovery-selection-hint muted"
@@ -1436,7 +1802,7 @@ fn prd_discovery_result_view(
                     >
                         {move || {
                             format!(
-                                "Select candidates for the manual batch ({} selected, max {})",
+                                "Select candidates for the manual batch ({} selected, max {}) — selecting one member promotes its whole group",
                                 selected.with(|set| set.len()),
                                 PRD_PROMOTE_SELECTION_LIMIT,
                             )
@@ -1507,26 +1873,10 @@ fn prd_discovery_result_view(
             </div>
             <div class="prd-discovery-group">
                 <h4 class="prd-discovery-group-title">
-                    {format!("Created idea tickets ({})", created_tickets.len())}
+                    {format!("Created idea tickets ({created_ticket_count})")}
                 </h4>
                 <ul class="prd-discovery-tickets" data-testid="prd-discovery-tickets">
-                    {created_tickets
-                        .into_iter()
-                        .map(|ticket| {
-                            let ticket_id_attr = ticket.id.clone();
-                            let ticket_id_text = ticket.id;
-                            view! {
-                                <li
-                                    class="prd-discovery-ticket"
-                                    data-testid="prd-discovery-ticket"
-                                    data-ticket-id=ticket_id_attr
-                                >
-                                    <span class="prd-discovery-ticket-title">{ticket.title}</span>
-                                    <code class="prd-discovery-ticket-id">{ticket_id_text}</code>
-                                </li>
-                            }
-                        })
-                        .collect::<Vec<_>>()}
+                    {created_ticket_rows}
                 </ul>
             </div>
         </section>
@@ -3987,6 +4337,474 @@ fn host_tool_install_view(
     .into_any()
 }
 
+/// Side-by-side changed-file diff state for the drill-down section.
+#[derive(Clone, Copy)]
+struct ChangedFilesState {
+    changes: RwSignal<Option<TicketChangesDto>>,
+    loading: RwSignal<bool>,
+    changes_error: RwSignal<Option<String>>,
+    selected_path: RwSignal<Option<String>>,
+    diff: RwSignal<Option<FileDiffDto>>,
+    diff_loading: RwSignal<bool>,
+    diff_error: RwSignal<Option<String>>,
+}
+
+impl ChangedFilesState {
+    fn new() -> Self {
+        Self {
+            changes: RwSignal::new(None::<TicketChangesDto>),
+            loading: RwSignal::new(false),
+            changes_error: RwSignal::new(None::<String>),
+            selected_path: RwSignal::new(None::<String>),
+            diff: RwSignal::new(None::<FileDiffDto>),
+            diff_loading: RwSignal::new(false),
+            diff_error: RwSignal::new(None::<String>),
+        }
+    }
+}
+
+/// The drill-down "Changed files" section. SSR renders the header, empty
+/// state, and load control; after hydration the button fetches the changed
+/// file list and selecting a file loads its bounded unified diff.
+fn changed_files_section(ticket_id: String) -> AnyView {
+    changed_files_panel(ticket_id, ChangedFilesState::new())
+}
+
+fn changed_files_panel(ticket_id: String, state: ChangedFilesState) -> AnyView {
+    let load_ticket = ticket_id.clone();
+    let body_ticket = ticket_id;
+    view! {
+        <section class="detail-section changed-files-section">
+            <h3>"Changed files"</h3>
+            <div class="changed-files" data-testid="changed-files">
+                <div class="changed-files-controls">
+                    <button
+                        type="button"
+                        class="button changed-files-load"
+                        data-testid="changed-files-load"
+                        disabled=move || state.loading.get()
+                        on:click=move |_| load_changed_files(load_ticket.clone(), state)
+                    >
+                        {move || {
+                            if state.loading.get() {
+                                "Loading...".to_string()
+                            } else if state.changes.get().is_some() {
+                                "Refresh changed files".to_string()
+                            } else {
+                                "Load changed files".to_string()
+                            }
+                        }}
+                    </button>
+                </div>
+                <div class="changed-files-body" aria-live="polite">
+                    {move || render_changed_files_body(body_ticket.clone(), state)}
+                </div>
+            </div>
+        </section>
+    }
+    .into_any()
+}
+
+fn load_changed_files(ticket_id: String, state: ChangedFilesState) {
+    spawn_local(async move {
+        if state.loading.get_untracked() {
+            return;
+        }
+        state.loading.set(true);
+        state.changes_error.set(None);
+        match crate::app::fns::get_ticket_changes(ticket_id).await {
+            Ok(changes) => {
+                state.changes.set(Some(changes));
+                state.selected_path.set(None);
+                state.diff.set(None);
+                state.diff_error.set(None);
+            }
+            Err(error) => state.changes_error.set(Some(error.to_string())),
+        }
+        state.loading.set(false);
+    });
+}
+
+fn select_changed_file(ticket_id: String, path: String, state: ChangedFilesState) {
+    state.selected_path.set(Some(path.clone()));
+    state.diff.set(None);
+    state.diff_error.set(None);
+    state.diff_loading.set(true);
+    spawn_local(async move {
+        let result = crate::app::fns::get_file_diff(ticket_id, path.clone()).await;
+        if state.selected_path.get_untracked().as_deref() != Some(path.as_str()) {
+            return;
+        }
+        state.diff_loading.set(false);
+        match result {
+            Ok(diff) => state.diff.set(Some(diff)),
+            Err(error) => state.diff_error.set(Some(error.to_string())),
+        }
+    });
+}
+
+fn render_changed_files_body(ticket_id: String, state: ChangedFilesState) -> AnyView {
+    let loading = state.loading.get();
+    let changes_error = state.changes_error.get();
+    let selected = state.selected_path.get();
+    let diff = state.diff.get();
+    let diff_loading = state.diff_loading.get();
+    let diff_error = state.diff_error.get();
+    match state.changes.get() {
+        Some(changes) => changed_files_loaded_view(
+            ticket_id,
+            changes,
+            state,
+            loading,
+            changes_error,
+            selected,
+            diff,
+            diff_loading,
+            diff_error,
+        ),
+        None => {
+            if loading {
+                view! {
+                    <p class="muted changed-files-loading" data-testid="changed-files-loading" role="status">
+                        "Loading changed files..."
+                    </p>
+                }
+                .into_any()
+            } else if let Some(error) = changes_error {
+                view! {
+                    <p class="error changed-files-error" data-testid="changed-files-error" role="alert">
+                        {error}
+                    </p>
+                }
+                .into_any()
+            } else {
+                view! {
+                    <p class="muted changed-files-empty" data-testid="changed-files-empty">
+                        "Load changed files to inspect this ticket's diff."
+                    </p>
+                }
+                .into_any()
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::unit_arg)] // the empty Leptos fragment view is a unit-shaped view
+fn changed_files_loaded_view(
+    ticket_id: String,
+    changes: TicketChangesDto,
+    state: ChangedFilesState,
+    loading: bool,
+    changes_error: Option<String>,
+    selected: Option<String>,
+    diff: Option<FileDiffDto>,
+    diff_loading: bool,
+    diff_error: Option<String>,
+) -> AnyView {
+    let range_line = match (&changes.baseline_sha, &changes.head_sha) {
+        (Some(base), Some(head)) => Some(format!(
+            "Comparing {}..{}",
+            short_sha(base),
+            short_sha(head)
+        )),
+        (Some(base), None) => Some(format!("Comparing {} to the working tree", short_sha(base))),
+        _ => None,
+    };
+    let error_view = changes.error.clone().or(changes_error).map(|error| {
+        view! {
+            <p class="error changed-files-error" data-testid="changed-files-error" role="alert">
+                {error}
+            </p>
+        }
+    });
+    let truncated_notice = changes.truncated.then(|| {
+        view! {
+            <p class="chip warn changed-files-truncated" data-testid="changed-files-truncated">
+                "Changed file list truncated to display limits."
+            </p>
+        }
+    });
+    let loading_notice = loading.then(|| {
+        view! {
+            <p class="muted changed-files-loading" data-testid="changed-files-loading" role="status">
+                "Refreshing changed files..."
+            </p>
+        }
+    });
+    let files_rows: Vec<AnyView> = changes
+        .files
+        .iter()
+        .cloned()
+        .map(|file| {
+            let ChangedFileDto {
+                path,
+                old_path,
+                status,
+                additions,
+                deletions,
+                binary,
+                truncated,
+            } = file;
+            let is_selected = selected.as_deref() == Some(path.as_str());
+            let row_class = if is_selected {
+                "changed-file selected"
+            } else {
+                "changed-file"
+            };
+            let pressed = if is_selected { "true" } else { "false" };
+            let status_class = format!("file-status file-status-{}", status_class_token(&status));
+            let old_path_view = old_path.map(|old| {
+                view! {
+                    <span class="changed-file-old muted">{format!("from {old}")}</span>
+                }
+            });
+            let binary_badge = binary.then(|| {
+                view! { <span class="badge file-badge">"binary"</span> }
+            });
+            let truncated_badge = truncated.then(|| {
+                view! { <span class="badge warn file-badge">"truncated"</span> }
+            });
+            let click_ticket = ticket_id.clone();
+            let click_path = path.clone();
+            let data_path = path.clone();
+            let data_status = status.clone();
+            let path_label = path;
+            let status_label = status;
+            view! {
+                <li class="changed-file-item">
+                    <button
+                        type="button"
+                        class=row_class
+                        data-testid="changed-file"
+                        data-path=data_path
+                        data-status=data_status
+                        aria-pressed=pressed
+                        on:click=move |_| {
+                            select_changed_file(click_ticket.clone(), click_path.clone(), state);
+                        }
+                    >
+                        <span class="changed-file-path">{path_label}</span>
+                        {old_path_view}
+                        <span class=status_class>{status_label}</span>
+                        <span class="changed-file-stats">
+                            {format!("+{additions}/-{deletions}")}
+                        </span>
+                        {binary_badge}
+                        {truncated_badge}
+                    </button>
+                </li>
+            }
+            .into_any()
+        })
+        .collect();
+
+    let list_view: AnyView = if files_rows.is_empty() {
+        view! {
+            <p class="muted changed-files-empty" data-testid="changed-files-empty">
+                "No changed files for this ticket."
+            </p>
+        }
+        .into_any()
+    } else {
+        view! {
+            <ul class="changed-file-list">{files_rows}</ul>
+        }
+        .into_any()
+    };
+
+    let diff_area: AnyView = if let Some(diff) = diff {
+        diff_view(&diff)
+    } else if diff_loading {
+        view! {
+            <p class="muted diff-loading" data-testid="diff-loading" role="status">
+                "Loading diff..."
+            </p>
+        }
+        .into_any()
+    } else if let Some(error) = diff_error {
+        view! {
+            <p class="error diff-error" data-testid="diff-error" role="alert">
+                {error}
+            </p>
+        }
+        .into_any()
+    } else if selected.is_some() {
+        view! {
+            <p class="muted diff-placeholder" data-testid="diff-placeholder">
+                "Select a changed file to view its diff."
+            </p>
+        }
+        .into_any()
+    } else {
+        view! { <></> }.into_any()
+    };
+
+    view! {
+        <div class="changed-files-results">
+            {range_line.map(|line| {
+                view! { <p class="muted changes-range" data-testid="changes-range">{line}</p> }
+            })}
+            {error_view}
+            {loading_notice}
+            {truncated_notice}
+            {list_view}
+            {diff_area}
+        </div>
+    }
+    .into_any()
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(12).collect()
+}
+
+fn status_class_token(status: &str) -> &'static str {
+    match status {
+        "added" => "added",
+        "deleted" => "deleted",
+        "renamed" => "renamed",
+        "typechange" => "typechange",
+        "modified" => "modified",
+        _ => "modified",
+    }
+}
+
+/// Side-by-side two-column diff view: old line number/text on the left, new
+/// line number/text on the right, with hunk headers and empty opposite cells
+/// for added/deleted lines. All text is rendered through Leptos interpolation
+/// (HTML-escaped).
+#[allow(clippy::unit_arg)] // the empty Leptos fragment view is a unit-shaped view
+fn diff_view(diff: &FileDiffDto) -> AnyView {
+    let FileDiffDto {
+        path,
+        old_path,
+        status,
+        binary,
+        truncated,
+        hunks,
+    } = diff;
+    let status_class = format!("file-status file-status-{}", status_class_token(status));
+    let old_path_view = old_path.as_ref().map(|old| {
+        view! { <span class="diff-old-path muted">{format!("from {old}")}</span> }
+    });
+    let binary_notice = binary.then(|| {
+        view! {
+            <p class="chip warn diff-notice" data-testid="diff-binary">
+                "Binary file — diff is not shown."
+            </p>
+        }
+    });
+    let truncated_notice = truncated.then(|| {
+        view! {
+            <p class="chip warn diff-notice" data-testid="diff-truncated">
+                "Diff truncated to safe display limits."
+            </p>
+        }
+    });
+
+    let body: AnyView = if *binary {
+        view! { <></> }.into_any()
+    } else if hunks.is_empty() {
+        view! {
+            <p class="muted diff-empty" data-testid="diff-empty">
+                "No textual changes to display."
+            </p>
+        }
+        .into_any()
+    } else {
+        let mut rows: Vec<AnyView> = Vec::new();
+        for hunk in hunks {
+            let header = hunk.header.clone();
+            rows.push(
+                view! {
+                    <tr class="diff-hunk">
+                        <td colspan="4" class="diff-hunk-header">{header}</td>
+                    </tr>
+                }
+                .into_any(),
+            );
+            for line in &hunk.lines {
+                let kind = match line.kind.as_str() {
+                    "added" => "added",
+                    "deleted" => "deleted",
+                    _ => "context",
+                };
+                let old_present = line.old_line.is_some();
+                let new_present = line.new_line.is_some();
+                let old_num = line
+                    .old_line
+                    .map(|number| number.to_string())
+                    .unwrap_or_default();
+                let new_num = line
+                    .new_line
+                    .map(|number| number.to_string())
+                    .unwrap_or_default();
+                let old_text = if old_present {
+                    line.text.clone()
+                } else {
+                    String::new()
+                };
+                let new_text = if new_present {
+                    line.text.clone()
+                } else {
+                    String::new()
+                };
+                let row_class = format!("diff-line-{kind}");
+                let old_class = if old_present {
+                    format!("diff-old diff-line-text diff-line-{kind}")
+                } else {
+                    "diff-old diff-line-text diff-line-empty".to_string()
+                };
+                let new_class = if new_present {
+                    format!("diff-new diff-line-text diff-line-{kind}")
+                } else {
+                    "diff-new diff-line-text diff-line-empty".to_string()
+                };
+                rows.push(
+                    view! {
+                        <tr class=row_class>
+                            <td class="diff-old diff-line-num">{old_num}</td>
+                            <td class=old_class data-testid="diff-line-old">{old_text}</td>
+                            <td class="diff-new diff-line-num">{new_num}</td>
+                            <td class=new_class data-testid="diff-line-new">{new_text}</td>
+                        </tr>
+                    }
+                    .into_any(),
+                );
+            }
+        }
+        view! {
+            <div class="diff-scroll">
+                <table class="diff-table">
+                    <thead>
+                        <tr>
+                            <th colspan="2" class="diff-col-old">"Old"</th>
+                            <th colspan="2" class="diff-col-new">"New"</th>
+                        </tr>
+                    </thead>
+                    <tbody>{rows}</tbody>
+                </table>
+            </div>
+        }
+        .into_any()
+    };
+
+    view! {
+        <div class="diff-view" data-testid="diff-view">
+            <div class="diff-header">
+                <span class="diff-path">{path.clone()}</span>
+                {old_path_view}
+                <span class=status_class>{status.clone()}</span>
+            </div>
+            {binary_notice}
+            {truncated_notice}
+            {body}
+        </div>
+    }
+    .into_any()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detail_view(
     data: TicketDetail,
@@ -4007,6 +4825,8 @@ fn detail_view(
     // The detail's id is the ticket's — the session-open action targets the
     // ticket (the server picks the role).
     let ticket_id = data.id.clone();
+    let changes_ticket_id = data.id.clone();
+    let has_changes_section = data.change_id.is_some();
     let close_detail_refresh = detail_refresh.clone();
     let resume_board_refresh = board_refresh.clone();
     let resume_detail_refresh = detail_refresh.clone();
@@ -4256,6 +5076,17 @@ fn detail_view(
                     .is_empty()
                     .then(|| view! { <p class="muted">"No supplemental documents."</p> })}
             </section>
+
+            {data.current_state_doc.clone().map(|doc| {
+                view! {
+                    <section class="detail-section current-state">
+                        <h3>"Current state"</h3>
+                        <pre class="doc">{doc}</pre>
+                    </section>
+                }
+            })}
+
+            {has_changes_section.then(|| changed_files_section(changes_ticket_id.clone()))}
 
             {data.environment_preflight.clone().map(environment_preflight_view)}
 
@@ -4722,10 +5553,11 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        BoardIsland, BoardRefreshState, DetailRefreshState, PRD_DISCOVERY_ACCEPT,
-        TranscriptRefreshState, best_practices_audit_view, board_event_refreshes_detail,
-        browser_verification_view, card_view, column_label, creation_step_label,
-        definition_of_ready_refusal_view, empty_board_hint, environment_preflight_view,
+        BoardIsland, BoardRefreshState, ChangedFilesState, DetailRefreshState,
+        PRD_DISCOVERY_ACCEPT, TranscriptRefreshState, best_practices_audit_view,
+        board_event_refreshes_detail, browser_verification_view, card_view, changed_files_panel,
+        changed_files_section, column_label, creation_step_label, definition_of_ready_refusal_view,
+        detail_view, diff_view, empty_board_hint, environment_preflight_view,
         host_tool_install_view, intent_proof_view, message_view, next_column, normalized_messages,
         opencode_session_link, parse_session_model, prd_discovery_error_view, prd_discovery_panel,
         prd_discovery_result_view, project_switch_testid, should_apply_prd_refresh,
@@ -4733,13 +5565,14 @@ mod tests {
     };
     use crate::dto::{
         AttestationWarningInfo, BestPracticesAuditInfo, BlockedInfo, BoardData, BoardEvent,
-        BrowserVerificationDto, CompactAttestationInfo, EnvironmentPreflightDto, GateRefusalDto,
-        HostToolInstallInfo, HostToolInstallItemInfo, IntentClaimDto, IntentProofDto,
-        KeptPieceInfo, MutationError, OmittedPieceInfo, PlannedSuiteDto, PracticeAttestationInfo,
+        BrowserVerificationDto, ChangedFileDto, CompactAttestationInfo, DiffHunkDto, DiffLineDto,
+        EnvironmentPreflightDto, FileDiffDto, GateRefusalDto, HostToolInstallInfo,
+        HostToolInstallItemInfo, IntentClaimDto, IntentProofDto, KeptPieceInfo, MutationError,
+        OmittedPieceInfo, PlannedSuiteDto, PracticeAttestationInfo, PrdDiscoveryGroupDto,
         PrdDiscoveryIdeaDto, PrdDiscoveryIntentDto, PrdDiscoveryProofDto, PrdDiscoveryRecordDto,
         PrdDiscoverySourceDto, PrdDiscoveryTicketDto, ProbedExecutableDto, ProofArtifactDto,
-        QaAdherenceInfo, SuiteResultDto, TestResultsDto, TicketSummary, TranscriptMessage,
-        TranscriptModel, VerificationPlanDto,
+        QaAdherenceInfo, SuiteResultDto, TestResultsDto, TicketChangesDto, TicketDetail,
+        TicketSummary, TranscriptMessage, TranscriptModel, VerificationPlanDto,
     };
     use leptos::prelude::*;
 
@@ -5512,8 +6345,16 @@ mod tests {
         assert!(html.contains("evaluated work order"), "{html}");
         assert!(html.contains("batches of up to 32"), "{html}");
         assert!(html.contains("as earlier tickets finish"), "{html}");
-        assert!(html.contains("earliest unfinished ticket"), "{html}");
+        assert!(html.contains("configured active-ticket window"), "{html}");
+        assert!(
+            !html.contains("only the earliest unfinished ticket"),
+            "{html}"
+        );
         assert!(html.contains("no selection is required"), "{html}");
+        assert!(
+            html.contains("Related ideas are promoted together as a group"),
+            "{html}"
+        );
         assert!(html.contains("optional manual batch override"), "{html}");
         assert!(html.contains("max 32"), "{html}");
     }
@@ -5593,6 +6434,111 @@ mod tests {
     }
 
     #[test]
+    fn terminal_opt_out_toggle_reflects_default_enabled_and_persisted_opt_out() {
+        let default_initial = BoardData {
+            project: Some("/tmp/project".to_string()),
+            terminal_enabled: true,
+            terminal_opt_out: false,
+            terminal_env_override: None,
+            ..Default::default()
+        };
+        let default_html =
+            Owner::new().with(|| view! { <BoardIsland initial=default_initial /> }.to_html());
+        assert!(
+            default_html.contains("data-testid=\"terminal-opt-out-setting\""),
+            "{default_html}"
+        );
+        assert!(
+            default_html.contains("data-testid=\"terminal-opt-out-toggle\""),
+            "{default_html}"
+        );
+        assert!(
+            default_html.contains("Host shell opt-out"),
+            "{default_html}"
+        );
+        assert!(
+            default_html.contains("aria-pressed=\"false\""),
+            "{default_html}"
+        );
+        assert!(
+            default_html.contains("Effective: enabled"),
+            "{default_html}"
+        );
+        assert!(
+            default_html.contains("enabled by default"),
+            "{default_html}"
+        );
+        let default_button = opening_tag(&default_html, "data-testid=\"terminal-opt-out-toggle\"");
+        assert!(
+            !default_button.contains("disabled"),
+            "no environment override leaves the toggle interactive: {default_button}"
+        );
+
+        let opted_out_initial = BoardData {
+            project: Some("/tmp/project".to_string()),
+            terminal_enabled: false,
+            terminal_opt_out: true,
+            terminal_env_override: None,
+            ..Default::default()
+        };
+        let opted_out =
+            Owner::new().with(|| view! { <BoardIsland initial=opted_out_initial /> }.to_html());
+        assert!(opted_out.contains("aria-pressed=\"true\""), "{opted_out}");
+        assert!(opted_out.contains("Effective: disabled"), "{opted_out}");
+        assert!(
+            opted_out.contains("persisted host shell opt-out is on"),
+            "{opted_out}"
+        );
+        let opted_out_button = opening_tag(&opted_out, "data-testid=\"terminal-opt-out-toggle\"");
+        assert!(
+            !opted_out_button.contains("disabled"),
+            "persisted opt-out remains togglable: {opted_out_button}"
+        );
+    }
+
+    #[test]
+    fn terminal_opt_out_toggle_is_disabled_and_explained_under_env_override() {
+        for (override_value, effective, expected_override_text) in [
+            (true, true, "UNICRON_TERMINAL=1 takes precedence"),
+            (false, false, "UNICRON_TERMINAL=0 takes precedence"),
+        ] {
+            let initial = BoardData {
+                project: Some("/tmp/project".to_string()),
+                terminal_enabled: effective,
+                terminal_opt_out: true,
+                terminal_env_override: Some(override_value),
+                ..Default::default()
+            };
+            let html = Owner::new().with(|| view! { <BoardIsland initial=initial /> }.to_html());
+            assert!(
+                html.contains("data-testid=\"terminal-opt-out-toggle\""),
+                "{html}"
+            );
+            assert!(
+                html.contains(expected_override_text),
+                "override explanation missing for {override_value:?}: {html}"
+            );
+            assert!(html.contains("persisted opt-out is ignored"), "{html}");
+            let button = opening_tag(&html, "data-testid=\"terminal-opt-out-toggle\"");
+            assert!(
+                button.contains("disabled"),
+                "environment override locks the control for {override_value:?}: {button}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_opt_out_toggle_is_hidden_when_no_project_is_bound() {
+        let unbound =
+            Owner::new().with(|| view! { <BoardIsland initial=BoardData::default() /> }.to_html());
+        assert!(
+            !unbound.contains("data-testid=\"terminal-opt-out-toggle\""),
+            "{unbound}"
+        );
+        assert!(!unbound.contains("Host shell opt-out"), "{unbound}");
+    }
+
+    #[test]
     fn prd_discovery_result_shows_verified_proof_sources_theorems_and_tickets() {
         let record = PrdDiscoveryRecordDto {
             discovery_id: "disc-1".to_string(),
@@ -5620,6 +6566,7 @@ mod tests {
                 },
             ],
             ideas: vec![],
+            groups: Vec::new(),
             proof: Some(PrdDiscoveryProofDto {
                 verified: true,
                 discovery_id: "disc-1".to_string(),
@@ -5633,6 +6580,8 @@ mod tests {
                 id: "tkt-9".to_string(),
                 title: "Search requirements".to_string(),
                 idea_id: "idea-1".to_string(),
+                idea_ids: vec!["idea-1".to_string()],
+                group_id: None,
             }],
         };
         let html = render_prd_result(record);
@@ -5669,6 +6618,7 @@ mod tests {
                     work_order: 1,
                     work_stage: "foundation".to_string(),
                     work_rationale: "foundation stage (matched: schema, model)".to_string(),
+                    group_id: None,
                 },
                 PrdDiscoveryIdeaDto {
                     id: "idea-2".to_string(),
@@ -5679,6 +6629,7 @@ mod tests {
                     work_order: 2,
                     work_stage: "core".to_string(),
                     work_rationale: "core stage (matched: search, filter)".to_string(),
+                    group_id: None,
                 },
                 PrdDiscoveryIdeaDto {
                     id: "idea-3".to_string(),
@@ -5689,6 +6640,7 @@ mod tests {
                     work_order: 3,
                     work_stage: "delivery".to_string(),
                     work_rationale: "delivery stage (matched: export)".to_string(),
+                    group_id: None,
                 },
             ],
             proof: Some(PrdDiscoveryProofDto {
@@ -5700,12 +6652,22 @@ mod tests {
                 id: "tkt-9".to_string(),
                 title: "Search requirements".to_string(),
                 idea_id: "idea-1".to_string(),
+                idea_ids: vec!["idea-1".to_string()],
+                group_id: None,
             }],
             ..Default::default()
         };
         let html = render_prd_result(record);
         assert!(
             html.contains("data-testid=\"prd-discovery-candidates\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-testid=\"prd-discovery-groups-empty\""),
+            "empty legacy groups render a clear empty state: {html}"
+        );
+        assert!(
+            html.contains("No promotion groups are derived for this discovery"),
             "{html}"
         );
         assert!(html.contains("Idea candidates (3)"), "{html}");
@@ -5727,6 +6689,7 @@ mod tests {
             ),
             "{html}"
         );
+        assert!(html.contains("configured active-ticket window"), "{html}");
         assert!(html.contains("no selection is needed"), "{html}");
         let details = opening_tag(&html, "data-testid=\"prd-discovery-manual-override\"");
         assert!(details.starts_with("<details"), "{details}");
@@ -5841,6 +6804,205 @@ mod tests {
     }
 
     #[test]
+    fn prd_discovery_result_renders_groups_grouped_tickets_and_group_selection_copy() {
+        let group_one = PrdDiscoveryGroupDto {
+            id: "group-1".to_string(),
+            title: "Implement player movement and collision rules".to_string(),
+            idea_ids: vec!["idea-1".to_string(), "idea-2".to_string()],
+            covers: vec!["src-1-i0".to_string(), "src-1-i1".to_string()],
+            intents: vec![
+                "The system SHALL implement movement rules.".to_string(),
+                "The system SHALL implement collision detection.".to_string(),
+            ],
+            acceptance: vec![
+                "satisfies movement".to_string(),
+                "satisfies collision".to_string(),
+            ],
+            work_order: 1,
+            work_stage: "core".to_string(),
+            work_rationale: "core stage (matched: movement, collision)".to_string(),
+        };
+        let group_two = PrdDiscoveryGroupDto {
+            id: "group-2".to_string(),
+            title: "Export CSV reports".to_string(),
+            idea_ids: vec!["idea-3".to_string()],
+            covers: vec!["src-1-i2".to_string()],
+            intents: vec!["The system SHALL export CSV reports.".to_string()],
+            acceptance: vec!["satisfies export".to_string()],
+            work_order: 2,
+            work_stage: "delivery".to_string(),
+            work_rationale: "delivery stage (matched: export)".to_string(),
+        };
+        let record = PrdDiscoveryRecordDto {
+            discovery_id: "disc-grouped".to_string(),
+            ideas: vec![
+                PrdDiscoveryIdeaDto {
+                    id: "idea-1".to_string(),
+                    title: "Implement player movement and collision rules".to_string(),
+                    intent: "The system SHALL implement movement rules.".to_string(),
+                    covers: vec!["src-1-i0".to_string()],
+                    acceptance: vec!["satisfies movement".to_string()],
+                    work_order: 1,
+                    work_stage: "core".to_string(),
+                    work_rationale: "core stage (matched: movement, collision)".to_string(),
+                    group_id: Some("group-1".to_string()),
+                },
+                PrdDiscoveryIdeaDto {
+                    id: "idea-2".to_string(),
+                    title: "Implement player movement and collision detection".to_string(),
+                    intent: "The system SHALL implement collision detection.".to_string(),
+                    covers: vec!["src-1-i1".to_string()],
+                    acceptance: vec!["satisfies collision".to_string()],
+                    work_order: 2,
+                    work_stage: "core".to_string(),
+                    work_rationale: "core stage (matched: movement, collision)".to_string(),
+                    group_id: Some("group-1".to_string()),
+                },
+                PrdDiscoveryIdeaDto {
+                    id: "idea-3".to_string(),
+                    title: "Export CSV reports".to_string(),
+                    intent: "The system SHALL export CSV reports.".to_string(),
+                    covers: vec!["src-1-i2".to_string()],
+                    acceptance: vec!["satisfies export".to_string()],
+                    work_order: 3,
+                    work_stage: "delivery".to_string(),
+                    work_rationale: "delivery stage (matched: export)".to_string(),
+                    group_id: Some("group-2".to_string()),
+                },
+            ],
+            groups: vec![group_one, group_two],
+            proof: Some(PrdDiscoveryProofDto {
+                verified: true,
+                discovery_id: "disc-grouped".to_string(),
+                theorems: vec!["coverage_complete".to_string()],
+                ..Default::default()
+            }),
+            created_tickets: vec![PrdDiscoveryTicketDto {
+                id: "tkt-group".to_string(),
+                title: "Implement player movement and collision rules".to_string(),
+                idea_id: "idea-1".to_string(),
+                idea_ids: vec!["idea-1".to_string(), "idea-2".to_string()],
+                group_id: Some("group-1".to_string()),
+            }],
+            ..Default::default()
+        };
+        let html = render_prd_result(record);
+        assert!(html.contains("Promotion groups (2)"), "{html}");
+        assert!(
+            html.contains("data-testid=\"prd-discovery-group-count\">2<"),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-testid=\"prd-discovery-groups\""),
+            "{html}"
+        );
+        let group_blocks: Vec<&str> = html
+            .split("<li")
+            .filter(|block| block.contains("data-testid=\"prd-discovery-group\""))
+            .collect();
+        let group_one_block = group_blocks
+            .iter()
+            .find(|block| block.contains("data-group-id=\"group-1\""))
+            .unwrap_or_else(|| panic!("missing group-1 block in {html}"));
+        assert!(
+            group_one_block.contains("data-idea-count=\"2\""),
+            "{group_one_block}"
+        );
+        assert!(
+            group_one_block.contains("data-promoted=\"true\""),
+            "{group_one_block}"
+        );
+        assert!(
+            group_one_block.contains("2 member idea(s)"),
+            "{group_one_block}"
+        );
+        assert!(
+            group_one_block.contains("2 intent(s), 2 source reference(s): idea-1, idea-2"),
+            "{group_one_block}"
+        );
+        let group_two_block = group_blocks
+            .iter()
+            .find(|block| block.contains("data-group-id=\"group-2\""))
+            .unwrap_or_else(|| panic!("missing group-2 block in {html}"));
+        assert!(
+            group_two_block.contains("data-promoted=\"false\""),
+            "{group_two_block}"
+        );
+
+        let candidate_blocks: Vec<&str> = html
+            .split("<li")
+            .filter(|block| block.contains("data-testid=\"prd-discovery-candidate\""))
+            .collect();
+        for idea_id in ["idea-1", "idea-2"] {
+            let block = candidate_blocks
+                .iter()
+                .find(|block| block.contains(&format!("data-idea-id=\"{idea_id}\"")))
+                .unwrap_or_else(|| panic!("missing {idea_id} candidate in {html}"));
+            assert!(block.contains("data-promoted=\"true\""), "{block}");
+            assert!(block.contains("data-group-id=\"group-1\""), "{block}");
+            assert!(
+                block.contains("data-testid=\"prd-discovery-candidate-group\""),
+                "{block}"
+            );
+            assert!(block.contains("tkt-group"), "{block}");
+        }
+        let unpromoted = candidate_blocks
+            .iter()
+            .find(|block| block.contains("data-idea-id=\"idea-3\""))
+            .unwrap_or_else(|| panic!("missing idea-3 candidate in {html}"));
+        assert!(
+            unpromoted.contains("data-promoted=\"false\""),
+            "{unpromoted}"
+        );
+        assert!(
+            unpromoted.contains("data-group-id=\"group-2\""),
+            "{unpromoted}"
+        );
+
+        let progress = opening_tag(&html, "data-testid=\"prd-discovery-progress\"");
+        assert!(progress.contains("data-promoted=\"2\""), "{progress}");
+        assert!(progress.contains("data-total=\"3\""), "{progress}");
+        assert!(progress.contains("data-remaining=\"1\""), "{progress}");
+        assert!(
+            html.contains("Promoted 2 of 3 candidates; 1 remaining."),
+            "{html}"
+        );
+        assert!(html.contains("Promoted 1 of 2 promotion groups"), "{html}");
+
+        let ticket_block = html
+            .split("<li")
+            .find(|block| block.contains("data-testid=\"prd-discovery-ticket\""))
+            .unwrap_or_else(|| panic!("missing grouped ticket in {html}"));
+        assert!(
+            ticket_block.contains("data-group-id=\"group-1\""),
+            "{ticket_block}"
+        );
+        assert!(
+            ticket_block.contains("data-idea-count=\"2\""),
+            "{ticket_block}"
+        );
+        assert!(
+            ticket_block.contains("data-testid=\"prd-discovery-ticket-group\""),
+            "{ticket_block}"
+        );
+        assert!(ticket_block.contains("2 idea(s)"), "{ticket_block}");
+        assert!(ticket_block.contains("idea-1, idea-2"), "{ticket_block}");
+
+        assert!(
+            html.contains("selecting one member promotes its whole group"),
+            "{html}"
+        );
+        assert!(
+            html.contains("Select candidates for the manual batch (0 selected, max 32)"),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-testid=\"prd-discovery-candidate-checkbox\""),
+            "{html}"
+        );
+    }
+
+    #[test]
     fn ticket_card_shows_work_order_rank_only_when_present() {
         let ranked = TicketSummary {
             id: "tkt-1".to_string(),
@@ -5888,6 +7050,8 @@ mod tests {
                 id: "tkt-1".to_string(),
                 title: "Search requirements".to_string(),
                 idea_id: "idea-1".to_string(),
+                idea_ids: vec!["idea-1".to_string()],
+                group_id: None,
             }],
             ..Default::default()
         }
@@ -5913,6 +7077,8 @@ mod tests {
             id: "tkt-2".to_string(),
             title: "Filter requirements".to_string(),
             idea_id: "idea-2".to_string(),
+            idea_ids: vec!["idea-2".to_string()],
+            group_id: None,
         });
         assert!(should_apply_prd_refresh(
             Some(&current),
@@ -5962,6 +7128,8 @@ mod tests {
             id: "tkt-2".to_string(),
             title: "Filter requirements".to_string(),
             idea_id: "idea-2".to_string(),
+            idea_ids: vec!["idea-2".to_string()],
+            group_id: None,
         });
         assert!(!should_apply_prd_refresh(
             Some(&current),
@@ -6603,6 +7771,229 @@ mod tests {
         assert!(!html.contains("Budget:"), "{html}");
         assert!(!html.contains("over budget"), "{html}");
         assert!(!html.contains("over_budget"), "{html}");
+    }
+
+    #[test]
+    fn changed_files_section_ssr_renders_header_empty_state_and_load_control() {
+        let html = Owner::new().with(|| changed_files_section("t1".to_string()).to_html());
+        assert!(html.contains("changed-files-section"), "{html}");
+        assert!(html.contains("Changed files"), "{html}");
+        assert!(html.contains("data-testid=\"changed-files\""), "{html}");
+        assert!(
+            html.contains("data-testid=\"changed-files-load\""),
+            "{html}"
+        );
+        assert!(html.contains("Load changed files"), "{html}");
+        assert!(
+            html.contains("data-testid=\"changed-files-empty\""),
+            "{html}"
+        );
+        let button = opening_tag(&html, "data-testid=\"changed-files-load\"");
+        assert!(button.starts_with("<button"), "{button}");
+        assert!(button.contains("type=\"button\""), "{button}");
+        assert!(!button.contains("disabled"), "{button}");
+    }
+
+    fn sample_change_dto() -> TicketChangesDto {
+        TicketChangesDto {
+            baseline_sha: Some("a".repeat(40)),
+            head_sha: None,
+            files: vec![
+                ChangedFileDto {
+                    path: "src/<evil>.rs".to_string(),
+                    old_path: None,
+                    status: "modified".to_string(),
+                    additions: 3,
+                    deletions: 1,
+                    binary: false,
+                    truncated: false,
+                },
+                ChangedFileDto {
+                    path: "image.bin".to_string(),
+                    old_path: Some("old.bin".to_string()),
+                    status: "renamed".to_string(),
+                    additions: 0,
+                    deletions: 0,
+                    binary: true,
+                    truncated: true,
+                },
+            ],
+            truncated: true,
+            error: None,
+        }
+    }
+
+    fn sample_diff_dto() -> FileDiffDto {
+        FileDiffDto {
+            path: "src/<evil>.rs".to_string(),
+            old_path: None,
+            status: "modified".to_string(),
+            binary: false,
+            truncated: false,
+            hunks: vec![DiffHunkDto {
+                header: "@@ -1,2 +1,2 @@".to_string(),
+                old_start: 1,
+                old_lines: 2,
+                new_start: 1,
+                new_lines: 2,
+                lines: vec![
+                    DiffLineDto {
+                        kind: "context".to_string(),
+                        old_line: Some(1),
+                        new_line: Some(1),
+                        text: "same".to_string(),
+                    },
+                    DiffLineDto {
+                        kind: "deleted".to_string(),
+                        old_line: Some(2),
+                        new_line: None,
+                        text: "<script>alert(\"x\")</script>".to_string(),
+                    },
+                    DiffLineDto {
+                        kind: "added".to_string(),
+                        old_line: None,
+                        new_line: Some(2),
+                        text: "safe & <b>".to_string(),
+                    },
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn changed_files_panel_renders_rows_and_side_by_side_diff_with_escaping() {
+        let html = Owner::new().with(|| {
+            let state = ChangedFilesState::new();
+            state.changes.set(Some(sample_change_dto()));
+            state.selected_path.set(Some("src/<evil>.rs".to_string()));
+            state.diff.set(Some(sample_diff_dto()));
+            changed_files_panel("t1".to_string(), state).to_html()
+        });
+        assert!(html.contains("data-testid=\"changed-files\""), "{html}");
+        assert_eq!(
+            html.matches("data-testid=\"changed-file\"").count(),
+            2,
+            "{html}"
+        );
+        assert!(html.contains("src/&lt;evil&gt;.rs"), "{html}");
+        assert!(!html.contains("<evil>"), "path must be escaped: {html}");
+        assert!(html.contains("src/&lt;evil&gt;.rs") || html.contains("&lt;evil&gt;"));
+        assert!(html.contains("+3/-1"), "{html}");
+        assert!(html.contains("file-status-modified"), "{html}");
+        assert!(html.contains("file-status-renamed"), "{html}");
+        assert!(html.contains("from old.bin"), "{html}");
+        assert!(html.contains("binary"), "{html}");
+        assert!(html.contains("truncated"), "{html}");
+        assert!(
+            html.contains("data-testid=\"changed-files-truncated\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("Comparing aaaaaaaaaaaa to the working tree"),
+            "{html}"
+        );
+        assert!(html.contains("data-testid=\"diff-view\""), "{html}");
+        assert!(html.contains("class=\"diff-table\""), "{html}");
+        assert!(html.contains("diff-line-added"), "{html}");
+        assert!(html.contains("diff-line-deleted"), "{html}");
+        assert!(html.contains("diff-line-context"), "{html}");
+        assert!(html.contains("diff-old"), "{html}");
+        assert!(html.contains("diff-new"), "{html}");
+        assert!(html.contains("@@ -1,2 +1,2 @@"), "{html}");
+        assert_eq!(
+            html.matches("data-testid=\"diff-line-old\"").count(),
+            3,
+            "{html}"
+        );
+        assert_eq!(
+            html.matches("data-testid=\"diff-line-new\"").count(),
+            3,
+            "{html}"
+        );
+        assert!(
+            !html.contains("<script>alert"),
+            "diff text must be escaped: {html}"
+        );
+        assert!(html.contains("&lt;script&gt;alert("), "{html}");
+        assert!(html.contains("safe &amp; &lt;b&gt;"), "{html}");
+        assert!(html.contains(">Old</th>"), "{html}");
+        assert!(html.contains(">New</th>"), "{html}");
+    }
+
+    #[test]
+    fn diff_view_renders_binary_and_truncated_notices_without_hunks() {
+        let binary = FileDiffDto {
+            path: "image.bin".to_string(),
+            old_path: None,
+            status: "modified".to_string(),
+            binary: true,
+            truncated: true,
+            hunks: Vec::new(),
+        };
+        let html = Owner::new().with(|| diff_view(&binary).to_html());
+        assert!(html.contains("data-testid=\"diff-view\""), "{html}");
+        assert!(html.contains("data-testid=\"diff-binary\""), "{html}");
+        assert!(html.contains("data-testid=\"diff-truncated\""), "{html}");
+        assert!(!html.contains("class=\"diff-table\""), "{html}");
+
+        let no_hunks = FileDiffDto {
+            path: "renamed.txt".to_string(),
+            old_path: Some("old.txt".to_string()),
+            status: "renamed".to_string(),
+            ..Default::default()
+        };
+        let html = Owner::new().with(|| diff_view(&no_hunks).to_html());
+        assert!(html.contains("data-testid=\"diff-empty\""), "{html}");
+        assert!(html.contains("old.txt"), "{html}");
+    }
+
+    #[test]
+    fn detail_view_renders_current_state_and_changed_files_only_with_linked_change() {
+        let render = |change_id: Option<String>| {
+            Owner::new().with(move || {
+                let data = TicketDetail {
+                    id: "t1".to_string(),
+                    title: "Detail fixture".to_string(),
+                    status: "implementing".to_string(),
+                    change_id,
+                    current_state_doc: Some("current state document".to_string()),
+                    ..Default::default()
+                };
+                let board = RwSignal::new(BoardData::default());
+                let detail = RwSignal::new(None::<TicketDetail>);
+                let message = RwSignal::new(None::<String>);
+                detail_view(
+                    data,
+                    board,
+                    Arc::new(BoardRefreshState::default()),
+                    detail,
+                    Arc::new(DetailRefreshState::default()),
+                    message,
+                    RwSignal::new(None::<String>),
+                    RwSignal::new(None::<String>),
+                    RwSignal::new(None::<crate::dto::TranscriptData>),
+                    Arc::new(TranscriptRefreshState::default()),
+                )
+                .to_html()
+            })
+        };
+
+        let linked = render(Some("add-feature".to_string()));
+        assert!(linked.contains("Current state"), "{linked}");
+        assert!(linked.contains("current state document"), "{linked}");
+        assert!(linked.contains("Changed files"), "{linked}");
+        assert!(linked.contains("data-testid=\"changed-files\""), "{linked}");
+        assert!(
+            linked.contains("data-testid=\"changed-files-load\""),
+            "{linked}"
+        );
+
+        let unlinked = render(None);
+        assert!(unlinked.contains("Current state"), "{unlinked}");
+        assert!(
+            !unlinked.contains("data-testid=\"changed-files\""),
+            "{unlinked}"
+        );
     }
 
     #[test]

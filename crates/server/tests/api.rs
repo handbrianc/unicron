@@ -191,6 +191,32 @@ impl unicron_server::state::BoardTickets for BlockingListTickets {
         self.inner
             .earliest_unfinished_ticket_in_project(project, include_unstamped)
     }
+
+    fn active_unfinished_ticket_ids_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<unicron_core::TicketId>, unicron_core::StorageError>> {
+        Box::pin(async move {
+            // Block the scoped active-window read so activation can race the
+            // reconcile pass while it is loading candidates.
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            self.inner
+                .active_unfinished_ticket_ids_in_project(project, include_unstamped, limit)
+                .await
+        })
+    }
+
+    fn blocked_proposal_approval_ticket_ids_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+    ) -> BoxFuture<'a, Result<Vec<unicron_core::TicketId>, unicron_core::StorageError>> {
+        self.inner
+            .blocked_proposal_approval_ticket_ids_in_project(project, include_unstamped)
+    }
 }
 
 #[derive(Clone)]
@@ -243,6 +269,31 @@ impl unicron_server::state::SessionLedger for FinalizationSessionStore {
         Box::pin(unicron_core::SessionStore::mark_remote_closed(
             &*self.inner,
             session_id,
+        ))
+    }
+
+    fn mark_step_started<'a>(
+        &'a self,
+        session_id: &'a str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::SessionStore::mark_step_started(
+            &*self.inner,
+            session_id,
+            at,
+        ))
+    }
+
+    fn latest_open_for_ticket_role(
+        &self,
+        ticket_id: unicron_core::TicketId,
+        role: ActorRole,
+    ) -> BoxFuture<'_, Result<Option<unicron_core::ports::StoredSession>, unicron_core::StorageError>>
+    {
+        Box::pin(unicron_core::SessionStore::latest_open_for_ticket_role(
+            &*self.inner,
+            ticket_id,
+            role,
         ))
     }
 
@@ -382,7 +433,8 @@ fn project_app_with_host_tools(
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         prd_proof_verifier: Some(Arc::new(unicron_server::prd::StructuralPrdProofVerifier)),
         best_practices_library: None,
-        terminal_enabled: false,
+        active_ticket_limit: 3,
+        terminal_env_override: Some(false),
         terminal_allowed_hosts: Vec::new(),
         host_tools,
     };
@@ -2939,7 +2991,8 @@ async fn a_storage_failure_between_read_and_publish_emits_no_trigger() {
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         prd_proof_verifier: Some(Arc::new(unicron_server::prd::StructuralPrdProofVerifier)),
         best_practices_library: None,
-        terminal_enabled: false,
+        active_ticket_limit: 3,
+        terminal_env_override: Some(false),
         terminal_allowed_hosts: Vec::new(),
         host_tools: Arc::new(unicron_server::hosttools::DirectHostToolBackend::new()),
     };
@@ -3333,16 +3386,8 @@ async fn open_session_refuses_when_project_bootstrap_fails() {
     assert_eq!(status, StatusCode::CREATED, "{ticket}");
     let id = ticket["id"].as_str().unwrap().to_string();
 
-    // Escalate to blocked so the ticket has no default role and we can open
-    // a session explicitly for a chosen role.
-    let (status, _) = post(
-        &app,
-        &format!("/api/tickets/{id}/escalate"),
-        json!({"case": "contradictory_requirements", "reason": "test"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
+    // Open a session explicitly for a chosen role on the active-window
+    // idea ticket; bootstrap backfill for opening the session fails.
     app.bootstrap
         .fail(BootstrapStep::OpencodeInit, "OpenCode unreachable");
     let (status, refusal) = post(
@@ -4465,7 +4510,8 @@ async fn a_failed_persistence_can_be_retried_even_if_it_committed() {
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
             prd_proof_verifier: Some(Arc::new(unicron_server::prd::StructuralPrdProofVerifier)),
             best_practices_library: None,
-            terminal_enabled: false,
+            active_ticket_limit: 3,
+            terminal_env_override: Some(false),
             terminal_allowed_hosts: Vec::new(),
             host_tools: Arc::new(unicron_server::hosttools::DirectHostToolBackend::new()),
         };
@@ -4551,7 +4597,8 @@ async fn a_resumed_create_preserves_the_folder_when_bootstrap_fails() {
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
             prd_proof_verifier: Some(Arc::new(unicron_server::prd::StructuralPrdProofVerifier)),
             best_practices_library: None,
-            terminal_enabled: false,
+            active_ticket_limit: 3,
+            terminal_env_override: Some(false),
             terminal_allowed_hosts: Vec::new(),
             host_tools: Arc::new(unicron_server::hosttools::DirectHostToolBackend::new()),
         };
@@ -4630,7 +4677,8 @@ fn restarted_services(app: &TestApp) -> AppServices {
         bootstrap_lock: app.services.bootstrap_lock.clone(),
         prd_proof_verifier: app.services.prd_proof_verifier.clone(),
         best_practices_library: app.services.best_practices_library.clone(),
-        terminal_enabled: app.services.terminal_enabled,
+        active_ticket_limit: app.services.active_ticket_limit,
+        terminal_env_override: app.services.terminal_env_override,
         terminal_allowed_hosts: app.services.terminal_allowed_hosts.clone(),
         host_tools: app.services.host_tools.clone(),
     }
@@ -5463,6 +5511,145 @@ async fn done_transition_finalizes_open_sessions() {
         stored[0].content
     );
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn reused_session_still_finalizes_once_on_done() {
+    let (_dir, project) = tmp_project();
+    let (base, server, _down) = stub_opencode().await;
+    let app = test_app_with_client(&project, &base);
+
+    let mut ticket = unicron_core::test_support::verifying_ticket();
+    ticket.attach_test_results(unicron_core::test_support::passing_results(false));
+    ticket.attach_intent_proof(unicron_core::test_support::passing_intent_proof(
+        unicron_core::test_support::CHANGE_ID,
+    ));
+    ticket.record_lifecycle(unicron_core::test_support::passing_lifecycle(
+        unicron_core::test_support::CHANGE_ID,
+    ));
+    unicron_core::test_support::walk_to(
+        &mut ticket,
+        unicron_core::Status::PrivacyComplianceEngineer,
+    );
+    ticket.project = Some(project.to_string_lossy().into_owned());
+    app.services.tickets.save(&mut ticket).await.unwrap();
+    let ticket_id = ticket.id;
+
+    // One open session for the ticket+role. Its opened_at is after the last
+    // ticket save, but its step marker is before it: in-flight detection must
+    // use the marker instead of opened_at.
+    let handle = unicron_server::state::AgentSessions::open(
+        app.services.sessions.as_ref(),
+        unicron_core::SessionRequest {
+            ticket_id,
+            role: ActorRole::PrivacyComplianceEngineer,
+            model: Some("test/model".to_string()),
+            directory: Some(project.to_string_lossy().into_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    app.services
+        .session_store
+        .record_opened(&handle)
+        .await
+        .unwrap();
+    app.services.registry.insert(handle.clone());
+    app.services
+        .session_store
+        .mark_step_started(
+            &handle.session_id,
+            ticket.updated_at - chrono::Duration::seconds(5),
+        )
+        .await
+        .unwrap();
+
+    let admission = WorkGate::ensure_ready_for_role(
+        &app.services,
+        &ticket,
+        ActorRole::PrivacyComplianceEngineer,
+    )
+    .await
+    .expect("first step admits the reused session");
+    assert_eq!(
+        admission
+            .reusable_session()
+            .expect("reusable session")
+            .handle
+            .session_id,
+        handle.session_id
+    );
+    drop(admission);
+
+    // A completed step advances ticket.updated_at; the next step reuses the
+    // same single session row and claims its marker again.
+    let mut between = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    between.updated_at = chrono::Utc::now();
+    app.services.tickets.save(&mut between).await.unwrap();
+    let admission = WorkGate::ensure_ready_for_role(
+        &app.services,
+        &between,
+        ActorRole::PrivacyComplianceEngineer,
+    )
+    .await
+    .expect("second step reuses the same session");
+    assert_eq!(
+        admission
+            .reusable_session()
+            .expect("reusable session")
+            .handle
+            .session_id,
+        handle.session_id
+    );
+    drop(admission);
+
+    let records = app
+        .services
+        .session_store
+        .list_session_records_for_ticket(ticket_id)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1, "reuse never duplicates the session row");
+    assert!(
+        records[0]
+            .last_step_at
+            .is_some_and(|at| at > between.updated_at),
+        "the latest admission claimed a fresh step marker"
+    );
+
+    let id = ticket_id.to_string();
+    let (status, done) = post(
+        &app,
+        &format!("/api/tickets/{id}/advance"),
+        json!({"to": "done"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["status"], "done");
+
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    let sessions = detail["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "reused session listed once: {detail}");
+    assert_eq!(sessions[0]["session_id"], handle.session_id);
+    assert_eq!(sessions[0]["closed"], true, "{detail}");
+    let records = app
+        .services
+        .session_store
+        .list_session_records_for_ticket(ticket_id)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].closed);
+    assert!(records[0].closed_at.is_some());
+    assert_eq!(
+        app.services
+            .finalize_ticket_sessions(ticket_id)
+            .await
+            .unwrap(),
+        0,
+        "terminal finalization closes the reused session exactly once"
+    );
     server.abort();
 }
 
@@ -6965,11 +7152,11 @@ async fn reconcile_skips_publish_when_role_consumer_pending_at_limit() {
     );
 }
 
-/// Strict project execution order: a single reconcile pass over many old
-/// tickets publishes only the earliest ticket, even when the broker queue
-/// starts empty and room remains under the per-role pending limit.
+/// Active-window reconcile: a single pass over many old tickets publishes
+/// only the first three unfinished non-blocked tickets (the default active
+/// window) in work order, leaving tickets outside the window untouched.
 #[tokio::test]
-async fn reconcile_processes_only_earliest_ticket_in_work_order() {
+async fn reconcile_processes_active_window_in_work_order() {
     let root = tempfile::tempdir().unwrap();
     let (app, _) = project_app(None, Some(root.path().to_path_buf()), "http://127.0.0.1:1");
     let (status, _) = post(&app, "/api/projects", json!({"name": "alpha"})).await;
@@ -6999,7 +7186,8 @@ async fn reconcile_processes_only_earliest_ticket_in_work_order() {
         app.services.tickets.save(&mut stored).await.unwrap();
     }
     ticket_ids.sort_by_key(|(order, _)| *order);
-    let earliest_id = ticket_ids[0].1;
+    let expected: Vec<unicron_core::TicketId> =
+        ticket_ids.iter().take(3).map(|(_, id)| *id).collect();
 
     let sink = Arc::new(RecordingTriggerSink::with_queue_metrics(
         QueueMetrics::default(),
@@ -7013,11 +7201,17 @@ async fn reconcile_processes_only_earliest_ticket_in_work_order() {
     let triggers = sink.triggers();
     assert_eq!(
         triggers.len(),
-        1,
-        "strict work order publishes only the earliest ticket: {triggers:?}"
+        3,
+        "default active window reconciles three tickets in work order: {triggers:?}"
     );
-    assert_eq!(triggers[0].ticket_id, earliest_id);
-    assert_eq!(triggers[0].role, Some(ActorRole::Planner));
+    let triggered: Vec<unicron_core::TicketId> =
+        triggers.iter().map(|trigger| trigger.ticket_id).collect();
+    assert_eq!(triggered, expected);
+    assert!(
+        triggers
+            .iter()
+            .all(|trigger| trigger.role == Some(ActorRole::Planner))
+    );
 }
 
 /// The runtime metrics endpoint reports the active project, generated
@@ -7316,60 +7510,135 @@ async fn reconcile_gatekeeper_remediation_respects_pending_backlog_limit() {
 }
 
 #[tokio::test]
-async fn strict_work_order_admission_refuses_later_and_duplicate_in_flight_steps() {
+async fn active_window_admission_admits_three_and_refuses_later_and_duplicate_steps() {
     let (_dir, project) = tmp_project();
     let app = test_app(&project);
-    let (status, first) = post(&app, "/api/tickets", json!({"title": "first ordered work"})).await;
-    assert_eq!(status, StatusCode::CREATED, "{first}");
-    let (status, second) = post(
-        &app,
-        "/api/tickets",
-        json!({"title": "second ordered work"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{second}");
-    let first_id: unicron_core::TicketId = first["id"].as_str().unwrap().parse().unwrap();
-    let second_id: unicron_core::TicketId = second["id"].as_str().unwrap().parse().unwrap();
-    assert_eq!(first["work_order"], json!(1), "{first}");
-    assert_eq!(second["work_order"], json!(2), "{second}");
+    let mut tickets = Vec::new();
+    for (index, title) in [
+        "first ordered work",
+        "second ordered work",
+        "third ordered work",
+        "fourth ordered work",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, ticket) = post(&app, "/api/tickets", json!({"title": title})).await;
+        assert_eq!(status, StatusCode::CREATED, "{ticket}");
+        assert_eq!(ticket["work_order"], json!(index + 1), "{ticket}");
+        tickets.push(ticket);
+    }
+    let ids: Vec<unicron_core::TicketId> = tickets
+        .iter()
+        .map(|ticket| ticket["id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    let stored: Vec<unicron_core::Ticket> = Vec::from_iter([
+        app.services.tickets.get(ids[0]).await.unwrap().unwrap(),
+        app.services.tickets.get(ids[1]).await.unwrap().unwrap(),
+        app.services.tickets.get(ids[2]).await.unwrap().unwrap(),
+        app.services.tickets.get(ids[3]).await.unwrap().unwrap(),
+    ]);
 
-    let first_ticket = app.services.tickets.get(first_id).await.unwrap().unwrap();
-    let second_ticket = app.services.tickets.get(second_id).await.unwrap().unwrap();
-    WorkGate::ensure_ready(&app.services, &first_ticket)
+    // The default active window is three unfinished non-blocked tickets.
+    for ticket in &stored[..3] {
+        WorkGate::ensure_ready(&app.services, ticket)
+            .await
+            .unwrap_or_else(|error| panic!("active-window ticket `{}`: {error}", ticket.id));
+    }
+    let refusal = WorkGate::ensure_ready(&app.services, &stored[3])
         .await
-        .expect("earliest ticket is admissible");
-    let refusal = WorkGate::ensure_ready(&app.services, &second_ticket)
-        .await
-        .expect_err("later ticket must be refused");
+        .expect_err("ticket outside the active window must be refused");
     assert!(refusal.contains("out_of_order"), "{refusal}");
-    assert!(refusal.contains(&first_id.to_string()), "{refusal}");
+    assert!(
+        refusal.contains(&ids[0].to_string()),
+        "refusal names the active-window blocking tickets: {refusal}"
+    );
 
-    // A session opened for the earliest ticket's current status makes a
+    // A session opened for the first ticket's current status makes a
     // duplicate trigger for that same ticket/status non-admissible.
     let session = app
         .services
-        .open_session(first_id, None, None)
+        .open_session(ids[0], None, None)
         .await
-        .expect("open earliest session");
-    assert_eq!(session.ticket_id, first_id.to_string());
-    let refusal = WorkGate::ensure_ready(&app.services, &first_ticket)
+        .expect("open active-window session");
+    assert_eq!(session.ticket_id, ids[0].to_string());
+    let refusal = WorkGate::ensure_ready(&app.services, &stored[0])
         .await
         .expect_err("duplicate in-flight trigger must be refused");
     assert!(refusal.contains("step_in_flight"), "{refusal}");
 }
 
-/// Admission and status publication check work order through the repository's
-/// project-scoped earliest-unfinished query, never by loading the full board
-/// and every ticket's event history.
+/// The default active window publishes planner triggers and admits manual
+/// sessions for the first three tickets in work order, while a fourth ticket
+/// waits outside the window until a slot frees.
 #[tokio::test]
-async fn admission_and_status_publication_use_scoped_earliest_query_without_listing() {
-    struct CountingEarliestTickets {
-        inner: Arc<dyn unicron_server::state::BoardTickets>,
-        list_calls: Arc<AtomicUsize>,
-        earliest_calls: Arc<AtomicUsize>,
+async fn active_window_publishes_and_opens_only_the_first_three_tickets() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let sink = Arc::new(RecordingTriggerSink::default());
+    let mut services = app.services.clone();
+    services.triggers = Some(sink.clone());
+
+    let mut ids = Vec::new();
+    for title in ["one", "two", "three", "four"] {
+        let summary = services
+            .create_ticket(title, None, None, vec![], vec![])
+            .await
+            .expect("create active-window ticket");
+        ids.push(summary.id.parse::<unicron_core::TicketId>().unwrap());
     }
 
-    impl unicron_server::state::BoardTickets for CountingEarliestTickets {
+    let trigger_ids: Vec<unicron_core::TicketId> = sink
+        .triggers()
+        .iter()
+        .map(|trigger| trigger.ticket_id)
+        .collect();
+    assert_eq!(
+        trigger_ids,
+        ids[..3].to_vec(),
+        "only the first three tickets in work order publish triggers"
+    );
+
+    for id in &ids[..3] {
+        let session = services
+            .open_session(*id, None, None)
+            .await
+            .unwrap_or_else(|error| panic!("active-window session for {id}: {error}"));
+        assert_eq!(session.ticket_id, id.to_string());
+    }
+    let refusal = services
+        .open_session(ids[3], None, None)
+        .await
+        .expect_err("fourth ticket session must be refused outside the active window");
+    assert_eq!(refusal.code, "out_of_order", "{}", refusal.message);
+    assert!(
+        refusal.message.contains(&ids[0].to_string()),
+        "{}",
+        refusal.message
+    );
+
+    // A status publication for the out-of-window ticket stays suppressed.
+    sink.clear();
+    let stored_fourth = services.tickets.get(ids[3]).await.unwrap().unwrap();
+    services.publish_status_trigger(&stored_fourth).await;
+    assert!(
+        sink.triggers().is_empty(),
+        "outside-window status publication must not dispatch"
+    );
+}
+
+/// Admission and status publication check the active window through the
+/// repository's project-scoped active-window id query, never by loading the
+/// full board and every ticket's event history.
+#[tokio::test]
+async fn admission_and_status_publication_use_scoped_active_window_query_without_listing() {
+    struct CountingActiveWindowTickets {
+        inner: Arc<dyn unicron_server::state::BoardTickets>,
+        list_calls: Arc<AtomicUsize>,
+        active_calls: Arc<AtomicUsize>,
+    }
+
+    impl unicron_server::state::BoardTickets for CountingActiveWindowTickets {
         fn save<'a>(
             &'a self,
             ticket: &'a mut unicron_core::Ticket,
@@ -7392,15 +7661,16 @@ async fn admission_and_status_publication_use_scoped_earliest_query_without_list
             self.inner.list()
         }
 
-        fn earliest_unfinished_ticket_in_project<'a>(
+        fn active_unfinished_ticket_ids_in_project<'a>(
             &'a self,
             project: &'a str,
             include_unstamped: bool,
-        ) -> BoxFuture<'a, Result<Option<unicron_core::Ticket>, unicron_core::StorageError>>
+            limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<unicron_core::TicketId>, unicron_core::StorageError>>
         {
-            self.earliest_calls.fetch_add(1, Ordering::SeqCst);
+            self.active_calls.fetch_add(1, Ordering::SeqCst);
             self.inner
-                .earliest_unfinished_ticket_in_project(project, include_unstamped)
+                .active_unfinished_ticket_ids_in_project(project, include_unstamped, limit)
         }
     }
 
@@ -7416,21 +7686,22 @@ async fn admission_and_status_publication_use_scoped_earliest_query_without_list
     let second_ticket = app.services.tickets.get(second_id).await.unwrap().unwrap();
 
     let list_calls = Arc::new(AtomicUsize::new(0));
-    let earliest_calls = Arc::new(AtomicUsize::new(0));
+    let active_calls = Arc::new(AtomicUsize::new(0));
     let mut services = app.services.clone();
+    services.active_ticket_limit = 1;
     let inner = services.tickets.clone();
-    services.tickets = Arc::new(CountingEarliestTickets {
+    services.tickets = Arc::new(CountingActiveWindowTickets {
         inner,
         list_calls: list_calls.clone(),
-        earliest_calls: earliest_calls.clone(),
+        active_calls: active_calls.clone(),
     });
     let sink = Arc::new(RecordingTriggerSink::default());
     services.triggers = Some(sink.clone());
 
     WorkGate::ensure_ready(&services, &first_ticket)
         .await
-        .expect("earliest ticket is admissible");
-    assert_eq!(earliest_calls.load(Ordering::SeqCst), 1);
+        .expect("first active-window ticket is admissible");
+    assert_eq!(active_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         list_calls.load(Ordering::SeqCst),
         0,
@@ -7438,7 +7709,7 @@ async fn admission_and_status_publication_use_scoped_earliest_query_without_list
     );
 
     services.publish_status_trigger(&first_ticket).await;
-    assert_eq!(earliest_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(active_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         list_calls.load(Ordering::SeqCst),
         0,
@@ -7447,14 +7718,14 @@ async fn admission_and_status_publication_use_scoped_earliest_query_without_list
     assert_eq!(
         sink.triggers().len(),
         1,
-        "earliest ticket trigger published"
+        "active-window ticket trigger published"
     );
 
     let refusal = WorkGate::ensure_ready(&services, &second_ticket)
         .await
-        .expect_err("later ticket must be refused");
+        .expect_err("ticket outside the limit-1 active window must be refused");
     assert!(refusal.contains("out_of_order"), "{refusal}");
-    assert_eq!(earliest_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(active_calls.load(Ordering::SeqCst), 3);
     assert_eq!(
         list_calls.load(Ordering::SeqCst),
         0,
@@ -7488,11 +7759,17 @@ async fn work_gate_admission_persists_opened_session_before_release() {
     let recorded = app
         .services
         .session_store
-        .list_for_ticket(ticket_id)
+        .list_session_records_for_ticket(ticket_id)
         .await
         .expect("list sessions");
     assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].session_id, "admission-opened");
+    assert_eq!(recorded[0].handle.session_id, "admission-opened");
+    assert!(
+        recorded[0]
+            .last_step_at
+            .is_some_and(|at| at > ticket.updated_at),
+        "recording an opened session also claims its step marker under admission"
+    );
     drop(admission);
 
     let refusal = WorkGate::ensure_ready(&app.services, &ticket)
@@ -7573,6 +7850,100 @@ async fn work_gate_refuses_duplicate_ready_gatekeeper_and_implementer_sessions()
         .expect_err("duplicate implementer work must be refused");
     assert!(refusal.contains("step_in_flight"), "{refusal}");
     assert!(refusal.contains("implementer"), "{refusal}");
+}
+
+#[tokio::test]
+async fn admission_claims_reused_session_marker_and_in_flight_uses_marker_not_opened_at() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (_, created) = post(&app, "/api/tickets", json!({"title": "marker reuse"})).await;
+    let ticket_id: unicron_core::TicketId = created["id"].as_str().unwrap().parse().unwrap();
+    let ticket = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    let planner = ActorRole::Planner;
+
+    // A session opened before the last save is reusable; admission claims its
+    // step marker while holding the binding lock.
+    let older = SessionHandle {
+        session_id: "planner-reuse".to_string(),
+        ticket_id,
+        role: planner,
+        model: Some("test/model".to_string()),
+        opened_at: ticket.updated_at - chrono::Duration::seconds(10),
+    };
+    app.services
+        .session_store
+        .record_opened(&older)
+        .await
+        .unwrap();
+    let admission = WorkGate::ensure_ready_for_role(&app.services, &ticket, planner)
+        .await
+        .expect("earliest ticket is admissible");
+    let reusable = admission
+        .reusable_session()
+        .expect("latest open planner session selected");
+    assert_eq!(reusable.handle.session_id, older.session_id);
+    let claimed_marker = reusable
+        .last_step_at
+        .expect("admission returns the claimed marker");
+    assert!(claimed_marker > ticket.updated_at);
+    drop(admission);
+
+    let records = app
+        .services
+        .session_store
+        .list_session_records_for_ticket(ticket_id)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].handle.session_id, older.session_id);
+    assert_eq!(records[0].last_step_at, Some(claimed_marker));
+    assert!(
+        records[0]
+            .last_step_at
+            .is_some_and(|at| at > ticket.updated_at),
+        "the step marker was persisted for the reused session"
+    );
+
+    // A second admission sees the marker after updated_at and refuses the
+    // duplicate even though the session's opened_at is old.
+    let refusal = WorkGate::ensure_ready_for_role(&app.services, &ticket, planner)
+        .await
+        .expect_err("duplicate in-flight admission must be refused");
+    assert!(refusal.contains("step_in_flight"), "{refusal}");
+
+    // On a fresh ticket, a session opened after updated_at but with an older
+    // explicit marker is not in flight: the marker wins over the legacy
+    // opened_at fallback, and admission reuses and re-claims it.
+    let (_, second_created) = post(&app, "/api/tickets", json!({"title": "marker wins"})).await;
+    let second_id: unicron_core::TicketId = second_created["id"].as_str().unwrap().parse().unwrap();
+    let second = app.services.tickets.get(second_id).await.unwrap().unwrap();
+    let opened_late = SessionHandle {
+        session_id: "planner-marker-wins".to_string(),
+        ticket_id: second_id,
+        role: planner,
+        model: Some("test/model".to_string()),
+        opened_at: second.updated_at + chrono::Duration::seconds(1),
+    };
+    app.services
+        .session_store
+        .record_opened(&opened_late)
+        .await
+        .unwrap();
+    let prior_marker = second.updated_at - chrono::Duration::seconds(1);
+    app.services
+        .session_store
+        .mark_step_started(&opened_late.session_id, prior_marker)
+        .await
+        .unwrap();
+    let admission = WorkGate::ensure_ready_for_role(&app.services, &second, planner)
+        .await
+        .expect("an old marker does not hold the trigger despite late opened_at");
+    let reused = admission
+        .reusable_session()
+        .expect("the marker-compatible session is reused");
+    assert_eq!(reused.handle.session_id, opened_late.session_id);
+    assert!(reused.last_step_at.is_some_and(|at| at > second.updated_at));
+    drop(admission);
 }
 
 #[tokio::test]
@@ -7663,7 +8034,10 @@ async fn concurrent_insertions_do_not_reorder_already_admitted_work() {
         .unwrap();
     assert_eq!(session.ticket_id, first_id.to_string());
 
-    let services = app.services.clone();
+    let mut services = app.services.clone();
+    // Single-lane active window: inserted ranks wait behind the admitted
+    // work-order rank 1 ticket.
+    services.active_ticket_limit = 1;
     const EXTRA: u64 = 8;
     let results = futures_util::future::join_all((0..EXTRA).map(|index| {
         let services = services.clone();
@@ -7713,7 +8087,7 @@ async fn concurrent_insertions_do_not_reorder_already_admitted_work() {
 }
 
 #[tokio::test]
-async fn blocked_earliest_ticket_pauses_later_and_resume_wakes_it() {
+async fn blocked_ticket_does_not_pause_later_and_resume_wakes_it() {
     let (_dir, project) = tmp_project();
     let app = test_app(&project);
     let (_, first) = post(&app, "/api/tickets", json!({"title": "first paused work"})).await;
@@ -7731,36 +8105,52 @@ async fn blocked_earliest_ticket_pauses_later_and_resume_wakes_it() {
     services.triggers = Some(sink.clone());
     sink.clear();
 
-    let (status, blocked) = post(
-        &app,
-        &format!("/api/tickets/{first_id}/escalate"),
-        json!({"case": "failing_tests", "reason": "pause the queue", "evidence": []}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{blocked}");
-    assert_eq!(blocked["status"], "blocked");
-
-    // While the earliest ticket is blocked, the later ticket is refused and
-    // reconcile does not dispatch it.
-    let second_ticket = services.tickets.get(second_id).await.unwrap().unwrap();
-    let refusal = WorkGate::ensure_ready(&services, &second_ticket)
+    let blocked = services
+        .escalate(
+            first_id,
+            unicron_core::Escalation::new(
+                unicron_core::EscalationCase::FailingTests,
+                "pause this ticket only",
+            ),
+        )
         .await
-        .expect_err("later ticket must wait for blocked earlier ticket");
-    assert!(refusal.contains("out_of_order"), "{refusal}");
+        .expect("escalate first");
+    assert_eq!(blocked.status, "blocked");
+
+    // Blocked tickets do not occupy active-window slots or stall later work:
+    // the later ticket is admissible and is woken when the slot frees.
+    let second_ticket = services.tickets.get(second_id).await.unwrap().unwrap();
+    WorkGate::ensure_ready(&services, &second_ticket)
+        .await
+        .expect("later ticket stays admissible past a blocked earlier ticket");
+    let triggers = sink.triggers();
+    assert!(
+        triggers
+            .iter()
+            .any(|trigger| trigger.ticket_id == second_id),
+        "blocking the earlier ticket wakes the later active-window ticket: {triggers:?}"
+    );
+
+    // Reconcile also dispatches the later ticket past the blocked one.
+    sink.clear();
+    let mut second_stored = services.tickets.get(second_id).await.unwrap().unwrap();
+    second_stored.updated_at = chrono::Utc::now() - chrono::Duration::seconds(3600);
+    services.tickets.save(&mut second_stored).await.unwrap();
     reconcile_once(&services, std::time::Duration::from_secs(0))
         .await
         .unwrap();
     assert!(
         sink.triggers()
             .iter()
-            .all(|trigger| trigger.ticket_id != second_id),
-        "later ticket must not be dispatched while earliest is blocked: {:?}",
+            .any(|trigger| trigger.ticket_id == second_id),
+        "reconcile dispatches the later ticket past the blocked one: {:?}",
         sink.triggers()
     );
 
-    // Resuming the earliest ticket publishes its resumed status trigger.
+    // Resuming the blocked ticket publishes its resumed status trigger and
+    // both tickets remain in the active window.
     sink.clear();
-    let resumed = services.resume(first_id).await.expect("resume earliest");
+    let resumed = services.resume(first_id).await.expect("resume first");
     assert_eq!(resumed.status, "idea");
     let triggers = sink.triggers();
     assert!(
@@ -7768,17 +8158,16 @@ async fn blocked_earliest_ticket_pauses_later_and_resume_wakes_it() {
             .iter()
             .any(|trigger| trigger.ticket_id == first_id
                 && trigger.status == unicron_core::Status::Idea),
-        "resuming earliest ticket must publish its trigger: {triggers:?}"
+        "resuming the blocked ticket must publish its trigger: {triggers:?}"
     );
     let second_ticket = services.tickets.get(second_id).await.unwrap().unwrap();
-    let refusal = WorkGate::ensure_ready(&services, &second_ticket)
+    WorkGate::ensure_ready(&services, &second_ticket)
         .await
-        .expect_err("later ticket remains out of order after resume");
-    assert!(refusal.contains("out_of_order"), "{refusal}");
+        .expect("both resumed and later tickets fit the active window");
 }
 
 #[tokio::test]
-async fn reconcile_processes_only_earliest_ticket_and_wakes_next_after_done() {
+async fn reconcile_processes_active_window_and_skips_done_after_wake() {
     let (_dir, project) = tmp_project();
     let app = test_app(&project);
     let (_, first) = post(
@@ -7812,13 +8201,14 @@ async fn reconcile_processes_only_earliest_ticket_and_wakes_next_after_done() {
     let triggers = sink.triggers();
     assert_eq!(
         triggers.len(),
-        1,
-        "only earliest ticket may be reconciled: {triggers:?}"
+        2,
+        "both active-window tickets reconcile in work order: {triggers:?}"
     );
     assert_eq!(triggers[0].ticket_id, first_id);
+    assert_eq!(triggers[1].ticket_id, second_id);
 
-    // Finishing the earliest ticket makes the second ticket eligible on the
-    // next reconcile pass.
+    // Finishing the first ticket leaves only the second in the active window
+    // on the next reconcile pass; the Done ticket is skipped.
     let mut first_ticket = services.tickets.get(first_id).await.unwrap().unwrap();
     first_ticket.status = unicron_core::Status::Done;
     services.tickets.save(&mut first_ticket).await.unwrap();
@@ -7833,20 +8223,26 @@ async fn reconcile_processes_only_earliest_ticket_and_wakes_next_after_done() {
     assert_eq!(
         triggers.len(),
         1,
-        "next earliest ticket must wake after done: {triggers:?}"
+        "remaining active-window ticket reconciles after Done: {triggers:?}"
     );
     assert_eq!(triggers[0].ticket_id, second_id);
 }
 
 #[tokio::test]
-async fn done_wake_helper_publishes_next_ordered_ticket_only_when_eligible() {
+async fn done_wake_refills_active_window_without_duplicating_in_flight_work() {
     let (_dir, project) = tmp_project();
     let app = test_app(&project);
     let (_, first) = post(&app, "/api/tickets", json!({"title": "first waker"})).await;
     let (_, second) = post(&app, "/api/tickets", json!({"title": "second waker"})).await;
-    let (_, _third) = post(&app, "/api/tickets", json!({"title": "third waker"})).await;
-    let first_id: unicron_core::TicketId = first["id"].as_str().unwrap().parse().unwrap();
-    let second_id: unicron_core::TicketId = second["id"].as_str().unwrap().parse().unwrap();
+    let (_, third) = post(&app, "/api/tickets", json!({"title": "third waker"})).await;
+    let (_, fourth) = post(&app, "/api/tickets", json!({"title": "fourth waker"})).await;
+    let ids: Vec<unicron_core::TicketId> = [first, second, third, fourth]
+        .iter()
+        .map(|ticket| ticket["id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    let first_id = ids[0];
+    let second_id = ids[1];
+    let fourth_id = ids[3];
 
     let sink = Arc::new(RecordingTriggerSink::default());
     let mut services = app.services.clone();
@@ -7857,7 +8253,7 @@ async fn done_wake_helper_publishes_next_ordered_ticket_only_when_eligible() {
     first_ticket.status = unicron_core::Status::Done;
     services.tickets.save(&mut first_ticket).await.unwrap();
 
-    // Only a Done completed ticket wakes the next one.
+    // Only a Done (or Blocked) completed ticket wakes eligible work.
     let second_ticket = services.tickets.get(second_id).await.unwrap().unwrap();
     assert_eq!(
         services
@@ -7868,44 +8264,33 @@ async fn done_wake_helper_publishes_next_ordered_ticket_only_when_eligible() {
     );
     assert!(
         sink.triggers().is_empty(),
-        "a non-Done ticket must not wake the next ordered ticket"
+        "a non-Done/non-Blocked ticket must not wake work"
     );
 
-    // Done wakes the earliest unfinished ticket in exact work order.
+    // Mark the remaining already-active tickets as in flight with open
+    // sessions; waking after Done must not duplicate their triggers and only
+    // the newly admitted fourth ticket receives a trigger.
+    for id in [ids[1], ids[2]] {
+        services
+            .open_session(id, None, None)
+            .await
+            .expect("open in-flight session");
+    }
     assert_eq!(
         services
             .wake_next_ordered_ticket_after_done(&first_ticket)
             .await
             .unwrap(),
-        Some(second_id)
+        Some(fourth_id)
     );
     let triggers = sink.triggers();
     assert_eq!(triggers.len(), 1, "{triggers:?}");
-    assert_eq!(triggers[0].ticket_id, second_id);
+    assert_eq!(triggers[0].ticket_id, fourth_id);
     assert_eq!(triggers[0].status, unicron_core::Status::Idea);
     assert_eq!(triggers[0].role, Some(ActorRole::Planner));
 
-    // A blocked earliest ticket pauses all later tickets (no wake).
+    // Verify the active binding is respected.
     sink.clear();
-    let mut second_ticket = services.tickets.get(second_id).await.unwrap().unwrap();
-    second_ticket.status = unicron_core::Status::Blocked;
-    services.tickets.save(&mut second_ticket).await.unwrap();
-    assert_eq!(
-        services
-            .wake_next_ordered_ticket_after_done(&first_ticket)
-            .await
-            .unwrap(),
-        None
-    );
-    assert!(
-        sink.triggers().is_empty(),
-        "a blocked earliest ticket pauses later tickets"
-    );
-
-    // Restore eligibility, then verify the active binding is respected.
-    let mut second_ticket = services.tickets.get(second_id).await.unwrap().unwrap();
-    second_ticket.status = unicron_core::Status::Idea;
-    services.tickets.save(&mut second_ticket).await.unwrap();
     let other = tempfile::tempdir().unwrap();
     services.project.set(Some(other.path().to_path_buf()));
     assert_eq!(
@@ -7920,18 +8305,8 @@ async fn done_wake_helper_publishes_next_ordered_ticket_only_when_eligible() {
         "a ticket in an inactive project must not wake its next work"
     );
 
-    services.project.set(Some(project.clone()));
-    assert_eq!(
-        services
-            .wake_next_ordered_ticket_after_done(&first_ticket)
-            .await
-            .unwrap(),
-        Some(second_id)
-    );
-    assert_eq!(sink.triggers().len(), 1);
-
     // Without a trigger sink there is no wake publication.
-    sink.clear();
+    services.project.set(Some(project.clone()));
     let mut no_sink = services.clone();
     no_sink.triggers = None;
     assert_eq!(

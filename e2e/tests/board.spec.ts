@@ -7,6 +7,7 @@
  * through the public API / the UI itself.
  */
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -81,6 +82,18 @@ function seedSwitchableProject(project: string): void {
     path.join(project, "AGENTS.md"),
     "# Project Agents\n\n<!-- CODEGRAPH_START -->\n## CodeGraph\n<!-- CODEGRAPH_END -->\n",
   );
+}
+
+/** Turn an isolated fixture copy into a real git repo with a baseline commit. */
+function seedGitProject(project: string): void {
+  fs.rmSync(path.join(project, ".git"), { recursive: true, force: true });
+  const git = (args: string[]) =>
+    execFileSync("git", args, { cwd: project, stdio: "ignore" });
+  git(["init", "-q"]);
+  git(["config", "user.name", "Unicron E2E"]);
+  git(["config", "user.email", "unicron@example.test"]);
+  git(["add", "-A"]);
+  git(["commit", "-q", "-m", "fixture baseline"]);
 }
 
 const COLUMNS = [
@@ -778,6 +791,57 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
       "child streaming output",
       { timeout: 5000 },
     );
+  });
+
+  test("changed files drill-down loads a file list and side-by-side diff", async ({
+    page,
+  }) => {
+    const project = isolatedProjectDir;
+    expect(project).not.toBeNull();
+    seedGitProject(project!);
+    fs.writeFileSync(
+      path.join(project!, "AGENTS.md"),
+      "# Changed\n\nUpdated line for diff.\n",
+    );
+    fs.writeFileSync(path.join(project!, "notes.txt"), "brand new file\n");
+
+    await gotoHydratedBoard(page);
+    const created = await api("POST", "/api/tickets", {
+      title: "changed files work",
+      change_id: "add-search",
+    });
+    expect(created.status).toBe(201);
+    const { id } = (await created.json()) as { id: string };
+    await expect(cardInColumn(page, id, "proposed")).toBeVisible();
+
+    await card(page, id).locator(".card-title").click();
+    const detail = page.locator(".detail");
+    await expect(detail.getByTestId("changed-files")).toBeVisible();
+    await detail.getByTestId("changed-files-load").click();
+    await expect(detail.getByTestId("changed-file")).toHaveCount(2);
+
+    await detail
+      .getByTestId("changed-file")
+      .filter({ hasText: "AGENTS.md" })
+      .click();
+    const diff = detail.getByTestId("diff-view");
+    await expect(diff).toBeVisible();
+    await expect(diff.locator(".diff-table")).toBeVisible();
+    await expect(
+      diff.getByTestId("diff-line-old").filter({ hasText: "# Project Agents" }),
+    ).toBeVisible();
+    await expect(
+      diff.getByTestId("diff-line-old").filter({ hasText: "Updated line" }),
+    ).toHaveCount(0);
+    await expect(
+      diff.getByTestId("diff-line-new").filter({ hasText: "Updated line" }),
+    ).toBeVisible();
+
+    await detail
+      .getByTestId("changed-file")
+      .filter({ hasText: "notes.txt" })
+      .click();
+    await expect(diff).toContainText("brand new file");
   });
 
   test("a ticket without a proposal shows the missing-proposal state", async ({

@@ -1,9 +1,9 @@
 /**
- * Playwright coverage for the opt-in host shell terminal UI.
+ * Playwright coverage for the host shell terminal UI.
  *
- * The enabled dashboard (`UNICRON_TERMINAL=1`) and the disabled dashboard
- * (empty/unset) are both started by global-setup; `.state.json` carries both
- * ports.
+ * The default-enabled dashboard (`UNICRON_TERMINAL` unset, enabled by default)
+ * and the disabled dashboard (`UNICRON_TERMINAL=0`) are both started by
+ * global-setup; `.state.json` carries both ports.
  */
 
 import { expect, test, type Page } from "@playwright/test";
@@ -364,7 +364,9 @@ test.describe("host shell terminal UI", () => {
     await expect(page.getByTestId("terminal-panel")).toHaveCount(0);
     await expect(page.getByTestId("terminal-mount")).toHaveCount(0);
     await expect(page.locator('[data-terminal-enabled="true"]')).toHaveCount(0);
-    await expect(page.getByRole("button", { name: /Host shell/i })).toHaveCount(0);
+    // The persisted settings toggle ("Host shell opt-out") may still render,
+    // but the terminal launcher button itself must not.
+    await expect(page.getByRole("button", { name: "Host shell", exact: true })).toHaveCount(0);
 
     // The board itself still renders.
     await expect(page.locator(".board-wrap")).toBeVisible();
@@ -383,5 +385,53 @@ test.describe("host shell terminal UI", () => {
     const body = await response.text();
     expect(body.toLowerCase()).toContain("disabled");
     expect(body).toContain("UNICRON_TERMINAL");
+  });
+
+  test("persisted host shell opt-out hides the UI and disables the endpoint until reverted", async ({
+    page,
+  }) => {
+    const hydrated = page.waitForResponse((response) =>
+      response.url().includes("/fn/board"),
+    );
+    await page.goto(enabledUrl());
+    await hydrated;
+
+    const optOut = page.getByTestId("terminal-opt-out-toggle");
+    await expect(optOut).toBeVisible();
+    await expect(optOut).toHaveAttribute("aria-pressed", "false");
+    await expect(page.getByTestId("terminal-toggle")).toBeVisible();
+
+    await optOut.click();
+    await expect(optOut).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("terminal-opt-out-hint")).toContainText(
+      "Effective: disabled",
+    );
+
+    // Reloading shows the server-resolved board: topbar control gone and the
+    // endpoint refuses with the persisted-settings/environment message.
+    const rehydrated = page.waitForResponse((response) =>
+      response.url().includes("/fn/board"),
+    );
+    await page.reload();
+    await rehydrated;
+    await expect(page.getByTestId("terminal-toggle")).toHaveCount(0);
+    await expect(page.getByTestId("host-terminal")).toHaveCount(0);
+    const disabled = await fetch(`${enabledUrl()}/api/terminal`);
+    expect(disabled.status).toBe(404);
+    const disabledBody = await disabled.text();
+    expect(disabledBody.toLowerCase()).toContain("disabled");
+    expect(disabledBody).toContain("UNICRON_TERMINAL");
+
+    // The settings toggle remains available so the operator can re-enable.
+    const revert = page.getByTestId("terminal-opt-out-toggle");
+    await expect(revert).toHaveAttribute("aria-pressed", "true");
+    await revert.click();
+    await expect(revert).toHaveAttribute("aria-pressed", "false");
+    const rehydratedAgain = page.waitForResponse((response) =>
+      response.url().includes("/fn/board"),
+    );
+    await page.reload();
+    await rehydratedAgain;
+    await expect(page.getByTestId("terminal-toggle")).toBeVisible();
   });
 });

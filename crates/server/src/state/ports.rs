@@ -72,6 +72,62 @@ pub trait BoardTickets: Send + Sync {
         })
     }
 
+    /// Lightweight project-scoped active-ticket window: the first `limit`
+    /// unfinished, non-blocked ticket ids in deterministic execution order.
+    /// Defaults to a full list for direct test doubles; the blanket
+    /// implementation below forwards to the core repository's optimized
+    /// project-scoped ordered id query.
+    fn active_unfinished_ticket_ids_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TicketId>, unicron_core::StorageError>> {
+        Box::pin(async move {
+            let mut tickets: Vec<Ticket> = self
+                .list()
+                .await?
+                .into_iter()
+                .filter(|ticket| {
+                    (ticket.project.as_deref() == Some(project)
+                        || (include_unstamped && ticket.project.is_none()))
+                        && !matches!(
+                            ticket.status,
+                            unicron_core::Status::Done | unicron_core::Status::Blocked
+                        )
+                })
+                .collect();
+            tickets.sort_by_key(Ticket::execution_order_key);
+            tickets.truncate(limit);
+            Ok(tickets.into_iter().map(|ticket| ticket.id).collect())
+        })
+    }
+
+    /// Lightweight project-scoped blocked-proposal-approval ticket ids.
+    /// Defaults to a full list for direct test doubles; the blanket
+    /// implementation below forwards to the core repository's optimized query.
+    fn blocked_proposal_approval_ticket_ids_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+    ) -> BoxFuture<'a, Result<Vec<TicketId>, unicron_core::StorageError>> {
+        Box::pin(async move {
+            let tickets = self.list().await?;
+            Ok(tickets
+                .into_iter()
+                .filter(|ticket| {
+                    (ticket.project.as_deref() == Some(project)
+                        || (include_unstamped && ticket.project.is_none()))
+                        && ticket.status == unicron_core::Status::Blocked
+                        && ticket.blocked.as_ref().is_some_and(|blocked| {
+                            blocked.case == unicron_core::EscalationCase::ProposalApproval
+                        })
+                })
+                .map(|ticket| ticket.id)
+                .collect())
+        })
+    }
+
     /// Lightweight project-scoped linked change ids. Defaults to a full list
     /// for direct test doubles; the blanket implementation below forwards to
     /// the core repository's optimized query.
@@ -135,6 +191,38 @@ impl<R: unicron_core::TicketRepository> BoardTickets for R {
     ) -> BoxFuture<'a, Result<Option<Ticket>, unicron_core::StorageError>> {
         Box::pin(async move {
             unicron_core::TicketRepository::earliest_unfinished_ticket_in_project(
+                self,
+                project,
+                include_unstamped,
+            )
+            .await
+        })
+    }
+
+    fn active_unfinished_ticket_ids_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TicketId>, unicron_core::StorageError>> {
+        Box::pin(async move {
+            unicron_core::TicketRepository::active_unfinished_ticket_ids_in_project(
+                self,
+                project,
+                include_unstamped,
+                limit,
+            )
+            .await
+        })
+    }
+
+    fn blocked_proposal_approval_ticket_ids_in_project<'a>(
+        &'a self,
+        project: &'a str,
+        include_unstamped: bool,
+    ) -> BoxFuture<'a, Result<Vec<TicketId>, unicron_core::StorageError>> {
+        Box::pin(async move {
+            unicron_core::TicketRepository::blocked_proposal_approval_ticket_ids_in_project(
                 self,
                 project,
                 include_unstamped,
@@ -341,6 +429,21 @@ pub trait FactoryStateRecords: Send + Sync {
     ) -> BoxFuture<'_, Result<(), unicron_core::StorageError>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Whether the host terminal was opted out in persisted UI settings;
+    /// defaulted off so direct implementors (test doubles) keep compiling.
+    fn get_terminal_opt_out(&self) -> BoxFuture<'_, Result<bool, unicron_core::StorageError>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Persist the host-terminal UI opt-out; defaulted no-op so direct
+    /// implementors keep compiling.
+    fn set_terminal_opt_out(
+        &self,
+        _opt_out: bool,
+    ) -> BoxFuture<'_, Result<(), unicron_core::StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 impl<S: unicron_core::ports::FactoryStateStore> FactoryStateRecords for S {
@@ -368,6 +471,17 @@ impl<S: unicron_core::ports::FactoryStateStore> FactoryStateRecords for S {
         enabled: bool,
     ) -> BoxFuture<'_, Result<(), unicron_core::StorageError>> {
         Box::pin(unicron_core::ports::FactoryStateStore::set_auto_approve_proposals(self, enabled))
+    }
+
+    fn get_terminal_opt_out(&self) -> BoxFuture<'_, Result<bool, unicron_core::StorageError>> {
+        Box::pin(unicron_core::ports::FactoryStateStore::get_terminal_opt_out(self))
+    }
+
+    fn set_terminal_opt_out(
+        &self,
+        opt_out: bool,
+    ) -> BoxFuture<'_, Result<(), unicron_core::StorageError>> {
+        Box::pin(unicron_core::ports::FactoryStateStore::set_terminal_opt_out(self, opt_out))
     }
 }
 

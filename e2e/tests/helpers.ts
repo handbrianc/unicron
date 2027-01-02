@@ -15,7 +15,7 @@ export const e2eDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)),
 /** The state the suite's global setup wrote (the fields vary by profile). */
 export interface E2EState {
   serverPort: number;
-  /** The second dashboard with UNICRON_TERMINAL disabled (local profile only). */
+  /** The second dashboard with UNICRON_TERMINAL=0 disabled (local profile only). */
   disabledServerPort?: number;
   /** The stub OpenCode's published port (local profile only). */
   stubPort?: number;

@@ -93,6 +93,7 @@ async fn migrations_create_the_baseline_schema() {
         "closed_at",
         "closing",
         "closing_phase",
+        "last_step_at",
     ] {
         assert!(
             session_columns.contains(&column.to_string()),
@@ -113,6 +114,20 @@ async fn migrations_create_the_baseline_schema() {
         assert!(
             transcript_columns.contains(&column.to_string()),
             "transcripts.{column} missing"
+        );
+    }
+
+    let factory_state_columns = columns(&pool, "factory_state").await;
+    for column in [
+        "id",
+        "active_project",
+        "auto_approve_proposals",
+        "terminal_opt_out",
+        "updated_at",
+    ] {
+        assert!(
+            factory_state_columns.contains(&column.to_string()),
+            "factory_state.{column} missing"
         );
     }
 

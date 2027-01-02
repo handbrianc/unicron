@@ -8,7 +8,7 @@
 //! intents. A verified proof is the quality gate that promotes candidates to
 //! `idea` tickets.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -212,11 +212,22 @@ pub struct StoredSourceFile {
     pub bytes: Vec<u8>,
 }
 
+fn default_extraction_version() -> u32 {
+    1
+}
+
+/// Current extraction version for new PRD uploads.
+const CURRENT_EXTRACTION_VERSION: u32 = 2;
+
 /// The discovery manifest persisted under
 /// `openspec/prd-discovery/<discovery-id>/manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrdDiscoveryManifest {
     pub discovery_id: String,
+    /// Extraction algorithm version used to produce `document_intents`.
+    /// Legacy manifests without the field default to version 1.
+    #[serde(default = "default_extraction_version")]
+    pub extraction_version: u32,
     pub sources: Vec<SourceDocument>,
     #[serde(default)]
     pub guideline_documents: Vec<String>,
@@ -233,7 +244,54 @@ pub struct PrdDiscoveryManifest {
 pub struct CreatedDiscoveryTicket {
     pub id: String,
     pub title: String,
+    /// Legacy anchor idea id (the first idea of the promoted group).
     pub idea_id: String,
+    /// All idea candidates carried by this ticket when promoted as a group.
+    #[serde(default)]
+    pub idea_ids: Vec<String>,
+    /// Deterministic group id when promoted as a group.
+    #[serde(default)]
+    pub group_id: Option<String>,
+}
+
+impl CreatedDiscoveryTicket {
+    /// Returns all promoted idea ids, falling back to the legacy `idea_id`
+    /// anchor when older tickets carry no `idea_ids` list.
+    pub fn promoted_idea_ids(&self) -> Vec<String> {
+        if self.idea_ids.is_empty() {
+            vec![self.idea_id.clone()]
+        } else {
+            self.idea_ids.clone()
+        }
+    }
+
+    /// True when this ticket represents the given idea candidate.
+    pub fn covers_idea(&self, idea_id: &str) -> bool {
+        if self.idea_ids.is_empty() {
+            self.idea_id == idea_id
+        } else {
+            self.idea_ids.iter().any(|id| id == idea_id)
+        }
+    }
+}
+
+/// Maximum number of atomic ideas merged into one deterministic group.
+pub const MAX_IDEA_GROUP_SIZE: usize = 8;
+
+/// A deterministic promotion group derived from atomic idea candidates.
+/// Grouping never changes the atomic idea partition or Lean proof inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaGroup {
+    pub id: String,
+    pub title: String,
+    pub idea_ids: Vec<String>,
+    pub covers: Vec<String>,
+    pub intents: Vec<String>,
+    pub acceptance: Vec<String>,
+    /// 1-based position of this group in evaluated work order.
+    pub work_order: u32,
+    pub work_stage: String,
+    pub work_rationale: String,
 }
 
 /// The declaration that one source digest was bound into the verified proof.
@@ -3899,6 +3957,643 @@ pub fn extract_tangible_document_intents(
         .collect())
 }
 
+/// Version-2 tangible extraction: filters glossary term definitions,
+/// RFC-2119/meta-language explanations, and reference-only or metadata table
+/// rows before tangible acceptance while retaining concrete implementable
+/// requirements (including requirements that cite RFCs or standards).
+pub fn extract_tangible_document_intents_v2(
+    source_id: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<Vec<DocumentIntent>, PrdError> {
+    let extracted = extract_document_text(filename, bytes)?;
+    let atoms = atomize_blocks_filtered(&extracted.blocks, |statement, table_row| {
+        !is_v2_boilerplate_statement(statement, table_row)
+            && is_tangible_outcome_with_context(statement, table_row)
+    });
+    Ok(atoms
+        .into_iter()
+        .enumerate()
+        .map(|(index, (locator, statement))| DocumentIntent {
+            id: format!("{source_id}-i{}", index + 1),
+            source_id: source_id.to_string(),
+            locator,
+            statement,
+        })
+        .collect())
+}
+
+/// Dispatches tangible intent extraction by stored manifest extraction version.
+/// Version 1 preserves the legacy extraction behavior exactly; version 2 filters
+/// boilerplate definitions and meta-language before tangible acceptance.
+pub fn extract_tangible_document_intents_versioned(
+    source_id: &str,
+    filename: &str,
+    bytes: &[u8],
+    extraction_version: u32,
+) -> Result<Vec<DocumentIntent>, PrdError> {
+    match extraction_version {
+        1 => extract_tangible_document_intents(source_id, filename, bytes),
+        2 => extract_tangible_document_intents_v2(source_id, filename, bytes),
+        version => Err(PrdError::Extraction {
+            filename: filename.to_string(),
+            reason: format!("unsupported PRD extraction version {version}"),
+        }),
+    }
+}
+
+fn table_row_has_requirement_content(statement: &str) -> bool {
+    let cells: Vec<String> = table_raw_cells(statement)
+        .into_iter()
+        .map(|cell| clean_inline_markdown(&cell))
+        .filter(|cell| !cell.is_empty())
+        .collect();
+    if cells.is_empty() {
+        return false;
+    }
+    for cell in &cells {
+        if is_separator_cell(cell)
+            || is_id_or_data_cell(cell)
+            || is_priority_keyword(cell)
+            || is_table_header_cell(cell)
+        {
+            continue;
+        }
+        let cell_words = normalized_words(cell);
+        if cell_words.is_empty() {
+            continue;
+        }
+        if has_normative_modal(&cell_words) || starts_with_explicit_imperative_word(&cell_words) {
+            return true;
+        }
+    }
+    false
+}
+
+fn word_matches_v2_action_root(word: &str, root: &str) -> bool {
+    if word == root {
+        return true;
+    }
+    if root.len() < 3 {
+        return false;
+    }
+    word.strip_prefix(root).is_some_and(|rest| {
+        matches!(
+            rest,
+            "" | "s" | "es" | "d" | "ed" | "e" | "ing" | "y" | "ied" | "ying" | "ure" | "ate"
+        )
+    })
+}
+
+fn matches_v2_explicit_action_word(word: &str) -> bool {
+    CONCRETE_EXACT_ACTION_WORDS.contains(&word)
+        || CONCRETE_ACTION_ROOTS
+            .iter()
+            .any(|root| word_matches_v2_action_root(word, root))
+        || REQUESTED_CONCRETE_PREDICATE_ROOTS
+            .iter()
+            .any(|root| word_matches_v2_action_root(word, root))
+        || ["follow", "comply", "conform", "honor", "honour", "adhere"]
+            .iter()
+            .any(|root| word_matches_v2_action_root(word, root))
+}
+
+fn starts_with_explicit_imperative_word(words: &[String]) -> bool {
+    let first = match words.first().map(String::as_str) {
+        Some("please") => words.get(1).map(String::as_str),
+        other => other,
+    };
+    first.is_some_and(matches_v2_explicit_action_word)
+}
+
+fn is_v2_requirement_verb(word: &str) -> bool {
+    matches_v2_explicit_action_word(word)
+        || is_behavior_root_word(word)
+        || [
+            "follow", "comply", "conform", "honor", "honour", "adhere", "apply", "enforce",
+        ]
+        .iter()
+        .any(|root| word_has_root(word, root))
+}
+
+fn has_v2_requirement_signal(words: &[String]) -> bool {
+    if starts_with_explicit_imperative_word(words) {
+        return true;
+    }
+    for (index, word) in words.iter().enumerate() {
+        if !matches!(
+            word.as_str(),
+            "must" | "shall" | "should" | "may" | "will" | "required"
+        ) {
+            continue;
+        }
+        let mut next = index + 1;
+        while let Some(current) = words.get(next) {
+            if matches!(
+                current.as_str(),
+                "not"
+                    | "never"
+                    | "always"
+                    | "also"
+                    | "only"
+                    | "still"
+                    | "properly"
+                    | "securely"
+                    | "safely"
+                    | "automatically"
+                    | "correctly"
+                    | "consistently"
+                    | "immediately"
+            ) {
+                next += 1;
+                continue;
+            }
+            break;
+        }
+        if words
+            .get(next)
+            .is_some_and(|word| is_v2_requirement_verb(word))
+        {
+            return true;
+        }
+        while let Some(current) = words.get(next) {
+            if matches!(
+                current.as_str(),
+                "be" | "is"
+                    | "are"
+                    | "was"
+                    | "were"
+                    | "have"
+                    | "has"
+                    | "had"
+                    | "do"
+                    | "does"
+                    | "did"
+                    | "remain"
+                    | "stay"
+                    | "become"
+            ) {
+                next += 1;
+                continue;
+            }
+            break;
+        }
+        if words
+            .get(next)
+            .is_some_and(|word| is_v2_requirement_verb(word))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Splits a `Term: definition` or `Term — definition` statement into its label
+/// and definition body, respecting inline-code spans.
+fn split_definition_label(text: &str) -> Option<(String, String)> {
+    let mut in_code = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                let _ = chars.next();
+            }
+            '`' => in_code = !in_code,
+            ':' if !in_code => {
+                let label = text[..index].trim();
+                let rest = text[index + 1..].trim();
+                if !label.is_empty() && !rest.is_empty() {
+                    return Some((label.to_string(), rest.to_string()));
+                }
+            }
+            '—' | '–' if !in_code => {
+                let label = text[..index].trim();
+                let rest = text[index + ch.len_utf8()..].trim();
+                if !label.is_empty() && !rest.is_empty() {
+                    return Some((label.to_string(), rest.to_string()));
+                }
+            }
+            '-' if !in_code => {
+                let prev_space = text[..index]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+                let next = chars.peek().map(|(_, ch)| *ch);
+                let next_space = next.is_some_and(char::is_whitespace);
+                if prev_space && next_space {
+                    let label = text[..index].trim();
+                    let rest = text[index + ch.len_utf8()..].trim();
+                    if !label.is_empty() && !rest.is_empty() {
+                        return Some((label.to_string(), rest.to_string()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn looks_like_term_label(label: &str) -> bool {
+    let cleaned = clean_inline_markdown(label)
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '_' | '[' | ']'))
+        .trim()
+        .trim_end_matches(['.', ':', ';', '!', '?'])
+        .trim()
+        .to_string();
+    let words = normalized_words(&cleaned);
+    !words.is_empty()
+        && words.len() <= 6
+        && cleaned.chars().count() <= 80
+        && cleaned.chars().any(|ch| ch.is_alphabetic())
+        && !cleaned.contains(['.', '!', '?', ';'])
+        && !words.iter().any(|word| {
+            matches!(
+                word.as_str(),
+                "must" | "shall" | "should" | "may" | "will" | "required"
+            )
+        })
+}
+
+fn looks_like_definition_rest(_rest: &str, rest_words: &[String]) -> bool {
+    if rest_words.is_empty() {
+        return false;
+    }
+    if has_normative_modal(rest_words) || starts_with_explicit_imperative_word(rest_words) {
+        return false;
+    }
+    let normalized = rest_words.join(" ");
+    let starts_definition = [
+        "a ",
+        "an ",
+        "the ",
+        "this ",
+        "that ",
+        "these ",
+        "those ",
+        "one ",
+        "any ",
+        "each ",
+        "every ",
+        "single ",
+        "some ",
+        "multiple ",
+        "set of ",
+        "process of ",
+        "act of ",
+        "state of ",
+        "ability to ",
+        "instance of ",
+        "sequence of ",
+        "collection of ",
+        "representation of ",
+        "value that ",
+        "object that ",
+        "component that ",
+        "element that ",
+        "type of ",
+        "kind of ",
+        "part of ",
+        "unit of ",
+        "measure of ",
+        "quantity ",
+        "change in ",
+        "absence of ",
+        "presence of ",
+        "period of ",
+        "duration ",
+        "amount of ",
+        "number of ",
+        "list of ",
+        "map of ",
+        "array of ",
+        "result of ",
+        "effect of ",
+        "purpose of ",
+        "definition of ",
+        "situation ",
+        "condition where ",
+        "condition in which ",
+        "status of ",
+        "to ",
+    ]
+    .iter()
+    .any(|prefix| normalized.starts_with(prefix));
+    if starts_definition {
+        return true;
+    }
+    if rest_words
+        .first()
+        .is_some_and(|word| word.len() > 4 && word.ends_with("ing"))
+    {
+        return true;
+    }
+    let padded = format!(" {normalized} ");
+    [
+        " is ",
+        " are ",
+        " was ",
+        " were ",
+        " refers to ",
+        " means ",
+        " denotes ",
+        " represents ",
+        " describes ",
+        " defined as ",
+        " definition of ",
+        " known as ",
+        " called ",
+    ]
+    .iter()
+    .any(|marker| padded.contains(marker))
+}
+
+fn bold_lead_term_and_rest(statement: &str) -> Option<(String, String)> {
+    let (stripped, _) = strip_list_prefix(statement.trim());
+    let stripped = stripped.trim();
+    for marker in ["**", "__"] {
+        if let Some(rest) = stripped.strip_prefix(marker)
+            && let Some(end) = rest.find(marker)
+        {
+            let label = rest[..end]
+                .trim()
+                .trim_end_matches(['.', ':', ';', '!', '?'])
+                .trim();
+            let remainder = rest[end + marker.len()..].trim();
+            let remainder = remainder
+                .trim_start_matches(['.', ':', '-', '—', '–'])
+                .trim();
+            if !label.is_empty() && !remainder.is_empty() {
+                return Some((label.to_string(), remainder.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn is_glossary_or_definition_statement(statement: &str, cleaned: &str, words: &[String]) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    let normalized = words.join(" ");
+    if !has_normative_modal(words)
+        && (normalized == "glossary"
+            || normalized.starts_with("glossary ")
+            || normalized.starts_with("glossary:")
+            || normalized.starts_with("definitions")
+            || normalized.starts_with("definition ")
+            || normalized.starts_with("definition:")
+            || normalized.starts_with("terminology")
+            || normalized.starts_with("terms and definitions"))
+    {
+        return true;
+    }
+    if let Some((label, rest)) = split_definition_label(cleaned)
+        && looks_like_term_label(&label)
+        && !has_normative_modal(words)
+    {
+        let rest_clean = clean_inline_markdown(&rest);
+        let rest_words = normalized_words(&rest_clean);
+        if looks_like_definition_rest(&rest_clean, &rest_words) {
+            return true;
+        }
+    }
+    if let Some((label, rest)) = bold_lead_term_and_rest(statement)
+        && looks_like_term_label(&label)
+        && !has_normative_modal(words)
+    {
+        let rest_clean = clean_inline_markdown(&rest);
+        let rest_words = normalized_words(&rest_clean);
+        if looks_like_definition_rest(&rest_clean, &rest_words) {
+            return true;
+        }
+    }
+    if (normalized.starts_with("the term ")
+        || normalized.starts_with("a term ")
+        || normalized.starts_with("term "))
+        && [
+            " means ",
+            " refers to ",
+            " is defined as ",
+            " denotes ",
+            " describes ",
+        ]
+        .iter()
+        .any(|marker| format!(" {normalized} ").contains(marker))
+    {
+        return true;
+    }
+    if !has_normative_modal(words) && normalized.contains(" is defined as ") {
+        return true;
+    }
+    false
+}
+
+fn is_reference_or_bibliography_statement(
+    statement: &str,
+    cleaned: &str,
+    words: &[String],
+) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    let normalized = words.join(" ");
+    if !has_normative_modal(words) && !has_v2_requirement_signal(words) {
+        for prefix in [
+            "references",
+            "reference list",
+            "bibliography",
+            "works cited",
+            "further reading",
+            "citations",
+            "external references",
+            "normative references",
+            "informative references",
+            "see also",
+        ] {
+            if normalized == prefix
+                || normalized.starts_with(&format!("{prefix} "))
+                || normalized.starts_with(&format!("{prefix}:"))
+            {
+                return true;
+            }
+        }
+    }
+    let (without_bullet, _) = strip_list_prefix(statement.trim());
+    let without_bullet = without_bullet.trim();
+    if without_bullet.starts_with('[') {
+        if without_bullet.contains("](") {
+            return true;
+        }
+        if let Some(close) = without_bullet.find(']') {
+            let inner = &without_bullet[1..close];
+            if !inner.is_empty()
+                && inner.len() <= 16
+                && inner.chars().all(|ch| ch.is_ascii_alphanumeric())
+                && !has_normative_modal(words)
+                && !has_v2_requirement_signal(words)
+            {
+                return true;
+            }
+        }
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if (lower.contains("http://") || lower.contains("https://") || lower.contains("doi:"))
+        && !has_normative_modal(words)
+        && !has_v2_requirement_signal(words)
+    {
+        return true;
+    }
+    if (normalized.starts_with("rfc ")
+        || normalized.starts_with("bcp ")
+        || normalized.starts_with("w3c ")
+        || normalized.starts_with("ietf "))
+        && !has_normative_modal(words)
+        && !has_v2_requirement_signal(words)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_rfc_or_meta_language_explanation(cleaned: &str, words: &[String]) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    let normalized = words.join(" ");
+    let lower = cleaned.to_ascii_lowercase();
+    let mentions_keyword_rfc = lower.contains("rfc 2119")
+        || lower.contains("rfc2119")
+        || lower.contains("rfc 8174")
+        || lower.contains("rfc8174")
+        || lower.contains("bcp 14")
+        || lower.contains("bcp14");
+    let mut keyword_kinds: HashSet<&str> = HashSet::new();
+    for word in words {
+        match word.as_str() {
+            "must" => {
+                keyword_kinds.insert("must");
+            }
+            "shall" => {
+                keyword_kinds.insert("shall");
+            }
+            "should" => {
+                keyword_kinds.insert("should");
+            }
+            "may" => {
+                keyword_kinds.insert("may");
+            }
+            "required" => {
+                keyword_kinds.insert("required");
+            }
+            "optional" => {
+                keyword_kinds.insert("optional");
+            }
+            "recommended" => {
+                keyword_kinds.insert("recommended");
+            }
+            _ => {}
+        }
+    }
+    let strong_meta = [
+        "key words",
+        "key word",
+        "normative language",
+        "normative keyword",
+        "normative keywords",
+        "normative terminology",
+        "normative terms",
+        "requirement levels",
+        "requirement level",
+        "are to be interpreted",
+        "is to be interpreted",
+        "interpreted as described",
+        "conventions used in this document",
+        "following keywords",
+        "keyword definitions",
+    ]
+    .iter()
+    .any(|phrase| normalized.contains(phrase) || lower.contains(phrase));
+    let weak_meta = [
+        "interpreted",
+        "interpretation",
+        "terminology",
+        "conventions",
+        "keywords",
+        "keyword",
+        "normative",
+        "means",
+        "denote",
+        "denotes",
+        "indicates",
+        "indicate",
+        "as described in rfc",
+        "as defined in rfc",
+        "defined in rfc",
+        "described in rfc",
+    ]
+    .iter()
+    .any(|phrase| normalized.contains(phrase) || lower.contains(phrase));
+    let keyword_count = keyword_kinds.len();
+    let concrete = has_v2_requirement_signal(words);
+    if strong_meta && !concrete {
+        return true;
+    }
+    if mentions_keyword_rfc && (keyword_count >= 2 || weak_meta) && !concrete {
+        return true;
+    }
+    if keyword_count >= 2
+        && (normalized.contains("this document")
+            || normalized.contains("in this document")
+            || normalized.contains("requirement")
+            || normalized.contains("normative"))
+        && weak_meta
+        && !concrete
+    {
+        return true;
+    }
+    if (normalized.contains("must means")
+        || normalized.contains("shall means")
+        || normalized.contains("should means")
+        || normalized.contains("must indicates")
+        || normalized.contains("shall indicates"))
+        && !concrete
+    {
+        return true;
+    }
+    false
+}
+
+fn is_v2_boilerplate_statement(statement: &str, table_row: bool) -> bool {
+    let trimmed = statement.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let cleaned = clean_inline_markdown(trimmed);
+    if cleaned.is_empty() {
+        return true;
+    }
+    let words = normalized_words(&cleaned);
+    if words.is_empty() {
+        return true;
+    }
+    let is_table =
+        table_row || is_markdown_table_row(trimmed) || cleaned.trim_start().starts_with('|');
+    if is_table {
+        if !table_row_has_requirement_content(trimmed) {
+            return true;
+        }
+    } else {
+        if is_glossary_or_definition_statement(trimmed, &cleaned, &words) {
+            return true;
+        }
+        if is_reference_or_bibliography_statement(trimmed, &cleaned, &words) {
+            return true;
+        }
+    }
+    is_rfc_or_meta_language_explanation(&cleaned, &words)
+}
+
 fn markdown_links_to_labels(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -5383,6 +6078,388 @@ pub fn evaluate_work_order(manifest: &PrdDiscoveryManifest) -> Vec<IdeaWorkOrder
         .collect()
 }
 
+const GROUPING_STOPWORDS: &[&str] = &[
+    "a",
+    "an",
+    "and",
+    "or",
+    "of",
+    "to",
+    "in",
+    "for",
+    "on",
+    "by",
+    "with",
+    "from",
+    "as",
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "being",
+    "this",
+    "that",
+    "these",
+    "those",
+    "it",
+    "its",
+    "their",
+    "they",
+    "them",
+    "there",
+    "then",
+    "than",
+    "at",
+    "into",
+    "per",
+    "via",
+    "not",
+    "no",
+    "yes",
+    "if",
+    "when",
+    "while",
+    "where",
+    "which",
+    "who",
+    "whom",
+    "whose",
+    "what",
+    "how",
+    "all",
+    "any",
+    "each",
+    "every",
+    "some",
+    "such",
+    "more",
+    "most",
+    "other",
+    "others",
+    "only",
+    "also",
+    "just",
+    "can",
+    "could",
+    "would",
+    "might",
+    "does",
+    "do",
+    "did",
+    "done",
+    "has",
+    "have",
+    "had",
+    "having",
+    "should",
+    "must",
+    "shall",
+    "may",
+    "will",
+    "required",
+    "require",
+    "requires",
+    "requirement",
+    "requirements",
+    "system",
+    "application",
+    "service",
+    "app",
+    "platform",
+    "feature",
+    "features",
+    "support",
+    "supports",
+    "provide",
+    "provides",
+    "implement",
+    "implements",
+    "implemented",
+    "ensure",
+    "ensures",
+    "allow",
+    "allows",
+    "enable",
+    "enables",
+    "use",
+    "uses",
+    "using",
+    "user",
+    "users",
+    "make",
+    "makes",
+    "made",
+    "new",
+    "within",
+    "without",
+    "under",
+    "over",
+    "between",
+    "across",
+    "above",
+    "below",
+    "after",
+    "before",
+    "during",
+    "through",
+    "against",
+    "about",
+    "please",
+    "acceptance",
+    "criteria",
+    "criterion",
+];
+
+fn grouping_meaningful_tokens(text: &str) -> Vec<String> {
+    let cleaned = clean_inline_markdown(text);
+    let mut tokens: Vec<String> = normalized_words(&cleaned)
+        .into_iter()
+        .filter(|word| {
+            word.len() >= 2
+                && !word.chars().all(|ch| ch.is_ascii_digit())
+                && !GROUPING_STOPWORDS.contains(&word.as_str())
+        })
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+fn strong_meaningful_token_overlap(left: &[String], right: &[String]) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let mut left_index = 0usize;
+    let mut right_index = 0usize;
+    let mut shared = 0usize;
+    while left_index < left.len() && right_index < right.len() {
+        match left[left_index].cmp(&right[right_index]) {
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                left_index += 1;
+                right_index += 1;
+            }
+            std::cmp::Ordering::Less => left_index += 1,
+            std::cmp::Ordering::Greater => right_index += 1,
+        }
+    }
+    if shared < 2 {
+        return false;
+    }
+    let union = left.len() + right.len() - shared;
+    let jaccard = shared * 2 >= union;
+    let min_len = left.len().min(right.len());
+    let containment = shared * 4 >= min_len * 3;
+    jaccard || containment
+}
+
+/// Deterministically groups atomic idea candidates into promotion groups in
+/// evaluated work order. Every manifest idea candidate is assigned to exactly
+/// one group. Ideas merge conservatively only when they share the same work
+/// stage and phase compatibility plus strong shared scope evidence (the same
+/// explicit phase label or high meaningful-token overlap), with a bounded
+/// group size to prevent transitive runaway. Atomic ideas, covers, and Lean
+/// proof inputs are never modified.
+pub fn group_atomic_ideas(manifest: &PrdDiscoveryManifest) -> Vec<IdeaGroup> {
+    let work_order = evaluate_work_order(manifest);
+    let idea_by_id: HashMap<&str, &IdeaCandidate> = manifest
+        .ideas
+        .iter()
+        .map(|idea| (idea.id.as_str(), idea))
+        .collect();
+    struct GroupMember<'a> {
+        idea: &'a IdeaCandidate,
+        work: &'a IdeaWorkOrder,
+        tokens: Vec<String>,
+    }
+    struct GroupBuilder<'a> {
+        anchor: GroupMember<'a>,
+        members: Vec<GroupMember<'a>>,
+    }
+    let mut builders: Vec<GroupBuilder<'_>> = Vec::new();
+    for work in &work_order {
+        let Some(idea) = idea_by_id.get(work.idea_id.as_str()).copied() else {
+            continue;
+        };
+        let tokens = grouping_meaningful_tokens(&format!("{} {}", idea.title, idea.intent));
+        let matched = builders.iter().position(|builder| {
+            if builder.members.len() >= MAX_IDEA_GROUP_SIZE {
+                return false;
+            }
+            if builder.anchor.work.stage != work.stage {
+                return false;
+            }
+            if builder.anchor.work.phase != work.phase {
+                return false;
+            }
+            if work.phase.is_some() {
+                return true;
+            }
+            strong_meaningful_token_overlap(&tokens, &builder.anchor.tokens)
+        });
+        let member = GroupMember { idea, work, tokens };
+        match matched {
+            Some(index) => builders[index].members.push(member),
+            None => {
+                let anchor = GroupMember {
+                    idea: member.idea,
+                    work: member.work,
+                    tokens: member.tokens.clone(),
+                };
+                builders.push(GroupBuilder {
+                    anchor,
+                    members: vec![member],
+                });
+            }
+        }
+    }
+    builders.sort_by_key(|builder| builder.anchor.work.rank);
+    builders
+        .into_iter()
+        .enumerate()
+        .map(|(index, builder)| {
+            let members = &builder.members;
+            let mut covers = Vec::new();
+            let mut seen_covers = HashSet::new();
+            for member in members {
+                for cover in &member.idea.covers {
+                    if seen_covers.insert(cover.as_str()) {
+                        covers.push(cover.clone());
+                    }
+                }
+            }
+            let mut acceptance = Vec::new();
+            let mut seen_acceptance = HashSet::new();
+            for member in members {
+                for item in &member.idea.acceptance {
+                    if seen_acceptance.insert(item.as_str()) {
+                        acceptance.push(item.clone());
+                    }
+                }
+            }
+            IdeaGroup {
+                id: format!("group-{}", index + 1),
+                title: builder.anchor.idea.title.clone(),
+                idea_ids: members
+                    .iter()
+                    .map(|member| member.idea.id.clone())
+                    .collect(),
+                covers,
+                intents: members
+                    .iter()
+                    .map(|member| member.idea.intent.clone())
+                    .collect(),
+                acceptance,
+                work_order: index as u32 + 1,
+                work_stage: builder.anchor.work.stage.clone(),
+                work_rationale: builder.anchor.work.rationale.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Verifies that derived groups partition every atomic idea exactly once and
+/// that group cover sets resolve to known manifest intents matching their
+/// member ideas. Returns descriptive gaps; empty means the grouping is valid.
+pub fn group_coverage_gaps(manifest: &PrdDiscoveryManifest, groups: &[IdeaGroup]) -> Vec<String> {
+    let mut gaps = Vec::new();
+    let idea_by_id: HashMap<&str, &IdeaCandidate> = manifest
+        .ideas
+        .iter()
+        .map(|idea| (idea.id.as_str(), idea))
+        .collect();
+    let intent_ids: HashSet<&str> = manifest
+        .document_intents
+        .iter()
+        .map(|intent| intent.id.as_str())
+        .collect();
+    let mut group_ids = HashSet::new();
+    let mut idea_assignments: HashMap<&str, usize> = HashMap::new();
+    for group in groups {
+        if group.id.trim().is_empty() {
+            gaps.push("a promotion group has an empty id".to_string());
+        } else if !group_ids.insert(group.id.as_str()) {
+            gaps.push(format!("duplicate promotion group id `{}`", group.id));
+        }
+        if group.idea_ids.is_empty() {
+            gaps.push(format!("group `{}` contains no idea ids", group.id));
+        }
+        let mut member_ids = HashSet::new();
+        let mut expected_covers = Vec::new();
+        let mut expected_cover_set = HashSet::new();
+        for idea_id in &group.idea_ids {
+            *idea_assignments.entry(idea_id.as_str()).or_insert(0) += 1;
+            if !member_ids.insert(idea_id.as_str()) {
+                gaps.push(format!(
+                    "group `{}` lists idea `{idea_id}` more than once",
+                    group.id
+                ));
+            }
+            match idea_by_id.get(idea_id.as_str()) {
+                None => gaps.push(format!(
+                    "group `{}` references unknown idea `{idea_id}`",
+                    group.id
+                )),
+                Some(idea) => {
+                    for cover in &idea.covers {
+                        if expected_cover_set.insert(cover.as_str()) {
+                            expected_covers.push(cover.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        let mut group_cover_set = HashSet::new();
+        for cover in &group.covers {
+            if !group_cover_set.insert(cover.as_str()) {
+                gaps.push(format!(
+                    "group `{}` lists covered document intent `{cover}` more than once",
+                    group.id
+                ));
+            }
+            if !intent_ids.contains(cover.as_str()) {
+                gaps.push(format!(
+                    "group `{}` covers unknown document intent `{cover}`",
+                    group.id
+                ));
+            }
+            if !expected_cover_set.contains(cover.as_str()) {
+                gaps.push(format!(
+                    "group `{}` covers document intent `{cover}` that none of its member ideas cover",
+                    group.id
+                ));
+            }
+        }
+        for expected in expected_covers {
+            if !group_cover_set.contains(expected) {
+                gaps.push(format!(
+                    "group `{}` omits covered document intent `{expected}` from its covers",
+                    group.id
+                ));
+            }
+        }
+        if group.covers.is_empty() && !group.idea_ids.is_empty() {
+            gaps.push(format!("group `{}` covers no document intents", group.id));
+        }
+    }
+    for idea in &manifest.ideas {
+        match idea_assignments.get(idea.id.as_str()).copied().unwrap_or(0) {
+            0 => gaps.push(format!(
+                "idea `{}` is not assigned to any promotion group",
+                idea.id
+            )),
+            1 => {}
+            count => gaps.push(format!(
+                "idea `{}` appears in {count} promotion groups (ideas must be assigned exactly once)",
+                idea.id
+            )),
+        }
+    }
+    gaps
+}
+
 /// Drafts atomic idea candidates partitioning the document intents.
 pub fn draft_atomic_ideas(intents: &[DocumentIntent]) -> Vec<IdeaCandidate> {
     let mut groups: Vec<(String, Vec<String>, usize)> = Vec::new();
@@ -5542,6 +6619,176 @@ pub fn source_excerpt_for_idea(
     (!excerpt.trim().is_empty()).then_some(excerpt)
 }
 
+fn truncate_excerpt_line_to_chars(line: &str, max_chars: usize) -> String {
+    if line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let prefix: String = line.chars().take(max_chars - 1).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+fn allocate_group_excerpt_lines(lines: &[String], max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let total_len: usize = lines.iter().map(|line| line.chars().count()).sum();
+    let separators = lines.len().saturating_sub(1);
+    if total_len + separators <= max_chars {
+        return lines.to_vec();
+    }
+    // Each emitted line needs at least one char plus one newline separator.
+    let max_lines = max_chars.div_ceil(2).max(1).min(lines.len());
+    let selected = &lines[..max_lines];
+    let available = max_chars.saturating_sub(max_lines.saturating_sub(1));
+    let base = available / max_lines;
+    let remainder = available % max_lines;
+    selected
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let allocation = base + usize::from(index < remainder);
+            truncate_excerpt_line_to_chars(line, allocation)
+        })
+        .collect()
+}
+
+/// Builds a bounded, deterministic source excerpt covering every document
+/// intent covered by a promotion group's member ideas. The covered intent
+/// lines are apportioned fairly when the bound is tight so every covered
+/// intent remains represented where the bound allows, and nearby context lines
+/// from the same sources fill only the remaining space.
+pub fn source_excerpt_for_group(
+    manifest: &PrdDiscoveryManifest,
+    group: &IdeaGroup,
+    max_chars: usize,
+) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let source_by_id: HashMap<&str, &SourceDocument> = manifest
+        .sources
+        .iter()
+        .map(|source| (source.id.as_str(), source))
+        .collect();
+    let idea_by_id: HashMap<&str, &IdeaCandidate> = manifest
+        .ideas
+        .iter()
+        .map(|idea| (idea.id.as_str(), idea))
+        .collect();
+    let mut covered_ids: Vec<&str> = Vec::new();
+    let mut covered_id_set: HashSet<&str> = HashSet::new();
+    for cover in &group.covers {
+        if covered_id_set.insert(cover.as_str()) {
+            covered_ids.push(cover.as_str());
+        }
+    }
+    for idea_id in &group.idea_ids {
+        if let Some(idea) = idea_by_id.get(idea_id.as_str()) {
+            for cover in &idea.covers {
+                if covered_id_set.insert(cover.as_str()) {
+                    covered_ids.push(cover.as_str());
+                }
+            }
+        }
+    }
+    let render_line = |intent: &DocumentIntent| -> String {
+        let label = match source_by_id.get(intent.source_id.as_str()) {
+            Some(source) => format!("{}:{}", source.filename, intent.locator),
+            None => intent.locator.clone(),
+        };
+        format!("- {label}: {}", normalize_ws(&intent.statement))
+    };
+    let mut covered_lines: Vec<(usize, String)> = Vec::new();
+    let mut seen_lines: HashSet<String> = HashSet::new();
+    let mut covered_indices: Vec<usize> = Vec::new();
+    for (index, intent) in manifest.document_intents.iter().enumerate() {
+        if !covered_id_set.contains(intent.id.as_str()) {
+            continue;
+        }
+        let line = render_line(intent);
+        if !seen_lines.insert(line.clone()) {
+            continue;
+        }
+        covered_lines.push((index, line));
+        covered_indices.push(index);
+    }
+    if covered_lines.is_empty() {
+        return None;
+    }
+    let covered_sources: HashSet<&str> = covered_indices
+        .iter()
+        .map(|index| manifest.document_intents[*index].source_id.as_str())
+        .collect();
+    let mut context_indices: BTreeSet<usize> = BTreeSet::new();
+    for &index in &covered_indices {
+        let start = index.saturating_sub(2);
+        let end = (index + 2).min(manifest.document_intents.len().saturating_sub(1));
+        for candidate in start..=end {
+            if !covered_ids.contains(&manifest.document_intents[candidate].id.as_str()) {
+                context_indices.insert(candidate);
+            }
+        }
+    }
+    let covered_line_strings: Vec<String> =
+        covered_lines.iter().map(|(_, line)| line.clone()).collect();
+    let covered_total: usize = covered_line_strings
+        .iter()
+        .map(|line| line.chars().count())
+        .sum::<usize>()
+        + covered_line_strings.len().saturating_sub(1);
+    if covered_total > max_chars {
+        let selected_count = max_chars.div_ceil(2).max(1).min(covered_lines.len());
+        let selected_lines: Vec<String> = covered_lines
+            .iter()
+            .take(selected_count)
+            .map(|(_, line)| line.clone())
+            .collect();
+        let allocated = allocate_group_excerpt_lines(&selected_lines, max_chars);
+        return Some(allocated.join("\n"));
+    }
+    let mut chosen: Vec<(usize, String)> = covered_lines;
+    let mut used = covered_total;
+    let mut seen_context_lines: HashSet<String> =
+        chosen.iter().map(|(_, line)| line.clone()).collect();
+    for index in context_indices {
+        let intent = &manifest.document_intents[index];
+        if !covered_sources.contains(intent.source_id.as_str()) {
+            continue;
+        }
+        let line = render_line(intent);
+        if !seen_context_lines.insert(line.clone()) {
+            continue;
+        }
+        let separator = usize::from(!chosen.is_empty());
+        let line_len = line.chars().count();
+        if used + separator + line_len <= max_chars {
+            used += separator + line_len;
+            chosen.push((index, line));
+        } else {
+            let remaining = max_chars.saturating_sub(used + separator);
+            if remaining > 1 {
+                let truncated = truncate_excerpt_line_to_chars(&line, remaining);
+                chosen.push((index, truncated));
+            }
+            break;
+        }
+    }
+    chosen.sort_by_key(|(index, _)| *index);
+    let excerpt = chosen
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!excerpt.trim().is_empty()).then_some(excerpt)
+}
+
 /// Resolves the canonical bestpractices guideline documents: the real
 /// sidecar's ids when present, otherwise the canonical volume ids.
 pub fn resolve_guideline_documents(library_document_ids: Option<&[String]>) -> Vec<String> {
@@ -5608,7 +6855,8 @@ pub fn prepare_discovery(
             }
         })?;
         let source_id = source_id_for(index);
-        let intents = extract_tangible_document_intents(&source_id, &file.filename, &file.bytes)?;
+        let intents =
+            extract_tangible_document_intents_v2(&source_id, &file.filename, &file.bytes)?;
         let stored_path = safe_stored_name(index, &file.filename);
         let sha256 = sha256_bytes(&file.bytes);
         let byte_len = file.bytes.len();
@@ -5645,6 +6893,7 @@ pub fn prepare_discovery(
     };
     let manifest = PrdDiscoveryManifest {
         discovery_id: discovery_id.to_string(),
+        extraction_version: CURRENT_EXTRACTION_VERSION,
         sources,
         guideline_documents,
         document_intents,
@@ -6171,9 +7420,13 @@ pub fn validate_sources_and_intents(
                 actual_format.as_str()
             ));
         }
-        let actual_intents =
-            extract_tangible_document_intents(&source.id, &source.filename, &bytes)
-                .map_err(|error| error.to_string())?;
+        let actual_intents = extract_tangible_document_intents_versioned(
+            &source.id,
+            &source.filename,
+            &bytes,
+            manifest.extraction_version,
+        )
+        .map_err(|error| error.to_string())?;
         let manifest_intents: Vec<&DocumentIntent> = manifest
             .document_intents
             .iter()
@@ -7366,6 +8619,7 @@ The service SHALL provide a simple health endpoint.\n";
         assert_eq!(other.covers, vec!["i-d"]);
         let manifest = PrdDiscoveryManifest {
             discovery_id: "prd-dedupe".to_string(),
+            extraction_version: 1,
             sources: vec![SourceDocument {
                 id: "src-01".to_string(),
                 filename: "prd.md".to_string(),
@@ -7581,6 +8835,7 @@ The service SHALL provide a simple health endpoint.\n";
         ];
         let mut manifest = PrdDiscoveryManifest {
             discovery_id: "prd-decimals".to_string(),
+            extraction_version: 1,
             sources: vec![source.clone()],
             guideline_documents: resolve_guideline_documents(None),
             document_intents: intents.clone(),
@@ -7667,6 +8922,7 @@ The service SHALL provide a simple health endpoint.\n";
         };
         let mut manifest = PrdDiscoveryManifest {
             discovery_id: "prd-boundaries".to_string(),
+            extraction_version: 1,
             sources: vec![source.clone()],
             guideline_documents: resolve_guideline_documents(None),
             document_intents: intents.clone(),
@@ -7736,6 +8992,7 @@ The service SHALL provide a simple health endpoint.\n";
         };
         let mut manifest = PrdDiscoveryManifest {
             discovery_id: "prd-symbols".to_string(),
+            extraction_version: 1,
             sources: vec![source.clone()],
             guideline_documents: resolve_guideline_documents(None),
             document_intents: intents.clone(),
@@ -7952,6 +9209,7 @@ The service SHALL provide a simple health endpoint.\n";
         assert_eq!(ideas[0].intent, "The system SHALL accept Markdown.");
         let manifest = PrdDiscoveryManifest {
             discovery_id: "prd-test".to_string(),
+            extraction_version: 1,
             sources: Vec::new(),
             guideline_documents: resolve_guideline_documents(None),
             document_intents: intents,
@@ -8541,6 +9799,7 @@ The service SHALL provide a simple health endpoint.\n";
         ];
         let manifest = PrdDiscoveryManifest {
             discovery_id: "prd-excerpt".to_string(),
+            extraction_version: 1,
             sources: vec![
                 SourceDocument {
                     id: "src-01".to_string(),
@@ -8608,6 +9867,7 @@ The service SHALL provide a simple health endpoint.\n";
         ];
         let manifest = PrdDiscoveryManifest {
             discovery_id: "prd-excerpt-priority".to_string(),
+            extraction_version: 1,
             sources: vec![SourceDocument {
                 id: "src-01".to_string(),
                 filename: "prd.md".to_string(),
@@ -8655,6 +9915,7 @@ The service SHALL provide a simple health endpoint.\n";
         ];
         let manifest = PrdDiscoveryManifest {
             discovery_id: "prd-test".to_string(),
+            extraction_version: 1,
             sources: vec![SourceDocument {
                 id: "src-01".to_string(),
                 filename: "a.md".to_string(),
@@ -9976,6 +11237,7 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
         let ideas = draft_atomic_ideas(&intents);
         let manifest = PrdDiscoveryManifest {
             discovery_id: "prd-order".to_string(),
+            extraction_version: 1,
             sources: vec![SourceDocument {
                 id: "src-01".to_string(),
                 filename: "a.md".to_string(),
@@ -10054,6 +11316,7 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
         let ideas = draft_atomic_ideas(&intents);
         let mut manifest = PrdDiscoveryManifest {
             discovery_id: "prd-order-phase".to_string(),
+            extraction_version: 1,
             sources: vec![SourceDocument {
                 id: "src-01".to_string(),
                 filename: "a.md".to_string(),
@@ -10105,6 +11368,7 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
         assert_eq!(ideas[0].title, "Move player");
         let manifest = PrdDiscoveryManifest {
             discovery_id: "prd-order-separate-priority".to_string(),
+            extraction_version: 1,
             sources: vec![SourceDocument {
                 id: "src-01".to_string(),
                 filename: "a.md".to_string(),
@@ -10267,6 +11531,7 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
         assert_eq!(ideas[0].title, "Pause game");
         let mut manifest = PrdDiscoveryManifest {
             discovery_id: "prd-order-stored-title".to_string(),
+            extraction_version: 1,
             sources: vec![SourceDocument {
                 id: "src-01".to_string(),
                 filename: "a.md".to_string(),
@@ -10395,6 +11660,7 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
         assert_eq!(core_idea.title, "Implement collision rules");
         let manifest = PrdDiscoveryManifest {
             discovery_id: "prd-order-collision-acceptance".to_string(),
+            extraction_version: 1,
             sources: vec![SourceDocument {
                 id: "src-01".to_string(),
                 filename: "a.md".to_string(),
@@ -10462,5 +11728,617 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
         let table_title = make_title(table_statement, 0);
         let (_, table_stage, _, _) = classify_work_stage(&table_title, table_statement);
         assert_eq!(table_stage, WORK_STAGE_VERIFICATION);
+    }
+
+    fn manifest_from_intents(
+        discovery_id: &str,
+        intents: Vec<DocumentIntent>,
+    ) -> PrdDiscoveryManifest {
+        let sha256 = sha256_bytes(b"test-prd");
+        let ideas = draft_atomic_ideas(&intents);
+        PrdDiscoveryManifest {
+            discovery_id: discovery_id.to_string(),
+            extraction_version: 1,
+            sources: vec![SourceDocument {
+                id: "src-01".to_string(),
+                filename: "prd.md".to_string(),
+                stored_path: "sources/01-prd.md".to_string(),
+                format: SourceFormat::Markdown,
+                sha256,
+                byte_len: 8,
+            }],
+            guideline_documents: resolve_guideline_documents(None),
+            document_intents: intents,
+            ideas,
+            proof: None,
+            created_tickets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn grouping_partitions_all_ideas_preserves_covers_intents_and_acceptance() {
+        let intents = vec![
+            intent(
+                "i-foundation",
+                "The system SHALL provide foundation scaffold toolchain and build system.",
+            ),
+            intent(
+                "i-core-a",
+                "The system SHALL implement player movement and collision rules in code.",
+            ),
+            intent(
+                "i-core-b",
+                "The system SHALL implement player movement and collision detection in code.",
+            ),
+            intent(
+                "i-experience",
+                "The system SHALL render visual sprite presentation and audio cues.",
+            ),
+            intent(
+                "i-docs",
+                "The system SHALL provide documentation and a glossary appendix.",
+            ),
+        ];
+        let manifest = manifest_from_intents("prd-group-partition", intents);
+        let groups = group_atomic_ideas(&manifest);
+        assert_eq!(groups, group_atomic_ideas(&manifest));
+        assert!(groups.len() >= 2, "{groups:?}");
+        let gaps = group_coverage_gaps(&manifest, &groups);
+        assert!(gaps.is_empty(), "{gaps:?}");
+
+        let mut assigned: Vec<&str> = groups
+            .iter()
+            .flat_map(|group| group.idea_ids.iter().map(String::as_str))
+            .collect();
+        let mut expected_ideas: Vec<&str> =
+            manifest.ideas.iter().map(|idea| idea.id.as_str()).collect();
+        assigned.sort_unstable();
+        expected_ideas.sort_unstable();
+        assert_eq!(assigned, expected_ideas);
+
+        let idea_by_id: HashMap<&str, &IdeaCandidate> = manifest
+            .ideas
+            .iter()
+            .map(|idea| (idea.id.as_str(), idea))
+            .collect();
+        for (index, group) in groups.iter().enumerate() {
+            assert_eq!(group.id, format!("group-{}", index + 1));
+            assert_eq!(group.work_order as usize, index + 1);
+            assert!(!group.work_stage.is_empty());
+            assert!(!group.work_rationale.is_empty());
+            let members: Vec<&IdeaCandidate> = group
+                .idea_ids
+                .iter()
+                .map(|id| *idea_by_id.get(id.as_str()).unwrap())
+                .collect();
+            assert_eq!(
+                group.intents,
+                members
+                    .iter()
+                    .map(|idea| idea.intent.clone())
+                    .collect::<Vec<_>>()
+            );
+            let mut expected_covers = Vec::new();
+            for member in &members {
+                for cover in &member.covers {
+                    if !expected_covers.contains(cover) {
+                        expected_covers.push(cover.clone());
+                    }
+                }
+            }
+            assert_eq!(group.covers, expected_covers);
+            let mut expected_acceptance = Vec::new();
+            for member in &members {
+                for item in &member.acceptance {
+                    if !expected_acceptance.contains(item) {
+                        expected_acceptance.push(item.clone());
+                    }
+                }
+            }
+            assert_eq!(group.acceptance, expected_acceptance);
+        }
+
+        let related_group = groups
+            .iter()
+            .find(|group| group.covers.iter().any(|cover| cover == "i-core-a"))
+            .unwrap();
+        assert!(related_group.covers.iter().any(|cover| cover == "i-core-b"));
+        assert_eq!(related_group.idea_ids.len(), 2);
+        assert!(
+            related_group
+                .intents
+                .iter()
+                .any(|intent| intent.contains("collision rules"))
+        );
+        assert!(
+            related_group
+                .intents
+                .iter()
+                .any(|intent| intent.contains("collision detection"))
+        );
+        for other in groups.iter().filter(|group| group.id != related_group.id) {
+            assert!(!other.covers.iter().any(|cover| cover == "i-core-a"));
+            assert!(!other.covers.iter().any(|cover| cover == "i-core-b"));
+        }
+    }
+
+    #[test]
+    fn grouping_merges_related_scope_and_same_phase_but_keeps_stages_apart() {
+        let intents = vec![
+            intent(
+                "i-core-a",
+                "The system SHALL implement player movement and collision rules in code.",
+            ),
+            intent(
+                "i-core-b",
+                "The system SHALL implement player movement and collision detection in code.",
+            ),
+            intent(
+                "i-foundation",
+                "The system SHALL provide the foundation scaffold toolchain workspace build system for player movement collision sprite audio.",
+            ),
+            intent(
+                "i-experience",
+                "The system SHALL render visual sprite presentation audio palette overlay for player movement collision foundation.",
+            ),
+            intent(
+                "i-phase3-a",
+                "Phase 3: The system SHALL implement player movement rules.",
+            ),
+            intent(
+                "i-phase3-b",
+                "Phase 3: The system SHALL implement scoring timer mechanics.",
+            ),
+        ];
+        let manifest = manifest_from_intents("prd-group-related", intents);
+        let groups = group_atomic_ideas(&manifest);
+        assert!(group_coverage_gaps(&manifest, &groups).is_empty());
+
+        let group_for = |intent_id: &str| {
+            groups
+                .iter()
+                .find(|group| group.covers.iter().any(|cover| cover == intent_id))
+                .unwrap()
+        };
+        assert_eq!(
+            group_for("i-core-a").id,
+            group_for("i-core-b").id,
+            "related core scope should merge"
+        );
+        assert_ne!(
+            group_for("i-foundation").id,
+            group_for("i-experience").id,
+            "incompatible work stages must stay apart despite token overlap"
+        );
+        assert_eq!(
+            group_for("i-phase3-a").id,
+            group_for("i-phase3-b").id,
+            "same explicit phase label should merge same-stage work"
+        );
+        let phase_group = group_for("i-phase3-a");
+        assert_eq!(phase_group.idea_ids.len(), 2);
+        assert_eq!(phase_group.work_stage, WORK_STAGE_CORE);
+
+        // Existing tests rely on two or three unrelated firm statements remaining
+        // singleton groups.
+        let unrelated = manifest_from_intents(
+            "prd-group-unrelated",
+            vec![
+                intent("u1", "The system SHALL accept Markdown uploads."),
+                intent("u2", "Users MUST see a proof result."),
+                intent("u3", "The system SHALL accept XML documents."),
+            ],
+        );
+        let unrelated_groups = group_atomic_ideas(&unrelated);
+        assert_eq!(unrelated_groups.len(), 3, "{unrelated_groups:?}");
+        assert!(
+            unrelated_groups
+                .iter()
+                .all(|group| group.idea_ids.len() == 1)
+        );
+    }
+
+    #[test]
+    fn grouping_is_deterministic_order_preserving_and_bounded() {
+        let mut intents = Vec::new();
+        for index in 0..10 {
+            let phase = if index < 5 { "Phase 1: " } else { "" };
+            intents.push(intent(
+                &format!("p{index}"),
+                &format!("{phase}The system SHALL implement shared batch pipeline widget component variant {index}."),
+            ));
+        }
+        let manifest = manifest_from_intents("prd-group-cap", intents);
+        let first = group_atomic_ideas(&manifest);
+        let second = group_atomic_ideas(&manifest);
+        assert_eq!(first, second);
+        assert!(
+            first
+                .iter()
+                .all(|group| group.idea_ids.len() <= MAX_IDEA_GROUP_SIZE),
+            "{first:?}"
+        );
+        let mut reversed = manifest.clone();
+        reversed.ideas.reverse();
+        let reordered = group_atomic_ideas(&reversed);
+        assert_eq!(
+            first, reordered,
+            "grouping must follow evaluated work order, not manifest array order"
+        );
+        let order = evaluate_work_order(&manifest);
+        let rank_by_idea: HashMap<&str, u32> = order
+            .iter()
+            .map(|entry| (entry.idea_id.as_str(), entry.rank))
+            .collect();
+        for group in &first {
+            let ranks: Vec<u32> = group
+                .idea_ids
+                .iter()
+                .map(|id| rank_by_idea[id.as_str()])
+                .collect();
+            let mut sorted = ranks.clone();
+            sorted.sort_unstable();
+            assert_eq!(ranks, sorted, "member order must preserve evaluated order");
+        }
+    }
+
+    #[test]
+    fn grouping_stress_partitions_460_ideas_and_preserves_every_cover() {
+        let mut intents = Vec::with_capacity(460);
+        let variants = ["alpha", "beta", "gamma", "delta"];
+        for batch in 0..115 {
+            for (variant, variant_name) in variants.iter().enumerate() {
+                let id = format!("stress-{}", batch * 4 + variant);
+                intents.push(intent(
+                    &id,
+                    &format!(
+                        "The system SHALL implement batch{batch} widget component pipeline variant {variant_name}."
+                    ),
+                ));
+            }
+        }
+        let manifest = manifest_from_intents("prd-group-stress", intents);
+        assert_eq!(manifest.ideas.len(), 460);
+        let groups = group_atomic_ideas(&manifest);
+        assert!(groups.iter().all(|group| !group.idea_ids.is_empty()));
+        assert!(
+            groups
+                .iter()
+                .all(|group| group.idea_ids.len() <= MAX_IDEA_GROUP_SIZE)
+        );
+        assert!(groups.len() >= 460usize.div_ceil(MAX_IDEA_GROUP_SIZE));
+        let gaps = group_coverage_gaps(&manifest, &groups);
+        assert!(gaps.is_empty(), "{gaps:?}");
+        let mut assigned: Vec<&str> = groups
+            .iter()
+            .flat_map(|group| group.idea_ids.iter().map(String::as_str))
+            .collect();
+        let mut expected_ideas: Vec<&str> =
+            manifest.ideas.iter().map(|idea| idea.id.as_str()).collect();
+        assigned.sort_unstable();
+        expected_ideas.sort_unstable();
+        assert_eq!(assigned, expected_ideas);
+        let covered: HashSet<&str> = groups
+            .iter()
+            .flat_map(|group| group.covers.iter().map(String::as_str))
+            .collect();
+        let expected_covers: HashSet<&str> = manifest
+            .document_intents
+            .iter()
+            .map(|intent| intent.id.as_str())
+            .collect();
+        assert_eq!(covered, expected_covers);
+    }
+
+    #[test]
+    fn group_coverage_gaps_reports_missing_duplicate_unknown_and_cover_mismatches() {
+        let manifest = manifest_from_intents(
+            "prd-group-gaps",
+            vec![
+                intent("i1", "The system SHALL accept Markdown uploads."),
+                intent("i2", "Users MUST see a proof result."),
+                intent("i3", "The CLI SHALL export CSV reports."),
+            ],
+        );
+        let mut groups = group_atomic_ideas(&manifest);
+        assert_eq!(groups.len(), 3);
+        assert!(group_coverage_gaps(&manifest, &groups).is_empty());
+        groups[0].covers.push("unknown-intent".to_string());
+        groups[0].idea_ids.push("unknown-idea".to_string());
+        groups.push(IdeaGroup {
+            id: groups[0].id.clone(),
+            title: "Duplicate".to_string(),
+            idea_ids: Vec::new(),
+            covers: Vec::new(),
+            intents: Vec::new(),
+            acceptance: Vec::new(),
+            work_order: 99,
+            work_stage: WORK_STAGE_CORE.to_string(),
+            work_rationale: "duplicate".to_string(),
+        });
+        let duplicated = groups[0].idea_ids[0].clone();
+        groups[1].idea_ids.push(duplicated);
+        groups[2].idea_ids.clear();
+        groups[2].covers.clear();
+        let gaps = group_coverage_gaps(&manifest, &groups).join("\n");
+        assert!(gaps.contains("duplicate promotion group id"), "{gaps}");
+        assert!(gaps.contains("contains no idea ids"), "{gaps}");
+        assert!(gaps.contains("unknown-idea"), "{gaps}");
+        assert!(gaps.contains("unknown document intent"), "{gaps}");
+        assert!(
+            gaps.contains("is not assigned to any promotion group"),
+            "{gaps}"
+        );
+        assert!(gaps.contains("appears in 2 promotion groups"), "{gaps}");
+    }
+
+    #[test]
+    fn group_source_excerpt_covers_all_member_intents_and_is_bounded() {
+        let mut other = intent("src-02-i1", "Users SHALL export reports.");
+        other.source_id = "src-02".to_string();
+        let intents = vec![
+            intent("src-01-i1", "Users SHALL sign in with cookies."),
+            intent("src-01-i2", "Admins MUST audit login attempts."),
+            intent("src-01-i3", "Users SHALL sign out safely."),
+            other,
+        ];
+        let mut manifest = manifest_from_intents("prd-group-excerpt", intents);
+        manifest.sources.push(SourceDocument {
+            id: "src-02".to_string(),
+            filename: "other.md".to_string(),
+            stored_path: "sources/02-other.md".to_string(),
+            format: SourceFormat::Markdown,
+            sha256: "y".to_string(),
+            byte_len: 1,
+        });
+        let ideas = draft_atomic_ideas(&manifest.document_intents);
+        manifest.ideas = ideas;
+        let groups = group_atomic_ideas(&manifest);
+        let group = &groups[0];
+        let excerpt = source_excerpt_for_group(&manifest, group, 500).expect("excerpt");
+        assert!(excerpt.chars().count() <= 500, "{excerpt}");
+        assert_eq!(
+            excerpt,
+            source_excerpt_for_group(&manifest, group, 500).expect("deterministic")
+        );
+        for cover in &group.covers {
+            let statement = &manifest
+                .document_intents
+                .iter()
+                .find(|intent| &intent.id == cover)
+                .unwrap()
+                .statement;
+            assert!(
+                excerpt.contains(statement),
+                "missing {statement}: {excerpt}"
+            );
+        }
+        assert!(excerpt.contains("prd.md:"), "{excerpt}");
+
+        let bounded = source_excerpt_for_group(&manifest, group, 60).expect("bounded");
+        assert!(bounded.chars().count() <= 60, "{}", bounded.chars().count());
+        assert!(!bounded.is_empty());
+
+        let multi_member = IdeaGroup {
+            id: "group-multi".to_string(),
+            title: "Multi".to_string(),
+            idea_ids: manifest.ideas.iter().map(|idea| idea.id.clone()).collect(),
+            covers: manifest
+                .document_intents
+                .iter()
+                .map(|intent| intent.id.clone())
+                .collect(),
+            intents: manifest
+                .document_intents
+                .iter()
+                .map(|intent| intent.statement.clone())
+                .collect(),
+            acceptance: Vec::new(),
+            work_order: 1,
+            work_stage: WORK_STAGE_CORE.to_string(),
+            work_rationale: "test".to_string(),
+        };
+        let multi = source_excerpt_for_group(&manifest, &multi_member, 1_200).expect("multi");
+        assert!(multi.chars().count() <= 1_200);
+        for intent in &manifest.document_intents {
+            assert!(
+                multi.contains(&intent.statement),
+                "missing {} in {multi}",
+                intent.statement
+            );
+        }
+        let tight = source_excerpt_for_group(&manifest, &multi_member, 120).expect("tight");
+        assert!(tight.chars().count() <= 120, "{}", tight.chars().count());
+        assert!(tight.lines().count() >= 2, "{tight}");
+    }
+
+    #[test]
+    fn extraction_v2_filters_glossary_rfc_and_reference_boilerplate() {
+        let md = b"# Product Requirements\n\n\
+## Glossary\n\n\
+- **Movement**: The act of changing position each tick.\n\
+- **Tick** \xe2\x80\x94 A single simulation update step.\n\
+- **Ghost state.** chasing the player through the maze.\n\n\
+## Conventions\n\n\
+The key words \"MUST\", \"MUST NOT\", \"SHALL\", \"SHALL NOT\", \"SHOULD\", \"SHOULD NOT\", \"MAY\", and \"OPTIONAL\" in this document are to be interpreted as described in RFC 2119.\n\n\
+## Requirements\n\n\
+- The system SHALL implement player movement and collision rules in code.\n\
+- The parser MUST accept RFC 3339 timestamps.\n\
+- The service MUST comply with RFC 9110 HTTP semantics.\n\
+- The CLI MUST implement RFC 2119 keyword handling.\n\n\
+## References\n\n\
+- [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119)\n\n\
+| Ref | Citation | Notes |\n\
+| --- | --- | --- |\n\
+| REF-01 | RFC 2119 | Key words for Requirement Levels |\n\n\
+| Term | Definition | Priority |\n\
+| --- | --- | --- |\n\
+| Movement | The act of changing position. | MUST |\n";
+
+        let legacy = extract_tangible_document_intents("src-01", "prd.md", md).unwrap();
+        let legacy_statements: Vec<&str> = legacy
+            .iter()
+            .map(|intent| intent.statement.as_str())
+            .collect();
+        assert!(
+            legacy_statements
+                .iter()
+                .any(|statement| statement.contains("Movement")),
+            "{legacy:?}"
+        );
+        assert!(
+            legacy_statements
+                .iter()
+                .any(|statement| statement.contains("interpreted as described in RFC 2119")),
+            "{legacy:?}"
+        );
+
+        let prepped = prepare_discovery(
+            "prd-v2",
+            vec![PrdFile {
+                filename: "prd.md".to_string(),
+                bytes: md.to_vec(),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            prepped.manifest.extraction_version,
+            CURRENT_EXTRACTION_VERSION
+        );
+        let statements: Vec<&str> = prepped
+            .manifest
+            .document_intents
+            .iter()
+            .map(|intent| intent.statement.as_str())
+            .collect();
+        assert!(
+            !statements
+                .iter()
+                .any(|statement| statement.contains("Movement")),
+            "{statements:?}"
+        );
+        assert!(
+            !statements
+                .iter()
+                .any(|statement| statement.contains("key words")),
+            "{statements:?}"
+        );
+        assert!(
+            !statements
+                .iter()
+                .any(|statement| statement.contains("REF-01")),
+            "{statements:?}"
+        );
+        assert!(
+            !statements
+                .iter()
+                .any(|statement| statement.contains("simulation update")),
+            "{statements:?}"
+        );
+        assert!(
+            !statements
+                .iter()
+                .any(|statement| statement.contains("chasing")),
+            "{statements:?}"
+        );
+        assert_eq!(statements.len(), 4, "{statements:?}");
+        for required in [
+            "The system SHALL implement player movement and collision rules in code.",
+            "The parser MUST accept RFC 3339 timestamps.",
+            "The service MUST comply with RFC 9110 HTTP semantics.",
+            "The CLI MUST implement RFC 2119 keyword handling.",
+        ] {
+            assert!(
+                statements
+                    .iter()
+                    .any(|statement| statement.contains(required)),
+                "missing concrete requirement {required}: {statements:?}"
+            );
+        }
+        let v2 = extract_tangible_document_intents_v2("src-01", "prd.md", md).unwrap();
+        assert_eq!(v2, prepped.manifest.document_intents);
+
+        let root = tempfile::tempdir().unwrap();
+        for stored in &prepped.source_files {
+            write_discovery_source(root.path(), "prd-v2", &stored.stored_path, &stored.bytes)
+                .unwrap();
+        }
+        write_manifest(root.path(), &prepped.manifest).unwrap();
+        let (_, recomputed) =
+            validate_sources_and_intents(root.path(), "prd-v2", &prepped.manifest).unwrap();
+        assert_eq!(recomputed, prepped.manifest.document_intents);
+        let result = verify_prd_discovery_structure(root.path(), "prd-v2");
+        assert!(result.verified, "{:?}", result.error);
+
+        // A v2 manifest must not silently validate against legacy v1 extraction.
+        let mut mislabeled = prepped.manifest.clone();
+        mislabeled.extraction_version = 1;
+        assert!(validate_sources_and_intents(root.path(), "prd-v2", &mislabeled).is_err());
+
+        let legacy_ideas = draft_atomic_ideas(&legacy);
+        let legacy_manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-v1-legacy".to_string(),
+            extraction_version: 1,
+            sources: vec![SourceDocument {
+                id: "src-01".to_string(),
+                filename: "prd.md".to_string(),
+                stored_path: "sources/01-prd.md".to_string(),
+                format: SourceFormat::Markdown,
+                sha256: sha256_bytes(md),
+                byte_len: md.len(),
+            }],
+            guideline_documents: resolve_guideline_documents(None),
+            document_intents: legacy.clone(),
+            ideas: legacy_ideas,
+            proof: None,
+            created_tickets: Vec::new(),
+        };
+        write_discovery_source(root.path(), "prd-v1-legacy", "sources/01-prd.md", md).unwrap();
+        write_manifest(root.path(), &legacy_manifest).unwrap();
+        let (_, legacy_recomputed) =
+            validate_sources_and_intents(root.path(), "prd-v1-legacy", &legacy_manifest).unwrap();
+        assert_eq!(legacy_recomputed, legacy);
+        let legacy_result = verify_prd_discovery_structure(root.path(), "prd-v1-legacy");
+        assert!(legacy_result.verified, "{:?}", legacy_result.error);
+        assert_eq!(
+            extract_tangible_document_intents_versioned("src-01", "prd.md", md, 1).unwrap(),
+            legacy
+        );
+        assert!(extract_tangible_document_intents_versioned("src-01", "prd.md", md, 3).is_err());
+    }
+
+    #[test]
+    fn created_discovery_ticket_serde_defaults_and_legacy_helper() {
+        let legacy: CreatedDiscoveryTicket = serde_json::from_value(serde_json::json!({
+            "id": "T-1",
+            "title": "Legacy ticket",
+            "idea_id": "idea-2"
+        }))
+        .unwrap();
+        assert!(legacy.idea_ids.is_empty());
+        assert_eq!(legacy.group_id, None);
+        assert_eq!(legacy.promoted_idea_ids(), vec!["idea-2".to_string()]);
+        assert!(legacy.covers_idea("idea-2"));
+        assert!(!legacy.covers_idea("idea-1"));
+
+        let grouped: CreatedDiscoveryTicket = serde_json::from_value(serde_json::json!({
+            "id": "T-2",
+            "title": "Grouped ticket",
+            "idea_id": "idea-1",
+            "idea_ids": ["idea-1", "idea-3"],
+            "group_id": "group-7"
+        }))
+        .unwrap();
+        assert_eq!(grouped.group_id.as_deref(), Some("group-7"));
+        assert_eq!(
+            grouped.promoted_idea_ids(),
+            vec!["idea-1".to_string(), "idea-3".to_string()]
+        );
+        assert!(grouped.covers_idea("idea-3"));
+        assert!(!grouped.covers_idea("idea-2"));
+        let roundtrip: CreatedDiscoveryTicket =
+            serde_json::from_str(&serde_json::to_string(&grouped).unwrap()).unwrap();
+        assert_eq!(roundtrip, grouped);
     }
 }

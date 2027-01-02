@@ -24,18 +24,19 @@ use unicron_server::state::AppServices;
 
 type TestSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-fn services(terminal_enabled: bool) -> AppServices {
+/// Build in-memory services with an explicit `UNICRON_TERMINAL` override
+/// captured in the config (`None` = unset/blank, so the persisted UI opt-out
+/// and default-enabled state apply). No process environment is mutated.
+fn services(terminal_env_override: Option<bool>) -> AppServices {
     let config = Config {
         endpoints: unicron_config::EndpointsConfig {
             opencode: Some("http://127.0.0.1:1".to_string()),
             ..Default::default()
         },
+        resolved_terminal_env_override: terminal_env_override,
         ..Config::default()
     };
-    let mut services = AppServices::in_memory(&config, None).expect("in-memory services");
-    // Toggle the gate directly instead of mutating the process environment.
-    services.terminal_enabled = terminal_enabled;
-    services
+    AppServices::in_memory(&config, None).expect("in-memory services")
 }
 
 async fn spawn_router(services: AppServices) -> SocketAddr {
@@ -152,7 +153,8 @@ async fn read_exit_and_close(socket: &mut TestSocket) -> Value {
 
 #[tokio::test]
 async fn disabled_terminal_refuses_plain_get_and_upgrade() {
-    let addr = spawn_router(services(false)).await;
+    // Explicit environment disable wins over the default-enabled state.
+    let addr = spawn_router(services(Some(false))).await;
 
     let response = reqwest::Client::new()
         .get(format!("http://{addr}/api/terminal"))
@@ -162,7 +164,12 @@ async fn disabled_terminal_refuses_plain_get_and_upgrade() {
     assert_eq!(response.status().as_u16(), 404);
     let body = response.text().await.unwrap();
     assert!(body.contains("UNICRON_TERMINAL"), "{body}");
-    assert!(body.to_ascii_lowercase().contains("disabled"), "{body}");
+    let lowered = body.to_ascii_lowercase();
+    assert!(lowered.contains("disabled"), "{body}");
+    assert!(
+        lowered.contains("persisted") && lowered.contains("environment"),
+        "disabled refusal mentions persisted settings/environment opt-out: {body}"
+    );
 
     // A WebSocket upgrade request (even without an Origin header) must still
     // hit the disabled refusal first, not the same-origin gate or an upgrade.
@@ -187,8 +194,234 @@ async fn disabled_terminal_refuses_plain_get_and_upgrade() {
 }
 
 #[tokio::test]
+async fn terminal_is_default_enabled_without_environment_override() {
+    let addr = spawn_router(services(None)).await;
+
+    let board: Value = reqwest::Client::new()
+        .get(format!("http://{addr}/api/board"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(board["terminal_enabled"], true, "{board}");
+    assert_eq!(board["terminal_opt_out"], false, "{board}");
+    assert!(board["terminal_env_override"].is_null(), "{board}");
+
+    let settings: Value = reqwest::Client::new()
+        .get(format!("http://{addr}/api/settings"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settings["terminal_enabled"], true, "{settings}");
+    assert_eq!(settings["terminal_opt_out"], false, "{settings}");
+    assert!(settings["terminal_env_override"].is_null(), "{settings}");
+
+    // Default-enabled endpoint accepts a same-origin upgrade.
+    let mut socket = connect_same_origin(addr).await;
+    send_input(&mut socket, "exit 0\n").await;
+    let notice = read_exit_and_close(&mut socket).await;
+    assert_eq!(notice["type"], "exit");
+    assert_eq!(notice["code"], 0);
+}
+
+#[tokio::test]
+async fn persisted_ui_opt_out_disables_endpoint_immediately_and_toggling_back_reenables() {
+    let addr = spawn_router(services(None)).await;
+    let client = reqwest::Client::new();
+
+    // Persist the opt-out through the settings API.
+    let response = client
+        .post(format!("http://{addr}/api/settings"))
+        .json(&serde_json::json!({"terminal_opt_out": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let settings: Value = response.json().await.unwrap();
+    assert_eq!(settings["terminal_opt_out"], true, "{settings}");
+    assert_eq!(settings["terminal_enabled"], false, "{settings}");
+    assert!(settings["terminal_env_override"].is_null(), "{settings}");
+
+    // Board payload (the UI gate) and endpoint both disable immediately.
+    let board: Value = client
+        .get(format!("http://{addr}/api/board"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(board["terminal_enabled"], false, "{board}");
+    assert_eq!(board["terminal_opt_out"], true, "{board}");
+
+    let response = client
+        .get(format!("http://{addr}/api/terminal"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 404);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("UNICRON_TERMINAL"), "{body}");
+    assert!(body.to_ascii_lowercase().contains("disabled"), "{body}");
+
+    let request = format!("ws://{addr}/api/terminal")
+        .into_client_request()
+        .unwrap();
+    let error = tokio_tungstenite::connect_async(request)
+        .await
+        .expect_err("persisted opt-out refuses the upgrade");
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            assert_eq!(response.status().as_u16(), 404);
+        }
+        other => panic!("expected an HTTP 404 refusal, got {other:?}"),
+    }
+
+    // Toggling the opt-out back off re-enables the endpoint immediately.
+    let response = client
+        .post(format!("http://{addr}/api/settings"))
+        .json(&serde_json::json!({"terminal_opt_out": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let settings: Value = response.json().await.unwrap();
+    assert_eq!(settings["terminal_opt_out"], false, "{settings}");
+    assert_eq!(settings["terminal_enabled"], true, "{settings}");
+
+    let mut socket = connect_same_origin(addr).await;
+    send_input(&mut socket, "exit 0\n").await;
+    let notice = read_exit_and_close(&mut socket).await;
+    assert_eq!(notice["type"], "exit");
+    assert_eq!(notice["code"], 0);
+}
+
+#[tokio::test]
+async fn explicit_env_false_forces_terminal_off_despite_persisted_state() {
+    let addr = spawn_router(services(Some(false))).await;
+    let client = reqwest::Client::new();
+
+    // Even an explicit attempt to keep the persisted opt-out off cannot turn
+    // the terminal on while UNICRON_TERMINAL explicitly disables it.
+    for opt_out in [false, true] {
+        let response = client
+            .post(format!("http://{addr}/api/settings"))
+            .json(&serde_json::json!({"terminal_opt_out": opt_out}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let settings: Value = response.json().await.unwrap();
+        assert_eq!(settings["terminal_opt_out"], opt_out, "{settings}");
+        assert_eq!(settings["terminal_enabled"], false, "{settings}");
+        assert_eq!(settings["terminal_env_override"], false, "{settings}");
+    }
+
+    let board: Value = client
+        .get(format!("http://{addr}/api/board"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(board["terminal_enabled"], false, "{board}");
+    assert_eq!(board["terminal_opt_out"], true, "{board}");
+    assert_eq!(board["terminal_env_override"], false, "{board}");
+
+    let response = client
+        .get(format!("http://{addr}/api/terminal"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 404);
+}
+
+#[tokio::test]
+async fn explicit_env_true_forces_terminal_on_despite_persisted_opt_out() {
+    let addr = spawn_router(services(Some(true))).await;
+    let client = reqwest::Client::new();
+
+    // Persist the UI opt-out true; the explicit environment enable still wins.
+    let response = client
+        .post(format!("http://{addr}/api/settings"))
+        .json(&serde_json::json!({"terminal_opt_out": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let settings: Value = response.json().await.unwrap();
+    assert_eq!(settings["terminal_opt_out"], true, "{settings}");
+    assert_eq!(settings["terminal_enabled"], true, "{settings}");
+    assert_eq!(settings["terminal_env_override"], true, "{settings}");
+
+    let board: Value = client
+        .get(format!("http://{addr}/api/board"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(board["terminal_enabled"], true, "{board}");
+    assert_eq!(board["terminal_opt_out"], true, "{board}");
+    assert_eq!(board["terminal_env_override"], true, "{board}");
+
+    let mut socket = connect_same_origin(addr).await;
+    send_input(&mut socket, "exit 0\n").await;
+    let notice = read_exit_and_close(&mut socket).await;
+    assert_eq!(notice["type"], "exit");
+    assert_eq!(notice["code"], 0);
+}
+
+#[tokio::test]
+async fn partial_settings_post_preserves_each_other_setting() {
+    let addr = spawn_router(services(None)).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("http://{addr}/api/settings"))
+        .json(&serde_json::json!({"terminal_opt_out": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+
+    // A legacy auto-approve-only POST must not reset the persisted opt-out.
+    let response = client
+        .post(format!("http://{addr}/api/settings"))
+        .json(&serde_json::json!({"auto_approve_proposals": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let settings: Value = response.json().await.unwrap();
+    assert_eq!(settings["auto_approve_proposals"], true, "{settings}");
+    assert_eq!(settings["terminal_opt_out"], true, "{settings}");
+    assert_eq!(settings["terminal_enabled"], false, "{settings}");
+
+    // And an opt-out-only POST must not reset auto-approval.
+    let response = client
+        .post(format!("http://{addr}/api/settings"))
+        .json(&serde_json::json!({"terminal_opt_out": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let settings: Value = response.json().await.unwrap();
+    assert_eq!(settings["auto_approve_proposals"], true, "{settings}");
+    assert_eq!(settings["terminal_opt_out"], false, "{settings}");
+    assert_eq!(settings["terminal_enabled"], true, "{settings}");
+}
+
+#[tokio::test]
 async fn missing_malformed_and_cross_origin_upgrades_are_refused() {
-    let addr = spawn_router(services(true)).await;
+    let addr = spawn_router(services(None)).await;
 
     for origin in [None, Some("http://evil.example"), Some("null")] {
         let mut request = format!("ws://{addr}/api/terminal")
@@ -223,7 +456,7 @@ async fn missing_malformed_and_cross_origin_upgrades_are_refused() {
 
 #[tokio::test]
 async fn untrusted_matching_host_and_origin_are_refused_unless_configured() {
-    let addr = spawn_router(services(true)).await;
+    let addr = spawn_router(services(None)).await;
 
     for host in [
         "evil.example",
@@ -262,7 +495,7 @@ async fn untrusted_matching_host_and_origin_are_refused_unless_configured() {
     }
 
     // The allowlist is server-configured, independent of request headers.
-    let mut configured = services(true);
+    let mut configured = services(None);
     configured
         .terminal_allowed_hosts
         .push("dashboard.example".to_string());
@@ -287,7 +520,7 @@ async fn untrusted_matching_host_and_origin_are_refused_unless_configured() {
 
 #[tokio::test]
 async fn enabled_same_origin_websocket_runs_bash_with_env_binary_output_and_resize() {
-    let addr = spawn_router(services(true)).await;
+    let addr = spawn_router(services(None)).await;
     let mut socket = connect_same_origin(addr).await;
 
     // Compose the marker in the shell command so PTY input echo cannot contain
@@ -371,7 +604,7 @@ async fn enabled_same_origin_websocket_runs_bash_with_env_binary_output_and_resi
 
 #[tokio::test]
 async fn shell_exit_sends_exit_notice_and_closes() {
-    let addr = spawn_router(services(true)).await;
+    let addr = spawn_router(services(None)).await;
     let mut socket = connect_same_origin(addr).await;
     send_input(&mut socket, "exit 7\n").await;
     let notice = read_exit_and_close(&mut socket).await;
@@ -382,7 +615,7 @@ async fn shell_exit_sends_exit_notice_and_closes() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn closing_websocket_terminates_and_reaps_the_shell() {
-    let addr = spawn_router(services(true)).await;
+    let addr = spawn_router(services(None)).await;
     let mut socket = connect_same_origin(addr).await;
 
     // Ask the shell to print its own PID without that literal appearing in
@@ -439,7 +672,7 @@ async fn closing_websocket_terminates_and_reaps_the_shell() {
 async fn large_output_backpressures_on_ack_and_resumes_losslessly() {
     // Server cap for unacknowledged output (MAX_UNACKED_OUTPUT in terminal.rs).
     const UNACKED_CAP: usize = 1024 * 1024;
-    let addr = spawn_router(services(true)).await;
+    let addr = spawn_router(services(None)).await;
     let mut socket = connect_same_origin(addr).await;
 
     // Emit ~1.5 MiB then a marker; compose the marker so command echo does not
@@ -542,7 +775,7 @@ fn parse_pid(output: &[u8]) -> Option<u32> {
 
 #[tokio::test]
 async fn terminal_assets_are_served_locally_with_correct_content_types() {
-    let addr = spawn_router(services(false)).await;
+    let addr = spawn_router(services(None)).await;
     let client = reqwest::Client::new();
 
     for (path, expected_content_type, non_empty) in [

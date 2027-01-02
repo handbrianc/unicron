@@ -96,7 +96,8 @@ fn test_app(project: &Path) -> TestApp {
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         prd_proof_verifier: Some(Arc::new(unicron_server::prd::StructuralPrdProofVerifier)),
         best_practices_library: None,
-        terminal_enabled: false,
+        active_ticket_limit: 3,
+        terminal_env_override: None,
         terminal_allowed_hosts: Vec::new(),
         host_tools: Arc::new(unicron_server::hosttools::DirectHostToolBackend::new()),
     };
@@ -253,7 +254,15 @@ async fn settings_default_false_and_post_persists_the_toggle() {
 
     let (status, settings) = get(&app, "/api/settings").await;
     assert_eq!(status, StatusCode::OK, "{settings}");
-    assert_eq!(settings, json!({"auto_approve_proposals": false}));
+    assert_eq!(
+        settings,
+        json!({
+            "auto_approve_proposals": false,
+            "terminal_enabled": true,
+            "terminal_opt_out": false,
+            "terminal_env_override": null
+        })
+    );
 
     let (status, board) = get(&app, "/api/board").await;
     assert_eq!(status, StatusCode::OK, "{board}");

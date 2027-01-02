@@ -36,31 +36,50 @@ fn non_loopback_binds_warn_they_are_unauthenticated() {
 }
 
 #[test]
-fn enabled_terminal_on_loopback_binds_needs_no_exposure_warning() {
+fn terminal_exposure_warning_needs_no_warning_on_loopback_binds() {
     for bind in ["127.0.0.1:8080", "127.0.0.1:0", "[::1]:9000"] {
         let addr: SocketAddr = bind.parse().unwrap();
-        assert!(
-            terminal_exposure_warning(&addr, true).is_none(),
-            "{bind} warned"
-        );
-        assert!(terminal_exposure_warning(&addr, false).is_none());
+        for override_value in [None, Some(true), Some(false)] {
+            assert!(
+                terminal_exposure_warning(&addr, override_value).is_none(),
+                "{bind} warned for {override_value:?}"
+            );
+        }
     }
 }
 
 #[test]
-fn enabled_terminal_on_non_loopback_binds_warns_loudly() {
+fn default_enabled_terminal_on_non_loopback_binds_warns_loudly() {
     for bind in ["0.0.0.0:8080", "192.168.1.10:8080", "[::]:9000"] {
         let addr: SocketAddr = bind.parse().unwrap();
-        // Disabled terminal: no exposure warning even on a public bind.
-        assert!(terminal_exposure_warning(&addr, false).is_none(), "{bind}");
-        let warning =
-            terminal_exposure_warning(&addr, true).unwrap_or_else(|| panic!("{bind} no warning"));
-        assert!(warning.contains("UNICRON_TERMINAL"), "{warning}");
-        assert!(warning.contains("arbitrary commands"), "{warning}");
-        assert!(warning.contains("Unicron process user"), "{warning}");
+        // Explicit disable: no exposure warning even on a public bind.
         assert!(
-            warning.contains(bind.split(':').next().unwrap()),
-            "{warning}"
+            terminal_exposure_warning(&addr, Some(false)).is_none(),
+            "{bind}"
         );
+        // Default-enabled (unset/blank env, even with a persisted UI opt-out:
+        // the dashboard can re-enable it) and explicit enable both warn.
+        for override_value in [None, Some(true)] {
+            let warning = terminal_exposure_warning(&addr, override_value)
+                .unwrap_or_else(|| panic!("{bind} no warning for {override_value:?}"));
+            assert!(warning.contains("UNICRON_TERMINAL"), "{warning}");
+            assert!(warning.contains("arbitrary commands"), "{warning}");
+            assert!(warning.contains("Unicron process user"), "{warning}");
+            assert!(
+                warning.contains(bind.split(':').next().unwrap()),
+                "{warning}"
+            );
+        }
     }
+}
+
+#[test]
+fn persisted_terminal_opt_out_does_not_suppress_the_startup_exposure_warning() {
+    // The startup warning is resolved before the persisted stack starts and
+    // deliberately ignores the persisted opt-out because the UI can re-enable
+    // the terminal at runtime; only an explicit disabling env value silences
+    // it.
+    let addr: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+    assert!(terminal_exposure_warning(&addr, None).is_some());
+    assert!(terminal_exposure_warning(&addr, Some(false)).is_none());
 }

@@ -81,4 +81,38 @@ impl FactoryStateStore for PgFactoryStateStore {
         .map_err(storage_error)?;
         Ok(())
     }
+
+    async fn get_terminal_opt_out(&self) -> Result<bool, StorageError> {
+        // Runtime query (not the offline `query!` cache) so this setting works
+        // against any migrated database without regenerating `.sqlx` metadata.
+        let row = sqlx::query("SELECT terminal_opt_out FROM factory_state WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage_error)?;
+        match row {
+            Some(row) => row
+                .try_get::<bool, _>("terminal_opt_out")
+                .map_err(storage_error),
+            None => Ok(false),
+        }
+    }
+
+    async fn set_terminal_opt_out(&self, opt_out: bool) -> Result<(), StorageError> {
+        // Upsert only the setting column and timestamp: an existing row keeps
+        // its active_project binding.
+        sqlx::query(
+            r#"
+            INSERT INTO factory_state (id, terminal_opt_out, updated_at)
+            VALUES (1, $1, now())
+            ON CONFLICT (id) DO UPDATE SET
+                terminal_opt_out = EXCLUDED.terminal_opt_out,
+                updated_at = now()
+            "#,
+        )
+        .bind(opt_out)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(())
+    }
 }
