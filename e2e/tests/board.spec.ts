@@ -799,9 +799,12 @@ test.describe("7.4 — drill-down, docs, sessions, transcript", () => {
     const project = isolatedProjectDir;
     expect(project).not.toBeNull();
     seedGitProject(project!);
+    // Keep the CodeGraph bootstrap marker in AGENTS.md: ticket creation runs
+    // project bootstrap, and removing the block would make it try to invoke
+    // the host `codegraph` CLI (absent on CI browser runners).
     fs.writeFileSync(
       path.join(project!, "AGENTS.md"),
-      "# Changed\n\nUpdated line for diff.\n",
+      "# Changed\n\nUpdated line for diff.\n\n<!-- CODEGRAPH_START -->\n## CodeGraph\n<!-- CODEGRAPH_END -->\n",
     );
     fs.writeFileSync(path.join(project!, "notes.txt"), "brand new file\n");
 
