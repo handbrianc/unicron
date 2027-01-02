@@ -6730,8 +6730,14 @@ pub fn source_excerpt_for_group(
     for &index in &covered_indices {
         let start = index.saturating_sub(2);
         let end = (index + 2).min(manifest.document_intents.len().saturating_sub(1));
-        for candidate in start..=end {
-            if !covered_ids.contains(&manifest.document_intents[candidate].id.as_str()) {
+        for (candidate, intent) in manifest
+            .document_intents
+            .iter()
+            .enumerate()
+            .take(end + 1)
+            .skip(start)
+        {
+            if !covered_ids.contains(&intent.id.as_str()) {
                 context_indices.insert(candidate);
             }
         }
