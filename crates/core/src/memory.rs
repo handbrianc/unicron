@@ -109,6 +109,49 @@ impl crate::ports::TicketRepository for InMemoryTicketRepository {
             .min_by_key(|ticket| ticket.execution_order_key())
             .cloned())
     }
+
+    async fn active_unfinished_ticket_ids_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+        limit: usize,
+    ) -> Result<Vec<TicketId>, StorageError> {
+        let tickets = lock(&self.tickets);
+        let mut active: Vec<&Ticket> = tickets
+            .values()
+            .filter(|ticket| {
+                (ticket.project.as_deref() == Some(project)
+                    || (include_unstamped && ticket.project.is_none()))
+                    && !matches!(
+                        ticket.status,
+                        crate::status::Status::Done | crate::status::Status::Blocked
+                    )
+            })
+            .collect();
+        active.sort_by_key(|ticket| ticket.execution_order_key());
+        active.truncate(limit);
+        Ok(active.into_iter().map(|ticket| ticket.id).collect())
+    }
+
+    async fn blocked_proposal_approval_ticket_ids_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+    ) -> Result<Vec<TicketId>, StorageError> {
+        let tickets = lock(&self.tickets);
+        Ok(tickets
+            .values()
+            .filter(|ticket| {
+                (ticket.project.as_deref() == Some(project)
+                    || (include_unstamped && ticket.project.is_none()))
+                    && ticket.status == crate::status::Status::Blocked
+                    && ticket.blocked.as_ref().is_some_and(|blocked| {
+                        blocked.case == crate::escalation::EscalationCase::ProposalApproval
+                    })
+            })
+            .map(|ticket| ticket.id)
+            .collect())
+    }
 }
 
 // --- WorkQueue --------------------------------------------------------------
@@ -297,6 +340,7 @@ impl crate::ports::SessionStore for InMemorySessionStore {
                         closed_at: None,
                         closing: false,
                         closing_phase: None,
+                        last_step_at: None,
                     },
                 );
             }
@@ -354,6 +398,44 @@ impl crate::ports::SessionStore for InMemorySessionStore {
         Ok(handles)
     }
 
+    async fn mark_step_started(
+        &self,
+        session_id: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError> {
+        let mut sessions = lock(&self.sessions);
+        let record = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| StorageError::Backend(format!("session {session_id} not found")))?;
+        if record.closed || record.closing {
+            return Err(StorageError::Backend(format!(
+                "session {session_id} is closing or already closed"
+            )));
+        }
+        record.last_step_at = Some(at);
+        Ok(())
+    }
+
+    async fn latest_open_for_ticket_role(
+        &self,
+        ticket_id: TicketId,
+        role: crate::event::ActorRole,
+    ) -> Result<Option<crate::ports::StoredSession>, StorageError> {
+        Ok(lock(&self.sessions)
+            .values()
+            .filter(|record| {
+                record.handle.ticket_id == ticket_id
+                    && record.handle.role == role
+                    && !record.closed
+                    && !record.closing
+            })
+            .max_by(|left, right| {
+                (left.handle.opened_at, left.handle.session_id.as_str())
+                    .cmp(&(right.handle.opened_at, right.handle.session_id.as_str()))
+            })
+            .cloned())
+    }
+
     async fn list_session_records_for_ticket(
         &self,
         ticket_id: TicketId,
@@ -363,7 +445,10 @@ impl crate::ports::SessionStore for InMemorySessionStore {
             .filter(|record| record.handle.ticket_id == ticket_id)
             .cloned()
             .collect();
-        records.sort_by_key(|record| record.handle.opened_at);
+        records.sort_by(|left, right| {
+            (left.handle.opened_at, left.handle.session_id.as_str())
+                .cmp(&(right.handle.opened_at, right.handle.session_id.as_str()))
+        });
         Ok(records)
     }
 }
@@ -466,6 +551,7 @@ impl crate::ports::EscalationStore for InMemoryEscalationStore {
 pub struct InMemoryFactoryStateStore {
     active_project: Mutex<Option<String>>,
     auto_approve_proposals: Mutex<bool>,
+    terminal_opt_out: Mutex<bool>,
 }
 
 impl InMemoryFactoryStateStore {
@@ -490,6 +576,15 @@ impl crate::ports::FactoryStateStore for InMemoryFactoryStateStore {
 
     async fn set_auto_approve_proposals(&self, enabled: bool) -> Result<(), StorageError> {
         *lock(&self.auto_approve_proposals) = enabled;
+        Ok(())
+    }
+
+    async fn get_terminal_opt_out(&self) -> Result<bool, StorageError> {
+        Ok(*lock(&self.terminal_opt_out))
+    }
+
+    async fn set_terminal_opt_out(&self, opt_out: bool) -> Result<(), StorageError> {
+        *lock(&self.terminal_opt_out) = opt_out;
         Ok(())
     }
 }
@@ -1013,6 +1108,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn active_window_query_excludes_done_and_blocked_and_orders_work_order() {
+        let repo = InMemoryTicketRepository::new();
+        let mut legacy = Ticket::new("legacy");
+        legacy.project = Some("/projects/a".to_string());
+        legacy.created_at = crate::time::now();
+        legacy.updated_at = legacy.created_at;
+
+        let mut ranked_one = Ticket::new("ranked one");
+        ranked_one.project = Some("/projects/a".to_string());
+        ranked_one.work_order = Some(1);
+
+        let mut ranked_two = Ticket::new("ranked two");
+        ranked_two.project = Some("/projects/a".to_string());
+        ranked_two.work_order = Some(2);
+
+        let mut done = Ticket::new("done");
+        done.project = Some("/projects/a".to_string());
+        done.work_order = Some(0);
+        done.status = Status::Done;
+
+        let mut blocked = Ticket::new("blocked");
+        blocked.project = Some("/projects/a".to_string());
+        blocked.work_order = Some(0);
+        blocked.status = Status::Blocked;
+
+        let mut other = Ticket::new("other project");
+        other.project = Some("/projects/b".to_string());
+        other.work_order = Some(0);
+
+        let mut unstamped = Ticket::new("unstamped");
+        unstamped.created_at = legacy.created_at - chrono::Duration::seconds(1);
+        unstamped.updated_at = unstamped.created_at;
+
+        for ticket in [
+            &mut legacy,
+            &mut ranked_one,
+            &mut ranked_two,
+            &mut done,
+            &mut blocked,
+            &mut other,
+            &mut unstamped,
+        ] {
+            repo.save(ticket).await.unwrap();
+        }
+
+        assert_eq!(
+            repo.active_unfinished_ticket_ids_in_project("/projects/a", false, 2)
+                .await
+                .unwrap(),
+            vec![legacy.id, ranked_one.id],
+            "legacy NULL rank sorts first, Done/Blocked are excluded, limit truncates"
+        );
+        assert_eq!(
+            repo.active_unfinished_ticket_ids_in_project("/projects/a", false, 10)
+                .await
+                .unwrap(),
+            vec![legacy.id, ranked_one.id, ranked_two.id]
+        );
+        assert_eq!(
+            repo.active_unfinished_ticket_ids_in_project("/projects/a", true, 1)
+                .await
+                .unwrap(),
+            vec![unstamped.id],
+            "include_unstamped includes legacy NULL-project rows"
+        );
+        assert_eq!(
+            repo.active_unfinished_ticket_ids_in_project("/projects/b", false, 10)
+                .await
+                .unwrap(),
+            vec![other.id],
+            "the active window is project-scoped"
+        );
+        assert!(
+            repo.active_unfinished_ticket_ids_in_project("/projects/a", false, 0)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a zero limit selects no tickets"
+        );
+    }
+
+    #[tokio::test]
     async fn save_bumps_the_version_so_consecutive_saves_keep_comparing() {
         let repo = InMemoryTicketRepository::new();
         let mut ticket = Ticket::new("versioned");
@@ -1205,6 +1382,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_store_tracks_step_marker_and_latest_open_per_role() {
+        let store = InMemorySessionStore::new();
+        let ticket = Ticket::new("step marker");
+        let now = crate::time::now();
+        let older = SessionHandle {
+            session_id: "planner-old".to_string(),
+            ticket_id: ticket.id,
+            role: ActorRole::Planner,
+            model: Some("m".to_string()),
+            opened_at: now - chrono::Duration::seconds(30),
+        };
+        let newer = SessionHandle {
+            session_id: "planner-new".to_string(),
+            ticket_id: ticket.id,
+            role: ActorRole::Planner,
+            model: Some("m".to_string()),
+            opened_at: now - chrono::Duration::seconds(10),
+        };
+        let verifier = SessionHandle {
+            session_id: "verifier".to_string(),
+            ticket_id: ticket.id,
+            role: ActorRole::Verifier,
+            model: Some("m".to_string()),
+            opened_at: now - chrono::Duration::seconds(5),
+        };
+        store.record_opened(&older).await.unwrap();
+        store.record_opened(&newer).await.unwrap();
+        store.record_opened(&verifier).await.unwrap();
+
+        let records = store
+            .list_session_records_for_ticket(ticket.id)
+            .await
+            .unwrap();
+        assert!(records.iter().all(|record| record.last_step_at.is_none()));
+        assert_eq!(
+            store
+                .latest_open_for_ticket_role(ticket.id, ActorRole::Planner)
+                .await
+                .unwrap()
+                .expect("latest planner")
+                .handle
+                .session_id,
+            "planner-new"
+        );
+
+        let claimed_at = now + chrono::Duration::seconds(1);
+        store
+            .mark_step_started("planner-new", claimed_at)
+            .await
+            .unwrap();
+        let updated = store
+            .list_session_records_for_ticket(ticket.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|record| record.handle.session_id == "planner-new")
+            .unwrap();
+        assert_eq!(updated.last_step_at, Some(claimed_at));
+
+        // Closed and closing sessions are never selected for reuse and cannot
+        // claim a step marker.
+        store.record_closed("planner-new").await.unwrap();
+        assert_eq!(
+            store
+                .latest_open_for_ticket_role(ticket.id, ActorRole::Planner)
+                .await
+                .unwrap()
+                .expect("older planner remains open")
+                .handle
+                .session_id,
+            "planner-old"
+        );
+        assert!(
+            store
+                .mark_step_started("planner-new", claimed_at)
+                .await
+                .is_err()
+        );
+        store.mark_closing("planner-old").await.unwrap();
+        assert!(
+            store
+                .latest_open_for_ticket_role(ticket.id, ActorRole::Planner)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .mark_step_started("planner-old", claimed_at)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .latest_open_for_ticket_role(ticket.id, ActorRole::Verifier)
+                .await
+                .unwrap()
+                .expect("verifier open")
+                .handle
+                .session_id,
+            "verifier"
+        );
+    }
+
+    #[tokio::test]
     async fn transcript_store_appends_in_order() {
         let store = InMemoryTranscriptStore::new();
         let entry = |speaker: &str, content: &str| TranscriptEntry {
@@ -1325,5 +1607,28 @@ mod tests {
 
         store.set_auto_approve_proposals(false).await.unwrap();
         assert!(!store.get_auto_approve_proposals().await.unwrap());
+    }
+
+    /// The host-terminal UI opt-out defaults off (terminal enabled by
+    /// default) and round-trips independently of the active project binding.
+    #[tokio::test]
+    async fn factory_state_store_round_trips_terminal_opt_out() {
+        let store = InMemoryFactoryStateStore::new();
+        assert!(!store.get_terminal_opt_out().await.unwrap());
+
+        store
+            .set_active(Some("/projects/cookie-shop"))
+            .await
+            .unwrap();
+        store.set_terminal_opt_out(true).await.unwrap();
+        assert!(store.get_terminal_opt_out().await.unwrap());
+        assert_eq!(
+            store.get_active().await.unwrap().as_deref(),
+            Some("/projects/cookie-shop"),
+            "changing the setting preserves the active project"
+        );
+
+        store.set_terminal_opt_out(false).await.unwrap();
+        assert!(!store.get_terminal_opt_out().await.unwrap());
     }
 }

@@ -7,33 +7,6 @@ capability off by default and defended against cross-origin browser access.
 
 ## Requirements
 
-### Requirement: Host terminal access is disabled by default and explicitly opted in
-
-The host terminal SHALL be disabled unless the `UNICRON_TERMINAL` environment
-variable explicitly enables it. Accepted enabling values SHALL be
-case-insensitive `1`, `true`, `yes`, or `on`; unset, empty, `0`, `false`, `no`,
-or `off` SHALL leave it disabled. Any other value SHALL refuse server startup
-with an error naming `UNICRON_TERMINAL` and the accepted values. When disabled,
-the dashboard SHALL NOT present a host terminal control, and the terminal
-endpoint SHALL refuse requests without opening a shell or upgrading a
-WebSocket.
-
-#### Scenario: Unset variable keeps terminal disabled
-- **WHEN** `unicron serve` starts without `UNICRON_TERMINAL`
-- **THEN** the dashboard shows no host terminal control and a terminal endpoint request is refused without spawning bash
-
-#### Scenario: Explicit opt-in enables the terminal
-- **WHEN** `UNICRON_TERMINAL=1` (or another accepted enabling value) is set and `unicron serve` starts
-- **THEN** the dashboard makes the host terminal control available and the terminal endpoint accepts a valid upgrade
-
-#### Scenario: Invalid opt-in value refuses startup
-- **WHEN** `UNICRON_TERMINAL` is set to an unrecognized value such as `maybe`
-- **THEN** startup fails with an error naming `UNICRON_TERMINAL` and its accepted values
-
-#### Scenario: Disabled endpoint refuses browsers and WebSocket upgrades
-- **WHEN** `UNICRON_TERMINAL` is not enabled and a client requests the terminal endpoint
-- **THEN** the server refuses the request with a clear disabled message and runs no shell process
-
 ### Requirement: Terminal endpoint provides an interactive bash PTY in the Unicron server environment
 
 When enabled, the terminal endpoint SHALL allocate a pseudo-terminal and run
@@ -105,37 +78,87 @@ loaded from third-party origins.
 
 ### Requirement: Dashboard provides the host terminal through its UI
 
-When the terminal is enabled, the dashboard SHALL provide an accessible control
-to open a terminal panel/dialog showing the interactive host shell. The panel
-SHALL connect to the terminal endpoint, render shell output through a terminal
-emulator that supports ANSI escape sequences and UTF-8, accept keyboard input,
-fit/resize with its container, and show connection, error, and exit states.
-The panel SHALL follow the active light/dark dashboard appearance (including
-token-based colors rather than hard-coded light-only colors), be dismissible
-from the keyboard and pointer, and be usable without a horizontal page
-overflow on narrow viewports. When the terminal is disabled, the control and
-panel SHALL NOT render.
+The dashboard SHALL provide an accessible host terminal control when the
+effective terminal setting is enabled and SHALL omit it when disabled. The
+dashboard settings SHALL expose the persisted terminal opt-out control with
+effective state and source, disable the control when an explicit environment
+override applies, and persist changes across reloads.
 
 #### Scenario: Open and use terminal from dashboard
-- **WHEN** the terminal is enabled and the operator opens the terminal control, focuses the terminal, and types a command
-- **THEN** the panel opens, connects to the host shell, runs the command, and displays the output in the terminal
+
+- **WHEN** the terminal is effectively enabled and the operator opens the dashboard control
+- **THEN** the terminal panel opens and accepts interactive shell input
 
 #### Scenario: Panel dismissal closes session
-- **WHEN** the operator closes the terminal panel or presses Escape while the panel is open
-- **THEN** the panel hides and its WebSocket and shell session are closed
+
+- **WHEN** the operator dismisses the terminal panel
+- **THEN** the active PTY shell is terminated and the panel is removed
 
 #### Scenario: Disabled dashboard omits terminal UI
-- **WHEN** the dashboard renders with `UNICRON_TERMINAL` unset or disabled
-- **THEN** no terminal toggle or terminal panel is present in the page
+
+- **WHEN** the effective terminal setting is disabled
+- **THEN** the dashboard omits the terminal control and panel
 
 #### Scenario: Terminal respects dashboard appearance
-- **WHEN** the dashboard is in light appearance and then switches to dark appearance, or vice versa
-- **THEN** the terminal panel and terminal palette use readable colors appropriate to the active appearance
+
+- **WHEN** the dashboard theme changes while the terminal panel is open
+- **THEN** the terminal panel follows the dashboard's dark or light appearance and remains readable
 
 #### Scenario: Connection or spawn error is visible
-- **WHEN** the terminal endpoint refuses the connection or fails to spawn the shell
-- **THEN** the panel remains open and displays a clear error state to the operator instead of silently showing an empty terminal
+
+- **WHEN** the terminal WebSocket connection fails or the shell cannot spawn
+- **THEN** the panel displays a visible error message instead of silently failing
 
 #### Scenario: Narrow viewport remains usable
-- **WHEN** the operator opens the terminal panel on a narrow viewport
-- **THEN** the terminal panel fits the viewport without causing horizontal page overflow and remains dismissible
+
+- **WHEN** the dashboard is viewed on a narrow viewport with the terminal panel open
+- **THEN** the terminal and controls remain usable without page overflow
+
+#### Scenario: Terminal opt-out persists from dashboard
+
+- **WHEN** the operator toggles the terminal opt-out setting in the dashboard without an explicit environment override
+- **THEN** the setting persists in factory state, updates the effective state immediately, and survives reload
+
+### Requirement: Host terminal access is enabled by default with explicit opt-out
+
+The host terminal SHALL be enabled by default when `UNICRON_TERMINAL` is
+unset or blank. Accepted enabling values SHALL be case-insensitive `1`, `true`,
+`yes`, or `on`; accepted disabling values SHALL be case-insensitive `0`,
+`false`, `no`, or `off`. Any other value SHALL refuse server startup with an
+error naming `UNICRON_TERMINAL` and the accepted values. When the environment
+variable is unset or blank, the persisted dashboard opt-out setting SHALL apply
+and SHALL default to disabled opt-out, leaving the terminal enabled. An explicit
+environment value SHALL take precedence over the persisted setting. When the
+effective setting is disabled, the dashboard SHALL NOT present a host terminal
+control, and the terminal endpoint SHALL refuse requests without opening a shell
+or upgrading a WebSocket.
+
+#### Scenario: Unset or blank variable enables terminal by default
+
+- **WHEN** `unicron serve` starts without `UNICRON_TERMINAL` or with a blank value and the persisted opt-out is absent
+- **THEN** the dashboard makes the host terminal control available and the terminal endpoint accepts a valid same-origin upgrade
+
+#### Scenario: Explicit opt-out disables the terminal
+
+- **WHEN** `UNICRON_TERMINAL=0` (or another accepted disabling value) is set
+- **THEN** the dashboard shows no host terminal control and the terminal endpoint refuses without spawning bash
+
+#### Scenario: Invalid opt-in value refuses startup
+
+- **WHEN** `UNICRON_TERMINAL` is set to an unrecognized value such as `maybe`
+- **THEN** startup fails with an error naming `UNICRON_TERMINAL` and its accepted values
+
+#### Scenario: Persisted UI opt-out disables terminal immediately
+
+- **WHEN** the operator enables the persisted terminal opt-out in the dashboard and no explicit environment override forces it on
+- **THEN** the dashboard removes the terminal control and terminal endpoint requests are refused without opening a shell
+
+#### Scenario: Environment precedence overrides persisted opt-out
+
+- **WHEN** `UNICRON_TERMINAL` is explicitly set to an enabling or disabling value while the persisted opt-out has the opposite state
+- **THEN** the explicit environment value determines the effective terminal setting
+
+#### Scenario: Disabled endpoint refuses browsers and WebSocket upgrades
+
+- **WHEN** the effective terminal setting is disabled and a client requests the terminal endpoint
+- **THEN** the server refuses the request with a clear disabled message and runs no shell process

@@ -63,7 +63,10 @@ pub fn App() -> impl IntoView {
                     "factory board — tickets flow left to right; blocked work needs a human"
                 </span>
                 <div class="topbar-actions">
-                    <terminal::HostTerminal enabled=initial.terminal_enabled />
+                    <div id="host-terminal-slot" class="host-terminal-slot">
+                        <terminal::HostTerminal enabled=initial.terminal_enabled />
+                        <terminal::HostTerminalTemplate />
+                    </div>
                     <div class="topbar-theme">
                         <board::ThemeToggle />
                     </div>

@@ -679,6 +679,7 @@
       },
       true,
     );
+    host._unicronClose = closePanel;
   }
 
   function init() {
@@ -687,6 +688,42 @@
       initHostTerminal(hosts[i]);
     }
   }
+
+  // Immediate launcher visibility when the persisted host-shell opt-out is
+  // toggled from the hydrated board: remove an open host terminal (closing its
+  // panel/socket first) when disabled, or clone and wire the inert template
+  // when re-enabled without a page reload.
+  function setEnabled(enabled) {
+    var existing = document.querySelector('[data-testid="host-terminal"]');
+    if (!enabled) {
+      if (existing) {
+        if (typeof existing._unicronClose === "function") {
+          existing._unicronClose();
+        }
+        if (existing.parentNode) {
+          existing.parentNode.removeChild(existing);
+        }
+      }
+      return;
+    }
+    if (existing) {
+      return;
+    }
+    var slot = document.getElementById("host-terminal-slot");
+    var template = document.getElementById("host-terminal-template");
+    if (!slot || !template) {
+      return;
+    }
+    var fragment = template.content
+      ? template.content.cloneNode(true)
+      : template.cloneNode(true);
+    slot.appendChild(fragment);
+    var created = slot.querySelector('[data-testid="host-terminal"]');
+    if (created) {
+      initHostTerminal(created);
+    }
+  }
+  window.unicronHostTerminalSetEnabled = setEnabled;
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", init);

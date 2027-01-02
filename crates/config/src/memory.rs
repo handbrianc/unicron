@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -929,29 +929,72 @@ pub trait BestPracticesProvider: Send + Sync {
     fn current(&self) -> Result<Option<SidecarContext>, String>;
 }
 
-struct RemoteState {
-    head: Option<String>,
-    context: Option<SidecarContext>,
+/// One observed file in a local sidecar source: its relative path, metadata
+/// stamp, and content digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalFileSnapshot {
+    relative: String,
+    len: u64,
+    modified: Option<SystemTime>,
+    digest: String,
 }
 
-/// Production provider over the configured bestpractices sidecar source:
-/// local sources reload Markdown each call; remote sources check the HEAD
-/// revision with a bounded `git ls-remote` and cache the loaded library until
-/// the revision changes. The first remote probe always loads the library at
-/// the revision it observed, since a startup library carries no checkout
-/// revision to associate with a remote HEAD.
+/// Observed state of every file that participates in parsing a local sidecar
+/// (the `src/` Markdown tree and root `bundles.json`). Unchanged content
+/// reuses the cached parsed library and resolved bundles without reparsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalSourceSnapshot {
+    files: Vec<LocalFileSnapshot>,
+}
+
+impl LocalSourceSnapshot {
+    fn same_content(&self, other: &Self) -> bool {
+        self.files.len() == other.files.len()
+            && self
+                .files
+                .iter()
+                .zip(&other.files)
+                .all(|(left, right)| left.relative == right.relative && left.digest == right.digest)
+    }
+}
+
+struct LocalCache {
+    snapshot: LocalSourceSnapshot,
+    context: SidecarContext,
+}
+
+struct ProviderState {
+    remote_head: Option<String>,
+    remote_context: Option<SidecarContext>,
+    local: Option<LocalCache>,
+    /// Number of times the provider loaded and parsed the sidecar; test
+    /// instrumentation proving cache reuse.
+    loads: usize,
+}
+
+/// Production provider over the configured bestpractices sidecar source.
+///
+/// Parsed libraries and resolved role bundles are cached per source path:
+/// local sources are re-checked against metadata and content digests before
+/// reuse, so local edits invalidate the cache; remote sources check the HEAD
+/// revision with a bounded `git ls-remote` and reload only when the revision
+/// changes. The first remote probe always loads the library at the revision
+/// it observed, since a startup library carries no checkout revision to
+/// associate with a remote HEAD.
 pub struct SidecarSourceProvider {
     source: String,
-    state: Mutex<RemoteState>,
+    state: Mutex<ProviderState>,
 }
 
 impl SidecarSourceProvider {
     pub fn new(source: impl Into<String>) -> Self {
         Self {
             source: source.into(),
-            state: Mutex::new(RemoteState {
-                head: None,
-                context: None,
+            state: Mutex::new(ProviderState {
+                remote_head: None,
+                remote_context: None,
+                local: None,
+                loads: 0,
             }),
         }
     }
@@ -960,8 +1003,35 @@ impl SidecarSourceProvider {
 impl BestPracticesProvider for SidecarSourceProvider {
     fn current(&self) -> Result<Option<SidecarContext>, String> {
         match classify_sidecar(&self.source) {
-            SidecarRef::Local(_) => {
+            SidecarRef::Local(root) => {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| "project memory provider state lock poisoned".to_string())?;
+                let reuse = match state.local.as_ref() {
+                    Some(cached) => {
+                        let snapshot = local_source_snapshot(&root)?;
+                        snapshot
+                            .same_content(&cached.snapshot)
+                            .then(|| (snapshot, cached.context.clone()))
+                    }
+                    None => None,
+                };
+                if let Some((snapshot, context)) = reuse {
+                    if let Some(cached) = state.local.as_mut()
+                        && cached.snapshot != snapshot
+                    {
+                        cached.snapshot = snapshot;
+                    }
+                    return Ok(Some(context));
+                }
                 let context = load_sidecar(&self.source)?;
+                let snapshot = local_source_snapshot(&root)?;
+                state.loads += 1;
+                state.local = Some(LocalCache {
+                    snapshot,
+                    context: context.clone(),
+                });
                 Ok(Some(context))
             }
             SidecarRef::Remote(url) => {
@@ -970,18 +1040,107 @@ impl BestPracticesProvider for SidecarSourceProvider {
                     .state
                     .lock()
                     .map_err(|_| "project memory provider state lock poisoned".to_string())?;
-                if state.head.as_deref() == Some(head.as_str())
-                    && let Some(context) = state.context.as_ref()
+                if state.remote_head.as_deref() == Some(head.as_str())
+                    && let Some(context) = state.remote_context.as_ref()
                 {
                     return Ok(Some(context.clone()));
                 }
                 let context = load_sidecar(&self.source)?;
-                state.head = Some(head);
-                state.context = Some(context.clone());
+                state.loads += 1;
+                state.remote_head = Some(head);
+                state.remote_context = Some(context.clone());
                 Ok(Some(context))
             }
         }
     }
+}
+
+fn collect_sidecar_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|error| format!("reading sidecar directory `{}`: {error}", dir.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| format!("reading sidecar directory `{}`: {error}", dir.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("reading sidecar entry `{}`: {error}", path.display()))?;
+        if file_type.is_dir() {
+            collect_sidecar_markdown_files(&path, out)?;
+        } else if file_type.is_file()
+            && path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn local_source_snapshot(root: &Path) -> Result<LocalSourceSnapshot, String> {
+    if !root.is_dir() {
+        return Err(format!(
+            "bestpractices sidecar `{}` is not an accessible directory",
+            root.display()
+        ));
+    }
+    let source_dir = root.join("src");
+    let mut markdown = Vec::new();
+    collect_sidecar_markdown_files(&source_dir, &mut markdown)?;
+    markdown.sort();
+
+    let manifest = root.join("bundles.json");
+    let mut paths = Vec::with_capacity(markdown.len() + 1);
+    paths.push((manifest.clone(), "bundles.json".to_string()));
+    for path in markdown {
+        let relative = path
+            .strip_prefix(root)
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+        paths.push((path, relative));
+    }
+
+    let mut files = Vec::with_capacity(paths.len());
+    for (path, relative) in paths {
+        let is_manifest = relative == "bundles.json";
+        let metadata = std::fs::metadata(&path).map_err(|error| {
+            if is_manifest && error.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "bestpractices bundle manifest `{}` is missing",
+                    path.display()
+                )
+            } else if is_manifest {
+                format!(
+                    "reading bestpractices bundle manifest `{}`: {error}",
+                    path.display()
+                )
+            } else {
+                format!("reading sidecar file `{}`: {error}", path.display())
+            }
+        })?;
+        let bytes = std::fs::read(&path).map_err(|error| {
+            if is_manifest {
+                format!(
+                    "reading bestpractices bundle manifest `{}`: {error}",
+                    path.display()
+                )
+            } else {
+                format!("reading sidecar file `{}`: {error}", path.display())
+            }
+        })?;
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        files.push(LocalFileSnapshot {
+            relative,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            digest: format!("{:x}", hasher.finalize()),
+        });
+    }
+    files.sort_by(|left, right| left.relative.cmp(&right.relative));
+    Ok(LocalSourceSnapshot { files })
 }
 
 fn git_ls_remote_head_hash(url: &str) -> Result<String, String> {
@@ -1779,6 +1938,92 @@ mod tests {
         }
     }
 
+    fn provider_loads(provider: &SidecarSourceProvider) -> usize {
+        provider
+            .state
+            .lock()
+            .expect("project memory provider state")
+            .loads
+    }
+
+    #[test]
+    fn local_sidecar_provider_reuses_parsed_library_until_source_or_manifest_changes() {
+        let root = TempDir::new("local-cache");
+        let src = root.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let document = src.join("vol-01-code.md");
+        let content = "# 1. Scope\n\nCached guidance.\n";
+        std::fs::write(&document, content).unwrap();
+        let manifest_path = root.path().join("bundles.json");
+        std::fs::write(&manifest_path, r#"{"schema":1,"universal":[],"roles":{}}"#).unwrap();
+        let provider = SidecarSourceProvider::new(root.path().to_str().unwrap().to_string());
+
+        let first = provider.current().expect("first").expect("library");
+        assert_eq!(provider_loads(&provider), 1);
+        let piece_id = first.library.sections()[0].id.clone();
+
+        // Unchanged files reuse the parsed library and resolved bundles
+        // without invoking the loader again.
+        let second = provider.current().expect("second").expect("library");
+        assert_eq!(second, first);
+        assert_eq!(
+            provider_loads(&provider),
+            1,
+            "unchanged local source must reuse the parsed cache"
+        );
+
+        // Rewriting identical content (content-identical metadata touch)
+        // still reuses the parsed cache.
+        std::fs::write(&document, content).unwrap();
+        let touched = provider.current().expect("touched").expect("library");
+        assert_eq!(touched.fingerprint(), first.fingerprint());
+        assert_eq!(
+            provider_loads(&provider),
+            1,
+            "content-identical touch must reuse the parsed cache"
+        );
+
+        // A local Markdown change reloads and reparses.
+        std::fs::write(&document, "# 1. Scope\n\nChanged guidance.\n").unwrap();
+        let changed = provider.current().expect("changed").expect("library");
+        assert!(
+            changed.library.sections()[0]
+                .text
+                .contains("Changed guidance.")
+        );
+        assert_ne!(changed.fingerprint(), first.fingerprint());
+        assert_eq!(provider_loads(&provider), 2);
+
+        // A manifest change invalidates cached bundle resolution even when
+        // the library itself is unchanged.
+        std::fs::write(
+            &manifest_path,
+            format!(r#"{{"schema":1,"universal":["{piece_id}"],"roles":{{}}}}"#),
+        )
+        .unwrap();
+        let bundled = provider.current().expect("bundle").expect("library");
+        assert_eq!(provider_loads(&provider), 3);
+        assert_eq!(bundled.library, changed.library);
+        assert!(!bundled.bundles.universal.is_empty());
+        assert_ne!(bundled.fingerprint(), changed.fingerprint());
+
+        // Repeating the same call reuses both library and resolved bundles.
+        let bundled_again = provider.current().expect("bundle again").expect("library");
+        assert_eq!(bundled_again, bundled);
+        assert_eq!(provider_loads(&provider), 3);
+
+        // An invalid manifest change is surfaced rather than reusing stale
+        // resolved bundles.
+        std::fs::write(&manifest_path, "{not json").unwrap();
+        let error = provider.current().expect_err("invalid manifest");
+        assert!(error.contains("manifest"), "{error}");
+        assert_eq!(
+            provider_loads(&provider),
+            3,
+            "failed reload must not count as a cached parse"
+        );
+    }
+
     #[test]
     fn local_sidecar_provider_reloads_changed_markdown() {
         let root = TempDir::new("local-provider");
@@ -1844,6 +2089,7 @@ mod tests {
         let provider = SidecarSourceProvider::new(source);
 
         let first = provider.current().expect("first").expect("library");
+        assert_eq!(provider_loads(&provider), 1);
         assert_ne!(
             first.fingerprint(),
             startup.fingerprint(),
@@ -1857,6 +2103,16 @@ mod tests {
                 .any(|piece| piece.text.contains("Startup guidance."))
         );
 
+        // Unchanged HEAD revision reuses the cached parsed library and
+        // resolved bundles without reloading the remote checkout.
+        let cached = provider.current().expect("cached").expect("library");
+        assert_eq!(cached.fingerprint(), first.fingerprint());
+        assert_eq!(
+            provider_loads(&provider),
+            1,
+            "unchanged remote revision must reuse the cached library"
+        );
+
         std::fs::write(
             repo.join("src/vol-01-code.md"),
             "# 1. Scope\n\nUpdated guidance.\n",
@@ -1866,6 +2122,7 @@ mod tests {
         git(&repo, &["commit", "--quiet", "-m", "update"]);
 
         let second = provider.current().expect("second").expect("library");
+        assert_eq!(provider_loads(&provider), 2);
         assert_ne!(second.fingerprint(), first.fingerprint());
         assert!(
             second
@@ -1877,5 +2134,10 @@ mod tests {
 
         let third = provider.current().expect("third").expect("library");
         assert_eq!(third.fingerprint(), second.fingerprint());
+        assert_eq!(
+            provider_loads(&provider),
+            2,
+            "unchanged revision after reload reuses cached library"
+        );
     }
 }

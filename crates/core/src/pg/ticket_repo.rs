@@ -415,6 +415,63 @@ impl TicketRepository for PgTicketRepository {
         }
     }
 
+    async fn active_unfinished_ticket_ids_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+        limit: usize,
+    ) -> Result<Vec<TicketId>, StorageError> {
+        // Project-scoped ordered id window: only ids are selected, never the
+        // board or any event histories. `COALESCE(work_order, 0)` mirrors
+        // `Ticket::execution_order_key`, so legacy NULL ranks sort before
+        // ranked work, then creation time and id break ties. `Done` and
+        // `Blocked` are excluded so blocked tickets do not stall later work.
+        let limit = i64::try_from(limit).map_err(|_| {
+            StorageError::Backend(format!("active ticket limit {limit} does not fit i64"))
+        })?;
+        let ids = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM tickets
+             WHERE status <> $3
+               AND status <> $4
+               AND (project = $1 OR ($2::bool AND project IS NULL))
+             ORDER BY COALESCE(work_order, 0) ASC, created_at ASC, id ASC
+             LIMIT $5",
+        )
+        .bind(project)
+        .bind(include_unstamped)
+        .bind(status_name(Status::Done))
+        .bind(status_name(Status::Blocked))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(ids)
+    }
+
+    async fn blocked_proposal_approval_ticket_ids_in_project(
+        &self,
+        project: &str,
+        include_unstamped: bool,
+    ) -> Result<Vec<TicketId>, StorageError> {
+        let ids = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM tickets
+             WHERE status = $3
+               AND blocked_case = $4
+               AND (project = $1 OR ($2::bool AND project IS NULL))
+             ORDER BY COALESCE(work_order, 0) ASC, created_at ASC, id ASC",
+        )
+        .bind(project)
+        .bind(include_unstamped)
+        .bind(status_name(Status::Blocked))
+        .bind(case_name(
+            crate::escalation::EscalationCase::ProposalApproval,
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(ids)
+    }
+
     async fn linked_change_ids_in_project(
         &self,
         project: &str,

@@ -1056,6 +1056,37 @@ context: |
     order with `work_order`/`work_stage`/`work_rationale`; board shows
     candidate rank/stage, promotion progress, and ticket work-order ranks.
 
+  ## Factory run hardening (fix-factory-run-findings)
+  - Intent proofs allow multiple claims to share one `outcome_id` when claim
+    ids, theorem names, and normalized safe ids remain unique.
+  - Final-status prerequisites refresh and DoD precheck before opening a
+    privacy session; lifecycle proof verification keeps the linked change proof
+    mandatory and records unrelated project proof failures as advisory
+    `proof_failures`, cached per change input fingerprint. Lifecycle reports
+    record `base_commit_sha` for diff provenance.
+  - Per-project active-ticket window `UNICRON_ACTIVE_TICKETS` (default 3,
+    range 1..=8) excludes `Done` and `Blocked`; publication, admission, wake,
+    manual session opening, and reconcile share it. Mutating role steps still
+    serialize per project until per-ticket worktree isolation lands.
+  - Migration `0015` adds `sessions.last_step_at`; role steps reuse the latest
+    open session per `(ticket, role)` when model-compatible, open fresh on
+    closed/model-mismatch/remote-gone, use the marker for in-flight detection,
+    snapshot each step, and finalize once. Sidecar parsed libraries/bundles
+    cache by source metadata/digest and remote HEAD.
+  - Ticket drill-down shows changed files and a responsive side-by-side diff
+    backed by `GET /api/tickets/{id}/changes` and
+    `GET /api/tickets/{id}/changes/{*path}` with confined path handling,
+    bounded diffs, and legacy baseline derivation from change commits.
+  - Host terminal is enabled by default when `UNICRON_TERMINAL` is unset/blank;
+    migration `0016` adds persisted `factory_state.terminal_opt_out` with a
+    dashboard toggle and env-precedence (`UNICRON_TERMINAL` override wins).
+  - PRD discovery derives deterministic `IdeaGroup`s over atomic proof ideas
+    (max 8, compatible phase/stage) and promotes one ticket per group carrying
+    all member intents/constraints/acceptance/excerpt; auto-promotion and
+    legacy idempotence are group-aware. Extraction version 2 filters
+    glossary/RFC/meta boilerplate while version-1 manifests revalidate
+    unchanged.
+
   ## Conventions
   - OpenSpec spec-driven workflow: propose -> apply -> sync -> archive.
   - MANDATORY change lifecycle — every change MUST have: its own branch or worktree

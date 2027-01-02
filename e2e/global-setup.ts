@@ -192,9 +192,11 @@ export async function globalSetup() {
         UNICRON_PROJECTS_ROOT: projectsRoot,
         OPENCODE_BASE_URL: `http://127.0.0.1:${stub.port}`,
         RUST_LOG: "warn",
-        // The host terminal is opt-in: this profile enables it for the
-        // terminal spec while the disabled profile below leaves it off.
-        UNICRON_TERMINAL: "1",
+        // The host terminal is enabled by default (unset/blank). Pass an
+        // explicit blank so a parent UNICRON_TERMINAL=0/1 cannot disable this
+        // profile or lock the persisted opt-out toggle; the disabled profile
+        // below explicitly sets "0".
+        UNICRON_TERMINAL: "",
       },
       /unicron dashboard listening on http:\/\/127\.0\.0\.1:(\d+)/,
       "unicron server",
@@ -202,8 +204,9 @@ export async function globalSetup() {
     );
 
     // 4. The disabled dashboard: a separate fixture copy with an ephemeral
-    // port and UNICRON_TERMINAL explicitly empty so the terminal UI/endpoint
-    // must stay absent even when the parent environment sets the knob.
+    // port and UNICRON_TERMINAL explicitly disabled (`0`; an empty/blank
+    // value now means default-enabled) so the terminal UI/endpoint must stay
+    // absent even when the parent environment sets the knob.
     const factoryDisabledDir = path.join(here, ".factory-disabled");
     fs.rmSync(factoryDisabledDir, { recursive: true, force: true });
     fs.cpSync(fixtureDir, factoryDisabledDir, { recursive: true });
@@ -220,7 +223,7 @@ export async function globalSetup() {
         UNICRON_PROJECTS_ROOT: projectsDisabledRoot,
         OPENCODE_BASE_URL: `http://127.0.0.1:${stub.port}`,
         RUST_LOG: "warn",
-        UNICRON_TERMINAL: "",
+        UNICRON_TERMINAL: "0",
       },
       /unicron dashboard listening on http:\/\/127\.0\.0\.1:(\d+)/,
       "unicron disabled server",

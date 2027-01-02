@@ -164,6 +164,51 @@ impl SessionStore for PgSessionStore {
         Ok(())
     }
 
+    async fn mark_step_started(
+        &self,
+        session_id: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), StorageError> {
+        let result = sqlx::query(
+            "UPDATE sessions SET last_step_at = $1
+             WHERE id = $2 AND state = $3 AND closing = FALSE",
+        )
+        .bind(at)
+        .bind(session_id)
+        .bind(SESSION_STATE_OPEN)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::Backend(format!(
+                "session {session_id} not found, closing, or already closed"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn latest_open_for_ticket_role(
+        &self,
+        ticket_id: TicketId,
+        role: crate::event::ActorRole,
+    ) -> Result<Option<StoredSession>, StorageError> {
+        let row = sqlx::query(
+            "SELECT id, ticket_id, role, model, opened_at, state, closed_at, closing,
+                    closing_phase, last_step_at
+             FROM sessions
+             WHERE ticket_id = $1 AND role = $2 AND state = $3 AND closing = FALSE
+             ORDER BY opened_at DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(ticket_id)
+        .bind(role_name(role))
+        .bind(SESSION_STATE_OPEN)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        row.map(|row| stored_session_from_row(&row)).transpose()
+    }
+
     async fn list_for_ticket(
         &self,
         ticket_id: TicketId,
@@ -196,7 +241,8 @@ impl SessionStore for PgSessionStore {
         ticket_id: TicketId,
     ) -> Result<Vec<StoredSession>, StorageError> {
         let rows = sqlx::query(
-            "SELECT id, ticket_id, role, model, opened_at, state, closed_at, closing, closing_phase
+            "SELECT id, ticket_id, role, model, opened_at, state, closed_at, closing,
+                    closing_phase, last_step_at
              FROM sessions WHERE ticket_id = $1 ORDER BY opened_at, id",
         )
         .bind(ticket_id)
@@ -204,38 +250,39 @@ impl SessionStore for PgSessionStore {
         .await
         .map_err(storage_error)?;
 
-        rows.into_iter()
-            .map(|row| {
-                let role: String = row.try_get("role").map_err(storage_error)?;
-                let state: String = row.try_get("state").map_err(storage_error)?;
-                let closed = match state.as_str() {
-                    SESSION_STATE_OPEN => false,
-                    SESSION_STATE_CLOSED => true,
-                    other => {
-                        return Err(StorageError::Serde(format!(
-                            "unknown session state: {other}"
-                        )));
-                    }
-                };
-                let closed_at: Option<DateTime<Utc>> =
-                    row.try_get("closed_at").map_err(storage_error)?;
-                let closing: bool = row.try_get("closing").map_err(storage_error)?;
-                Ok(StoredSession {
-                    handle: SessionHandle {
-                        session_id: row.try_get("id").map_err(storage_error)?,
-                        ticket_id: row.try_get("ticket_id").map_err(storage_error)?,
-                        role: role_from_str(&role)?,
-                        model: row.try_get("model").map_err(storage_error)?,
-                        opened_at: row.try_get("opened_at").map_err(storage_error)?,
-                    },
-                    closed,
-                    closed_at,
-                    closing,
-                    closing_phase: row.try_get("closing_phase").map_err(storage_error)?,
-                })
-            })
-            .collect()
+        rows.iter().map(stored_session_from_row).collect()
     }
+}
+
+fn stored_session_from_row(row: &sqlx::postgres::PgRow) -> Result<StoredSession, StorageError> {
+    let role: String = row.try_get("role").map_err(storage_error)?;
+    let state: String = row.try_get("state").map_err(storage_error)?;
+    let closed = match state.as_str() {
+        SESSION_STATE_OPEN => false,
+        SESSION_STATE_CLOSED => true,
+        other => {
+            return Err(StorageError::Serde(format!(
+                "unknown session state: {other}"
+            )));
+        }
+    };
+    let closed_at: Option<DateTime<Utc>> = row.try_get("closed_at").map_err(storage_error)?;
+    let closing: bool = row.try_get("closing").map_err(storage_error)?;
+    let last_step_at: Option<DateTime<Utc>> = row.try_get("last_step_at").map_err(storage_error)?;
+    Ok(StoredSession {
+        handle: SessionHandle {
+            session_id: row.try_get("id").map_err(storage_error)?,
+            ticket_id: row.try_get("ticket_id").map_err(storage_error)?,
+            role: role_from_str(&role)?,
+            model: row.try_get("model").map_err(storage_error)?,
+            opened_at: row.try_get("opened_at").map_err(storage_error)?,
+        },
+        closed,
+        closed_at,
+        closing,
+        closing_phase: row.try_get("closing_phase").map_err(storage_error)?,
+        last_step_at,
+    })
 }
 
 struct SessionRow {

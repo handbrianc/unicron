@@ -81,12 +81,12 @@ use unicron_config::{
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, AttestationWarning, AttestationWarningKind,
     BestPracticesAudit, BrowserVerification, CompactAttestation, DEFAULT_FAILURE_THRESHOLD,
-    DomainEvent, EnvironmentPreflight, EventKind, GateKind, GateResult, HostToolInstallItem,
-    Intake, IntentProofResult, KeptPieceAudit, LifecycleReport, OmittedPieceAudit,
-    PracticeAttestation, PracticeAttestationStatus, QaAdherence, RuleBasedGateDecider,
-    SessionGateway, SessionHandle, SessionRequest, Status, StepOutcome, StorageError, Ticket,
-    TicketId, TicketRepository, TranscriptEntry, TransitionError, TurnLatencySummary, WorkQueue,
-    WorkTrigger, apply_change_artifacts, change_ids_on_disk,
+    DomainEvent, EnvironmentPreflight, EventKind, GateKind, GateResult, GatewayError,
+    HostToolInstallItem, Intake, IntentProofResult, KeptPieceAudit, LifecycleReport,
+    OmittedPieceAudit, PracticeAttestation, PracticeAttestationStatus, QaAdherence,
+    RuleBasedGateDecider, SessionGateway, SessionHandle, SessionRequest, Status, StepOutcome,
+    StorageError, Ticket, TicketId, TicketRepository, TranscriptEntry, TransitionError,
+    TurnLatencySummary, WorkQueue, WorkTrigger, apply_change_artifacts, change_ids_on_disk,
     check_definition_of_done_without_lifecycle, escalate, machine, proposal_awaiting_approval,
     read_change_artifacts, read_environment_preflight, read_environment_preflight_detailed,
     read_project_preflight, read_test_results, read_verification_plan, valid_change_id,
@@ -98,6 +98,7 @@ use crate::error::OrchestrationError;
 use crate::fanout::EventFanout;
 use crate::gateway::{SPEAKER_IDLE, run_marker_failure};
 use crate::models::{RoleModels, config_role};
+use unicron_core::ports::StoredSession;
 
 /// Prefix of the machine-readable verdict line an agent ends its final
 /// message with (see the module docs for the grammar).
@@ -1828,7 +1829,10 @@ fn push_verifier_instructions(prompt: &mut String, ticket: &Ticket) {
          `theorem` field holding only the bare Lean identifier declared inside \
          `namespace UnicronProofs` (for example `claim_demo_outcome`, never \
          `UnicronProofs.claim_demo_outcome`; use only ASCII letters, digits, `_`, or `'`, \
-         starting with a letter or `_`). Write {proof_target} importing `Unicron.Intent` and \
+         starting with a letter or `_`). Multiple claims may share one `outcome_id` when they \
+         prove distinct aspects of that outcome, as long as their claim `id`, `theorem`, and \
+         normalized safe claim id remain unique. Write {proof_target} importing \
+         `Unicron.Intent` and \
          `UnicronGenerated`; after the imports and before `namespace UnicronProofs`, set \
          `set_option maxRecDepth 100000` because `by decide` over long \
          statements/evidence can exceed Lean's default recursion depth; inside the namespace \
@@ -2108,7 +2112,7 @@ fn build_task_prompt_inner(
         ));
     } else {
         prompt.push_str(&format!(
-            "\nThe ticket context and your step ask were delivered in the earlier needfulness turn of this session; reuse the ticket context already in this session above and carry out the {role} step for ticket {} (\"{}\") in status {}.\n",
+            "\nThe ticket context and your step ask were delivered in this step's needfulness turn of this session; reuse the ticket context already in this session above (prefer the latest needfulness turn when this session contains earlier attempts) and carry out the {role} step for ticket {} (\"{}\") in status {}.\n",
             ticket.id, ticket.title, ticket.status
         ));
         push_failure_context(&mut prompt, ticket, role);
@@ -2172,27 +2176,93 @@ pub trait WorkGate: Send + Sync {
         &'a self,
         ticket: &'a Ticket,
     ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>>;
+
+    /// Role-aware admission (design D4): gates that resolve the latest
+    /// reusable open session for `(ticket, role)` override this; gates that
+    /// do not need the trigger role delegate to [`Self::ensure_ready`].
+    fn ensure_ready_for_role<'a>(
+        &'a self,
+        ticket: &'a Ticket,
+        _role: ActorRole,
+    ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>> {
+        self.ensure_ready(ticket)
+    }
 }
 
 /// Opaque proof that a [`WorkGate`] admitted a ticket; held by the runner
-/// until the role session opens and dropped afterwards. Production gates
-/// implement it to hold a binding lock guard and record the opened session
-/// while that lock is still held, so a second worker's admission check sees
-/// the session instead of starting duplicate work.
+/// until the role session opens/reuses and dropped afterwards. Production
+/// gates implement it to hold a binding lock guard, expose the latest
+/// reusable open session for the admitted role (claiming its step marker
+/// under the lock), and record a freshly opened session while that lock is
+/// still held, so a second worker's admission check sees the in-flight work
+/// instead of starting duplicate work.
 pub trait WorkAdmission: Send + Sync {
+    /// The reusable open session selected by admission for this ticket and
+    /// role (design D4), if any. The runner verifies model compatibility and
+    /// reuses this handle instead of calling the gateway's `open`.
+    fn reusable_session(&self) -> Option<unicron_core::ports::StoredSession> {
+        None
+    }
+
     /// Called by the runner after the role session has opened, while this
     /// admission token is still alive and before the token is dropped. Gates
     /// that serialize admission against persisted in-flight checks use it to
-    /// persist the opened session under the admission lock.
+    /// persist the opened session and claim its step marker under the
+    /// admission lock.
     fn record_session_opened<'a>(
         &'a self,
         _handle: &'a SessionHandle,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Called by the runner when it reuses the admission-selected session for
+    /// a step whose entry save (for example Ready → Implementing) advanced the
+    /// ticket after admission initially claimed the marker. Gates that persist
+    /// a reusable session's step marker refresh it to a time after that save
+    /// while admission is still held, so reconcile and wake-up checks keep
+    /// seeing the running step as in flight.
+    fn refresh_reused_session<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 impl WorkAdmission for () {}
+
+struct SessionOpenFailure {
+    stage: &'static str,
+    summary: String,
+    session_id: Option<String>,
+}
+
+/// A reusable stored session may be reused only when it is still open and
+/// not closing, bound to the same ticket+role, and its recorded model matches
+/// the role's resolved model budget. The ledger has no directory column, so
+/// directory compatibility stays uncertain and the open session is reused.
+fn reusable_session_matches(
+    session: &StoredSession,
+    ticket_id: TicketId,
+    role: ActorRole,
+    model: &str,
+) -> bool {
+    !session.closed
+        && !session.closing
+        && session.handle.ticket_id == ticket_id
+        && session.handle.role == role
+        && session.handle.model.as_deref() == Some(model)
+}
+
+/// Typed gateway signals that the remote session no longer exists or is
+/// closed, permitting a one-time fresh-session fallback on reuse.
+fn session_gone_error(error: &GatewayError) -> bool {
+    matches!(
+        error,
+        GatewayError::SessionNotFound(_) | GatewayError::SessionClosed(_)
+    )
+}
 
 /// Called after the runner durably saves a ticket whose status reached
 /// `Done`, so a composition root can immediately wake the next ticket in
@@ -2478,6 +2548,17 @@ pub trait TranscriptFinalizer: Send + Sync {
     fn record_opened<'a>(
         &'a self,
         _handle: &'a SessionHandle,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Close a ledger row whose remote session was discovered gone (typed
+    /// `SessionNotFound`/404) so the next step opens a fresh session and
+    /// terminal finalization does not try to snapshot/delete it again.
+    /// Defaults to a no-op for test stacks without durable session storage.
+    fn mark_session_closed<'a>(
+        &'a self,
+        _session_id: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
@@ -2932,7 +3013,7 @@ where
         // has started (or the trigger aborts before dispatch).
         let mut admission: Option<Box<dyn WorkAdmission>> = None;
         if let Some(gate) = &self.work_gate {
-            match gate.0.ensure_ready(&ticket).await {
+            match gate.0.ensure_ready_for_role(&ticket, role).await {
                 Ok(guard) => {
                     admission = Some(guard);
                     let Some(fresh) = self.repo.get(trigger.ticket_id).await? else {
@@ -3047,6 +3128,44 @@ where
         // rule as at the load above (design D2).
         let step_start_status = ticket.status;
 
+        // Final-status precheck (design D2): refresh on-disk test-results and
+        // intent-proof inputs and evaluate the non-lifecycle Definition of Done
+        // prerequisites before opening the final-status session. When they
+        // fail, record the DoD gate refusal and a failed step through the
+        // normal escalation path without opening a privacy session or
+        // delivering any prompt.
+        let mut prechecked_failure = None;
+        if is_final_status(ticket.status) {
+            self.refresh_final_inputs(&mut ticket).await;
+            let verdict = check_definition_of_done_without_lifecycle(&ticket);
+            if !verdict.approved {
+                let unmet_criteria = match machine::advance(
+                    &mut ticket,
+                    Status::Done,
+                    Actor::agent(role, NO_SESSION_ACTOR),
+                    &RuleBasedGateDecider,
+                ) {
+                    Err(TransitionError::GateRefused { unmet_criteria, .. }) => unmet_criteria,
+                    Err(error) => {
+                        warn!(
+                            ticket = %ticket.id,
+                            "could not record the prechecked definition-of-done refusal: {error}"
+                        );
+                        verdict.unmet_criteria
+                    }
+                    Ok(_) => verdict.unmet_criteria,
+                };
+                prechecked_failure = Some(RoleOutcome::failed(
+                    None,
+                    format!(
+                        "the definition-of-done gate refused the advance: {}",
+                        unmet_criteria.join("; ")
+                    ),
+                    unmet_criteria,
+                ));
+            }
+        }
+
         // The planner's draft detection snapshots the ticket project's
         // change directories before the step runs (design D4): whatever
         // appears under `openspec/changes/` during the step is a draft
@@ -3073,9 +3192,13 @@ where
             .signed_duration_since(trigger.at)
             .num_milliseconds()
             .max(0) as u64;
-        let outcome = self
-            .run_step_admitted(&ticket, role, config_role, change_snapshot, admission)
-            .await;
+        let outcome = match prechecked_failure {
+            Some(failure) => failure,
+            None => {
+                self.run_step_admitted(&ticket, role, config_role, change_snapshot, admission)
+                    .await
+            }
+        };
         let step_duration_ms = step_started.elapsed().as_millis() as u64;
         let mut outcome = match &post_verification_snapshot {
             Some((root, before)) => {
@@ -3467,6 +3590,48 @@ where
         }
     }
 
+    /// Refresh the ticket's on-disk Definition-of-Done inputs: read the
+    /// linked change's `test-results.json` and re-verify its Lean intent proof.
+    /// A missing or malformed results file clears stale results; without a
+    /// linked change or project root a stale proof result is cleared rather
+    /// than left as a gate input.
+    async fn refresh_final_inputs(&self, ticket: &mut Ticket) {
+        let Some(link) = ticket.openspec.clone() else {
+            ticket.intent_proof = None;
+            return;
+        };
+        let Some(root) = self.root_for(ticket) else {
+            ticket.intent_proof = None;
+            return;
+        };
+        match read_test_results(&root, &link.change_id) {
+            Some(results) => ticket.attach_test_results(results),
+            None => ticket.test_results = None,
+        }
+        let change_id = link.change_id.clone();
+        let lean_bin = self.lean_bin.clone();
+        let proof_verifier = self.proof_verifier;
+        let proof_verifier_socket = self.proof_verifier_socket.clone();
+        let proof = tokio::task::spawn_blocking(move || match proof_verifier {
+            Some(verify) => verify(&root, &change_id, &lean_bin),
+            None => match proof_verifier_socket {
+                Some(socket) => verify_intent_proof_over_socket(&socket, &root, &change_id),
+                None => IntentProofResult::failed(
+                    &change_id,
+                    "isolated intent proof verifier socket is not configured",
+                ),
+            },
+        })
+        .await
+        .unwrap_or_else(|error| {
+            IntentProofResult::failed(
+                &link.change_id,
+                format!("intent proof verifier worker failed: {error}"),
+            )
+        });
+        ticket.attach_intent_proof(proof);
+    }
+
     /// The agent step's decisions (design D2's re-apply surface): the audit
     /// event, the escalation engine, and the pipeline advance. Deterministic
     /// given the outcome — re-runnable on a fresh aggregate during a conflict
@@ -3529,42 +3694,7 @@ where
         // up on retries and human resumes. A missing or malformed file clears
         // previously attached results rather than leaving stale gate inputs.
         if role == ActorRole::Verifier || (handoff && final_status) {
-            if let Some(link) = ticket.openspec.clone()
-                && let Some(root) = self.root_for(ticket)
-            {
-                match read_test_results(&root, &link.change_id) {
-                    Some(results) => ticket.attach_test_results(results),
-                    None => ticket.test_results = None,
-                }
-                let root = root.to_path_buf();
-                let change_id = link.change_id.clone();
-                let lean_bin = self.lean_bin.clone();
-                let proof_verifier = self.proof_verifier;
-                let proof_verifier_socket = self.proof_verifier_socket.clone();
-                let proof = tokio::task::spawn_blocking(move || match proof_verifier {
-                    Some(verify) => verify(&root, &change_id, &lean_bin),
-                    None => match proof_verifier_socket {
-                        Some(socket) => verify_intent_proof_over_socket(&socket, &root, &change_id),
-                        None => IntentProofResult::failed(
-                            &change_id,
-                            "isolated intent proof verifier socket is not configured",
-                        ),
-                    },
-                })
-                .await
-                .unwrap_or_else(|error| {
-                    IntentProofResult::failed(
-                        &link.change_id,
-                        format!("intent proof verifier worker failed: {error}"),
-                    )
-                });
-                ticket.attach_intent_proof(proof);
-            } else {
-                // No linked change or project root to verify against: a stale
-                // proof result from an earlier project must not stay as a
-                // gate input.
-                ticket.intent_proof = None;
-            }
+            self.refresh_final_inputs(ticket).await;
         }
 
         let reused_lifecycle_checkpoint = if handoff && final_status {
@@ -3931,14 +4061,95 @@ where
             .await
     }
 
-    /// Runs one role step with an optional work-gate admission token: open
-    /// the session (role agent definition + the role's effective model, in
-    /// the ticket's project directory — the stamp, else the boot-time root),
+    /// Opens a fresh session through the gateway and persists/claims it while
+    /// the optional work-admission token is still held. Fail-closed: a failed
+    /// ledger write closes the unstarted remote session and fails the step
+    /// without sending any prompt.
+    async fn open_fresh_session(
+        &self,
+        request: SessionRequest,
+        admission: Option<Box<dyn WorkAdmission>>,
+    ) -> Result<SessionHandle, SessionOpenFailure> {
+        let ticket_id = request.ticket_id;
+        let role = request.role;
+        let open_result = self.gateway.open(request).await;
+        if let Ok(handle) = &open_result
+            && let Some(finalizer) = self.finalizer.as_ref()
+            && let Err(error) = finalizer.record_opened(handle).await
+        {
+            let summary =
+                format!("failed to record the opened session before releasing admission: {error}");
+            warn!(
+                ticket = %ticket_id,
+                session = %handle.session_id,
+                "{summary}"
+            );
+            if let Err(close_error) = self.gateway.close(&handle.session_id).await {
+                warn!(
+                    ticket = %ticket_id,
+                    session = %handle.session_id,
+                    "closing the unstarted session after failing to record it failed: {close_error}"
+                );
+            }
+            drop(admission);
+            return Err(SessionOpenFailure {
+                stage: "session_open",
+                summary,
+                session_id: Some(handle.session_id.clone()),
+            });
+        }
+        match open_result {
+            Ok(handle) => {
+                let admission_failure = match admission.as_deref() {
+                    Some(token) => token.record_session_opened(&handle).await.err(),
+                    None => None,
+                };
+                if let Some(error) = admission_failure {
+                    // The durable in-flight marker is missing: fail the step
+                    // before sending any prompt, and close the just-opened
+                    // unstarted session while admission is still held so no
+                    // worker can admit duplicate work against it.
+                    if let Err(close_error) = self.gateway.close(&handle.session_id).await {
+                        warn!(
+                            ticket = %ticket_id,
+                            role = %role,
+                            session = %handle.session_id,
+                            "closing the unstarted session after an admission-ledger write failed: {close_error}"
+                        );
+                    }
+                    drop(admission);
+                    return Err(SessionOpenFailure {
+                        stage: "session_admission",
+                        summary: format!(
+                            "failed to record opened session for work admission: {error}"
+                        ),
+                        session_id: Some(handle.session_id),
+                    });
+                }
+                drop(admission);
+                Ok(handle)
+            }
+            Err(error) => {
+                drop(admission);
+                Err(SessionOpenFailure {
+                    stage: "session_open",
+                    summary: format!("failed to open the {role} session: {error}"),
+                    session_id: None,
+                })
+            }
+        }
+    }
+
+    /// Runs one role step with an optional work-gate admission token: reuse
+    /// the admission's latest open session for `(ticket, role)` when it still
+    /// matches the role's model and is not closed/closing, otherwise open a
+    /// fresh session (role agent definition + the role's effective model, in
+    /// the ticket's project directory — the stamp, else the boot-time root) —
     /// deliver the prompt, read the transcript, parse the verdict. Gateway
     /// failures become failed outcomes — they are escalation input, not
     /// orchestrator errors. The admission token is dropped immediately after
-    /// the session open returns, so a provider's binding lock is held through
-    /// session start but not for the whole step.
+    /// the session is reused/opened, so a provider's binding lock is held
+    /// through session start but not for the whole step.
     async fn run_step_admitted(
         &self,
         ticket: &Ticket,
@@ -3985,69 +4196,193 @@ where
                 .root_for(ticket)
                 .map(|root| root.to_string_lossy().into_owned()),
         };
-        let open_result = self.gateway.open(request).await;
-        // Persist the opened session before releasing work admission: the
-        // server's auto-approval/reconcile in-flight checks read the session
-        // store, while the transcript mirror binds `session.created` events
-        // asynchronously. Releasing admission first would leave a window where
-        // auto-approval advances `updated_at` past the delayed session, making
-        // it look finished and republishing duplicate work. Persistence is
-        // fail-closed: if the binding cannot be recorded, close the unstarted
-        // session while admission is still held, then fail the step without
-        // sending any prompt.
-        if let Ok(handle) = &open_result
-            && let Some(finalizer) = self.finalizer.as_ref()
-            && let Err(error) = finalizer.record_opened(handle).await
-        {
-            let summary =
-                format!("failed to record the opened session before releasing admission: {error}");
-            warn!(
-                ticket = %ticket.id,
-                session = %handle.session_id,
-                "{summary}"
-            );
-            if let Err(close_error) = self.gateway.close(&handle.session_id).await {
-                warn!(
-                    ticket = %ticket.id,
-                    session = %handle.session_id,
-                    "closing the unstarted session after failing to record it failed: {close_error}"
+        // Session reuse (design D4): consume the reusable session selected
+        // and step-claimed by work admission when its model still matches the
+        // resolved role model and it is open/not-closing. The ledger does not
+        // record a directory, so directory compatibility is uncertain and
+        // reuse is preferred; a remotely gone session is detected on the
+        // first prompt/transcript and replaced by a fresh session once.
+        let reusable = admission
+            .as_deref()
+            .and_then(WorkAdmission::reusable_session)
+            .filter(|session| reusable_session_matches(session, ticket.id, role, &model));
+        let mut reused_session = reusable.is_some();
+        let mut handle = if let Some(session) = reusable {
+            // Admission claimed the step marker while holding the binding
+            // lock, but a Ready → Implementing entry save may have advanced
+            // ticket.updated_at afterwards. Refresh the marker while that
+            // admission lock is still held so reconcile and wake-up checks
+            // keep treating the reused step as in flight.
+            if let Some(token) = admission.as_deref()
+                && let Err(error) = token
+                    .refresh_reused_session(&session.handle.session_id)
+                    .await
+            {
+                drop(admission);
+                let summary = format!(
+                    "failed to refresh the reused session step marker for work admission: {error}"
+                );
+                let outcome = RoleOutcome::failed(
+                    Some(session.handle.session_id.clone()),
+                    summary.clone(),
+                    Vec::new(),
+                );
+                return failed_step(
+                    audit,
+                    role,
+                    ticket.status,
+                    "session_admission",
+                    Some(session.handle.session_id),
+                    summary,
+                    outcome,
                 );
             }
             drop(admission);
-            let outcome =
-                RoleOutcome::failed(Some(handle.session_id.clone()), summary.clone(), Vec::new());
-            return failed_step(
-                audit,
-                role,
-                ticket.status,
-                "session_open",
-                Some(handle.session_id.clone()),
-                summary,
-                outcome,
-            );
-        }
-        let handle = match open_result {
-            Ok(handle) => {
-                let admission_failure = match admission.as_deref() {
-                    Some(token) => token.record_session_opened(&handle).await.err(),
-                    None => None,
-                };
-                if let Some(error) = admission_failure {
-                    // The durable in-flight marker is missing: fail the step
-                    // before sending any prompt, and close the just-opened
-                    // unstarted session while admission is still held so no
-                    // worker can admit duplicate work against it.
-                    if let Err(close_error) = self.gateway.close(&handle.session_id).await {
+            session.handle
+        } else {
+            match self.open_fresh_session(request.clone(), admission).await {
+                Ok(handle) => handle,
+                Err(failure) => {
+                    let outcome = RoleOutcome::failed(
+                        failure.session_id.clone(),
+                        failure.summary.clone(),
+                        Vec::new(),
+                    );
+                    return failed_step(
+                        audit,
+                        role,
+                        ticket.status,
+                        failure.stage,
+                        failure.session_id,
+                        failure.summary,
+                        outcome,
+                    );
+                }
+            }
+        };
+
+        // Needfulness-first turn: immediately after session open (or reuse),
+        // before any memory read/rebuild or task work. The prompt is sent
+        // tool-free and answered by only a marker line.
+        let needfulness_prompt = build_needfulness_prompt(ticket, role);
+        let transcript = loop {
+            match self
+                .gateway
+                .send_prompt_without_tools(&handle.session_id, needfulness_prompt.clone())
+                .await
+            {
+                Ok(()) => match self.gateway.transcript(&handle.session_id).await {
+                    Ok(transcript) => break transcript,
+                    Err(error) if reused_session && session_gone_error(&error) => {
                         warn!(
                             ticket = %ticket.id,
                             role = %role,
                             session = %handle.session_id,
-                            "closing the unstarted session after an admission-ledger write failed: {close_error}"
+                            "reused session is gone while reading the needfulness transcript; opening a fresh session: {error}"
+                        );
+                        if let Some(finalizer) = self.finalizer.as_ref()
+                            && let Err(close_error) =
+                                finalizer.mark_session_closed(&handle.session_id).await
+                        {
+                            warn!(
+                                ticket = %ticket.id,
+                                session = %handle.session_id,
+                                "closing the gone reused session ledger row failed: {close_error}"
+                            );
+                        }
+                        match self.open_fresh_session(request.clone(), None).await {
+                            Ok(fresh) => {
+                                handle = fresh;
+                                reused_session = false;
+                            }
+                            Err(failure) => {
+                                let summary = format!(
+                                    "reused session {} was gone remotely and opening a fresh session failed: {}",
+                                    handle.session_id, failure.summary
+                                );
+                                let outcome = RoleOutcome::failed(
+                                    failure.session_id.clone(),
+                                    summary.clone(),
+                                    Vec::new(),
+                                );
+                                return failed_step(
+                                    audit,
+                                    role,
+                                    ticket.status,
+                                    failure.stage,
+                                    failure.session_id,
+                                    summary,
+                                    outcome,
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let summary =
+                            format!("failed to read the {role} needfulness transcript: {error}");
+                        let outcome = RoleOutcome::failed(
+                            Some(handle.session_id.clone()),
+                            summary.clone(),
+                            Vec::new(),
+                        );
+                        return failed_step(
+                            audit,
+                            role,
+                            ticket.status,
+                            "needfulness_transcript",
+                            Some(handle.session_id),
+                            summary,
+                            outcome,
                         );
                     }
-                    drop(admission);
+                },
+                Err(error) if reused_session && session_gone_error(&error) => {
+                    warn!(
+                        ticket = %ticket.id,
+                        role = %role,
+                        session = %handle.session_id,
+                        "reused session is gone on the needfulness prompt; opening a fresh session: {error}"
+                    );
+                    if let Some(finalizer) = self.finalizer.as_ref()
+                        && let Err(close_error) =
+                            finalizer.mark_session_closed(&handle.session_id).await
+                    {
+                        warn!(
+                            ticket = %ticket.id,
+                            session = %handle.session_id,
+                            "closing the gone reused session ledger row failed: {close_error}"
+                        );
+                    }
+                    match self.open_fresh_session(request.clone(), None).await {
+                        Ok(fresh) => {
+                            handle = fresh;
+                            reused_session = false;
+                        }
+                        Err(failure) => {
+                            let summary = format!(
+                                "reused session {} was gone remotely and opening a fresh session failed: {}",
+                                handle.session_id, failure.summary
+                            );
+                            let outcome = RoleOutcome::failed(
+                                failure.session_id.clone(),
+                                summary.clone(),
+                                Vec::new(),
+                            );
+                            return failed_step(
+                                audit,
+                                role,
+                                ticket.status,
+                                failure.stage,
+                                failure.session_id,
+                                summary,
+                                outcome,
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
                     let summary =
-                        format!("failed to record opened session for work admission: {error}");
+                        format!("failed to deliver the {role} needfulness prompt: {error}");
                     let outcome = RoleOutcome::failed(
                         Some(handle.session_id.clone()),
                         summary.clone(),
@@ -4057,71 +4392,12 @@ where
                         audit,
                         role,
                         ticket.status,
-                        "session_admission",
+                        "needfulness_prompt",
                         Some(handle.session_id),
                         summary,
                         outcome,
                     );
                 }
-                drop(admission);
-                handle
-            }
-            Err(error) => {
-                drop(admission);
-                let summary = format!("failed to open the {role} session: {error}");
-                let outcome = RoleOutcome::failed(None, summary.clone(), Vec::new());
-                return failed_step(
-                    audit,
-                    role,
-                    ticket.status,
-                    "session_open",
-                    None,
-                    summary,
-                    outcome,
-                );
-            }
-        };
-
-        // Needfulness-first turn: immediately after session open, before any
-        // memory read/rebuild or task work. The prompt is sent tool-free and
-        // answered by only a marker line.
-        let needfulness_prompt = build_needfulness_prompt(ticket, role);
-        if let Err(error) = self
-            .gateway
-            .send_prompt_without_tools(&handle.session_id, needfulness_prompt.clone())
-            .await
-        {
-            let summary = format!("failed to deliver the {role} needfulness prompt: {error}");
-            let outcome =
-                RoleOutcome::failed(Some(handle.session_id.clone()), summary.clone(), Vec::new());
-            return failed_step(
-                audit,
-                role,
-                ticket.status,
-                "needfulness_prompt",
-                Some(handle.session_id),
-                summary,
-                outcome,
-            );
-        }
-        let transcript = match self.gateway.transcript(&handle.session_id).await {
-            Ok(transcript) => transcript,
-            Err(error) => {
-                let summary = format!("failed to read the {role} needfulness transcript: {error}");
-                let outcome = RoleOutcome::failed(
-                    Some(handle.session_id.clone()),
-                    summary.clone(),
-                    Vec::new(),
-                );
-                return failed_step(
-                    audit,
-                    role,
-                    ticket.status,
-                    "needfulness_transcript",
-                    Some(handle.session_id),
-                    summary,
-                    outcome,
-                );
             }
         };
         let Some(needfulness_transcript) =
@@ -4575,6 +4851,17 @@ where
             .send_prompt(&handle.session_id, prompt.clone())
             .await
         {
+            if reused_session
+                && session_gone_error(&error)
+                && let Some(finalizer) = self.finalizer.as_ref()
+                && let Err(close_error) = finalizer.mark_session_closed(&handle.session_id).await
+            {
+                warn!(
+                    ticket = %ticket.id,
+                    session = %handle.session_id,
+                    "closing the gone reused session ledger row failed: {close_error}"
+                );
+            }
             let summary = format!("failed to deliver the {role} prompt: {error}");
             let outcome =
                 RoleOutcome::failed(Some(handle.session_id.clone()), summary.clone(), Vec::new());
@@ -4592,6 +4879,18 @@ where
         let transcript = match self.gateway.transcript(&handle.session_id).await {
             Ok(transcript) => transcript,
             Err(error) => {
+                if reused_session
+                    && session_gone_error(&error)
+                    && let Some(finalizer) = self.finalizer.as_ref()
+                    && let Err(close_error) =
+                        finalizer.mark_session_closed(&handle.session_id).await
+                {
+                    warn!(
+                        ticket = %ticket.id,
+                        session = %handle.session_id,
+                        "closing the gone reused session ledger row failed: {close_error}"
+                    );
+                }
                 let summary = format!("failed to read the {role} transcript: {error}");
                 let outcome = RoleOutcome::failed(
                     Some(handle.session_id.clone()),
@@ -6277,6 +6576,494 @@ mod tests {
             recorded_session.lock().unwrap().is_some(),
             "the opened session binding must be persisted"
         );
+    }
+
+    #[derive(Default)]
+    struct ReuseTestState {
+        reusable: Mutex<Option<StoredSession>>,
+        opened: Mutex<Vec<SessionHandle>>,
+        closed: Mutex<Vec<String>>,
+        refreshed: Mutex<Vec<String>>,
+    }
+
+    struct ReuseTestFinalizer(Arc<ReuseTestState>);
+
+    impl TranscriptFinalizer for ReuseTestFinalizer {
+        fn snapshot<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn finalize_ticket<'a>(
+            &'a self,
+            _ticket_id: TicketId,
+        ) -> BoxFuture<'a, Result<u32, String>> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn record_opened<'a>(
+            &'a self,
+            handle: &'a SessionHandle,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                self.0.opened.lock().unwrap().push(handle.clone());
+                *self.0.reusable.lock().unwrap() = Some(StoredSession {
+                    handle: handle.clone(),
+                    closed: false,
+                    closed_at: None,
+                    closing: false,
+                    closing_phase: None,
+                    last_step_at: Some(unicron_core::time::now()),
+                });
+                Ok(())
+            })
+        }
+
+        fn mark_session_closed<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                self.0.closed.lock().unwrap().push(session_id.to_string());
+                let mut reusable = self.0.reusable.lock().unwrap();
+                if reusable
+                    .as_ref()
+                    .is_some_and(|session| session.handle.session_id == session_id)
+                {
+                    *reusable = None;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    struct ReuseAdmission {
+        state: Arc<ReuseTestState>,
+        reusable: Option<StoredSession>,
+    }
+
+    impl WorkAdmission for ReuseAdmission {
+        fn reusable_session(&self) -> Option<StoredSession> {
+            self.reusable.clone()
+        }
+
+        fn refresh_reused_session<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                self.state
+                    .refreshed
+                    .lock()
+                    .unwrap()
+                    .push(session_id.to_string());
+                Ok(())
+            })
+        }
+    }
+
+    struct ReuseGate {
+        state: Arc<ReuseTestState>,
+    }
+
+    impl WorkGate for ReuseGate {
+        fn ensure_ready<'a>(
+            &'a self,
+            _ticket: &'a Ticket,
+        ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>> {
+            Box::pin(async move {
+                Ok(Box::new(ReuseAdmission {
+                    state: self.state.clone(),
+                    reusable: self.state.reusable.lock().unwrap().clone(),
+                }) as Box<dyn WorkAdmission>)
+            })
+        }
+    }
+
+    fn reuse_test_runner(state: Arc<ReuseTestState>, factory_root: Option<PathBuf>) -> TestRunner {
+        RoleRunner::new(
+            InMemoryWorkQueue::new(),
+            InMemoryTicketRepository::new(),
+            StubSessionGateway::new(),
+            CollectorFanout::new(),
+            RoleModels::from_config(&config()).expect("models resolve"),
+            RunnerOptions {
+                factory_root,
+                work_gate: Some(SharedWorkGate::new(Arc::new(ReuseGate {
+                    state: state.clone(),
+                }))),
+                finalizer: Some(Arc::new(ReuseTestFinalizer(state))),
+                proof_verifier: Some(fake_verified_proof),
+                lifecycle: passing_lifecycle_option(),
+                ..RunnerOptions::default()
+            },
+        )
+    }
+
+    fn stored_session(handle: SessionHandle, model: &str) -> StoredSession {
+        let mut handle = handle;
+        handle.model = Some(model.to_string());
+        StoredSession {
+            handle,
+            closed: false,
+            closed_at: None,
+            closing: false,
+            closing_phase: None,
+            last_step_at: Some(unicron_core::time::now()),
+        }
+    }
+
+    #[test]
+    fn transcript_slice_after_repeated_prompt_resolves_the_latest_prompt() {
+        let prompt = "same prompt";
+        let transcript = vec![
+            TranscriptEntry {
+                speaker: "user".to_string(),
+                content: prompt.to_string(),
+                at: unicron_core::time::now(),
+                model: None,
+                previous_model: None,
+                tools: Vec::new(),
+            },
+            assistant_entry("unicron-verdict: failed: old attempt"),
+            TranscriptEntry {
+                speaker: "user".to_string(),
+                content: prompt.to_string(),
+                at: unicron_core::time::now(),
+                model: None,
+                previous_model: None,
+                tools: Vec::new(),
+            },
+            assistant_entry("unicron-verdict: ok"),
+        ];
+        let slice = transcript_slice_after_prompt(&transcript, prompt).expect("prompt found");
+        assert_eq!(slice.len(), 1);
+        assert!(slice[0].content.contains("unicron-verdict: ok"));
+    }
+
+    #[tokio::test]
+    async fn reuses_open_session_per_ticket_role_across_retries() {
+        let state = Arc::new(ReuseTestState::default());
+        let runner = reuse_test_runner(state.clone(), None);
+        let mut ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "unicron-verdict: failed: retry the verifier step",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+        assert!(runner.run_once().await.unwrap());
+        let failed = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(failed.status, Status::Verifying);
+        assert_eq!(failed.consecutive_failures, 1);
+        assert_eq!(runner.gateway().requests().len(), 1);
+        let first_session = state
+            .reusable
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("first opened session stored")
+            .handle
+            .session_id
+            .clone();
+        assert_eq!(state.opened.lock().unwrap().len(), 1);
+
+        // Retry the same ticket and role: admission returns the open session;
+        // the runner reuses it without calling gateway.open and resolves the
+        // latest needfulness/task prompts from the accumulated transcript.
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+        assert!(runner.run_once().await.unwrap());
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::DevopsReleaseEngineer);
+        assert_eq!(
+            runner.gateway().requests().len(),
+            1,
+            "the retry reuses the stored session instead of opening another"
+        );
+        assert_eq!(
+            state.opened.lock().unwrap().len(),
+            1,
+            "no new session binding is recorded on reuse"
+        );
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 4, "two prompts per attempt");
+        assert!(
+            prompts.iter().all(|(id, _)| id == &first_session),
+            "retry prompts stay on the reused session: {prompts:?}"
+        );
+        assert!(state.closed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reuses_open_session_across_ready_and_implementing() {
+        let state = Arc::new(ReuseTestState::default());
+        let root = tempfile::tempdir().expect("tempdir").keep();
+        let runner = reuse_test_runner(state.clone(), Some(root));
+        let mut ticket = ticket_in(Status::Ready);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "unicron-verdict: failed: implementer retry",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Ready))
+            .await
+            .unwrap();
+        assert!(runner.run_once().await.unwrap());
+
+        let after_ready = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(after_ready.status, Status::Implementing);
+        assert_eq!(runner.gateway().requests().len(), 1);
+        let first_session = state
+            .reusable
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("implementer session stored")
+            .handle
+            .session_id
+            .clone();
+
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("implemented\nunicron-verdict: ok")]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Implementing))
+            .await
+            .unwrap();
+        assert!(runner.run_once().await.unwrap());
+
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::FrontendEngineer);
+        assert_eq!(
+            runner.gateway().requests().len(),
+            1,
+            "Implementer across Ready and Implementing reuses one session"
+        );
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 4);
+        assert!(
+            prompts.iter().all(|(id, _)| id == &first_session),
+            "all prompts remain on the reused implementer session"
+        );
+        assert_eq!(state.opened.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reused_ready_session_refreshes_marker_after_entry_save() {
+        let state = Arc::new(ReuseTestState::default());
+        let runner = reuse_test_runner(state.clone(), None);
+        let mut ticket = ticket_in(Status::Ready);
+        let ticket_id = ticket.id;
+        let implementer_model = RoleModels::from_config(&config())
+            .expect("models resolve")
+            .for_actor(ActorRole::Implementer)
+            .expect("implementer model")
+            .to_string();
+        let existing_handle = runner
+            .gateway()
+            .open(SessionRequest {
+                ticket_id,
+                role: ActorRole::Implementer,
+                model: Some(implementer_model.clone()),
+                directory: None,
+            })
+            .await
+            .expect("register the pre-existing remote session");
+        let existing = stored_session(existing_handle.clone(), &implementer_model);
+        *state.reusable.lock().unwrap() = Some(existing);
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "unicron-verdict: failed: implementer retry",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Ready))
+            .await
+            .unwrap();
+        assert!(runner.run_once().await.unwrap());
+
+        let after = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(after.status, Status::Implementing);
+        assert_eq!(
+            runner.gateway().requests().len(),
+            1,
+            "the reusable implementer session is reused without opening a new one"
+        );
+        let prompts = runner.gateway().prompts();
+        assert!(!prompts.is_empty());
+        assert!(
+            prompts
+                .iter()
+                .all(|(id, _)| id == &existing_handle.session_id),
+            "reused-session prompts stay on the pre-existing session: {prompts:?}"
+        );
+        assert_eq!(
+            state.refreshed.lock().unwrap().as_slice(),
+            std::slice::from_ref(&existing_handle.session_id),
+            "the runner refreshes the reused session step marker after the Ready entry save"
+        );
+        assert!(
+            state.opened.lock().unwrap().is_empty(),
+            "reuse does not record a new session row"
+        );
+    }
+
+    #[tokio::test]
+    async fn reused_remote_gone_session_is_closed_and_a_fresh_session_opens_once() {
+        let state = Arc::new(ReuseTestState::default());
+        let ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        let model = RoleModels::from_config(&config())
+            .expect("models resolve")
+            .for_actor(ActorRole::Verifier)
+            .expect("verifier model")
+            .to_string();
+        let gone = stored_session(
+            SessionHandle {
+                session_id: "remote-gone-session".to_string(),
+                ticket_id,
+                role: ActorRole::Verifier,
+                model: Some(model),
+                opened_at: unicron_core::time::now(),
+            },
+            RoleModels::from_config(&config())
+                .expect("models resolve")
+                .for_actor(ActorRole::Verifier)
+                .expect("verifier model"),
+        );
+        *state.reusable.lock().unwrap() = Some(gone);
+        let runner = reuse_test_runner(state.clone(), None);
+        let mut stored = ticket.clone();
+        runner.repo().save(&mut stored).await.unwrap();
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::DevopsReleaseEngineer);
+        assert_eq!(
+            state.closed.lock().unwrap().as_slice(),
+            ["remote-gone-session"],
+            "the gone reused session ledger row is closed cleanly"
+        );
+        let requests = runner.gateway().requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].role, ActorRole::Verifier);
+        let fresh = state.opened.lock().unwrap();
+        assert_eq!(fresh.len(), 1, "one fresh session opened for the attempt");
+        assert_ne!(fresh[0].session_id, "remote-gone-session");
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts.iter().all(|(id, _)| id == &fresh[0].session_id));
+    }
+
+    #[tokio::test]
+    async fn model_change_opens_a_fresh_session_instead_of_reusing() {
+        let state = Arc::new(ReuseTestState::default());
+        let ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        let stale = stored_session(
+            SessionHandle {
+                session_id: "old-model-session".to_string(),
+                ticket_id,
+                role: ActorRole::Verifier,
+                model: Some("old/model#low".to_string()),
+                opened_at: unicron_core::time::now(),
+            },
+            "old/model#low",
+        );
+        *state.reusable.lock().unwrap() = Some(stale);
+        let runner = reuse_test_runner(state.clone(), None);
+        let mut stored = ticket.clone();
+        runner.repo().save(&mut stored).await.unwrap();
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::DevopsReleaseEngineer);
+        let requests = runner.gateway().requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "a changed role model opens a fresh session (no switch_model call)"
+        );
+        assert_eq!(
+            requests[0].model.as_deref(),
+            Some("other/verifier-model"),
+            "fresh session binds the current role model"
+        );
+        assert!(runner.gateway().model_switches().is_empty());
+        let fresh = state.opened.lock().unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_ne!(fresh[0].session_id, "old-model-session");
+        assert!(state.closed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_reusable_session_opens_a_fresh_session() {
+        let state = Arc::new(ReuseTestState::default());
+        let ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        let mut closed = stored_session(
+            SessionHandle {
+                session_id: "closed-session".to_string(),
+                ticket_id,
+                role: ActorRole::Verifier,
+                model: Some("other/verifier-model".to_string()),
+                opened_at: unicron_core::time::now(),
+            },
+            "other/verifier-model",
+        );
+        closed.closed = true;
+        *state.reusable.lock().unwrap() = Some(closed);
+        let runner = reuse_test_runner(state.clone(), None);
+        let mut stored = ticket.clone();
+        runner.repo().save(&mut stored).await.unwrap();
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        assert_eq!(
+            runner.gateway().requests().len(),
+            1,
+            "closed stored session is not reused"
+        );
+        let fresh = state.opened.lock().unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_ne!(fresh[0].session_id, "closed-session");
     }
 
     /// Regression for fail-closed admission release: if recording the opened
@@ -10002,6 +10789,14 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("matching the manifest field"), "{prompt}");
+        assert!(
+            prompt.contains("Multiple claims may share one `outcome_id`"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("claim `id`, `theorem`, and normalized safe claim id remain unique"),
+            "{prompt}"
+        );
 
         for role in [
             ActorRole::Planner,
@@ -12482,6 +13277,15 @@ mod tests {
         assert_eq!(saved.status, Status::PrivacyComplianceEngineer);
         assert_eq!(*calls.lock().unwrap(), 0);
         assert!(saved.lifecycle.is_none());
+        assert!(
+            runner.gateway().inner.requests().is_empty(),
+            "prerequisites failing before the final-status step open no privacy session"
+        );
+        assert!(
+            runner.gateway().inner.prompts().is_empty(),
+            "prerequisites failing before the final-status step deliver no privacy prompt"
+        );
+        assert_eq!(saved.consecutive_failures, 1);
     }
 
     #[tokio::test]
@@ -14369,6 +15173,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repaired_proof_retry_skips_privacy_session_then_completes_to_done() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        seed_passing_test_results(dir.path());
+        let runner = drafting_runner_with_proof_hook(dir.path(), Vec::new(), marker_verified_proof);
+        let mut ticket = ticket_in(Status::PrivacyComplianceEngineer);
+        let ticket_id = ticket.id;
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::PrivacyComplianceEngineer,
+            ))
+            .await
+            .unwrap();
+
+        runner.run_once().await.unwrap();
+
+        let failed = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(failed.status, Status::PrivacyComplianceEngineer);
+        assert_eq!(failed.consecutive_failures, 1);
+        assert!(
+            failed
+                .intent_proof
+                .as_ref()
+                .is_some_and(|proof| !proof.verified),
+            "the missing proof marker fails intent proof verification"
+        );
+        assert!(
+            runner.gateway().inner.requests().is_empty(),
+            "the failed precheck opens no privacy session"
+        );
+        assert!(
+            runner.gateway().inner.prompts().is_empty(),
+            "the failed precheck delivers no privacy prompt"
+        );
+        let refused = failed
+            .latest_gate_result(GateKind::DefinitionOfDone)
+            .expect("DoD refusal recorded");
+        assert!(
+            refused
+                .unmet_criteria
+                .iter()
+                .any(|criterion| criterion.contains("Lean intent proof verifies")),
+            "{:?}",
+            refused.unmet_criteria
+        );
+
+        // Repair the proof input on disk; the retry re-verifies the proof,
+        // opens the privacy session, runs lifecycle and reaches Done.
+        std::fs::write(dir.path().join("verify-here.marker"), "repaired").unwrap();
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::PrivacyComplianceEngineer,
+            ))
+            .await
+            .unwrap();
+        runner.run_once().await.unwrap();
+
+        let done = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(done.status, Status::Done);
+        assert_eq!(
+            runner.gateway().inner.requests().len(),
+            1,
+            "only the repaired retry opens a privacy session"
+        );
+        assert!(
+            done.intent_proof
+                .as_ref()
+                .is_some_and(|proof| proof.verified),
+            "the repaired proof is re-verified"
+        );
+        assert!(
+            done.lifecycle
+                .as_ref()
+                .is_some_and(|report| report.completed),
+            "lifecycle completes on the repaired retry"
+        );
+    }
+
+    #[tokio::test]
     async fn skipped_final_step_with_unmet_dod_is_refused_and_counts_a_failure() {
         let runner = test_runner();
         let mut ticket = ticket_in(Status::PrivacyComplianceEngineer);
@@ -14401,22 +15288,37 @@ mod tests {
                 .iter()
                 .any(|failure| failure.summary.contains("definition-of-done gate refused"))
         );
+        assert!(
+            runner.gateway().requests().is_empty(),
+            "no privacy session opens when DoD prerequisites fail"
+        );
+        assert!(
+            runner.gateway().prompts().is_empty(),
+            "no privacy prompt is delivered when DoD prerequisites fail"
+        );
         let activity: Vec<_> = saved.agent_activity().collect();
-        assert_eq!(activity.len(), 2, "skipped action plus failed final step");
+        assert_eq!(
+            activity.len(),
+            1,
+            "failed final step without a skipped action"
+        );
         assert!(matches!(
             activity[0].kind,
-            EventKind::AgentAction {
-                outcome: ActionOutcome::Skipped,
-                ..
-            }
-        ));
-        assert!(matches!(
-            activity[1].kind,
             EventKind::AgentAction {
                 outcome: ActionOutcome::Failed,
                 ..
             }
         ));
+        assert!(
+            !activity.iter().any(|entry| matches!(
+                entry.kind,
+                EventKind::AgentAction {
+                    outcome: ActionOutcome::Skipped,
+                    ..
+                }
+            )),
+            "no skipped privacy action is recorded when prerequisites fail: {activity:?}"
+        );
     }
 
     #[tokio::test]

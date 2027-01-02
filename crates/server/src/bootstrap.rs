@@ -1053,20 +1053,46 @@ fn truncate_excerpt(text: &str) -> String {
 struct ProjectWorkAdmission {
     _binding_guard: tokio::sync::OwnedMutexGuard<()>,
     session_store: Arc<dyn crate::state::SessionLedger>,
+    reusable: Option<unicron_core::ports::StoredSession>,
 }
 
 #[cfg(feature = "ssr")]
 impl unicron_orchestrator::WorkAdmission for ProjectWorkAdmission {
+    fn reusable_session(&self) -> Option<unicron_core::ports::StoredSession> {
+        self.reusable.clone()
+    }
+
     fn record_session_opened<'a>(
         &'a self,
         handle: &'a unicron_core::SessionHandle,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             // Borrow the guard for the duration of the await so the binding
-            // lock stays held while the opened session is persisted.
+            // lock stays held while the opened session and its step marker
+            // are persisted.
             let _binding_guard = &self._binding_guard;
             self.session_store
                 .record_opened(handle)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.session_store
+                .mark_step_started(&handle.session_id, chrono::Utc::now())
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn refresh_reused_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            // Keep holding the binding lock through the marker refresh so no
+            // reconcile/wake pass can observe the entry-save advance as a
+            // finished step while the reused session is about to run.
+            let _binding_guard = &self._binding_guard;
+            self.session_store
+                .mark_step_started(session_id, chrono::Utc::now())
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -1084,13 +1110,33 @@ impl unicron_orchestrator::WorkGate for crate::state::AppServices {
         ticket: &'a unicron_core::Ticket,
     ) -> BoxFuture<'a, Result<Box<dyn unicron_orchestrator::WorkAdmission>, String>> {
         Box::pin(async move {
-            let guard = self
+            let admission = self
                 .admit_ticket_project_bootstrapped(ticket)
                 .await
                 .map_err(|error| format!("{}: {}", error.code, error.message))?;
             Ok(Box::new(ProjectWorkAdmission {
-                _binding_guard: guard,
+                _binding_guard: admission.guard,
                 session_store: self.session_store.clone(),
+                reusable: admission.reusable,
+            })
+                as Box<dyn unicron_orchestrator::WorkAdmission>)
+        })
+    }
+
+    fn ensure_ready_for_role<'a>(
+        &'a self,
+        ticket: &'a unicron_core::Ticket,
+        role: unicron_core::ActorRole,
+    ) -> BoxFuture<'a, Result<Box<dyn unicron_orchestrator::WorkAdmission>, String>> {
+        Box::pin(async move {
+            let admission = self
+                .admit_ticket_project_bootstrapped_for_role(ticket, role)
+                .await
+                .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            Ok(Box::new(ProjectWorkAdmission {
+                _binding_guard: admission.guard,
+                session_store: self.session_store.clone(),
+                reusable: admission.reusable,
             })
                 as Box<dyn unicron_orchestrator::WorkAdmission>)
         })

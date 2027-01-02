@@ -43,14 +43,21 @@
 //! than an `Err`) so the caller records a refused lifecycle with its reason;
 //! the orchestrator converts an `Err` to the same failed-report shape.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use tokio::io::AsyncReadExt;
-use unicron_core::{IntentProofResult, LifecycleReport, Ticket, proof_change_ids_on_disk};
+use unicron_core::openspec_fs::{
+    rebase_change_path, resolve_change_dir_for_artifact, resolve_intent_proof_dir,
+};
+use unicron_core::{
+    IntentProofManifest, IntentProofResult, LifecycleReport, Ticket, is_repo_relative_path,
+    proof_change_ids_on_disk, sha256_bytes,
+};
 use unicron_opencode_client::{ModelRef, OpenCodeClient};
 use unicron_orchestrator::runner::{ProjectLifecycle, verify_intent_proof_over_socket};
 
@@ -122,6 +129,104 @@ impl ProjectProofVerifier for SocketProofVerifier {
     }
 }
 
+const PROOF_FINGERPRINT_VERSION: &str = "unicron-proof-fingerprint-v1";
+
+fn read_proof_fingerprint_file(project_root: &Path, relative: &str) -> Option<Vec<u8>> {
+    if !is_repo_relative_path(relative) {
+        return None;
+    }
+    std::fs::read(project_root.join(relative)).ok()
+}
+
+fn push_proof_fingerprint_component(material: &mut Vec<u8>, label: &str, bytes: Option<&[u8]>) {
+    material.extend_from_slice(label.as_bytes());
+    material.push(0);
+    match bytes {
+        Some(bytes) => {
+            material.extend_from_slice(b"present:");
+            material.extend_from_slice(sha256_bytes(bytes).as_bytes());
+        }
+        None => material.extend_from_slice(b"missing"),
+    }
+    material.push(b'\n');
+}
+
+/// SHA-256 fingerprint of the inputs that determine one change's proof
+/// verification outcome: the manifest, proof module, proposal, recorded test
+/// results, and every claimed artifact's content. Paths are omitted from the
+/// hash so archiving a change does not spuriously invalidate a verified cache
+/// entry when the content is unchanged.
+fn proof_fingerprint(project_root: &Path, change_id: &str) -> String {
+    let mut material = Vec::new();
+    material.extend_from_slice(PROOF_FINGERPRINT_VERSION.as_bytes());
+    material.push(b'\n');
+    material.extend_from_slice(format!("change:{change_id}\n").as_bytes());
+    let proof_dir = match resolve_intent_proof_dir(project_root, change_id) {
+        Ok(dir) => dir,
+        Err(error) => {
+            material.extend_from_slice(format!("proof-dir-error:{error}\n").as_bytes());
+            return sha256_bytes(&material);
+        }
+    };
+    let Some(proof_dir) = proof_dir else {
+        material.extend_from_slice(b"proof-dir:missing\n");
+        return sha256_bytes(&material);
+    };
+    let path_in = |dir: &Path, name: &str| dir.join(name).to_string_lossy().replace('\\', "/");
+    let manifest_relative = path_in(&proof_dir, "intent-proof.json");
+    let manifest_bytes = read_proof_fingerprint_file(project_root, &manifest_relative);
+    push_proof_fingerprint_component(&mut material, "manifest", manifest_bytes.as_deref());
+    let proof_relative = path_in(&proof_dir, "proofs/IntentProofs.lean");
+    let proof_bytes = read_proof_fingerprint_file(project_root, &proof_relative);
+    push_proof_fingerprint_component(&mut material, "proof", proof_bytes.as_deref());
+    let proposal_relative = rebase_change_path(
+        change_id,
+        &proof_dir,
+        &format!("openspec/changes/{change_id}/proposal.md"),
+    );
+    let proposal_bytes = read_proof_fingerprint_file(project_root, &proposal_relative);
+    push_proof_fingerprint_component(&mut material, "proposal", proposal_bytes.as_deref());
+    let test_results_relative =
+        match resolve_change_dir_for_artifact(project_root, change_id, "test-results.json") {
+            Ok(Some(dir)) => Some(path_in(&dir, "test-results.json")),
+            Ok(None) | Err(_) => None,
+        };
+    let test_results_bytes = test_results_relative
+        .as_deref()
+        .and_then(|relative| read_proof_fingerprint_file(project_root, relative));
+    push_proof_fingerprint_component(&mut material, "test-results", test_results_bytes.as_deref());
+
+    let mut artifact_inputs: Vec<(String, String)> = Vec::new();
+    if let Some(bytes) = manifest_bytes.as_deref()
+        && let Ok(manifest) = serde_json::from_slice::<IntentProofManifest>(bytes)
+    {
+        let mut seen = BTreeSet::new();
+        for claim in &manifest.claims {
+            for artifact in &claim.artifacts {
+                if !seen.insert(artifact.path.clone()) {
+                    continue;
+                }
+                let resolved = rebase_change_path(change_id, &proof_dir, &artifact.path);
+                let digest = read_proof_fingerprint_file(project_root, &resolved)
+                    .map(|bytes| sha256_bytes(&bytes))
+                    .unwrap_or_else(|| "missing".to_string());
+                artifact_inputs.push((artifact.path.clone(), digest));
+            }
+        }
+    }
+    artifact_inputs.sort();
+    for (path, digest) in artifact_inputs {
+        material.extend_from_slice(format!("artifact:{path}:{digest}\n").as_bytes());
+    }
+    sha256_bytes(&material)
+}
+
+#[derive(Clone)]
+struct CachedProof {
+    fingerprint: String,
+    result: IntentProofResult,
+}
+
 /// Production lifecycle finalizer: invokes the installed `git`, `openspec`,
 /// and `codegraph` binaries with configurable paths and timeout, verifies all
 /// project Lean proofs through the isolated verifier socket, and refreshes
@@ -135,6 +240,7 @@ pub struct SystemProjectLifecycle {
     opencode_timeout: Duration,
     guidance_initializer: Option<Arc<dyn GuidanceInitializer>>,
     proof_verifier: Option<Arc<dyn ProjectProofVerifier>>,
+    proof_cache: Arc<Mutex<HashMap<String, CachedProof>>>,
 }
 
 impl fmt::Debug for SystemProjectLifecycle {
@@ -173,6 +279,7 @@ impl SystemProjectLifecycle {
             opencode_timeout: DEFAULT_BOOTSTRAP_TIMEOUT,
             guidance_initializer: None,
             proof_verifier: None,
+            proof_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -289,46 +396,81 @@ impl SystemProjectLifecycle {
     async fn verify_project_proofs(
         &self,
         project_root: &Path,
+        linked_change_id: &str,
         report: &mut LifecycleReport,
     ) -> Result<(), String> {
-        let change_ids = proof_change_ids_on_disk(project_root)
-            .map_err(|error| format!("discovering project Lean intent proofs failed: {error}"))?;
-        let mut failures = Vec::new();
+        let discovered = proof_change_ids_on_disk(project_root).map_err(|error| {
+            format!(
+                "discovering project Lean intent proofs for linked change `{linked_change_id}` failed: {error}"
+            )
+        })?;
+        let mut change_ids: BTreeSet<String> = discovered.into_iter().collect();
+        // The ticket's linked change proof is mandatory even when no proof
+        // artifacts were discovered on disk: the verifier reports the missing
+        // manifest (or other verification failure) naming the linked change.
+        change_ids.insert(linked_change_id.to_string());
+        let mut linked_failures = Vec::new();
         for change_id in change_ids {
-            let result = match self.proof_verifier.as_ref() {
-                Some(verifier) => {
-                    let verifier = Arc::clone(verifier);
-                    let root = project_root.to_path_buf();
-                    let id = change_id.clone();
-                    tokio::task::spawn_blocking(move || verifier.verify(&root, &id))
-                        .await
-                        .unwrap_or_else(|error| {
-                            IntentProofResult::failed(
-                                &change_id,
-                                format!("intent proof verifier worker failed: {error}"),
-                            )
-                        })
+            let root = project_root.to_path_buf();
+            let id = change_id.clone();
+            let verifier = self.proof_verifier.as_ref().map(Arc::clone);
+            let cache = Arc::clone(&self.proof_cache);
+            let result = tokio::task::spawn_blocking(move || {
+                let fingerprint = proof_fingerprint(&root, &id);
+                {
+                    let guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+                    if let Some(entry) = guard.get(&id)
+                        && entry.fingerprint == fingerprint
+                    {
+                        return entry.result.clone();
+                    }
                 }
-                None => IntentProofResult::failed(
+                let result = match verifier {
+                    Some(verifier) => verifier.verify(&root, &id),
+                    None => IntentProofResult::failed(
+                        &id,
+                        "isolated intent proof verifier is not configured",
+                    ),
+                };
+                {
+                    let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+                    guard.insert(
+                        id,
+                        CachedProof {
+                            fingerprint,
+                            result: result.clone(),
+                        },
+                    );
+                }
+                result
+            })
+            .await
+            .unwrap_or_else(|error| {
+                IntentProofResult::failed(
                     &change_id,
-                    "isolated intent proof verifier is not configured",
-                ),
-            };
+                    format!("intent proof verifier worker failed: {error}"),
+                )
+            });
             if result.verified {
                 report.proofs_verified.push(change_id);
             } else {
                 let reason = result
                     .error
                     .unwrap_or_else(|| "proof verification failed".to_string());
-                failures.push(format!("{change_id}: {reason}"));
+                let failure = format!("{change_id}: {reason}");
+                if change_id == linked_change_id {
+                    linked_failures.push(failure);
+                } else {
+                    report.proof_failures.push(failure);
+                }
             }
         }
-        if failures.is_empty() {
+        if linked_failures.is_empty() {
             Ok(())
         } else {
             Err(format!(
                 "project Lean intent proof verification failed: {}",
-                failures.join("; ")
+                linked_failures.join("; ")
             ))
         }
     }
@@ -413,17 +555,74 @@ impl SystemProjectLifecycle {
         Ok(changed)
     }
 
+    /// Deterministic baseline commit for a ticket's changes: the parent of the
+    /// earliest `unicron: checkpoint <change-id>` or
+    /// `unicron: complete <change-id>` commit, falling back to the repository
+    /// HEAD captured before the lifecycle commit when no matching commit
+    /// exists.
+    async fn resolve_base_commit_sha(
+        &self,
+        project_root: &Path,
+        change_id: &str,
+        pre_commit_head: Option<&str>,
+    ) -> Option<String> {
+        let checkpoint = format!("unicron: checkpoint {change_id}");
+        let complete = format!("unicron: complete {change_id}");
+        let log_args = ["log", "--format=%H%x09%s"];
+        if let Ok(output) = self
+            .run_command(&self.git_bin, &log_args, project_root)
+            .await
+            && output.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let mut earliest: Option<String> = None;
+            for line in stdout.lines() {
+                let Some((sha, subject)) = line.split_once('\t') else {
+                    continue;
+                };
+                let subject = subject.trim();
+                if subject == checkpoint || subject == complete {
+                    earliest = Some(sha.trim().to_string());
+                }
+            }
+            if let Some(sha) = earliest {
+                let parent_spec = format!("{sha}^");
+                if let Ok(parent) = self
+                    .git_value(project_root, &["rev-parse", &parent_spec])
+                    .await
+                {
+                    return Some(parent);
+                }
+                // The earliest matching commit is the root commit (no
+                // parent). Keep idempotent retries deterministic instead of
+                // treating that commit as its own baseline.
+                if pre_commit_head.is_some_and(|head| head != sha) {
+                    return pre_commit_head.map(str::to_string);
+                }
+                return None;
+            }
+        }
+        pre_commit_head.map(str::to_string)
+    }
+
     /// Stages all project changes except `.unicron/**`, refuses tracked or
     /// staged `.unicron` internal state paths, and commits with `message` under
     /// the explicit Unicron identity. Returns whether a commit was created; a
     /// clean tree is a successful no-op. When `report` is provided, records
-    /// commit status/branch/sha for the post-Done lifecycle report.
+    /// commit status/branch/sha/base sha for the post-Done lifecycle report.
     async fn commit_project_changes(
         &self,
         project_root: &Path,
         message: &str,
         mut report: Option<&mut LifecycleReport>,
     ) -> Result<bool, String> {
+        let pre_commit_head = if report.is_some() {
+            self.git_value(project_root, &["rev-parse", "HEAD"])
+                .await
+                .ok()
+        } else {
+            None
+        };
         let repo_args = ["rev-parse", "--is-inside-work-tree"];
         let output = self
             .run_command(&self.git_bin, &repo_args, project_root)
@@ -539,6 +738,14 @@ impl SystemProjectLifecycle {
                         .git_value(project_root, &["rev-parse", "HEAD"])
                         .await
                         .ok();
+                    let change_id = report.change_id.clone();
+                    report.base_commit_sha = self
+                        .resolve_base_commit_sha(
+                            project_root,
+                            &change_id,
+                            pre_commit_head.as_deref(),
+                        )
+                        .await;
                 }
                 return Ok(false);
             }
@@ -583,6 +790,10 @@ impl SystemProjectLifecycle {
                     .await
                     .map_err(|error| format!("reading the current git commit failed: {error}"))?,
             );
+            let change_id = report.change_id.clone();
+            report.base_commit_sha = self
+                .resolve_base_commit_sha(project_root, &change_id, pre_commit_head.as_deref())
+                .await;
         }
         Ok(true)
     }
@@ -1182,8 +1393,13 @@ impl ProjectLifecycle for SystemProjectLifecycle {
                 return Ok(fail(report, error));
             }
 
-            // Step 3: verify every Lean intent proof in the project.
-            if let Err(error) = self.verify_project_proofs(project_root, &mut report).await {
+            // Step 3: verify every Lean intent proof in the project. The
+            // ticket's linked change proof is mandatory; unrelated failures
+            // are advisory on the report.
+            if let Err(error) = self
+                .verify_project_proofs(project_root, &change_id, &mut report)
+                .await
+            {
                 return Ok(fail(report, error));
             }
 
@@ -3303,7 +3519,7 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
     }
 
     #[tokio::test]
-    async fn runs_all_project_proofs_and_fails_lifecycle_on_any_failure() {
+    async fn runs_all_project_proofs_and_records_unrelated_failures_as_advisory() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -3340,13 +3556,18 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
             .await
             .expect("lifecycle report");
 
-        assert!(!report.completed, "{report:?}");
-        assert!(!report.committed, "{report:?}");
-        assert!(!report.guidance_updated, "{report:?}");
-        assert!(!report.codegraph_updated, "{report:?}");
+        assert!(report.completed, "{report:?}");
+        assert!(report.committed, "{report:?}");
+        assert!(report.guidance_updated, "{report:?}");
+        assert!(report.codegraph_updated, "{report:?}");
+        assert!(report.error.is_none(), "{report:?}");
         assert_eq!(
             report.proofs_verified,
             vec![CHANGE_ID.to_string(), "old-proof".to_string()]
+        );
+        assert_eq!(
+            report.proof_failures,
+            vec!["bad-proof: unsupported claim".to_string()]
         );
         assert_eq!(
             *proof_calls.lock().unwrap(),
@@ -3356,10 +3577,195 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
                 "old-proof".to_string()
             ]
         );
+        assert_eq!(guidance_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn linked_proof_failure_fails_lifecycle_naming_the_change() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        write_proof_marker(
+            &project.join("openspec/changes").join(CHANGE_ID),
+            "intent-proof.json",
+        );
+        write_proof_marker(
+            &project.join("openspec/changes/archive/2026-12-20-old-proof"),
+            "proofs/IntentProofs.lean",
+        );
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            CHANGE_ID.to_string(),
+            IntentProofResult::failed(CHANGE_ID, "forbidden axiom sorryAx"),
+        );
+        let (guidance, guidance_calls) = recording_guidance(InitBehavior::Leave);
+        let (proofs, _) = fake_proofs(outcomes);
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(!report.completed, "{report:?}");
+        assert!(!report.committed, "{report:?}");
+        assert_eq!(
+            report.proofs_verified,
+            vec!["old-proof".to_string()],
+            "unrelated proofs are still attempted and recorded"
+        );
         assert!(guidance_calls.lock().unwrap().is_empty());
         let error = report.error.expect("failure reason");
         assert!(error.contains("proof verification failed"), "{error}");
-        assert!(error.contains("bad-proof: unsupported claim"), "{error}");
+        assert!(error.contains(CHANGE_ID), "{error}");
+        assert!(error.contains("forbidden axiom sorryAx"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn linked_proof_is_mandatory_even_without_discovered_proof_artifacts() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        init_git(&project);
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            CHANGE_ID.to_string(),
+            IntentProofResult::failed(CHANGE_ID, "intent-proof manifest is missing"),
+        );
+        let (guidance, guidance_calls) = recording_guidance(InitBehavior::Leave);
+        let (proofs, proof_calls) = fake_proofs(outcomes);
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+
+        assert!(!report.completed, "{report:?}");
+        assert_eq!(*proof_calls.lock().unwrap(), vec![CHANGE_ID.to_string()]);
+        assert!(guidance_calls.lock().unwrap().is_empty());
+        let error = report.error.expect("failure reason");
+        assert!(
+            error.contains(CHANGE_ID) && error.contains("missing"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn proof_verification_cache_reuses_verified_results_and_invalidates_on_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        let change = project.join("openspec/changes").join(CHANGE_ID);
+        std::fs::create_dir_all(change.join("proofs")).unwrap();
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            change.join("intent-proof.json"),
+            r#"{"change_id":"add-lifecycle","claims":[{"id":"c1","outcome_id":"o1","statement":"s","theorem":"t1","artifacts":[{"path":"src/feature.rs","kind":"built_code"}],"required_suites":["unit"]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            change.join("proofs/IntentProofs.lean"),
+            "theorem t1 : True := by decide\n",
+        )
+        .unwrap();
+        std::fs::write(change.join("test-results.json"), "{}").unwrap();
+        std::fs::write(project.join("src/feature.rs"), "fn a() {}\n").unwrap();
+
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+        let codegraph = root.path().join("codegraph");
+        write_script(
+            &codegraph,
+            &fake_codegraph_script(&root.path().join("cg.log")),
+        );
+        let (guidance, _) = recording_guidance(InitBehavior::Leave);
+        let (proofs, proof_calls) = fake_proofs(HashMap::new());
+        let lifecycle = SystemProjectLifecycle::new()
+            .with_binaries("git", openspec.display().to_string())
+            .with_codegraph_binary(codegraph.display().to_string())
+            .with_guidance_initializer(guidance)
+            .with_proof_verifier(proofs)
+            .with_timeout(Duration::from_secs(10));
+
+        let mut report = LifecycleReport::completed(CHANGE_ID);
+        lifecycle
+            .verify_project_proofs(&project, CHANGE_ID, &mut report)
+            .await
+            .unwrap();
+        assert_eq!(report.proofs_verified, vec![CHANGE_ID.to_string()]);
+        assert_eq!(proof_calls.lock().unwrap().len(), 1);
+
+        // A clone shares the cache; unchanged inputs reuse the verified result.
+        let mut reused = LifecycleReport::completed(CHANGE_ID);
+        lifecycle
+            .clone()
+            .verify_project_proofs(&project, CHANGE_ID, &mut reused)
+            .await
+            .unwrap();
+        assert_eq!(proof_calls.lock().unwrap().len(), 1);
+        assert_eq!(reused.proofs_verified, vec![CHANGE_ID.to_string()]);
+
+        // Claimed artifact content change invalidates the cache.
+        std::fs::write(project.join("src/feature.rs"), "fn b() {}\n").unwrap();
+        let mut report = LifecycleReport::completed(CHANGE_ID);
+        lifecycle
+            .verify_project_proofs(&project, CHANGE_ID, &mut report)
+            .await
+            .unwrap();
+        assert_eq!(proof_calls.lock().unwrap().len(), 2);
+
+        // Proof module change invalidates the cache.
+        std::fs::write(
+            change.join("proofs/IntentProofs.lean"),
+            "theorem t2 : True := by decide\n",
+        )
+        .unwrap();
+        let mut report = LifecycleReport::completed(CHANGE_ID);
+        lifecycle
+            .verify_project_proofs(&project, CHANGE_ID, &mut report)
+            .await
+            .unwrap();
+        assert_eq!(proof_calls.lock().unwrap().len(), 3);
+
+        // Test-results change invalidates the cache.
+        std::fs::write(change.join("test-results.json"), r#"{"unit":null}"#).unwrap();
+        let mut report = LifecycleReport::completed(CHANGE_ID);
+        lifecycle
+            .verify_project_proofs(&project, CHANGE_ID, &mut report)
+            .await
+            .unwrap();
+        assert_eq!(proof_calls.lock().unwrap().len(), 4);
+
+        // Manifest change invalidates the cache.
+        std::fs::write(
+            change.join("intent-proof.json"),
+            r#"{"change_id":"add-lifecycle","claims":[]}"#,
+        )
+        .unwrap();
+        let mut report = LifecycleReport::completed(CHANGE_ID);
+        lifecycle
+            .verify_project_proofs(&project, CHANGE_ID, &mut report)
+            .await
+            .unwrap();
+        assert_eq!(proof_calls.lock().unwrap().len(), 5);
     }
 
     #[tokio::test]
@@ -3398,6 +3804,7 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
         assert!(!report.completed, "{report:?}");
         let error = report.error.expect("failure reason");
         assert!(error.contains("not configured"), "{error}");
+        assert!(error.contains(CHANGE_ID), "{error}");
         assert!(report.proofs_verified.is_empty());
     }
 
@@ -3601,6 +4008,65 @@ touch "openspec/changes/archive/2026-12-23-$2/specs/missing-capability/spec.md"
                 assert!(error.contains("AGENTS.md"), "{error}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_report_records_baseline_from_earliest_change_commit_and_final_commit_sha() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_project_change(&project);
+        write_proof_marker(
+            &project.join("openspec/changes").join(CHANGE_ID),
+            "intent-proof.json",
+        );
+        std::fs::write(project.join("README.md"), "baseline\n").unwrap();
+        init_git(&project);
+        configure_git_identity(&project);
+        for args in [
+            vec!["add", "-A"],
+            vec!["commit", "--quiet", "-m", "baseline"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&project)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let baseline = git_output(&project, &["rev-parse", "HEAD"]);
+
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("openspec.log");
+        let openspec = bin.join("openspec");
+        write_script(&openspec, &fake_archive_script(&log));
+        let (guidance, _) = recording_guidance(InitBehavior::Leave);
+        let (proofs, _) = fake_proofs(HashMap::new());
+        let lifecycle = test_lifecycle(root.path(), &openspec, guidance, proofs);
+
+        // Checkpoint work after the baseline: the earliest matching change
+        // commit's parent is the baseline.
+        std::fs::write(project.join("README.md"), "ticket change\n").unwrap();
+        lifecycle
+            .checkpoint_implementation(&ticket(), &project)
+            .await
+            .expect("checkpoint succeeds");
+        assert_eq!(git_output(&project, &["rev-parse", "HEAD^"],), baseline);
+
+        let report = lifecycle
+            .finalize_done(&ticket(), &project)
+            .await
+            .expect("lifecycle report");
+        assert!(report.completed, "{report:?}");
+        assert_eq!(report.base_commit_sha.as_deref(), Some(baseline.as_str()));
+        let final_sha = git_output(&project, &["rev-parse", "HEAD"]);
+        assert_eq!(report.commit_sha.as_deref(), Some(final_sha.as_str()));
+        assert_ne!(report.base_commit_sha.as_deref(), Some(final_sha.as_str()));
+        assert_eq!(
+            git_output(&project, &["log", "-1", "--pretty=%s"]),
+            format!("unicron: complete {CHANGE_ID}")
+        );
     }
 
     #[tokio::test]

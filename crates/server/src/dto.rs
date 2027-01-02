@@ -247,8 +247,38 @@ mod tests {
         assert!(record.guideline_documents.is_empty());
         assert!(record.document_intents.is_empty());
         assert!(record.ideas.is_empty());
+        assert!(record.groups.is_empty());
         assert!(record.proof.is_none());
         assert!(record.created_tickets.is_empty());
+
+        let legacy_with_idea_and_ticket: super::PrdDiscoveryRecordDto =
+            serde_json::from_value(serde_json::json!({
+                "discovery_id": "prd-legacy-2",
+                "ideas": [{
+                    "id": "idea-1",
+                    "title": "Legacy idea",
+                    "intent": "The system SHALL stay compatible.",
+                    "covers": ["src-1-i0"],
+                    "acceptance": []
+                }],
+                "created_tickets": [{
+                    "id": "tkt-legacy",
+                    "title": "Legacy ticket",
+                    "idea_id": "idea-1"
+                }]
+            }))
+            .expect("legacy PRD record with idea and ticket");
+        assert!(legacy_with_idea_and_ticket.groups.is_empty());
+        assert_eq!(legacy_with_idea_and_ticket.ideas[0].group_id, None);
+        assert!(
+            legacy_with_idea_and_ticket.created_tickets[0]
+                .idea_ids
+                .is_empty()
+        );
+        assert_eq!(
+            legacy_with_idea_and_ticket.created_tickets[0].group_id,
+            None
+        );
     }
 
     #[test]
@@ -783,6 +813,11 @@ pub struct TicketDetail {
     /// approved or when no readiness evaluation has run.
     #[serde(default)]
     pub definition_of_ready_refusal: Option<GateRefusalDto>,
+    /// The ticket's current-state documentation (seeded from the linked
+    /// change's design docs), when one exists. Serde-defaulted for older
+    /// payloads.
+    #[serde(default)]
+    pub current_state_doc: Option<String>,
     /// The proposal, when one exists (disk first, then the stored snapshot).
     pub proposal: Option<Doc>,
     /// Supplemental documents.
@@ -829,6 +864,83 @@ pub struct TicketDetail {
     /// Informational: deep links are same-origin, at the SPA's
     /// `/server/{key}/session/{id}` route.
     pub opencode_base: String,
+}
+
+/// Changed files for one ticket, from its lifecycle baseline to its head
+/// commit (Done) or working tree (active).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TicketChangesDto {
+    #[serde(default)]
+    pub baseline_sha: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub files: Vec<ChangedFileDto>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// One changed file entry: path, optional rename source, status, line counts,
+/// and binary/truncation markers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ChangedFileDto {
+    pub path: String,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub additions: u32,
+    #[serde(default)]
+    pub deletions: u32,
+    #[serde(default)]
+    pub binary: bool,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Bounded unified diff for one changed file, rendered side by side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FileDiffDto {
+    pub path: String,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub binary: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub hunks: Vec<DiffHunkDto>,
+}
+
+/// One unified-diff hunk with line-numbered old/new lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DiffHunkDto {
+    pub header: String,
+    #[serde(default)]
+    pub old_start: u32,
+    #[serde(default)]
+    pub old_lines: u32,
+    #[serde(default)]
+    pub new_start: u32,
+    #[serde(default)]
+    pub new_lines: u32,
+    #[serde(default)]
+    pub lines: Vec<DiffLineDto>,
+}
+
+/// One diff line: `context`, `added`, or `deleted`, with optional old/new line
+/// numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DiffLineDto {
+    pub kind: String,
+    #[serde(default)]
+    pub old_line: Option<u32>,
+    #[serde(default)]
+    pub new_line: Option<u32>,
+    pub text: String,
 }
 
 /// One transcript entry of a linked session.
@@ -1005,6 +1117,19 @@ pub struct SettingsDto {
     /// Whether Unicorn automatically approves linked proposals.
     #[serde(default)]
     pub auto_approve_proposals: bool,
+    /// The effective host-terminal state: explicit environment override if
+    /// present, otherwise the inverse of the persisted UI opt-out.
+    #[serde(default)]
+    pub terminal_enabled: bool,
+    /// Whether the host terminal is opted out in persisted UI settings.
+    /// Serde-defaulted off for compatibility with older payloads.
+    #[serde(default)]
+    pub terminal_opt_out: bool,
+    /// Explicit `UNICRON_TERMINAL` environment override captured at startup:
+    /// `Some(true)`/`Some(false)` when set explicitly, `None` when unset or
+    /// blank. When present it takes precedence over the persisted opt-out.
+    #[serde(default)]
+    pub terminal_env_override: Option<bool>,
 }
 
 /// The whole board payload.
@@ -1025,11 +1150,18 @@ pub struct BoardData {
     /// compatibility with older payloads.
     #[serde(default)]
     pub projects: Vec<ProjectData>,
-    /// Whether the opt-in host terminal is enabled (`UNICRON_TERMINAL`); the
-    /// board only renders its terminal control when true. Serde-defaulted so
-    /// older payloads stay compatible.
+    /// Whether the host terminal is effectively enabled: explicit environment
+    /// override if present, otherwise the inverse of the persisted UI
+    /// opt-out. The board only renders its terminal control when true.
+    /// Serde-defaulted so older payloads stay compatible.
     #[serde(default)]
     pub terminal_enabled: bool,
+    /// Whether the host terminal is opted out in persisted UI settings.
+    #[serde(default)]
+    pub terminal_opt_out: bool,
+    /// Explicit `UNICRON_TERMINAL` environment override captured at startup.
+    #[serde(default)]
+    pub terminal_env_override: Option<bool>,
     /// Whether Unicorn automatically approves linked proposals (design D1);
     /// serde-defaulted off for compatibility with older payloads.
     #[serde(default)]
@@ -1263,6 +1395,31 @@ pub struct PrdDiscoveryIdeaDto {
     /// Deterministic rationale for the evaluated stage/rank.
     #[serde(default)]
     pub work_rationale: String,
+    /// Deterministic promotion group this candidate belongs to, when grouped.
+    #[serde(default)]
+    pub group_id: Option<String>,
+}
+
+/// One deterministic promotion group derived from related atomic idea
+/// candidates. Grouping never changes the atomic idea partition or proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PrdDiscoveryGroupDto {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub idea_ids: Vec<String>,
+    #[serde(default)]
+    pub covers: Vec<String>,
+    #[serde(default)]
+    pub intents: Vec<String>,
+    #[serde(default)]
+    pub acceptance: Vec<String>,
+    #[serde(default)]
+    pub work_order: u32,
+    #[serde(default)]
+    pub work_stage: String,
+    #[serde(default)]
+    pub work_rationale: String,
 }
 
 /// One source digest binding declared in the verified proof.
@@ -1297,7 +1454,15 @@ pub struct PrdDiscoveryProofDto {
 pub struct PrdDiscoveryTicketDto {
     pub id: String,
     pub title: String,
+    /// Legacy anchor idea id (the first idea of the promoted group).
     pub idea_id: String,
+    /// All idea candidates carried by this promoted ticket; legacy payloads
+    /// default to the single anchor idea.
+    #[serde(default)]
+    pub idea_ids: Vec<String>,
+    /// Deterministic promotion group id when promoted as a group.
+    #[serde(default)]
+    pub group_id: Option<String>,
 }
 
 /// Request body selecting idea candidates to promote after a verified PRD
@@ -1322,6 +1487,8 @@ pub struct PrdDiscoveryRecordDto {
     pub document_intents: Vec<PrdDiscoveryIntentDto>,
     #[serde(default)]
     pub ideas: Vec<PrdDiscoveryIdeaDto>,
+    #[serde(default)]
+    pub groups: Vec<PrdDiscoveryGroupDto>,
     #[serde(default)]
     pub proof: Option<PrdDiscoveryProofDto>,
     #[serde(default)]

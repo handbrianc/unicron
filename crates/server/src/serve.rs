@@ -84,16 +84,23 @@ pub fn non_loopback_warning(addr: &SocketAddr) -> Option<String> {
     })
 }
 
-/// The startup warning when the opt-in host terminal is enabled alongside a
+/// The startup warning when the host terminal can be enabled alongside a
 /// non-loopback bind: anyone who can reach the address can execute arbitrary
-/// commands as the Unicron process user. Loopback binds (or a disabled
-/// terminal) need no extra warning.
-pub fn terminal_exposure_warning(addr: &SocketAddr, terminal_enabled: bool) -> Option<String> {
-    (terminal_enabled && !is_loopback(addr)).then(|| {
+/// commands as the Unicron process user. The terminal is enabled by default,
+/// so an unset/blank environment override still warns; only an explicit
+/// disabling `UNICRON_TERMINAL` value suppresses the warning. A persisted UI
+/// opt-out does not suppress it because the dashboard can re-enable the
+/// terminal at runtime. Loopback binds need no extra warning.
+pub fn terminal_exposure_warning(
+    addr: &SocketAddr,
+    terminal_env_override: Option<bool>,
+) -> Option<String> {
+    let exposure_enabled = terminal_env_override.unwrap_or(true);
+    (exposure_enabled && !is_loopback(addr)).then(|| {
         format!(
-            "host terminal is enabled (UNICRON_TERMINAL) while binding to non-loopback address \
-             {addr}: anyone who can reach {addr} can run arbitrary commands as the Unicron \
-             process user"
+            "host terminal is enabled (UNICRON_TERMINAL, enabled by default) while binding to \
+             non-loopback address {addr}: anyone who can reach {addr} can run arbitrary commands \
+             as the Unicron process user; set UNICRON_TERMINAL=0 or opt out in persisted settings"
         )
     })
 }
@@ -176,6 +183,11 @@ pub fn build_router(services: AppServices) -> Router {
             post(crate::api::prd_discovery_promote),
         )
         .route("/api/tickets/{id}", get(crate::api::ticket_detail))
+        .route("/api/tickets/{id}/changes", get(crate::api::ticket_changes))
+        .route(
+            "/api/tickets/{id}/changes/{*path}",
+            get(crate::api::ticket_file_diff),
+        )
         .route("/api/tickets/{id}/advance", post(crate::api::advance))
         .route("/api/tickets/{id}/approve", post(crate::api::approve))
         .route(
@@ -283,11 +295,13 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         println!("{warning}");
     }
 
-    // Resolve the opt-in terminal gate early so an invalid value refuses
-    // startup before OpenCode provisioning, and warn loudly when it is enabled
-    // on a reachable non-loopback address.
-    let terminal_enabled = unicron_config::terminal_enabled(&unicron_config::ProcessEnv)?;
-    if let Some(warning) = terminal_exposure_warning(&bind, terminal_enabled) {
+    // Resolve the explicit terminal environment override early (the config
+    // load already validated malformed values before startup) and warn loudly
+    // when the terminal can be enabled on a reachable non-loopback address:
+    // it is enabled by default, so only an explicit disabling override avoids
+    // the warning (a persisted UI opt-out can be reversed from the dashboard).
+    let terminal_env_override = config.terminal_env_override()?;
+    if let Some(warning) = terminal_exposure_warning(&bind, terminal_env_override) {
         tracing::warn!("{warning}");
         println!("{warning}");
     }

@@ -17,8 +17,9 @@
 //! `UNICRON_RUNNER_POLL_MS`, `UNICRON_ROLE_WORKERS` (per-role `role=count`
 //! worker overrides), the legacy `UNICRON_PLANNER_WORKERS` (bounded planner
 //! worker count, applied last and winning for the planner), and
-//! `UNICRON_TERMINAL` (opt-in host terminal, disabled unless explicitly
-//! enabled). An unparsable or zero value refuses startup naming the variable.
+//! `UNICRON_TERMINAL` (host terminal, enabled by default; explicit enabling
+//! or disabling values override the persisted UI opt-out). An unparsable
+//! value refuses startup naming the variable.
 //!
 //! What runs beside the board:
 //!
@@ -40,7 +41,7 @@
 //!   except the proposal gate: there the loop links the planner's drafted
 //!   `proposal.md` back onto the ticket and advances it (design D3).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -54,7 +55,6 @@ use tracing::{debug, error, info, warn};
 use unicron_config::{
     BestPracticesProvider, Config, ProcessEnv, ROLES, SidecarSourceProvider, ValueSource,
     load_sidecar, pg_max_connections, role_workers, runner_poll_ms,
-    terminal_enabled as resolve_terminal_enabled,
 };
 use unicron_core::gate::{
     GateKind, GateResult, check_definition_of_done, check_definition_of_ready,
@@ -272,7 +272,24 @@ impl TranscriptFinalizer for ServerTranscriptFinalizer {
                 .session_store
                 .record_opened(handle)
                 .await
+                .map_err(|error| error.to_string())?;
+            self.services
+                .session_store
+                .mark_step_started(&handle.session_id, chrono::Utc::now())
+                .await
                 .map_err(|error| error.to_string())
+        })
+    }
+
+    fn mark_session_closed<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.services
+                .session_store
+                .record_closed(session_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.services.registry.mark_closed(session_id);
+            Ok(())
         })
     }
 }
@@ -312,7 +329,7 @@ pub async fn start(
     let max_connections = pg_max_connections(&ProcessEnv)?;
     let poll_interval = runner_poll_ms(&ProcessEnv, DEFAULT_RUNNER_POLL_MS)?;
     let role_worker_counts = role_workers(&ProcessEnv)?;
-    let terminal_enabled = resolve_terminal_enabled(&ProcessEnv)?;
+    let terminal_env_override = config.terminal_env_override()?;
     let terminal_allowed_hosts = crate::state::terminal_host_allowlist(config);
     let sidecar = load_sidecar(config.sidecar_source())
         .map_err(|error| anyhow::anyhow!("loading configured bestpractices sidecar: {error}"))?;
@@ -388,6 +405,9 @@ pub async fn start(
         .unwrap_or_else(|| Arc::new(crate::hosttools::DirectHostToolBackend::new()));
     let human_actions =
         crate::state::HumanActionAuth::from_env().map_err(|error| anyhow::anyhow!(error))?;
+    let active_ticket_limit = config.active_ticket_limit().map_err(|error| {
+        anyhow::anyhow!("resolving the active-ticket window configuration: {error}")
+    })?;
     let services = AppServices {
         tickets: Arc::new(PgTicketRepository::new(pool.clone())),
         sessions: Arc::new(OpenCodeSessionGateway::new(
@@ -418,7 +438,8 @@ pub async fn start(
                 as Arc<dyn crate::prd::PrdProofVerifier>
         }),
         best_practices_library: Some(library.clone()),
-        terminal_enabled,
+        active_ticket_limit,
+        terminal_env_override,
         terminal_allowed_hosts,
         host_tools: host_tools.clone(),
         human_actions,
@@ -872,30 +893,52 @@ pub async fn reconcile_once(
         },
         None => None,
     };
-    let tickets = services.tickets.list().await?;
-    // Strict project execution order: only the earliest unfinished ticket of
-    // each project is eligible for automated reconcile work (the order key is
-    // persisted work_order, then legacy creation order). Later tickets are
-    // skipped until every earlier ticket is Done.
-    let mut earliest_by_project: HashMap<PathBuf, (u64, i64, unicron_core::TicketId)> =
-        HashMap::new();
-    for ticket in &tickets {
-        if ticket.status == Status::Done {
-            continue;
-        }
-        let Some(project) = services.ticket_project(ticket) else {
-            continue;
-        };
-        let key = ticket.execution_order_key();
-        let entry = earliest_by_project.entry(project).or_insert(key);
-        if key < *entry {
-            *entry = key;
-        }
-    }
     let interval =
         chrono::Duration::from_std(interval).unwrap_or_else(|_| chrono::Duration::seconds(1));
     let now = chrono::Utc::now();
-    for mut ticket in tickets {
+    // Reconcile reads only each active project's scoped active-ticket window
+    // (the first configured unfinished, non-blocked tickets in work order)
+    // rather than loading the whole board. Blocked ticket ids are fetched
+    // separately only for the automatic proposal-approval safety net, so a
+    // blocked ticket still never occupies an active-window slot or stalls
+    // later work. The active binding is snapshotted before the scoped queries
+    // and rechecked per ticket under the binding lock below.
+    let initial_active = services.project.get();
+    let mut active_window_ids: HashSet<unicron_core::TicketId> = HashSet::new();
+    let mut candidate_ids: Vec<unicron_core::TicketId> = Vec::new();
+    if let Some(project) = initial_active.as_ref() {
+        let project_key = project.to_string_lossy();
+        let include_unstamped = services.boot_binding.as_deref() == Some(project.as_path());
+        let window_ids = services
+            .tickets
+            .active_unfinished_ticket_ids_in_project(
+                &project_key,
+                include_unstamped,
+                services.active_ticket_limit,
+            )
+            .await?;
+        active_window_ids.extend(window_ids.iter().copied());
+        candidate_ids.extend(window_ids);
+        // Blocked proposal-approval tickets are handled by the auto-approval
+        // safety net independently of window occupancy: a blocked ticket
+        // never occupies an active-window slot, but it should resume as soon
+        // as there is spare capacity rather than waiting for the whole window
+        // to empty. Dispatching a resumed ticket still enforces the active
+        // limit below.
+        let blocked_ids = services
+            .tickets
+            .blocked_proposal_approval_ticket_ids_in_project(&project_key, include_unstamped)
+            .await?;
+        for id in blocked_ids {
+            if !active_window_ids.contains(&id) {
+                candidate_ids.push(id);
+            }
+        }
+    }
+    for ticket_id in candidate_ids {
+        let Some(mut ticket) = services.tickets.get(ticket_id).await? else {
+            continue;
+        };
         // Scope each ticket to the live active project (design D5) under the
         // binding lock: B may have activated while tickets were loading or an
         // earlier ticket was processed, and the whole per-ticket pass (disk
@@ -906,13 +949,6 @@ pub async fn reconcile_once(
             continue;
         };
         if !services.ticket_in_project(&ticket, &active) {
-            continue;
-        }
-        if earliest_by_project.get(&active).copied() != Some(ticket.execution_order_key()) {
-            debug!(
-                ticket = %ticket.id,
-                "ticket is not earliest unfinished in project work order; skipping"
-            );
             continue;
         }
         // Automatic proposal approval safety net (design D2): when enabled,
@@ -931,6 +967,19 @@ pub async fn reconcile_once(
             .openspec
             .as_ref()
             .is_some_and(|link| link.proposal.is_some());
+        // Only the active-window tickets (plus blocked proposal-approval
+        // tickets handled by the safety net below) reconcile at all; Done and
+        // other Blocked tickets never occupy a slot and are skipped.
+        if !active_window_ids.contains(&ticket.id) && !blocked_proposal_approval {
+            debug!(
+                ticket = %ticket.id,
+                "ticket is outside the project's active-ticket window; skipping"
+            );
+            continue;
+        }
+        if ticket.status == Status::Done {
+            continue;
+        }
         let can_auto_approve = (blocked_proposal_approval
             || !matches!(ticket.status, Status::Done | Status::Blocked))
             && has_proposal
@@ -955,25 +1004,42 @@ pub async fn reconcile_once(
                     changed = true;
                 }
                 if blocked_proposal_approval {
-                    if let Err(error) = resume(&mut ticket, Actor::system()) {
+                    // Resume a blocked proposal-approval ticket whenever the
+                    // active-ticket window has spare capacity (active_window_ids
+                    // holds every unfinished non-blocked ticket when its length
+                    // is below the limit). Approval itself is still persisted
+                    // while capacity is full; the resume happens on a later
+                    // pass once a slot frees.
+                    if active_window_ids.len() < services.active_ticket_limit {
+                        if let Err(error) = resume(&mut ticket, Actor::system()) {
+                            warn!(
+                                ticket = %ticket.id,
+                                "resuming an auto-approved blocked ticket failed: {error}"
+                            );
+                            continue;
+                        }
+                        changed = true;
+                        active_window_ids.insert(ticket.id);
+                    }
+                    if changed
+                        && let Err(error) = services.save_and_publish_locked(&mut ticket).await
+                    {
                         warn!(
                             ticket = %ticket.id,
-                            "resuming an auto-approved blocked ticket failed: {error}"
+                            "auto-approving the proposal during reconcile failed: {error}"
                         );
-                        continue;
                     }
-                    changed = true;
+                    // The resumed status's trigger was published by the save;
+                    // skip the rest of this pass so it is not published twice.
+                    // A ticket still blocked for lack of capacity stays out of
+                    // the rest of the pass too.
+                    continue;
                 }
                 if changed && let Err(error) = services.save_and_publish_locked(&mut ticket).await {
                     warn!(
                         ticket = %ticket.id,
                         "auto-approving the proposal during reconcile failed: {error}"
                     );
-                }
-                if blocked_proposal_approval {
-                    // The resumed status's trigger was published by the save;
-                    // skip the rest of this pass so it is not published twice.
-                    continue;
                 }
             }
         }
@@ -989,7 +1055,10 @@ pub async fn reconcile_once(
         // publish duplicate remediation triggers mid-step. Defer the whole
         // ticket pass until the step saves the ticket normally.
         if ticket.status == Status::Ready {
-            let sessions = services.session_store.list_for_ticket(ticket.id).await?;
+            let sessions = services
+                .session_store
+                .list_session_records_for_ticket(ticket.id)
+                .await?;
             let in_flight = [ActorRole::Implementer, ActorRole::Gatekeeper]
                 .into_iter()
                 .find(|role| step_is_in_flight(*role, ticket.updated_at, sessions.clone()));
@@ -1123,7 +1192,10 @@ pub async fn reconcile_once(
         let step_in_flight = step_is_in_flight(
             role,
             ticket.updated_at,
-            services.session_store.list_for_ticket(ticket.id).await?,
+            services
+                .session_store
+                .list_session_records_for_ticket(ticket.id)
+                .await?,
         );
         if step_in_flight {
             debug!(ticket = %ticket.id, %role, "step session is in flight; the trigger waits");
@@ -1190,7 +1262,10 @@ async fn publish_gatekeeper_remediation(
     let step_in_flight = step_is_in_flight(
         role,
         ticket.updated_at,
-        services.session_store.list_for_ticket(ticket.id).await?,
+        services
+            .session_store
+            .list_session_records_for_ticket(ticket.id)
+            .await?,
     );
     if step_in_flight {
         debug!(ticket = %ticket.id, %role, "remediation session is in flight; the trigger waits");
@@ -1407,16 +1482,31 @@ mod lifecycle_activity_tests {
 #[cfg(test)]
 mod reconcile_in_flight {
     use super::*;
-    use unicron_core::ports::SessionHandle;
+    use unicron_core::ports::{SessionHandle, StoredSession};
 
-    fn handle(role: ActorRole, opened_at: chrono::DateTime<chrono::Utc>) -> SessionHandle {
-        SessionHandle {
-            session_id: "ses_test".to_string(),
-            ticket_id: TicketId::nil(),
-            role,
-            model: None,
-            opened_at,
+    fn session(
+        role: ActorRole,
+        opened_at: chrono::DateTime<chrono::Utc>,
+        last_step_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> StoredSession {
+        StoredSession {
+            handle: SessionHandle {
+                session_id: "ses_test".to_string(),
+                ticket_id: TicketId::nil(),
+                role,
+                model: None,
+                opened_at,
+            },
+            closed: false,
+            closed_at: None,
+            closing: false,
+            closing_phase: None,
+            last_step_at,
         }
+    }
+
+    fn handle(role: ActorRole, opened_at: chrono::DateTime<chrono::Utc>) -> StoredSession {
+        session(role, opened_at, None)
     }
 
     #[test]
@@ -1469,6 +1559,75 @@ mod reconcile_in_flight {
             ActorRole::Planner,
             now - chrono::Duration::minutes(10),
             sessions
+        ));
+    }
+
+    #[test]
+    fn step_marker_overrides_the_legacy_opened_at_fallback() {
+        let now = chrono::Utc::now();
+        let last_save = now - chrono::Duration::minutes(1);
+        // Opened long before the last save, but a later step marker started
+        // after it: the step is in flight.
+        let reused = session(
+            ActorRole::Planner,
+            now - chrono::Duration::minutes(30),
+            Some(now - chrono::Duration::seconds(5)),
+        );
+        assert!(step_is_in_flight(
+            ActorRole::Planner,
+            last_save,
+            vec![reused]
+        ));
+        // Opened before the last save and marker is even older: finished.
+        let finished = session(
+            ActorRole::Planner,
+            now - chrono::Duration::minutes(30),
+            Some(now - chrono::Duration::minutes(5)),
+        );
+        assert!(!step_is_in_flight(
+            ActorRole::Planner,
+            last_save,
+            vec![finished]
+        ));
+        // Opened after the last save but its claimed marker is before it:
+        // the marker decides (for example a ticketed session opened early).
+        let marker_old = session(
+            ActorRole::Planner,
+            now - chrono::Duration::seconds(10),
+            Some(now - chrono::Duration::minutes(5)),
+        );
+        assert!(!step_is_in_flight(
+            ActorRole::Planner,
+            last_save,
+            vec![marker_old]
+        ));
+    }
+
+    #[test]
+    fn closed_and_closing_sessions_never_hold_the_trigger() {
+        let now = chrono::Utc::now();
+        let last_save = now - chrono::Duration::minutes(10);
+        let mut closed = session(
+            ActorRole::Planner,
+            now - chrono::Duration::minutes(5),
+            Some(now - chrono::Duration::seconds(5)),
+        );
+        closed.closed = true;
+        let mut closing = session(
+            ActorRole::Implementer,
+            now - chrono::Duration::minutes(5),
+            Some(now - chrono::Duration::seconds(5)),
+        );
+        closing.closing = true;
+        assert!(!step_is_in_flight(
+            ActorRole::Planner,
+            last_save,
+            vec![closed]
+        ));
+        assert!(!step_is_in_flight(
+            ActorRole::Implementer,
+            last_save,
+            vec![closing]
         ));
     }
 
@@ -1706,7 +1865,8 @@ mod reconcile_auto_approval_reads {
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
             prd_proof_verifier: Some(Arc::new(crate::prd::StructuralPrdProofVerifier)),
             best_practices_library: None,
-            terminal_enabled: false,
+            active_ticket_limit: 3,
+            terminal_env_override: Some(false),
             terminal_allowed_hosts: Vec::new(),
             host_tools: Arc::new(crate::hosttools::DirectHostToolBackend::new()),
             human_actions: Default::default(),

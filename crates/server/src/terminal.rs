@@ -17,7 +17,8 @@
 //!   `{"type":"error","message":"..."}` for spawn/setup failures and
 //!   `{"type":"exit","code":<i32|null>}` before closing when the shell exits.
 //!
-//! The endpoint is disabled unless `UNICRON_TERMINAL` enables it (fail-closed),
+//! The endpoint is enabled by default unless the persisted UI opt-out or an
+//! explicit `UNICRON_TERMINAL` override disables it (fail-closed),
 //! refuses missing/cross-origin/untrusted browsers with `403` before allocating
 //! a PTY (trusted Host/Origin allowlist independent of request headers,
 //! defaulting to loopback names/IPs plus configured hosts), and cleans up the
@@ -392,13 +393,28 @@ pub async fn terminal_socket(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     // Disabled gate first: even a plain GET or malformed upgrade request gets
-    // the clear disabled refusal, never an upgrade or shell spawn.
-    if !services.terminal_enabled {
-        return (
-            StatusCode::NOT_FOUND,
-            "the host terminal is disabled: set UNICRON_TERMINAL=1 to enable it",
-        )
-            .into_response();
+    // the clear disabled refusal, never an upgrade or shell spawn. Resolve
+    // the effective state per request (explicit environment override >
+    // persisted UI opt-out > default enabled) so toggling the persisted
+    // setting takes effect immediately.
+    match services.effective_terminal_enabled().await {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                StatusCode::NOT_FOUND,
+                "the host terminal is disabled by persisted settings (host shell opt-out) \
+                 or an explicit UNICRON_TERMINAL environment override; re-enable it in \
+                 persisted settings or set UNICRON_TERMINAL=1",
+            )
+                .into_response();
+        }
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("host terminal state unavailable: {error}"),
+            )
+                .into_response();
+        }
     }
 
     // Same-origin gate before accepting the upgrade: no PTY is allocated for

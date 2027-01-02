@@ -96,7 +96,8 @@ fn test_app(project: &Path) -> TestApp {
         bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         prd_proof_verifier: Some(Arc::new(unicron_server::prd::StructuralPrdProofVerifier)),
         best_practices_library: None,
-        terminal_enabled: false,
+        active_ticket_limit: 3,
+        terminal_env_override: None,
         terminal_allowed_hosts: Vec::new(),
         host_tools: Arc::new(unicron_server::hosttools::DirectHostToolBackend::new()),
     };
@@ -253,7 +254,15 @@ async fn settings_default_false_and_post_persists_the_toggle() {
 
     let (status, settings) = get(&app, "/api/settings").await;
     assert_eq!(status, StatusCode::OK, "{settings}");
-    assert_eq!(settings, json!({"auto_approve_proposals": false}));
+    assert_eq!(
+        settings,
+        json!({
+            "auto_approve_proposals": false,
+            "terminal_enabled": true,
+            "terminal_opt_out": false,
+            "terminal_env_override": null
+        })
+    );
 
     let (status, board) = get(&app, "/api/board").await;
     assert_eq!(status, StatusCode::OK, "{board}");
@@ -539,29 +548,12 @@ async fn reconcile_safety_net_approves_and_resumes_when_enabled() {
         .await
         .unwrap();
 
-    // Strict work order: only the earliest unfinished ticket (pending) is
-    // processed; the later blocked ticket stays untouched for now.
+    // The blocked proposal-approval ticket resumes alongside the active
+    // pending ticket because the active-ticket window has spare capacity;
+    // it does not wait for the active window to become empty.
     let pending_stored = app.services.tickets.get(pending_id).await.unwrap().unwrap();
     assert_eq!(pending_stored.status, Status::Proposed);
     assert_automatic_approval(&pending_stored);
-    let blocked_stored = app.services.tickets.get(blocked_id).await.unwrap().unwrap();
-    assert_eq!(blocked_stored.status, Status::Blocked);
-    assert!(blocked_stored.approval.is_none());
-
-    // Once the earlier ticket finishes, the blocked ticket becomes earliest
-    // and reconcile's safety net approves and resumes it with its trigger.
-    let mut pending_stored = pending_stored;
-    pending_stored.status = Status::Done;
-    app.services
-        .tickets
-        .save(&mut pending_stored)
-        .await
-        .unwrap();
-    app.triggers.clear();
-    reconcile_once(&app.services, Duration::from_secs(60))
-        .await
-        .unwrap();
-
     let blocked_stored = app.services.tickets.get(blocked_id).await.unwrap().unwrap();
     assert_eq!(blocked_stored.status, Status::Proposed);
     assert!(blocked_stored.blocked.is_none());
@@ -574,6 +566,89 @@ async fn reconcile_safety_net_approves_and_resumes_when_enabled() {
                 && trigger.role == Some(ActorRole::Gatekeeper)
         }),
         "expected reconcile's resumed ticket to republish its trigger, got {triggers:?}"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_approves_blocked_proposal_but_defers_resume_when_window_is_full() {
+    let (_dir, project) = project();
+    let app = test_app(&project);
+    let (status, updated) = post(
+        &app,
+        "/api/settings",
+        json!({"auto_approve_proposals": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+
+    // Fill the active window to the limit with unfinished, non-blocked work.
+    let mut active_ids = Vec::new();
+    for rank in 1..=3 {
+        let mut active = Ticket::for_openspec_change(
+            format!("Active {rank}"),
+            format!("active-{rank}"),
+            "proposal text",
+        );
+        active.project = Some(project.to_string_lossy().into_owned());
+        active.work_order = Some(rank);
+        active_ids.push(active.id);
+        app.services.tickets.save(&mut active).await.unwrap();
+    }
+
+    let mut blocked =
+        Ticket::for_openspec_change("Blocked full window", "blocked-full", "proposal text");
+    blocked.project = Some(project.to_string_lossy().into_owned());
+    blocked.work_order = Some(4);
+    let blocked_id = blocked.id;
+    app.services.tickets.save(&mut blocked).await.unwrap();
+    let (status, escalated) = post(
+        &app,
+        &format!("/api/tickets/{blocked_id}/escalate"),
+        json!({"case": "proposal_approval", "reason": "proposal awaits approval"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{escalated}");
+    assert_eq!(escalated["status"], "blocked");
+
+    app.triggers.clear();
+    reconcile_once(&app.services, Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    // The approval is recorded immediately, but resuming work is deferred
+    // while the active window is full so the active limit is not exceeded.
+    let mut blocked_stored = app.services.tickets.get(blocked_id).await.unwrap().unwrap();
+    assert_eq!(blocked_stored.status, Status::Blocked);
+    assert_automatic_approval(&blocked_stored);
+    let triggers = app.triggers.triggers();
+    assert!(
+        !triggers
+            .iter()
+            .any(|trigger| trigger.ticket_id == blocked_id),
+        "a blocked ticket at full capacity must not publish resumed work: {triggers:?}"
+    );
+
+    // Freeing a slot lets the next reconcile resume it.
+    let active_id = active_ids[0];
+    let mut finished = app.services.tickets.get(active_id).await.unwrap().unwrap();
+    finished.status = Status::Done;
+    app.services.tickets.save(&mut finished).await.unwrap();
+    app.triggers.clear();
+    reconcile_once(&app.services, Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    blocked_stored = app.services.tickets.get(blocked_id).await.unwrap().unwrap();
+    assert_eq!(blocked_stored.status, Status::Proposed);
+    assert!(blocked_stored.blocked.is_none());
+    let triggers = app.triggers.triggers();
+    assert!(
+        triggers.iter().any(|trigger| {
+            trigger.ticket_id == blocked_id
+                && trigger.status == Status::Proposed
+                && trigger.role == Some(ActorRole::Gatekeeper)
+        }),
+        "expected resumed ticket to publish its trigger once capacity frees, got {triggers:?}"
     );
 }
 

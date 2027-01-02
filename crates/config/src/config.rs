@@ -15,8 +15,10 @@
 //! range 1..=4), `UNICRON_ROLE_WORKERS` (comma-separated `role=count`
 //! per-role concurrency overrides; non-planner roles default to 1 and are
 //! bounded to 1..=8, the planner stays bounded to 1..=4, and the legacy
-//! planner variable wins for the planner when both are set), `UNICRON_TERMINAL`
-//! (opt-in host terminal, disabled by default), and
+//! planner variable wins for the planner when both are set),
+//! `UNICRON_ACTIVE_TICKETS` (active-ticket window per project, default 3,
+//! range 1..=8), `UNICRON_TERMINAL` (host terminal, enabled by default;
+//! explicit false-like values disable it), and
 //! `UNICRON_TERMINAL_ALLOWED_HOSTS` (extra trusted Host/Origin hosts beyond
 //! loopback defaults); an unparsable value for any is a startup error naming
 //! the variable.
@@ -96,6 +98,17 @@ pub const MAX_ROLE_WORKERS: usize = 8;
 /// Default worker count for every role other than the planner.
 const DEFAULT_ROLE_WORKERS: usize = 1;
 
+/// Environment knob for the per-project active-ticket window: the maximum
+/// number of unfinished, non-blocked tickets admitted in work order.
+/// Environment-only; default [`DEFAULT_ACTIVE_TICKETS`], accepted integer
+/// range `1..=MAX_ACTIVE_TICKETS`. Malformed, zero, or out-of-range values
+/// refuse startup naming the variable and the accepted range.
+pub const ENV_ACTIVE_TICKETS: &str = "UNICRON_ACTIVE_TICKETS";
+/// Default number of unfinished, non-blocked active tickets per project.
+pub const DEFAULT_ACTIVE_TICKETS: usize = 3;
+/// Hard maximum active-ticket window size.
+pub const MAX_ACTIVE_TICKETS: usize = 8;
+
 /// Environment knob for the Postgres connection-pool size. Environment-only
 /// (there is no `unicron.toml` section for it); the built-in default is
 /// [`DEFAULT_PG_MAX_CONNECTIONS`]. An unparsable value refuses startup.
@@ -113,10 +126,10 @@ pub const DEFAULT_PG_MAX_CONNECTIONS: u32 = 5;
 /// in as the fallback — one owner for the number.
 pub const ENV_RUNNER_POLL_MS: &str = "UNICRON_RUNNER_POLL_MS";
 
-/// Environment knob for the opt-in host terminal. Environment-only and
-/// fail-closed: unset/empty means disabled; case-insensitive trimmed `1`,
-/// `true`, `yes`, or `on` enable it, while `0`, `false`, `no`, or `off`
-/// leave it disabled. Any other value refuses startup.
+/// Environment knob for the host terminal. Environment-only and enabled by
+/// default: unset or blank means enabled; case-insensitive trimmed `1`,
+/// `true`, `yes`, or `on` explicitly enable it, while `0`, `false`, `no`, or
+/// `off` explicitly disable it. Any other value refuses startup.
 pub const ENV_TERMINAL: &str = "UNICRON_TERMINAL";
 
 /// Environment knob adding trusted Host/Origin authorities to the opt-in host
@@ -262,6 +275,14 @@ pub struct Config {
     /// Where each endpoint/bind value came from (file, environment, default).
     #[serde(skip)]
     pub sources: ConfigSources,
+    /// Resolved environment-only active-ticket window captured at load time;
+    /// `None` means the built-in default applies.
+    #[serde(skip)]
+    pub resolved_active_ticket_limit: Option<usize>,
+    /// Explicit `UNICRON_TERMINAL` environment override captured at load
+    /// time; `None` when unset or blank.
+    #[serde(skip)]
+    pub resolved_terminal_env_override: Option<bool>,
 }
 
 /// The factory project binding: exactly one OpenSpec root per instance.
@@ -465,6 +486,11 @@ impl Config {
     /// normalized to an explicit port, and the result is validated.
     fn finished(mut self, env: &dyn EnvSource) -> Result<Self, ConfigError> {
         self.apply_env_overrides(env);
+        // Environment-only startup knobs are resolved and validated on the
+        // single load path, so a malformed value refuses startup before any
+        // backing service is touched.
+        self.resolved_active_ticket_limit = Some(active_ticket_limit(env)?);
+        self.resolved_terminal_env_override = terminal_env_override(env)?;
         // One normalization on the single load path: every consumer of
         // `opencode_base_url()` — the HTTP client, the spawn, the polling,
         // the status check — sees an explicit port, so an endpoint written
@@ -723,6 +749,30 @@ impl Config {
     /// applies (`core::DEFAULT_FAILURE_THRESHOLD`).
     pub fn failure_threshold(&self) -> Option<u32> {
         self.orchestration.failure_threshold
+    }
+
+    /// The effective active-ticket window resolved from
+    /// `UNICRON_ACTIVE_TICKETS` at load time (default
+    /// [`DEFAULT_ACTIVE_TICKETS`], range `1..=MAX_ACTIVE_TICKETS`).
+    pub fn active_ticket_limit(&self) -> Result<usize, ConfigError> {
+        let Some(value) = self.resolved_active_ticket_limit else {
+            return Ok(DEFAULT_ACTIVE_TICKETS);
+        };
+        if value == 0 || value > MAX_ACTIVE_TICKETS {
+            return Err(ConfigError::Invalid(format!(
+                "`{ENV_ACTIVE_TICKETS}` value `{value}` is outside the accepted range 1..=8 \
+                 (allowed: 1..={MAX_ACTIVE_TICKETS})"
+            )));
+        }
+        Ok(value)
+    }
+
+    /// The explicit `UNICRON_TERMINAL` override captured at load time:
+    /// `Some(true)`/`Some(false)` for an explicit enabling/disabling value,
+    /// and `None` when the variable was unset or blank (the default-enabled
+    /// state, or a persisted UI opt-out, applies).
+    pub fn terminal_env_override(&self) -> Result<Option<bool>, ConfigError> {
+        Ok(self.resolved_terminal_env_override)
     }
 
     /// The effective instance default, including the built-in fallback.
@@ -1077,21 +1127,61 @@ pub fn runner_poll_ms(env: &dyn EnvSource, default: Duration) -> Result<Duration
     Ok(Duration::from_millis(parsed))
 }
 
-/// Whether the opt-in host terminal is enabled (`UNICRON_TERMINAL`).
+/// The per-project active-ticket window: `UNICRON_ACTIVE_TICKETS` when set
+/// (and non-blank), else [`DEFAULT_ACTIVE_TICKETS`]. Accepted values are
+/// integers in `1..=MAX_ACTIVE_TICKETS`; a malformed, zero, or over-limit
+/// value is a startup error naming the variable and the accepted range.
+pub fn active_ticket_limit(env: &dyn EnvSource) -> Result<usize, ConfigError> {
+    let Some(raw) = env.get(ENV_ACTIVE_TICKETS) else {
+        return Ok(DEFAULT_ACTIVE_TICKETS);
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(DEFAULT_ACTIVE_TICKETS);
+    }
+    let parsed = value.parse::<usize>().map_err(|_| {
+        invalid_env_value(
+            ENV_ACTIVE_TICKETS,
+            &raw,
+            "an integer active-ticket limit in the accepted range 1..=8",
+        )
+    })?;
+    if parsed == 0 || parsed > MAX_ACTIVE_TICKETS {
+        return Err(ConfigError::Invalid(format!(
+            "`{ENV_ACTIVE_TICKETS}` value `{raw}` is outside the accepted range 1..=8 \
+             (allowed: 1..={MAX_ACTIVE_TICKETS})"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Whether the host terminal is enabled (`UNICRON_TERMINAL`).
 ///
-/// Fail closed: unset or empty (including whitespace-only) resolves to
-/// `false`. Accepted values are trimmed and matched case-insensitively:
-/// `1`, `true`, `yes`, and `on` enable the terminal; `0`, `false`, `no`, and
-/// `off` leave it disabled. Any other value is a startup error naming the
+/// Enabled by default: unset, empty, or blank resolves to `true`. Accepted
+/// values are trimmed and matched case-insensitively: `1`, `true`, `yes`, and
+/// `on` explicitly enable the terminal; `0`, `false`, `no`, and `off`
+/// explicitly disable it. Any other value is a startup error naming the
 /// variable and the accepted values.
 pub fn terminal_enabled(env: &dyn EnvSource) -> Result<bool, ConfigError> {
+    Ok(terminal_env_override(env)?.unwrap_or(true))
+}
+
+/// The explicit `UNICRON_TERMINAL` environment override, distinguishing an
+/// explicit enabling/disabling value from unset or blank.
+///
+/// Returns `Some(true)` for case-insensitive trimmed `1`, `true`, `yes`, or
+/// `on`, `Some(false)` for `0`, `false`, `no`, or `off`, and `None` when the
+/// variable is unset, empty, or whitespace-only. Any other value refuses
+/// startup naming the variable and the accepted values.
+pub fn terminal_env_override(env: &dyn EnvSource) -> Result<Option<bool>, ConfigError> {
     let Some(raw) = env.get(ENV_TERMINAL) else {
-        return Ok(false);
+        return Ok(None);
     };
     let value = raw.trim().to_ascii_lowercase();
     match value.as_str() {
-        "" | "0" | "false" | "no" | "off" => Ok(false),
-        "1" | "true" | "yes" | "on" => Ok(true),
+        "" => Ok(None),
+        "0" | "false" | "no" | "off" => Ok(Some(false)),
+        "1" | "true" | "yes" | "on" => Ok(Some(true)),
         _ => Err(ConfigError::Invalid(format!(
             "`{ENV_TERMINAL}` value `{raw}` is not a usable value: expected one of \
              `1`, `true`, `yes`, `on` (enable) or `0`, `false`, `no`, `off` (disable)"
@@ -1811,11 +1901,86 @@ source = \"/tmp/bestpractices\"
     }
 
     #[test]
-    fn terminal_enabled_knob_is_fail_closed_and_parsed() {
-        // Unset, empty, and whitespace-only values leave the terminal off.
-        assert!(!terminal_enabled(&StaticEnv(&[])).expect("unset"));
-        assert!(!terminal_enabled(&StaticEnv(&[(ENV_TERMINAL, "")])).expect("empty"));
-        assert!(!terminal_enabled(&StaticEnv(&[(ENV_TERMINAL, "   ")])).expect("whitespace"));
+    fn active_ticket_limit_knob_defaults_bounds_and_refuses_invalid() {
+        // Absent, empty, and blank resolve to the built-in default of 3.
+        assert_eq!(
+            active_ticket_limit(&StaticEnv(&[])).expect("unset"),
+            DEFAULT_ACTIVE_TICKETS
+        );
+        assert_eq!(DEFAULT_ACTIVE_TICKETS, 3);
+        assert_eq!(
+            active_ticket_limit(&StaticEnv(&[(ENV_ACTIVE_TICKETS, "")])).expect("empty"),
+            DEFAULT_ACTIVE_TICKETS
+        );
+        assert_eq!(
+            active_ticket_limit(&OneEnv(ENV_ACTIVE_TICKETS, "   ")).expect("blank"),
+            DEFAULT_ACTIVE_TICKETS
+        );
+
+        // Every accepted bound and interior value passes through.
+        for value in ["1", "2", "3", "7", "8", " 4 "] {
+            let expected = value.trim().parse::<usize>().unwrap();
+            assert_eq!(
+                active_ticket_limit(&OneEnv(ENV_ACTIVE_TICKETS, value))
+                    .unwrap_or_else(|error| panic!("`{value}`: {error}")),
+                expected
+            );
+        }
+
+        // Malformed, zero, and out-of-range values refuse startup naming the
+        // variable, bad value, and accepted range.
+        for value in ["abc", "0", "9", "-1", "3.5"] {
+            let error = active_ticket_limit(&OneEnv(ENV_ACTIVE_TICKETS, value))
+                .expect_err("invalid active-ticket limit");
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(ENV_ACTIVE_TICKETS), "{message}");
+            assert!(message.contains(value), "{message}");
+            assert!(message.contains("1..=8"), "{message}");
+        }
+    }
+
+    #[test]
+    fn active_ticket_limit_loads_defaults_override_and_validates_startup() {
+        let dir = temp_dir("active-ticket-config");
+        write_config(&dir, MINIMAL);
+
+        // Unset and empty environment values leave the default in place and
+        // preserve file provenance like every other environment-only knob.
+        let config = Config::load_from_with(&dir, &StaticEnv(&[])).expect("unset");
+        assert_eq!(config.active_ticket_limit().expect("default"), 3);
+        assert_eq!(config.sources.project, ValueSource::File);
+        assert_eq!(config.sources.default_model, ValueSource::File);
+        assert_eq!(config.sources.bind, ValueSource::Builtin);
+
+        let config =
+            Config::load_from_with(&dir, &StaticEnv(&[(ENV_ACTIVE_TICKETS, "")])).expect("empty");
+        assert_eq!(config.active_ticket_limit().expect("default"), 3);
+        assert_eq!(config.sources.project, ValueSource::File);
+
+        let config =
+            Config::load_from_with(&dir, &StaticEnv(&[(ENV_ACTIVE_TICKETS, "8")])).expect("8");
+        assert_eq!(config.active_ticket_limit().expect("override"), 8);
+
+        // Bad values are caught by the load-time startup validation.
+        for value in ["0", "9", "abc"] {
+            let error = Config::load_from_with(&dir, &OneEnv(ENV_ACTIVE_TICKETS, value))
+                .expect_err("invalid active-ticket value must refuse startup");
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(ENV_ACTIVE_TICKETS), "{message}");
+            assert!(message.contains(value), "{message}");
+            assert!(message.contains("1..=8"), "{message}");
+        }
+    }
+
+    #[test]
+    fn terminal_enabled_knob_defaults_enabled_and_parses() {
+        // Unset, empty, and whitespace-only values enable the terminal by
+        // default.
+        assert!(terminal_enabled(&StaticEnv(&[])).expect("unset"));
+        assert!(terminal_enabled(&StaticEnv(&[(ENV_TERMINAL, "")])).expect("empty"));
+        assert!(terminal_enabled(&StaticEnv(&[(ENV_TERMINAL, "   ")])).expect("whitespace"));
 
         // Every accepted disabling spelling (case-insensitive, trimmed).
         for value in [
@@ -1853,6 +2018,76 @@ source = \"/tmp/bestpractices\"
             assert!(message.contains("yes"), "{message}");
             assert!(message.contains("on"), "{message}");
         }
+    }
+
+    #[test]
+    fn terminal_env_override_distinguishes_explicit_values_from_blank() {
+        // Unset, empty, and whitespace-only all report no explicit override.
+        assert_eq!(terminal_env_override(&StaticEnv(&[])).expect("unset"), None);
+        assert_eq!(
+            terminal_env_override(&StaticEnv(&[(ENV_TERMINAL, "")])).expect("empty"),
+            None
+        );
+        assert_eq!(
+            terminal_env_override(&StaticEnv(&[(ENV_TERMINAL, "   ")])).expect("blank"),
+            None
+        );
+
+        for value in ["0", "false", "FALSE", "no", "off", " oFf "] {
+            assert_eq!(
+                terminal_env_override(&OneEnv(ENV_TERMINAL, value))
+                    .unwrap_or_else(|error| panic!("`{value}`: {error}")),
+                Some(false),
+                "`{value}` should be an explicit disabling override"
+            );
+        }
+        for value in ["1", "true", "TRUE", "yes", "on", " oN "] {
+            assert_eq!(
+                terminal_env_override(&OneEnv(ENV_TERMINAL, value))
+                    .unwrap_or_else(|error| panic!("`{value}`: {error}")),
+                Some(true),
+                "`{value}` should be an explicit enabling override"
+            );
+        }
+        for value in ["maybe", "2", "enabled"] {
+            let error = terminal_env_override(&OneEnv(ENV_TERMINAL, value))
+                .expect_err("invalid override must be refused");
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(ENV_TERMINAL), "{message}");
+            assert!(message.contains(value), "{message}");
+            assert!(message.contains("true"), "{message}");
+            assert!(message.contains("false"), "{message}");
+            assert!(message.contains("yes"), "{message}");
+            assert!(message.contains("on"), "{message}");
+        }
+
+        // The Config method mirrors the load-time resolution: None for
+        // unset/blank, Some for explicit environment values, and malformed
+        // values refuse startup.
+        let dir = temp_dir("terminal-override-config");
+        write_config(&dir, MINIMAL);
+        let config = Config::load_from_with(&dir, &StaticEnv(&[(ENV_TERMINAL, "  ")]))
+            .expect("blank loads default");
+        assert_eq!(config.terminal_env_override().expect("override"), None);
+        let config = Config::load_from_with(&dir, &StaticEnv(&[(ENV_TERMINAL, "off")]))
+            .expect("explicit disable loads");
+        assert_eq!(
+            config.terminal_env_override().expect("override"),
+            Some(false)
+        );
+        let config = Config::load_from_with(&dir, &StaticEnv(&[(ENV_TERMINAL, "on")]))
+            .expect("explicit enable loads");
+        assert_eq!(
+            config.terminal_env_override().expect("override"),
+            Some(true)
+        );
+        let error = Config::load_from_with(&dir, &StaticEnv(&[(ENV_TERMINAL, "maybe")]))
+            .expect_err("malformed terminal must refuse startup");
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains(ENV_TERMINAL), "{message}");
+        assert!(message.contains("maybe"), "{message}");
     }
 
     #[test]

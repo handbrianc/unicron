@@ -121,11 +121,13 @@ impl PrdProofVerifier for SocketPrdProofVerifier {
 
 use std::collections::HashMap;
 
+use unicron_core::prd_discovery::group_atomic_ideas;
 use unicron_core::{IdeaWorkOrder, PrdDiscoveryManifest, evaluate_work_order};
 
 use crate::dto::{
-    PrdDiscoveryIdeaDto, PrdDiscoveryIntentDto, PrdDiscoveryProofDto, PrdDiscoveryRecordDto,
-    PrdDiscoverySourceBindingDto, PrdDiscoverySourceDto, PrdDiscoveryTicketDto,
+    PrdDiscoveryGroupDto, PrdDiscoveryIdeaDto, PrdDiscoveryIntentDto, PrdDiscoveryProofDto,
+    PrdDiscoveryRecordDto, PrdDiscoverySourceBindingDto, PrdDiscoverySourceDto,
+    PrdDiscoveryTicketDto,
 };
 
 /// Maps a stored discovery manifest into the wire DTO. Idea candidates are
@@ -137,6 +139,16 @@ pub fn record_dto(manifest: &PrdDiscoveryManifest) -> PrdDiscoveryRecordDto {
     let by_idea: HashMap<&str, &IdeaWorkOrder> = evaluated
         .iter()
         .map(|entry| (entry.idea_id.as_str(), entry))
+        .collect();
+    let groups = group_atomic_ideas(manifest);
+    let group_by_idea: HashMap<&str, &str> = groups
+        .iter()
+        .flat_map(|group| {
+            group
+                .idea_ids
+                .iter()
+                .map(move |idea_id| (idea_id.as_str(), group.id.as_str()))
+        })
         .collect();
     let mut ordered_ideas: Vec<&unicron_core::IdeaCandidate> = manifest.ideas.iter().collect();
     ordered_ideas.sort_by_key(|idea| {
@@ -185,7 +197,24 @@ pub fn record_dto(manifest: &PrdDiscoveryManifest) -> PrdDiscoveryRecordDto {
                     work_rationale: order
                         .map(|entry| entry.rationale.clone())
                         .unwrap_or_default(),
+                    group_id: group_by_idea
+                        .get(idea.id.as_str())
+                        .map(|group_id| (*group_id).to_string()),
                 }
+            })
+            .collect(),
+        groups: groups
+            .iter()
+            .map(|group| PrdDiscoveryGroupDto {
+                id: group.id.clone(),
+                title: group.title.clone(),
+                idea_ids: group.idea_ids.clone(),
+                covers: group.covers.clone(),
+                intents: group.intents.clone(),
+                acceptance: group.acceptance.clone(),
+                work_order: group.work_order,
+                work_stage: group.work_stage.clone(),
+                work_rationale: group.work_rationale.clone(),
             })
             .collect(),
         proof: manifest.proof.as_ref().map(|proof| PrdDiscoveryProofDto {
@@ -215,6 +244,12 @@ pub fn record_dto(manifest: &PrdDiscoveryManifest) -> PrdDiscoveryRecordDto {
                 id: ticket.id.clone(),
                 title: ticket.title.clone(),
                 idea_id: ticket.idea_id.clone(),
+                idea_ids: if ticket.idea_ids.is_empty() {
+                    vec![ticket.idea_id.clone()]
+                } else {
+                    ticket.idea_ids.clone()
+                },
+                group_id: ticket.group_id.clone(),
             })
             .collect(),
     }
@@ -225,6 +260,152 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn record_dto_groups_partition_all_ideas_and_default_legacy_tickets() {
+        use unicron_core::prd_discovery::SourceFormat;
+        use unicron_core::{
+            CreatedDiscoveryTicket, DocumentIntent, IdeaCandidate, PrdDiscoveryManifest,
+            SourceDocument,
+        };
+        let manifest = PrdDiscoveryManifest {
+            discovery_id: "prd-group-dto".to_string(),
+            extraction_version: 2,
+            sources: vec![SourceDocument {
+                id: "src-01".to_string(),
+                filename: "prd.md".to_string(),
+                stored_path: "sources/01-prd.md".to_string(),
+                format: SourceFormat::Markdown,
+                sha256: "abc".to_string(),
+                byte_len: 12,
+            }],
+            guideline_documents: Vec::new(),
+            document_intents: vec![
+                DocumentIntent {
+                    id: "src-01-i1".to_string(),
+                    source_id: "src-01".to_string(),
+                    locator: "line 1".to_string(),
+                    statement: "The system SHALL implement player movement and collision rules in code."
+                        .to_string(),
+                },
+                DocumentIntent {
+                    id: "src-01-i2".to_string(),
+                    source_id: "src-01".to_string(),
+                    locator: "line 2".to_string(),
+                    statement:
+                        "The system SHALL implement player movement and collision detection in code."
+                            .to_string(),
+                },
+                DocumentIntent {
+                    id: "src-01-i3".to_string(),
+                    source_id: "src-01".to_string(),
+                    locator: "line 3".to_string(),
+                    statement: "The system SHALL provide documentation and a glossary appendix."
+                        .to_string(),
+                },
+            ],
+            ideas: vec![
+                IdeaCandidate {
+                    id: "idea-1".to_string(),
+                    title: "Implement player movement and collision rules".to_string(),
+                    intent: "The system SHALL implement player movement and collision rules in code."
+                        .to_string(),
+                    covers: vec!["src-01-i1".to_string()],
+                    acceptance: vec!["acceptance rules".to_string()],
+                },
+                IdeaCandidate {
+                    id: "idea-2".to_string(),
+                    title: "Implement player movement and collision detection".to_string(),
+                    intent:
+                        "The system SHALL implement player movement and collision detection in code."
+                            .to_string(),
+                    covers: vec!["src-01-i2".to_string()],
+                    acceptance: vec!["acceptance detection".to_string()],
+                },
+                IdeaCandidate {
+                    id: "idea-3".to_string(),
+                    title: "Provide documentation and glossary appendix".to_string(),
+                    intent: "The system SHALL provide documentation and a glossary appendix."
+                        .to_string(),
+                    covers: vec!["src-01-i3".to_string()],
+                    acceptance: vec!["acceptance docs".to_string()],
+                },
+            ],
+            proof: None,
+            created_tickets: vec![
+                CreatedDiscoveryTicket {
+                    id: "legacy-ticket".to_string(),
+                    title: "Legacy".to_string(),
+                    idea_id: "idea-3".to_string(),
+                    idea_ids: Vec::new(),
+                    group_id: None,
+                },
+                CreatedDiscoveryTicket {
+                    id: "grouped-ticket".to_string(),
+                    title: "Grouped".to_string(),
+                    idea_id: "idea-1".to_string(),
+                    idea_ids: vec!["idea-1".to_string(), "idea-2".to_string()],
+                    group_id: Some("group-1".to_string()),
+                },
+            ],
+        };
+        let record = record_dto(&manifest);
+        assert_eq!(record.ideas.len(), 3);
+        assert_eq!(record.groups.len(), 2, "{:?}", record.groups);
+        let related = record
+            .groups
+            .iter()
+            .find(|group| group.covers.contains(&"src-01-i1".to_string()))
+            .expect("related group");
+        assert_eq!(
+            related.idea_ids,
+            vec!["idea-1".to_string(), "idea-2".to_string()]
+        );
+        assert_eq!(related.covers, vec!["src-01-i1", "src-01-i2"]);
+        assert_eq!(related.intents.len(), 2);
+        assert_eq!(
+            related.acceptance,
+            vec![
+                "acceptance rules".to_string(),
+                "acceptance detection".to_string()
+            ]
+        );
+        assert!(!related.title.is_empty());
+        assert!(!related.work_stage.is_empty());
+        assert!(!related.work_rationale.is_empty());
+        assert_eq!(related.work_order, 1);
+
+        let mut assigned: Vec<&str> = record
+            .groups
+            .iter()
+            .flat_map(|group| group.idea_ids.iter().map(String::as_str))
+            .collect();
+        assigned.sort_unstable();
+        assert_eq!(assigned, vec!["idea-1", "idea-2", "idea-3"]);
+        for idea in &record.ideas {
+            let group_id = idea.group_id.as_deref().expect("idea group id");
+            let group = record
+                .groups
+                .iter()
+                .find(|group| group.id == group_id)
+                .expect("matching group");
+            assert!(group.idea_ids.contains(&idea.id));
+        }
+        assert_eq!(
+            record.created_tickets[0].idea_ids,
+            vec!["idea-3".to_string()],
+            "legacy created ticket defaults its idea_ids to the anchor"
+        );
+        assert_eq!(record.created_tickets[0].group_id, None);
+        assert_eq!(
+            record.created_tickets[1].group_id.as_deref(),
+            Some("group-1")
+        );
+        assert_eq!(
+            record.created_tickets[1].idea_ids,
+            vec!["idea-1".to_string(), "idea-2".to_string()]
+        );
+    }
 
     #[test]
     fn socket_verifier_unavailable_fails_closed() {

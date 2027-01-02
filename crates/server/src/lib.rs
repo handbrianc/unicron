@@ -63,6 +63,8 @@ pub mod api;
 #[cfg(feature = "ssr")]
 pub mod bootstrap;
 #[cfg(feature = "ssr")]
+pub mod changes;
+#[cfg(feature = "ssr")]
 pub mod credential_boundary;
 #[cfg(feature = "ssr")]
 pub mod events;

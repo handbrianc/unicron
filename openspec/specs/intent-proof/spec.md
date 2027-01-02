@@ -19,8 +19,11 @@ valid bare Lean theorem identifier (the theorem name declared inside namespace
 ASCII letters, digits, underscores, or apostrophes, starting with a letter or
 underscore), at least one `proposal` artifact, at least one `built_code`
 artifact, at least one `test_code` artifact, and at least one required passing
-suite. Artifact paths SHALL be relative paths inside the project and SHALL NOT
-escape it. When a claim's theorem field is not a valid bare Lean identifier,
+suite. Multiple claims MAY share the same `outcome_id` when they prove distinct
+aspects of that outcome and have unique claim ids and theorem names. Claim ids,
+theorem names, and normalized safe claim ids SHALL remain unique within a
+manifest. Artifact paths SHALL be relative paths inside the project and SHALL
+NOT escape it. When a claim's theorem field is not a valid bare Lean identifier,
 verification SHALL fail closed with a reason that names the expected bare
 identifier form and the namespace convention.
 
@@ -31,6 +34,14 @@ identifier form and the namespace convention.
   whose `proofs/IntentProofs.lean` defines the theorem for each claim
 - **THEN** the manifest passes structural validation and the change is
   eligible for Lean intent proof verification
+
+#### Scenario: Multiple claims share one outcome id
+
+- **WHEN** two claims prove different aspects of the same `outcome_id` and
+  have distinct claim ids, theorem names, statements, artifacts, and required
+  suites
+- **THEN** structural validation accepts the manifest and Lean verification
+  checks each claim independently
 
 #### Scenario: Missing or malformed manifest
 

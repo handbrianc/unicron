@@ -238,7 +238,8 @@ mod tests {
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
             prd_proof_verifier: Some(Arc::new(crate::prd::StructuralPrdProofVerifier)),
             best_practices_library: None,
-            terminal_enabled: false,
+            active_ticket_limit: 3,
+            terminal_env_override: Some(false),
             terminal_allowed_hosts: Vec::new(),
             host_tools: Arc::new(crate::hosttools::DirectHostToolBackend::new()),
         }

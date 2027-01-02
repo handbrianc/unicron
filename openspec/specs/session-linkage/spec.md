@@ -8,22 +8,32 @@ Factory tickets are executed by OpenCode agent sessions; this capability binds t
 
 ### Requirement: Tickets link to their OpenCode sessions
 
-The system SHALL record every OpenCode session created for a ticket and
-present the sessions, in order with their roles, on the ticket's
-drill-down. Concurrent attempts to bind the same session SHALL record it
-once.
+Every OpenCode session opened for a ticket SHALL be linked to that ticket in
+the durable session ledger before work is admitted, and the dashboard SHALL
+show the ticket's linked sessions with model/effort metadata. A reused session
+for a ticket and role SHALL remain linked once across its steps. Multiple
+sessions per ticket remain supported across different roles and after a closed
+session is replaced.
 
 #### Scenario: Session bound on creation
-- **WHEN** an agent session is started for a ticket
-- **THEN** the session is bound to that ticket and appears in its drill-down
+
+- **WHEN** an OpenCode session is opened for a ticket
+- **THEN** a durable session-link row binds that session id to the ticket before work begins
 
 #### Scenario: Multiple sessions per ticket
-- **WHEN** several sessions work one ticket across roles (for example planning then implementing)
-- **THEN** all sessions are listed in order, each labeled with its role
+
+- **WHEN** a ticket runs different role sessions or replaces a closed session
+- **THEN** each session is linked to the ticket and listed in the session ledger
+
+#### Scenario: Reused role session is not duplicated
+
+- **WHEN** a ticket's role step reuses an open session across retries
+- **THEN** the session remains a single linked row for that ticket and role while its step marker updates
 
 #### Scenario: Concurrent bind records one link
-- **WHEN** an explicit watch and the session-created stream both try to bind the same session at the same time
-- **THEN** the session is bound to the ticket exactly once
+
+- **WHEN** two writers bind the same session id to a ticket concurrently
+- **THEN** the ledger stores one link and does not duplicate session rows
 
 ### Requirement: Live inline transcripts
 
@@ -373,3 +383,32 @@ snapshot protection against empty replacement SHALL remain unchanged.
 
 - **WHEN** transcript snapshot fails with a network or server error other than 404
 - **THEN** the session remains open for a later retry and the failure is logged
+
+### Requirement: Role sessions are reused per ticket and role
+
+The runner SHALL reuse the latest open OpenCode session for a `(ticket_id,
+role)` pair across retries and status reappearance when the session is open,
+not closing, and its model and project directory still match. Each reused or
+newly opened session step SHALL update a per-step activity marker (`last_step_at`)
+used to determine in-flight work; legacy sessions without a marker fall back to
+`opened_at`. When no reusable session exists, or the session is closed,
+closing, changed model/directory, or missing remotely, the runner SHALL open a
+fresh session and record it. Each role step SHALL snapshot the session
+transcript, and terminal finalization SHALL close and snapshot each open
+session once.
+
+#### Scenario: Retry reuses the open role session
+- **WHEN** a role step fails and is retried for the same ticket and role while its session remains open
+- **THEN** the runner reuses that session id and updates `last_step_at` instead of creating a new session
+
+#### Scenario: Closed or remote-gone session opens fresh
+- **WHEN** the latest session for the ticket and role is closed, closing, missing remotely, or uses a different model or directory
+- **THEN** the runner opens a fresh OpenCode session and records it for the ticket
+
+#### Scenario: Reused transcript snapshots every step and finalizes once
+- **WHEN** a session is reused across multiple steps and the ticket reaches `done` or `blocked`
+- **THEN** each step snapshots the session transcript, and terminal finalization snapshots and closes the session once with all step evidence retained
+
+#### Scenario: Reused session remains visible in ticket session list
+- **WHEN** a ticket detail lists sessions after a reused step
+- **THEN** the reused session appears once with its current model, effort, and open/closed state rather than as duplicate rows

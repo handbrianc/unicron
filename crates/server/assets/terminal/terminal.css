@@ -2,6 +2,10 @@
    board.css (including the --term-* xterm palette) so light and dark
    appearances both stay readable. */
 
+.host-terminal-slot {
+  display: contents;
+}
+
 .host-terminal {
   display: flex;
   align-items: center;
