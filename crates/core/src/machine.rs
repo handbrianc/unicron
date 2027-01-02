@@ -112,6 +112,31 @@ pub fn advance(
     Ok(events)
 }
 
+/// Return a ticket from `verifying` to `implementing` for rework after an
+/// agent-reported verifier failure. This is a deliberate backward transition
+/// owned by the verification-failure routing path, not a generic pipeline
+/// advance: it is allowed only from `verifying`, has no gate, and emits the
+/// same status-change event shape so the board and trigger publication see
+/// the new role status.
+pub fn return_verification_for_rework(
+    ticket: &mut Ticket,
+    actor: Actor,
+) -> Result<Vec<DomainEvent>, TransitionError> {
+    let from = ticket.status;
+    let to = Status::Implementing;
+    if from != Status::Verifying {
+        return Err(TransitionError::IllegalTransition {
+            from,
+            to,
+            allowed: from.next_status().into_iter().collect(),
+        });
+    }
+    ticket.status = to;
+    Ok(vec![
+        ticket.emit(actor, EventKind::StatusChanged { from, to }),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +444,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn verifying_returns_to_implementing_for_rework() {
+        let mut ticket = fully_loaded_ticket();
+        walk(&mut ticket, Status::Verifying);
+        let events = return_verification_for_rework(
+            &mut ticket,
+            Actor::agent(ActorRole::Verifier, "verifier-session"),
+        )
+        .expect("verifier-reported rework returns to implementing");
+        assert_eq!(ticket.status, Status::Implementing);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0].kind,
+            EventKind::StatusChanged {
+                from: Status::Verifying,
+                to: Status::Implementing,
+            }
+        ));
+    }
+
+    #[test]
+    fn return_for_rework_is_refused_outside_verifying() {
+        let mut ticket = fully_loaded_ticket();
+        walk(&mut ticket, Status::Implementing);
+        let error = return_verification_for_rework(
+            &mut ticket,
+            Actor::agent(ActorRole::Verifier, "verifier-session"),
+        )
+        .expect_err("only verifying can return for rework");
+        match error {
+            TransitionError::IllegalTransition {
+                from, to, allowed, ..
+            } => {
+                assert_eq!(from, Status::Implementing);
+                assert_eq!(to, Status::Implementing);
+                assert_eq!(allowed, vec![Status::FrontendEngineer]);
+            }
+            other => panic!("expected illegal transition, got {other:?}"),
+        }
+        assert_eq!(ticket.status, Status::Implementing);
     }
 
     #[test]
