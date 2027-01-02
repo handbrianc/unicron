@@ -1087,9 +1087,10 @@ theorems prove that all document intents are covered exactly once, that
 every idea covers only declared intents, that every idea is non-empty, and
 that every idea's intent statement matches every covered document statement.
 Generated evidence resolves covered intent ids to numeric intent indexes and
-canonical statement ids so the kernel coverage and statement-match checks
-scale linearly with intent and cover count without reducing full string
-equality for every cover. The
+canonical statement ids, and encodes each complete canonical statement key as
+an injective `Nat` hex literal so the kernel coverage and statement-match
+checks compare exact canonical keys in linear time without reducing
+byte-array string equality for every cover. The
 checker must emit `UNICRON_PRD_DISCOVERY_VERIFIED <discovery-id>`; a
 missing/refused proof, unavailable Lean verifier, or timeout fails closed.
 The proof result (with theorem names, source bindings, and any failure

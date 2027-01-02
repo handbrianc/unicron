@@ -2442,6 +2442,24 @@ fn canonical_statement_key(text: &str) -> String {
     tokens.join(" ")
 }
 
+/// Encodes a canonical statement key as a lossless Lean `Nat` hex literal.
+///
+/// Lean 4.37's kernel `String` equality reduces through `ByteArray` per byte
+/// and becomes slow and memory-hungry on long canonical keys. A sentinel-
+/// prefixed fixed-width hex encoding of the complete canonical key bytes is
+/// injective (leading zero bytes stay significant) and compares using Lean's
+/// native big-`Nat` equality. The empty key maps to `0` to match `statementId`.
+fn canonical_statement_key_literal(key: &str) -> String {
+    if key.is_empty() {
+        return "0".to_string();
+    }
+    let mut literal = String::from("0x01");
+    for byte in key.as_bytes() {
+        let _ = write!(literal, "{byte:02x}");
+    }
+    literal
+}
+
 fn word_has_root(word: &str, root: &str) -> bool {
     word == root || (root.len() >= 4 && word.starts_with(root))
 }
@@ -6320,7 +6338,7 @@ fn generate_prd_evidence_module(
             lean_string(&intent.locator),
             lean_string(&intent.statement),
             statement_id_of(&intent.statement),
-            lean_string(&canonical_statement_key(&intent.statement))
+            canonical_statement_key_literal(&canonical_statement_key(&intent.statement))
         );
     }
     module.push_str("  ],\n  ideas := [\n");
@@ -6365,7 +6383,7 @@ fn generate_prd_evidence_module(
             cover_indexes.join(", "),
             cover_statement_ids.join(", "),
             statement_id,
-            lean_string(&canonical_statement_key(&idea.intent)),
+            canonical_statement_key_literal(&canonical_statement_key(&idea.intent)),
             acceptance
         );
     }
@@ -7366,6 +7384,24 @@ The service SHALL provide a simple health endpoint.\n";
             coverage_gaps(&manifest).is_empty(),
             "{:?}",
             coverage_gaps(&manifest)
+        );
+    }
+
+    #[test]
+    fn canonical_statement_key_literal_is_injective_and_exact() {
+        assert_eq!(canonical_statement_key_literal(""), "0");
+        assert_eq!(canonical_statement_key_literal("ab"), "0x016162");
+        assert_eq!(
+            canonical_statement_key_literal("猫"),
+            format!("0x01{}", hex::encode("猫"))
+        );
+        assert_ne!(
+            canonical_statement_key_literal("\0a"),
+            canonical_statement_key_literal("a")
+        );
+        assert_ne!(
+            canonical_statement_key_literal("a"),
+            canonical_statement_key_literal("ab")
         );
     }
 
@@ -8882,6 +8918,19 @@ The service SHALL provide a simple health endpoint.\n";
             "{evidence}"
         );
         assert!(evidence.contains("statementId := 1"), "{evidence}");
+        let expected_key = canonical_statement_key_literal(&canonical_statement_key(
+            "The system SHALL accept Markdown.",
+        ));
+        assert!(
+            evidence.contains(&format!("statementKey := {expected_key}")),
+            "{evidence}"
+        );
+        assert!(
+            evidence.contains(&format!("intentKey := {expected_key}")),
+            "{evidence}"
+        );
+        assert!(!evidence.contains("statementKey := \""), "{evidence}");
+        assert!(!evidence.contains("intentKey := \""), "{evidence}");
         assert!(check.contains("theorem check_coverage_complete"));
         assert!(!check.contains("#print axioms"));
         assert!(!check.contains("import Lean"));
@@ -9000,6 +9049,45 @@ The service SHALL provide a simple health endpoint.\n";
         );
         assert_eq!(result.document_intents, 600);
         assert_eq!(result.ideas, 60);
+    }
+
+    #[test]
+    fn real_lean_verifies_long_statement_discovery_within_default_heartbeats() {
+        let Some(lean) = prd_lean_bin() else {
+            eprintln!(
+                "skipping long-statement real-Lean PRD discovery test: no Lean binary available"
+            );
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (1..=456)
+            .map(|i| {
+                format!(
+                    "- Requirement {i}: The system SHALL implement deterministic workflow behavior, record auditable evidence, and verify delivery artifacts for module {i}.\n"
+                )
+            })
+            .collect::<String>()
+            .into_bytes();
+        let files = vec![PrdFile {
+            filename: "prd.md".to_string(),
+            bytes,
+        }];
+        let prepared = prepare_discovery("prd-long", files, Vec::new()).unwrap();
+        assert_eq!(prepared.manifest.document_intents.len(), 456);
+        assert_eq!(prepared.manifest.ideas.len(), 456);
+        for stored in &prepared.source_files {
+            write_discovery_source(root.path(), "prd-long", &stored.stored_path, &stored.bytes)
+                .unwrap();
+        }
+        write_manifest(root.path(), &prepared.manifest).unwrap();
+        let result = verify_prd_discovery(root.path(), "prd-long", &lean);
+        assert!(
+            result.verified,
+            "error: {:?}, output: {:?}",
+            result.error, result.output
+        );
+        assert_eq!(result.document_intents, 456);
+        assert_eq!(result.ideas, 456);
     }
 
     #[test]
@@ -9828,10 +9916,10 @@ all uploads.</p><p>Users MUST see results.</p></body></html>"#;
              \x20   {{ id := \"src-01\", filename := \"prd.md\", format := .markdown, sha256 := \"x\" }}\n\
              \x20 ],\n\
              \x20 documentIntents := [\n\
-             \x20   {{ id := \"src-01-i1\", sourceId := \"src-01\", locator := \"prd.md:L1\", statement := \"The system SHALL accept A.\", statementId := 1, statementKey := \"canonical-a\" }}\n\
+             \x20   {{ id := \"src-01-i1\", sourceId := \"src-01\", locator := \"prd.md:L1\", statement := \"The system SHALL accept A.\", statementId := 1, statementKey := 0x0161 }}\n\
              \x20 ],\n\
              \x20 ideas := [\n\
-             \x20   {{ id := \"idea-1\", title := \"Idea\", intent := \"A different statement.\", covers := [\"src-01-i1\"], coverIndexes := [0], coverStatementIds := [1], statementId := 1, intentKey := \"canonical-different\", acceptance := [] }}\n\
+             \x20   {{ id := \"idea-1\", title := \"Idea\", intent := \"A different statement.\", covers := [\"src-01-i1\"], coverIndexes := [0], coverStatementIds := [1], statementId := 1, intentKey := 0x0162, acceptance := [] }}\n\
              \x20 ]\n\
              }}\n\nend UnicronPrdGenerated\n\nend\n",
             lean_string(discovery_id)

@@ -18,13 +18,17 @@ structure SourceDoc where
   sha256 : String
   deriving DecidableEq
 
+-- Canonical statement keys are emitted as injective sentinel-prefixed hex `Nat`
+-- literals (empty key is 0) rather than `String`s. Lean 4.37's kernel `String`
+-- equality reduces through `ByteArray` one byte at a time and becomes
+-- superlinear on long keys; numeric equality keeps the proof exact and linear.
 structure DocumentIntent where
   id : String
   sourceId : String
   locator : String
   statement : String
   statementId : Nat
-  statementKey : String
+  statementKey : Nat
   deriving DecidableEq
 
 structure IdeaIntent where
@@ -35,7 +39,7 @@ structure IdeaIntent where
   coverIndexes : List Nat
   coverStatementIds : List Nat
   statementId : Nat
-  intentKey : String
+  intentKey : Nat
   acceptance : List String
   deriving DecidableEq
 
@@ -104,7 +108,7 @@ def Evidence.allIdeasAtomicNonempty (e : Evidence) : Bool :=
     !idea.covers.isEmpty &&
     !idea.coverIndexes.isEmpty &&
     idea.intent != "" &&
-    idea.intentKey != "" &&
+    idea.intentKey != 0 &&
     idea.title != "")
 
 structure CoverScan where
@@ -113,7 +117,7 @@ structure CoverScan where
   ok : Bool
 
 def scanCoverBindings
-    (statementId : Nat) (ideaStatementKey : String) (startIndex : Nat) :
+    (statementId : Nat) (ideaStatementKey : Nat) (startIndex : Nat) :
     List DocumentIntent → List Nat → List String → List Nat → CoverScan
   | docs, [], [], [] =>
       { rest := docs, nextIndex := startIndex, ok := true }
@@ -134,7 +138,7 @@ def scanCoverBindings
 
 def checkIdeaCovers
     (docs : List DocumentIntent) (startIndex : Nat) (idea : IdeaIntent) : CoverScan :=
-  if idea.coverIndexes.isEmpty || idea.statementId == 0 || idea.intentKey == "" then
+  if idea.coverIndexes.isEmpty || idea.statementId == 0 || idea.intentKey == 0 then
     { rest := docs, nextIndex := startIndex, ok := false }
   else
     scanCoverBindings idea.statementId idea.intentKey startIndex docs

@@ -172,8 +172,11 @@ intents, and idea candidates, and SHALL kernel-check theorems over that
 evidence proving: every retained document intent is covered exactly once,
 every idea covers only declared document intents, every idea is non-empty, and
 every idea's intent statement canonically matches all document intents it
-covers (case/punctuation/whitespace-insensitive token sequence). Verification
-SHALL also fail closed when a manifest declares more than 512 idea candidates.
+covers (case/punctuation/whitespace-insensitive token sequence). Canonical
+statement-key equality SHALL be checked over an injective, lossless encoding of
+the complete canonical token key (not a hash or shortened digest) so benchmarked
+kernel reduction stays within the default heartbeat budget. Verification SHALL
+also fail closed when a manifest declares more than 512 idea candidates.
 Verification SHALL accept success only when the checker emits the discovery
 verification marker and every checked theorem depends only on Lean's standard
 axioms (`propext`, `Quot.sound`, `Classical.choice`); `sorry`, custom axioms,
@@ -185,6 +188,10 @@ verifier deadline.
 #### Scenario: Complete coverage proves
 - **WHEN** the idea candidates exactly partition the retained tangible document intents and every idea intent matches its covered document statements
 - **THEN** Lean kernel-checks every theorem, rejects no axiom, and returns a verified proof result naming the theorems
+
+#### Scenario: Large long-statement discovery verifies without timeout
+- **WHEN** a within-bounds discovery has many unique intents with long requirement statements
+- **THEN** the generated coverage proof kernel-checks within the default heartbeat budget and verifier deadline without weakening exact canonical statement comparison
 
 #### Scenario: Missing requirement fails proof
 - **WHEN** an idea candidate is missing so a retained document intent is uncovered
