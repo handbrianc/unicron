@@ -262,6 +262,30 @@ pub trait AgentSessions: Send + Sync {
         &'a self,
         session_id: &'a str,
     ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>>;
+    fn switch_agent<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>> {
+        let _ = (session_id, agent);
+        Box::pin(async {
+            Err(unicron_core::GatewayError::Backend(
+                "agent switching is not supported by this gateway".to_string(),
+            ))
+        })
+    }
+    fn switch_model<'a>(
+        &'a self,
+        session_id: &'a str,
+        model: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>> {
+        let _ = (session_id, model);
+        Box::pin(async {
+            Err(unicron_core::GatewayError::Backend(
+                "model switching is not supported by this gateway".to_string(),
+            ))
+        })
+    }
 }
 
 impl<G: unicron_core::SessionGateway> AgentSessions for G {
@@ -287,6 +311,26 @@ impl<G: unicron_core::SessionGateway> AgentSessions for G {
         session_id: &'a str,
     ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>> {
         Box::pin(unicron_core::SessionGateway::close(self, session_id))
+    }
+
+    fn switch_agent<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>> {
+        Box::pin(unicron_core::SessionGateway::switch_agent(
+            self, session_id, agent,
+        ))
+    }
+
+    fn switch_model<'a>(
+        &'a self,
+        session_id: &'a str,
+        model: &'a str,
+    ) -> BoxFuture<'a, Result<(), unicron_core::GatewayError>> {
+        Box::pin(unicron_core::SessionGateway::switch_model(
+            self, session_id, model,
+        ))
     }
 }
 

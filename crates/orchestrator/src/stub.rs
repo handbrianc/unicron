@@ -19,7 +19,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
-use unicron_core::{GatewayError, SessionGateway, SessionHandle, SessionRequest, TranscriptEntry};
+use unicron_core::{
+    ActorRole, GatewayError, SessionGateway, SessionHandle, SessionRequest, TranscriptEntry,
+};
 
 use crate::runner::{NEEDFULNESS_PREFIX, VERDICT_PREFIX};
 
@@ -38,6 +40,9 @@ struct Inner {
     active_models: HashMap<String, String>,
     switch_error: Option<GatewayError>,
     next_switch_error: Option<GatewayError>,
+    agent_switches: Vec<(String, String)>,
+    active_agents: HashMap<String, String>,
+    switch_agent_error: Option<GatewayError>,
     sessions: HashSet<String>,
     closed: Vec<String>,
     next_id: u32,
@@ -123,6 +128,21 @@ impl StubSessionGateway {
         lock(&self.inner).model_switches.clone()
     }
 
+    /// The `(session_id, agent)` switches accepted so far, in order.
+    pub fn agent_switches(&self) -> Vec<(String, String)> {
+        lock(&self.inner).agent_switches.clone()
+    }
+
+    /// The agent currently assigned to the session.
+    pub fn active_agent(&self, session_id: &str) -> Option<String> {
+        lock(&self.inner).active_agents.get(session_id).cloned()
+    }
+
+    /// Makes every subsequent agent switch fail with the given error.
+    pub fn fail_switch_agent(&self, error: GatewayError) {
+        lock(&self.inner).switch_agent_error = Some(error);
+    }
+
     /// The model currently assigned to the session: the opened request's
     /// model, updated by every successful switch.
     pub fn active_model(&self, session_id: &str) -> Option<String> {
@@ -143,6 +163,22 @@ impl StubSessionGateway {
     pub fn closed(&self) -> Vec<String> {
         lock(&self.inner).closed.clone()
     }
+
+    /// Registers an already-opened session in the stub so switches and
+    /// prompts address it like a gateway-opened session (for tests that seed
+    /// a reusable ledger session directly).
+    pub fn track_session(&self, session_id: &str, role: ActorRole, model: Option<&str>) {
+        let mut inner = lock(&self.inner);
+        inner.sessions.insert(session_id.to_string());
+        inner
+            .active_agents
+            .insert(session_id.to_string(), role.to_string());
+        if let Some(model) = model {
+            inner
+                .active_models
+                .insert(session_id.to_string(), model.to_string());
+        }
+    }
 }
 
 impl SessionGateway for StubSessionGateway {
@@ -155,6 +191,9 @@ impl SessionGateway for StubSessionGateway {
         let session_id = format!("stub-{}-{}", inner.next_id, request.role);
         inner.requests.push(request.clone());
         inner.sessions.insert(session_id.clone());
+        inner
+            .active_agents
+            .insert(session_id.clone(), request.role.to_string());
         if let Some(model) = &request.model {
             inner
                 .active_models
@@ -194,6 +233,23 @@ impl SessionGateway for StubSessionGateway {
         inner.tool_free_prompts.push(session_id.to_string());
         inner.prompts.push((session_id.to_string(), prompt));
         inner.prompt_tool_free.push(true);
+        Ok(())
+    }
+
+    async fn switch_agent(&self, session_id: &str, agent: &str) -> Result<(), GatewayError> {
+        let mut inner = lock(&self.inner);
+        if !inner.sessions.contains(session_id) {
+            return Err(GatewayError::SessionNotFound(session_id.to_string()));
+        }
+        if let Some(error) = inner.switch_agent_error.clone() {
+            return Err(error);
+        }
+        inner
+            .agent_switches
+            .push((session_id.to_string(), agent.to_string()));
+        inner
+            .active_agents
+            .insert(session_id.to_string(), agent.to_string());
         Ok(())
     }
 

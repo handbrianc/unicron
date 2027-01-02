@@ -560,6 +560,10 @@ pub struct OpenSessionRequest {
     pub role: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Force a fresh session instead of reusing the ticket's open shared
+    /// session (ticket-scoped mode).
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 pub async fn open_session(
@@ -579,7 +583,7 @@ pub async fn open_session(
         None => None,
     };
     let session = services
-        .open_session(id, role, request.model)
+        .open_session_with_options(id, role, request.model, request.fresh)
         .await
         .map_err(ApiError::from_action)?;
     Ok((StatusCode::CREATED, Json(session)))

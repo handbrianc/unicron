@@ -10,10 +10,13 @@ Factory tickets are executed by OpenCode agent sessions; this capability binds t
 
 Every OpenCode session opened for a ticket SHALL be linked to that ticket in
 the durable session ledger before work is admitted, and the dashboard SHALL
-show the ticket's linked sessions with model/effort metadata. A reused session
-for a ticket and role SHALL remain linked once across its steps. Multiple
-sessions per ticket remain supported across different roles and after a closed
-session is replaced.
+show the ticket's linked sessions with model/effort metadata and the current
+role plus recent role history. In ticket-scoped mode one shared session SHALL
+remain linked once across its steps while its role/model/history update as the
+ticket advances; a fresh session opens when no reusable open session exists,
+the project directory differs, or the remote session is gone. Multiple
+sessions per ticket remain supported after a closed session is replaced or
+when the role-scoped fallback is configured.
 
 #### Scenario: Session bound on creation
 
@@ -22,13 +25,13 @@ session is replaced.
 
 #### Scenario: Multiple sessions per ticket
 
-- **WHEN** a ticket runs different role sessions or replaces a closed session
+- **WHEN** a ticket replaces a closed session, needs a fresh session after a directory or remote-gone failure, or runs under role-scoped mode
 - **THEN** each session is linked to the ticket and listed in the session ledger
 
-#### Scenario: Reused role session is not duplicated
+#### Scenario: Reused ticket session is not duplicated
 
-- **WHEN** a ticket's role step reuses an open session across retries
-- **THEN** the session remains a single linked row for that ticket and role while its step marker updates
+- **WHEN** a ticket advances statuses and reuses its shared open session across role steps
+- **THEN** the session remains a single linked row for that ticket while its current role/model, role history, and step marker update
 
 #### Scenario: Concurrent bind records one link
 

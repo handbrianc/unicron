@@ -75,6 +75,38 @@ pub trait SessionLedger: Send + Sync {
         &'a self,
         handle: &'a SessionHandle,
     ) -> BoxFuture<'a, Result<(), StorageError>>;
+    fn record_opened_in<'a>(
+        &'a self,
+        handle: &'a SessionHandle,
+        directory: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let _ = directory;
+        self.record_opened(handle)
+    }
+    fn record_switch<'a>(
+        &'a self,
+        session_id: &'a str,
+        role: ActorRole,
+        model: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let _ = (session_id, role, model);
+        Box::pin(async { Ok(()) })
+    }
+    fn latest_open_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> BoxFuture<'_, Result<Option<StoredSession>, StorageError>> {
+        Box::pin(async move {
+            let records = self.list_session_records_for_ticket(ticket_id).await?;
+            Ok(records
+                .into_iter()
+                .filter(|record| !record.closed && !record.closing)
+                .max_by(|left, right| {
+                    (left.handle.opened_at, left.handle.session_id.as_str())
+                        .cmp(&(right.handle.opened_at, right.handle.session_id.as_str()))
+                }))
+        })
+    }
     fn record_closed<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), StorageError>>;
     fn mark_closing<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), StorageError>>;
     fn mark_remote_closed<'a>(
@@ -107,6 +139,36 @@ impl<S: unicron_core::SessionStore> SessionLedger for S {
         handle: &'a SessionHandle,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(unicron_core::SessionStore::record_opened(self, handle))
+    }
+
+    fn record_opened_in<'a>(
+        &'a self,
+        handle: &'a SessionHandle,
+        directory: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(unicron_core::SessionStore::record_opened_in(
+            self, handle, directory,
+        ))
+    }
+
+    fn record_switch<'a>(
+        &'a self,
+        session_id: &'a str,
+        role: ActorRole,
+        model: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(unicron_core::SessionStore::record_switch(
+            self, session_id, role, model,
+        ))
+    }
+
+    fn latest_open_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> BoxFuture<'_, Result<Option<StoredSession>, StorageError>> {
+        Box::pin(unicron_core::SessionStore::latest_open_for_ticket(
+            self, ticket_id,
+        ))
     }
 
     fn record_closed<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
@@ -412,6 +474,38 @@ pub(crate) fn step_is_in_flight(
         .any(|session| session.handle.role == role && session_step_is_in_flight(session, last_save))
 }
 
+/// Role slugs for a session's chronological role history, collapsing
+/// consecutive repeats (a model-only switch keeps the same role).
+fn session_gone(error: &unicron_core::GatewayError) -> bool {
+    matches!(
+        error,
+        unicron_core::GatewayError::SessionNotFound(_)
+            | unicron_core::GatewayError::SessionClosed(_)
+    )
+}
+
+fn role_history_roles(record: &StoredSession) -> Vec<ActorRole> {
+    let mut roles: Vec<ActorRole> = Vec::new();
+    for step in &record.role_history {
+        if roles.last() != Some(&step.role) {
+            roles.push(step.role);
+        }
+    }
+    let current = record.current_role();
+    if roles.last() != Some(&current) {
+        roles.push(current);
+    }
+    roles
+}
+
+fn role_history_slugs(record: &StoredSession) -> Vec<String> {
+    role_history_roles(record)
+        .into_iter()
+        .map(role_slug)
+        .map(str::to_string)
+        .collect()
+}
+
 /// Optional overrides and publication controls for
 /// [`AppServices::create_ticket_with_binding`]: ordinary ticket creation only
 /// supplies an intake and defaults the rest, while PRD promotion supplies a
@@ -498,7 +592,8 @@ pub struct AppServices {
     pub terminal_env_override: Option<bool>,
     /// Server-configured trusted Host/Origin authorities for the host terminal
     /// allowlist (`UNICRON_TERMINAL_ALLOWED_HOSTS` plus the configured bind
-    /// host). Loopback names/IPs are always trusted in addition to these.
+    /// host). Loopback names/IPs and IP-literal hosts are always trusted in
+    /// addition to these.
     pub terminal_allowed_hosts: Vec<String>,
     /// Host tool probe/run/install backend (the host tool bridge socket or
     /// the in-process local host backend). Tests overwrite this with a
@@ -550,6 +645,8 @@ impl AppServices {
             SystemProjectBootstrapper::from_config(config, client.clone())
                 .map_err(|error| anyhow::anyhow!("configuring project bootstrap: {error}"))?,
         );
+        let session_scope = unicron_config::session_scope(&unicron_config::ProcessEnv)
+            .map_err(|error| anyhow::anyhow!("resolving session scope configuration: {error}"))?;
         Ok(Self {
             tickets: Arc::new(InMemoryTicketRepository::new()),
             sessions: Arc::new(InMemorySessionGateway::new()),
@@ -559,7 +656,7 @@ impl AppServices {
             factory_state: Arc::new(InMemoryFactoryStateStore::new()),
             fanout: InMemoryFanout::shared(FANOUT_CAPACITY),
             client: Arc::new(client),
-            registry: SessionRegistry::new(),
+            registry: SessionRegistry::with_scope(session_scope),
             // The harness binds the configured `[project] path` (resolved);
             // a config that binds no path starts unbound — the
             // create-project flow covers that case (design D2).
@@ -644,12 +741,24 @@ impl AppServices {
             .session_store
             .list_session_records_for_ticket(ticket.id)
             .await?;
+        let _ = role;
+        if self.session_scope() == unicron_config::SessionScope::Ticket {
+            return Ok(sessions
+                .iter()
+                .any(|session| session_step_is_in_flight(session, ticket.updated_at)));
+        }
         Ok(step_is_in_flight(role, ticket.updated_at, sessions))
+    }
+
+    pub(crate) fn session_scope(&self) -> unicron_config::SessionScope {
+        self.registry.session_scope()
     }
 
     /// Whether the ticket's governing step currently has an in-flight marker
     /// after the ticket's last save. Used by ordered wake-up so an already
-    /// in-flight active ticket is not handed a duplicate trigger.
+    /// in-flight active ticket is not handed a duplicate trigger. In
+    /// ticket-scoped mode the marker is checked ticket-wide (any role); in
+    /// role-scoped mode it stays limited to the status's eligible roles.
     async fn ticket_step_in_flight(&self, ticket: &Ticket) -> Result<bool, StorageError> {
         let Some(role) = ticket.status.default_role() else {
             return Ok(false);
@@ -662,6 +771,11 @@ impl AppServices {
             .session_store
             .list_session_records_for_ticket(ticket.id)
             .await?;
+        if self.session_scope() == unicron_config::SessionScope::Ticket {
+            return Ok(sessions
+                .iter()
+                .any(|session| session_step_is_in_flight(session, ticket.updated_at)));
+        }
         Ok(sessions.iter().any(|session| {
             roles.contains(&session.handle.role)
                 && session_step_is_in_flight(session, ticket.updated_at)
@@ -869,32 +983,46 @@ impl AppServices {
             .list_session_records_for_ticket(ticket.id)
             .await
             .map_err(|error| MutationError::new("storage", error.to_string()))?;
-        if let Some(open) = sessions.iter().find(|session| {
-            eligible_roles.contains(&session.handle.role)
-                && session_step_is_in_flight(session, ticket.updated_at)
-        }) {
+        let scope = self.session_scope();
+        let in_flight = if scope == unicron_config::SessionScope::Ticket {
+            sessions
+                .iter()
+                .find(|session| session_step_is_in_flight(session, ticket.updated_at))
+        } else {
+            sessions.iter().find(|session| {
+                eligible_roles.contains(&session.handle.role)
+                    && session_step_is_in_flight(session, ticket.updated_at)
+            })
+        };
+        if let Some(open) = in_flight {
             return Err(MutationError::new(
                 "step_in_flight",
                 format!(
                     "a {} step for ticket {} is already open; refusing duplicate work",
-                    role_slug(open.handle.role),
+                    role_slug(open.current_role()),
                     ticket.id
                 ),
             ));
         }
 
-        // Reuse the latest open, not-closing session for this exact
-        // ticket+role. Model compatibility is checked by the runner when it
-        // has resolved the role's current model; directory compatibility is
-        // uncertain from the ledger row, so an open non-closing session is
-        // the latest reusable candidate. Claiming the step persists the
-        // marker while the admission lock is still held.
-        let reusable = match self
-            .session_store
-            .latest_open_for_ticket_role(ticket.id, role)
-            .await
-            .map_err(|error| MutationError::new("storage", error.to_string()))?
-        {
+        // Reuse the latest open, not-closing session: ticket-wide in
+        // ticket-scoped mode (the runner switches agent/model), or for this
+        // exact ticket+role in role-scoped mode (where the runner checks
+        // model compatibility). Directory compatibility is checked by the
+        // runner. Claiming the step persists the marker while the admission
+        // lock is still held.
+        let candidate = if scope == unicron_config::SessionScope::Ticket {
+            self.session_store
+                .latest_open_for_ticket(ticket.id)
+                .await
+                .map_err(|error| MutationError::new("storage", error.to_string()))?
+        } else {
+            self.session_store
+                .latest_open_for_ticket_role(ticket.id, role)
+                .await
+                .map_err(|error| MutationError::new("storage", error.to_string()))?
+        };
+        let reusable = match candidate {
             Some(mut session) if !session.closed && !session.closing => {
                 let at = chrono::Utc::now();
                 self.session_store
@@ -1128,6 +1256,8 @@ impl AppServices {
             .await
             .map_err(|e| MutationError::new("storage", e.to_string()))?
         {
+            let current_role = record.current_role();
+            let history = role_history_roles(&record);
             if let Some(existing) = entries
                 .iter_mut()
                 .find(|entry| entry.session_id == record.handle.session_id)
@@ -1137,31 +1267,50 @@ impl AppServices {
                 if existing.closed_at.is_none() {
                     existing.closed_at = record.closed_at;
                 }
+                // The ledger holds the current role/model after agent/model
+                // switches; the live registry entry may carry the opening
+                // role retained from the mirror binding.
+                existing.role = current_role;
+                existing.model = record.handle.model.clone();
+                existing.role_history = history;
             } else {
                 entries.push(SessionEntry {
                     session_id: record.handle.session_id,
                     ticket_id: record.handle.ticket_id,
-                    role: record.handle.role,
+                    role: current_role,
                     model: record.handle.model,
                     opened_at: record.handle.opened_at,
                     active: false,
                     closed: record.closed,
                     closed_at: record.closed_at,
+                    role_history: history,
                 });
             }
         }
         entries.sort_by_key(|entry| entry.opened_at);
         let sessions = entries
             .into_iter()
-            .map(|entry| SessionInfo {
-                session_id: entry.session_id.clone(),
-                ticket_id: entry.ticket_id.to_string(),
-                role: role_slug(entry.role).to_string(),
-                model: entry.model.clone(),
-                opened_at: entry.opened_at.to_rfc3339(),
-                active: entry.active,
-                closed: entry.closed,
-                closed_at: entry.closed_at.map(|at| at.to_rfc3339()),
+            .map(|entry| {
+                let role_history = if entry.role_history.is_empty() {
+                    vec![role_slug(entry.role).to_string()]
+                } else {
+                    entry
+                        .role_history
+                        .iter()
+                        .map(|role| role_slug(*role).to_string())
+                        .collect()
+                };
+                SessionInfo {
+                    session_id: entry.session_id.clone(),
+                    ticket_id: entry.ticket_id.to_string(),
+                    role: role_slug(entry.role).to_string(),
+                    model: entry.model.clone(),
+                    opened_at: entry.opened_at.to_rfc3339(),
+                    active: entry.active,
+                    closed: entry.closed,
+                    closed_at: entry.closed_at.map(|at| at.to_rfc3339()),
+                    role_history,
+                }
             })
             .collect();
 
@@ -2544,6 +2693,20 @@ impl AppServices {
         role: Option<ActorRole>,
         model: Option<String>,
     ) -> Result<SessionInfo, MutationError> {
+        self.open_session_with_options(id, role, model, false).await
+    }
+
+    /// Opens or reuses an agent session for a ticket. In ticket-scoped mode
+    /// the ticket's latest open non-closing session is reused (switching
+    /// agent/model when needed) unless `fresh` is true; in role-scoped mode
+    /// every call opens a fresh session.
+    pub async fn open_session_with_options(
+        &self,
+        id: TicketId,
+        role: Option<ActorRole>,
+        model: Option<String>,
+        fresh: bool,
+    ) -> Result<SessionInfo, MutationError> {
         let ticket = self.ticket(id).await?;
         // Hold the binding lock from the active-project check through the
         // bootstrap wait and session open: activation cannot swap the binding
@@ -2569,6 +2732,141 @@ impl AppServices {
         // project (already verified active) is the session directory.
         let project = self.project_dir_for(&ticket)?;
         self.ensure_project_bootstrapped(&project).await?;
+        let directory = project.to_string_lossy().into_owned();
+        if self.session_scope() == unicron_config::SessionScope::Ticket
+            && !fresh
+            && let Some(mut existing) = self
+                .session_store
+                .latest_open_for_ticket(id)
+                .await
+                .map_err(|error| MutationError::new("storage", error.to_string()))?
+                .filter(|session| !session.closed && !session.closing)
+        {
+            let session_id = existing.handle.session_id.clone();
+            let mut switched = false;
+            if existing.current_role() != role {
+                match self.sessions.switch_agent(&session_id, role.as_str()).await {
+                    Ok(()) => switched = true,
+                    Err(error) if session_gone(&error) => {
+                        if let Err(close_error) =
+                            self.session_store.record_closed(&session_id).await
+                        {
+                            tracing::warn!(
+                                session = %session_id,
+                                "recording the gone reused session closed failed: {close_error}"
+                            );
+                        }
+                        // Fall through to opening a fresh session.
+                        return self
+                            .open_fresh_session_info(&ticket, role, model, directory, id)
+                            .await;
+                    }
+                    Err(error) => {
+                        return Err(MutationError::new(
+                            "gateway",
+                            format!(
+                                "failed to switch session {session_id} to the {role} agent: {error}"
+                            ),
+                        ));
+                    }
+                }
+            }
+            let desired_model = model.clone().or_else(|| existing.handle.model.clone());
+            if existing.handle.model != desired_model {
+                match self
+                    .sessions
+                    .switch_model(&session_id, desired_model.as_deref().unwrap_or_default())
+                    .await
+                {
+                    Ok(()) => switched = true,
+                    Err(error) if session_gone(&error) => {
+                        if let Err(close_error) =
+                            self.session_store.record_closed(&session_id).await
+                        {
+                            tracing::warn!(
+                                session = %session_id,
+                                "recording the gone reused session closed failed: {close_error}"
+                            );
+                        }
+                        return self
+                            .open_fresh_session_info(&ticket, role, model, directory, id)
+                            .await;
+                    }
+                    Err(error) => {
+                        return Err(MutationError::new(
+                            "gateway",
+                            format!("failed to switch session {session_id} model: {error}"),
+                        ));
+                    }
+                }
+            }
+            let at = chrono::Utc::now();
+            self.session_store
+                .mark_step_started(&session_id, at)
+                .await
+                .map_err(|error| MutationError::new("storage", error.to_string()))?;
+            if switched {
+                self.session_store
+                    .record_switch(&session_id, role, desired_model.as_deref())
+                    .await
+                    .map_err(|error| MutationError::new("storage", error.to_string()))?;
+            }
+            existing.handle.role = role;
+            existing.handle.model = desired_model;
+            self.registry.insert(existing.handle.clone());
+            self.registry
+                .update_role(&session_id, role, existing.handle.model.as_deref());
+            let record = self
+                .session_store
+                .list_session_records_for_ticket(id)
+                .await
+                .ok()
+                .and_then(|records| {
+                    records
+                        .into_iter()
+                        .find(|record| record.handle.session_id == session_id)
+                });
+            let (history, current_role, current_model) = match record {
+                Some(record) => (
+                    role_history_slugs(&record),
+                    record.current_role(),
+                    record.handle.model,
+                ),
+                None => (
+                    vec![role_slug(role).to_string()],
+                    role,
+                    existing.handle.model.clone(),
+                ),
+            };
+            self.fanout.publish(BoardEvent::SessionActivity {
+                ticket_id: id.to_string(),
+                session_id: session_id.clone(),
+                generating: false,
+            });
+            return Ok(SessionInfo {
+                session_id,
+                ticket_id: id.to_string(),
+                role: role_slug(current_role).to_string(),
+                model: current_model,
+                opened_at: existing.handle.opened_at.to_rfc3339(),
+                active: false,
+                closed: false,
+                closed_at: None,
+                role_history: history,
+            });
+        }
+        self.open_fresh_session_info(&ticket, role, model, directory, id)
+            .await
+    }
+
+    async fn open_fresh_session_info(
+        &self,
+        _ticket: &Ticket,
+        role: ActorRole,
+        model: Option<String>,
+        directory: String,
+        id: TicketId,
+    ) -> Result<SessionInfo, MutationError> {
         let handle = self
             .sessions
             .open(SessionRequest {
@@ -2577,12 +2875,16 @@ impl AppServices {
                 model,
                 // Per-ticket addressing (design D4): the session opens in the
                 // ticket's own project, not wherever the boot binding points.
-                directory: Some(project.to_string_lossy().into_owned()),
+                directory: Some(directory.clone()),
             })
             .await
             .map_err(|e| MutationError::new("gateway", e.to_string()))?;
         self.registry.insert(handle.clone());
-        if let Err(e) = self.session_store.record_opened(&handle).await {
+        if let Err(e) = self
+            .session_store
+            .record_opened_in(&handle, Some(&directory))
+            .await
+        {
             tracing::warn!(session = %handle.session_id, "recording opened session failed: {e}");
         }
         self.fanout.publish(BoardEvent::SessionActivity {
@@ -2599,6 +2901,7 @@ impl AppServices {
             active: false,
             closed: false,
             closed_at: None,
+            role_history: vec![role_slug(handle.role).to_string()],
         })
     }
 

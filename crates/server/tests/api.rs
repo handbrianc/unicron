@@ -28,7 +28,7 @@ use unicron_core::{ActorRole, SessionHandle, TicketRepository, TranscriptStore};
 use unicron_opencode_client::OpenCodeClient;
 
 use futures_util::future::BoxFuture;
-use unicron_orchestrator::{TranscriptMirror, WorkGate};
+use unicron_orchestrator::{TranscriptMirror, WorkAdmission, WorkGate};
 use unicron_server::bootstrap::{
     BootstrapError, BootstrapReport, BootstrapStep, ProjectBootstrapper,
 };
@@ -1901,6 +1901,79 @@ async fn session_lifecycle_and_transcript_link_check() {
     let (status, stopped) = post(&app, &format!("/api/tickets/{id}/stop"), json!({})).await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
     assert_eq!(stopped["closed"], 0);
+}
+
+#[tokio::test]
+async fn ticket_scoped_manual_session_reuses_shared_session_and_tracks_role_history() {
+    let (_dir, project) = tmp_project();
+    let mut app = test_app(&project);
+    let (_, ticket) = post(&app, "/api/tickets", json!({"title": "shared manual"})).await;
+    let id = ticket["id"].as_str().unwrap().to_string();
+
+    // Opening the default planner session creates the shared ticket session.
+    let (status, first) = post(&app, &format!("/api/tickets/{id}/sessions"), json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    assert_eq!(first["role"], "planner");
+    assert_eq!(first["role_history"], json!(["planner"]));
+    let session_id = first["session_id"].as_str().unwrap().to_string();
+
+    // A second manual open in ticket-scoped mode reuses the shared session,
+    // switches agent/model, and records the role history.
+    let (status, reused) = post(
+        &app,
+        &format!("/api/tickets/{id}/sessions"),
+        json!({"role": "implementer", "model": "p/impl#low"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reused}");
+    assert_eq!(reused["session_id"], session_id, "{reused}");
+    assert_eq!(reused["role"], "implementer");
+    assert_eq!(reused["model"], "p/impl#low");
+    assert_eq!(
+        reused["role_history"],
+        json!(["planner", "implementer"]),
+        "{reused}"
+    );
+
+    // The drill-down lists the single shared session with its current role,
+    // model, and role history.
+    let (status, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let sessions = detail["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{detail}");
+    assert_eq!(sessions[0]["session_id"], session_id);
+    assert_eq!(sessions[0]["role"], "implementer");
+    assert_eq!(sessions[0]["model"], "p/impl#low");
+    assert_eq!(
+        sessions[0]["role_history"],
+        json!(["planner", "implementer"])
+    );
+
+    // An explicit fresh request opens an additional session.
+    let (status, fresh) = post(
+        &app,
+        &format!("/api/tickets/{id}/sessions"),
+        json!({"fresh": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{fresh}");
+    assert_ne!(fresh["session_id"], session_id, "{fresh}");
+    let (_, detail) = get(&app, &format!("/api/tickets/{id}")).await;
+    assert_eq!(detail["sessions"].as_array().unwrap().len(), 2, "{detail}");
+
+    // Role-scoped fallback always opens a fresh session.
+    app.services.registry = SessionRegistry::with_scope(unicron_config::SessionScope::Role);
+    let ticket_id: unicron_core::TicketId = id.parse().unwrap();
+    let role_scoped = app
+        .services
+        .open_session(ticket_id, None, None)
+        .await
+        .expect("role-scoped manual open");
+    assert_ne!(role_scoped.session_id, session_id);
+    assert_ne!(
+        role_scoped.session_id,
+        fresh["session_id"].as_str().unwrap()
+    );
 }
 
 #[tokio::test]
@@ -7781,7 +7854,12 @@ async fn work_gate_admission_persists_opened_session_before_release() {
 #[tokio::test]
 async fn work_gate_refuses_duplicate_ready_gatekeeper_and_implementer_sessions() {
     let (_dir, project) = tmp_project();
-    let app = test_app(&project);
+    let mut app = test_app(&project);
+    // Role-scoped fallback keeps the Ready eligible-role check (Gatekeeper
+    // remediation plus the default Implementer); ticket-scoped admission is
+    // covered by `work_gate_refuses_duplicate_step_ticket_wide`.
+    app.services.registry =
+        unicron_server::state::SessionRegistry::with_scope(unicron_config::SessionScope::Role);
     let (status, created) = post(&app, "/api/tickets", json!({"title": "ready remediation"})).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let ticket_id: unicron_core::TicketId = created["id"].as_str().unwrap().parse().unwrap();
@@ -7850,6 +7928,54 @@ async fn work_gate_refuses_duplicate_ready_gatekeeper_and_implementer_sessions()
         .expect_err("duplicate implementer work must be refused");
     assert!(refusal.contains("step_in_flight"), "{refusal}");
     assert!(refusal.contains("implementer"), "{refusal}");
+}
+
+#[tokio::test]
+async fn work_gate_refuses_duplicate_step_ticket_wide_and_reuses_shared_session() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (_, created) = post(&app, "/api/tickets", json!({"title": "shared reuse"})).await;
+    let ticket_id: unicron_core::TicketId = created["id"].as_str().unwrap().parse().unwrap();
+    let mut ticket = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    ticket.status = unicron_core::Status::Implementing;
+    ticket.updated_at = chrono::Utc::now() - chrono::Duration::seconds(60);
+    app.services.tickets.save(&mut ticket).await.unwrap();
+    let ticket = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+
+    // An in-flight planner step (not the status's implementer role) blocks
+    // implementation work ticket-wide.
+    let planner = SessionHandle {
+        session_id: "shared-planner".to_string(),
+        ticket_id,
+        role: ActorRole::Planner,
+        model: Some("p/planner".to_string()),
+        opened_at: ticket.updated_at + chrono::Duration::seconds(1),
+    };
+    app.services
+        .session_store
+        .record_opened(&planner)
+        .await
+        .unwrap();
+    let refusal = WorkGate::ensure_ready(&app.services, &ticket)
+        .await
+        .expect_err("ticket-wide in-flight step must refuse duplicate work");
+    assert!(refusal.contains("step_in_flight"), "{refusal}");
+    assert!(refusal.contains("planner"), "{refusal}");
+
+    // Once the step marker is before the last save, admission reuses the
+    // shared ticket session regardless of role.
+    let mut refreshed = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    refreshed.updated_at = planner.opened_at + chrono::Duration::seconds(1);
+    app.services.tickets.save(&mut refreshed).await.unwrap();
+    let refreshed = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    let admission = WorkGate::ensure_ready(&app.services, &refreshed)
+        .await
+        .expect("idle shared session is admissible");
+    let reusable = WorkAdmission::reusable_session(admission.as_ref())
+        .expect("ticket-scoped admission selects the shared session");
+    assert_eq!(reusable.handle.session_id, "shared-planner");
+    assert_eq!(reusable.current_role(), ActorRole::Planner);
+    drop(admission);
 }
 
 #[tokio::test]

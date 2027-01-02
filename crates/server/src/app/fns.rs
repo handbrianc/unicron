@@ -202,12 +202,13 @@ pub async fn stop_sessions(id: String) -> Result<u32, MutationError> {
     services()?.stop_sessions(id).await
 }
 
-/// Open a new agent session for a ticket.
+/// Open or reuse an agent session for a ticket.
 #[server(prefix = "/fn", endpoint = "open_session")]
 pub async fn open_session(
     id: String,
     role: Option<String>,
     model: Option<String>,
+    fresh: Option<bool>,
 ) -> Result<SessionInfo, MutationError> {
     let id = parse_ticket_id(&id)?;
     let role = match role.as_deref() {
@@ -216,7 +217,9 @@ pub async fn open_session(
         })?),
         None => None,
     };
-    services()?.open_session(id, role, model).await
+    services()?
+        .open_session_with_options(id, role, model, fresh.unwrap_or(false))
+        .await
 }
 
 /// The transcript of a linked session (passive read).

@@ -11,9 +11,10 @@ use std::sync::{Mutex, PoisonError};
 use uuid::Uuid;
 
 use crate::escalation::Escalation;
+use crate::event::ActorRole;
 use crate::ports::{
-    EscalationRecord, GatewayError, QueueError, SessionHandle, SessionRequest, StorageError,
-    TranscriptEntry, USER_SPEAKER, WorkTrigger,
+    EscalationRecord, GatewayError, QueueError, SessionHandle, SessionRequest, SessionRoleStep,
+    StorageError, TranscriptEntry, USER_SPEAKER, WorkTrigger,
 };
 use crate::ticket::{Ticket, TicketId};
 
@@ -193,6 +194,8 @@ struct SessionRecord {
     handle: SessionHandle,
     closed: bool,
     transcript: Vec<TranscriptEntry>,
+    /// The agent currently driving the session (updated by `switch_agent`).
+    agent: String,
 }
 
 #[derive(Default)]
@@ -222,6 +225,13 @@ impl InMemorySessionGateway {
             .get(session_id)
             .and_then(|record| record.handle.model.clone())
     }
+
+    /// The agent currently driving the session.
+    pub fn active_agent(&self, session_id: &str) -> Option<String> {
+        lock(&self.sessions)
+            .get(session_id)
+            .map(|record| record.agent.clone())
+    }
 }
 
 impl crate::ports::SessionGateway for InMemorySessionGateway {
@@ -239,6 +249,7 @@ impl crate::ports::SessionGateway for InMemorySessionGateway {
                 handle: handle.clone(),
                 closed: false,
                 transcript: Vec::new(),
+                agent: request.role.to_string(),
             },
         );
         Ok(handle)
@@ -263,6 +274,27 @@ impl crate::ports::SessionGateway for InMemorySessionGateway {
         Ok(())
     }
 
+    async fn switch_agent(&self, session_id: &str, agent: &str) -> Result<(), GatewayError> {
+        let mut sessions = lock(&self.sessions);
+        let record = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| GatewayError::SessionNotFound(session_id.to_string()))?;
+        if record.closed {
+            return Err(GatewayError::SessionClosed(session_id.to_string()));
+        }
+        let previous = record.agent.clone();
+        record.agent = agent.to_string();
+        record.transcript.push(TranscriptEntry {
+            speaker: "agent-switched".to_string(),
+            content: format!("Agent changed from {previous} to {agent}"),
+            at: crate::time::now(),
+            model: None,
+            previous_model: None,
+            tools: Vec::new(),
+        });
+        Ok(())
+    }
+
     async fn switch_model(&self, session_id: &str, model: &str) -> Result<(), GatewayError> {
         let mut sessions = lock(&self.sessions);
         let record = sessions
@@ -271,7 +303,20 @@ impl crate::ports::SessionGateway for InMemorySessionGateway {
         if record.closed {
             return Err(GatewayError::SessionClosed(session_id.to_string()));
         }
+        let previous = record.handle.model.clone();
         record.handle.model = Some(model.to_string());
+        let content = match previous {
+            Some(previous) => format!("Model changed from {previous} to {model}"),
+            None => format!("Model set to {model}"),
+        };
+        record.transcript.push(TranscriptEntry {
+            speaker: "model-switched".to_string(),
+            content,
+            at: crate::time::now(),
+            model: None,
+            previous_model: None,
+            tools: Vec::new(),
+        });
         Ok(())
     }
 
@@ -310,15 +355,30 @@ impl InMemorySessionStore {
 
 impl crate::ports::SessionStore for InMemorySessionStore {
     async fn record_opened(&self, handle: &SessionHandle) -> Result<(), StorageError> {
+        self.record_opened_in(handle, None).await
+    }
+
+    async fn record_opened_in(
+        &self,
+        handle: &SessionHandle,
+        directory: Option<&str>,
+    ) -> Result<(), StorageError> {
         let mut sessions = lock(&self.sessions);
-        match sessions.get(&handle.session_id) {
+        match sessions.get_mut(&handle.session_id) {
             // Idempotent for an identical binding (the API and the
             // transcript mirror both record runner sessions), refused for
-            // another ticket or another role — one contract with the
+            // another ticket or another opening role — one contract with the
             // Postgres store (design D7).
             Some(existing)
                 if existing.handle.ticket_id == handle.ticket_id
-                    && existing.handle.role == handle.role => {}
+                    && existing.handle.role == handle.role =>
+            {
+                if existing.directory.is_none()
+                    && let Some(directory) = directory
+                {
+                    existing.directory = Some(directory.to_string());
+                }
+            }
             Some(existing) => {
                 if existing.handle.ticket_id != handle.ticket_id {
                     return Err(StorageError::Backend(format!(
@@ -341,10 +401,47 @@ impl crate::ports::SessionStore for InMemorySessionStore {
                         closing: false,
                         closing_phase: None,
                         last_step_at: None,
+                        directory: directory.map(str::to_string),
+                        current_role: Some(handle.role),
+                        role_history: vec![SessionRoleStep {
+                            role: handle.role,
+                            model: handle.model.clone(),
+                            switched_at: handle.opened_at,
+                        }],
                     },
                 );
             }
         }
+        Ok(())
+    }
+
+    async fn record_switch(
+        &self,
+        session_id: &str,
+        role: ActorRole,
+        model: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let mut sessions = lock(&self.sessions);
+        let record = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| StorageError::Backend(format!("session {session_id} not found")))?;
+        if record.closed || record.closing {
+            return Err(StorageError::Backend(format!(
+                "session {session_id} is closing or already closed"
+            )));
+        }
+        let previous_role = record.current_role();
+        let previous_model = record.handle.model.clone();
+        if previous_role == role && previous_model.as_deref() == model {
+            return Ok(());
+        }
+        record.current_role = Some(role);
+        record.handle.model = model.map(str::to_string);
+        record.role_history.push(SessionRoleStep {
+            role,
+            model: model.map(str::to_string),
+            switched_at: crate::time::now(),
+        });
         Ok(())
     }
 
@@ -416,6 +513,22 @@ impl crate::ports::SessionStore for InMemorySessionStore {
         Ok(())
     }
 
+    async fn latest_open_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> Result<Option<crate::ports::StoredSession>, StorageError> {
+        Ok(lock(&self.sessions)
+            .values()
+            .filter(|record| {
+                record.handle.ticket_id == ticket_id && !record.closed && !record.closing
+            })
+            .max_by(|left, right| {
+                (left.handle.opened_at, left.handle.session_id.as_str())
+                    .cmp(&(right.handle.opened_at, right.handle.session_id.as_str()))
+            })
+            .cloned())
+    }
+
     async fn latest_open_for_ticket_role(
         &self,
         ticket_id: TicketId,
@@ -444,6 +557,16 @@ impl crate::ports::SessionStore for InMemorySessionStore {
             .values()
             .filter(|record| record.handle.ticket_id == ticket_id)
             .cloned()
+            .map(|mut record| {
+                if record.role_history.is_empty() {
+                    record.role_history.push(SessionRoleStep {
+                        role: record.current_role(),
+                        model: record.handle.model.clone(),
+                        switched_at: record.handle.opened_at,
+                    });
+                }
+                record
+            })
             .collect();
         records.sort_by(|left, right| {
             (left.handle.opened_at, left.handle.session_id.as_str())
@@ -1484,6 +1607,115 @@ mod tests {
                 .session_id,
             "verifier"
         );
+    }
+
+    #[tokio::test]
+    async fn session_store_tracks_ticket_scope_directory_and_switch_history() {
+        let store = InMemorySessionStore::new();
+        let ticket = Ticket::new("ticket scope");
+        let opened_at = crate::time::now();
+        let handle = SessionHandle {
+            session_id: "shared".to_string(),
+            ticket_id: ticket.id,
+            role: ActorRole::Planner,
+            model: Some("p/planner".to_string()),
+            opened_at,
+        };
+        store
+            .record_opened_in(&handle, Some("/projects/a"))
+            .await
+            .unwrap();
+        // Re-recording the same opening binding fills a missing directory
+        // without duplicating or refusing.
+        let latest = store
+            .latest_open_for_ticket(ticket.id)
+            .await
+            .unwrap()
+            .expect("open shared session");
+        assert_eq!(latest.handle.session_id, "shared");
+        assert_eq!(latest.directory.as_deref(), Some("/projects/a"));
+        assert_eq!(latest.current_role(), ActorRole::Planner);
+        assert_eq!(latest.role_history.len(), 1);
+
+        store
+            .record_switch("shared", ActorRole::Implementer, Some("p/impl"))
+            .await
+            .unwrap();
+        let switched = store
+            .latest_open_for_ticket(ticket.id)
+            .await
+            .unwrap()
+            .expect("shared session");
+        assert_eq!(
+            switched.handle.role,
+            ActorRole::Planner,
+            "opening role stays"
+        );
+        assert_eq!(switched.current_role(), ActorRole::Implementer);
+        assert_eq!(switched.handle.model.as_deref(), Some("p/impl"));
+        let roles: Vec<ActorRole> = switched.role_history.iter().map(|s| s.role).collect();
+        assert_eq!(roles, vec![ActorRole::Planner, ActorRole::Implementer]);
+        assert_eq!(switched.role_history[1].model.as_deref(), Some("p/impl"));
+
+        // Identical repeated switches do not append duplicate history.
+        store
+            .record_switch("shared", ActorRole::Implementer, Some("p/impl"))
+            .await
+            .unwrap();
+        let same = store
+            .latest_open_for_ticket(ticket.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(same.role_history.len(), 2);
+
+        // A verifier session is not selected ticket-wide when the only open
+        // session is closing/closed; while open it would be selected.
+        store.mark_closing("shared").await.unwrap();
+        assert!(
+            store
+                .latest_open_for_ticket(ticket.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .record_switch("shared", ActorRole::Verifier, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn session_gateway_switches_agent_and_model() {
+        let gateway = InMemorySessionGateway::new();
+        let ticket = Ticket::new("agent switch");
+        let handle = gateway
+            .open(session_request(ticket.id, ActorRole::Planner))
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway.active_agent(&handle.session_id).as_deref(),
+            Some("planner")
+        );
+        gateway
+            .switch_agent(&handle.session_id, "verifier")
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway.active_agent(&handle.session_id).as_deref(),
+            Some("verifier")
+        );
+        assert!(matches!(
+            gateway.switch_agent("missing", "verifier").await,
+            Err(GatewayError::SessionNotFound(_))
+        ));
+        let transcript = gateway.transcript(&handle.session_id).await.unwrap();
+        assert_eq!(transcript.len(), 1);
+        assert_eq!(transcript[0].speaker, "agent-switched");
+        assert!(transcript[0].content.contains("planner"));
+        assert!(transcript[0].content.contains("verifier"));
     }
 
     #[tokio::test]

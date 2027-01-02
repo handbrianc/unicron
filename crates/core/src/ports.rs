@@ -761,6 +761,20 @@ pub trait SessionGateway: Send + Sync {
         }
     }
 
+    /// Switch the agent driving the session. Unsupported gateways must fail
+    /// rather than silently ignore the switch.
+    fn switch_agent(
+        &self,
+        _session_id: &str,
+        _agent: &str,
+    ) -> impl Future<Output = Result<(), GatewayError>> + Send {
+        async {
+            Err(GatewayError::Backend(
+                "agent switching is not supported by this gateway".to_string(),
+            ))
+        }
+    }
+
     /// Switch the model used by the session's next model call. Unsupported
     /// gateways must fail rather than silently ignore the switch.
     fn switch_model(
@@ -796,6 +810,14 @@ pub struct EscalationRecord {
     pub at: DateTime<Utc>,
 }
 
+/// One role/model step in a ticket-scoped session's history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRoleStep {
+    pub role: ActorRole,
+    pub model: Option<String>,
+    pub switched_at: DateTime<Utc>,
+}
+
 /// A persisted session record: the session handle plus its persisted closure
 /// state (`state` and `closed_at` in the `sessions` table). The handle alone
 /// carries no state, so listing records is how a restart recovers whether a
@@ -817,6 +839,24 @@ pub struct StoredSession {
     /// for legacy rows, whose in-flight check falls back to `opened_at`.
     #[serde(default)]
     pub last_step_at: Option<DateTime<Utc>>,
+    /// Project directory the session was opened in (ticket-scoped reuse).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
+    /// Role currently driving the session after any agent switches. `None`
+    /// for legacy records, where the opening role applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_role: Option<ActorRole>,
+    /// Chronological role/model steps on this session (initial + switches).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_history: Vec<SessionRoleStep>,
+}
+
+impl StoredSession {
+    /// The role currently driving the session (the latest switched role, else
+    /// the opening role).
+    pub fn current_role(&self) -> ActorRole {
+        self.current_role.unwrap_or(self.handle.role)
+    }
 }
 
 /// Session persistence port (design D8 `sessions`): which agent session was
@@ -829,6 +869,28 @@ pub trait SessionStore: Send + Sync {
         &self,
         handle: &SessionHandle,
     ) -> impl Future<Output = Result<(), StorageError>> + Send;
+
+    /// Record an opened session together with the project directory it runs
+    /// in. The default delegates to [`Self::record_opened`] for simple test
+    /// stores.
+    fn record_opened_in(
+        &self,
+        handle: &SessionHandle,
+        _directory: Option<&str>,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send {
+        async move { self.record_opened(handle).await }
+    }
+
+    /// Update the current role/model of a ticket-scoped session and append
+    /// the switch to its role history.
+    fn record_switch(
+        &self,
+        _session_id: &str,
+        _role: ActorRole,
+        _model: Option<&str>,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send {
+        async { Ok(()) }
+    }
 
     /// Mark a session closed. Errors when the session was never recorded.
     fn record_closed(
@@ -858,6 +920,25 @@ pub trait SessionStore: Send + Sync {
     ) -> impl Future<Output = Result<(), StorageError>> + Send {
         let _ = (session_id, at);
         async { Ok(()) }
+    }
+
+    /// The latest open, not-closing session for a ticket regardless of role
+    /// (ticket-scoped session reuse), or `None` when no reusable session
+    /// exists. The default scans [`Self::list_session_records_for_ticket`].
+    fn latest_open_for_ticket(
+        &self,
+        ticket_id: TicketId,
+    ) -> impl Future<Output = Result<Option<StoredSession>, StorageError>> + Send {
+        async move {
+            let records = self.list_session_records_for_ticket(ticket_id).await?;
+            Ok(records
+                .into_iter()
+                .filter(|record| !record.closed && !record.closing)
+                .max_by(|left, right| {
+                    (left.handle.opened_at, left.handle.session_id.as_str())
+                        .cmp(&(right.handle.opened_at, right.handle.session_id.as_str()))
+                }))
+        }
     }
 
     /// The latest open, not-closing session for `(ticket_id, role)` (design
@@ -908,6 +989,9 @@ pub trait SessionStore: Send + Sync {
                     closing: false,
                     closing_phase: None,
                     last_step_at: None,
+                    directory: None,
+                    current_role: None,
+                    role_history: Vec::new(),
                 })
                 .collect())
         }

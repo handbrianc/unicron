@@ -74,9 +74,9 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use unicron_config::{
     BestPracticesProvider, BundleManifest, MemoryPiece, PROJECT_MEMORY_SCHEMA,
-    ProjectMemoryMetadata, Role, SidecarContext, SidecarLibrary, base_memory_path, body_sha256,
-    materialize_lookup_library, memory_path, read_base_project_memory, read_project_memory,
-    render_memory_body, write_project_memory,
+    ProjectMemoryMetadata, Role, SessionScope, SidecarContext, SidecarLibrary, base_memory_path,
+    body_sha256, materialize_lookup_library, memory_path, read_base_project_memory,
+    read_project_memory, render_memory_body, write_project_memory,
 };
 use unicron_core::{
     ActionOutcome, Actor, ActorRole, AttestationWarning, AttestationWarningKind,
@@ -2239,20 +2239,51 @@ struct SessionOpenFailure {
 }
 
 /// A reusable stored session may be reused only when it is still open and
-/// not closing, bound to the same ticket+role, and its recorded model matches
-/// the role's resolved model budget. The ledger has no directory column, so
-/// directory compatibility stays uncertain and the open session is reused.
+/// not closing and bound to the same ticket. In ticket-scoped mode the runner
+/// reuses it across roles (switching agent/model) as long as the recorded
+/// directory is unknown or matches the ticket's project directory. In
+/// role-scoped mode it must match the requested role and recorded model.
 fn reusable_session_matches(
     session: &StoredSession,
     ticket_id: TicketId,
     role: ActorRole,
     model: &str,
+    directory: Option<&str>,
+    scope: SessionScope,
 ) -> bool {
-    !session.closed
-        && !session.closing
-        && session.handle.ticket_id == ticket_id
-        && session.handle.role == role
-        && session.handle.model.as_deref() == Some(model)
+    let open = !session.closed && !session.closing && session.handle.ticket_id == ticket_id;
+    if !open {
+        return false;
+    }
+    match scope {
+        SessionScope::Role => {
+            session.handle.role == role && session.handle.model.as_deref() == Some(model)
+        }
+        SessionScope::Ticket => directory_compatible(session, directory),
+    }
+}
+
+/// Directory compatibility for ticket-scoped reuse: a known recorded
+/// directory must match the ticket's project directory; an unknown legacy
+/// directory leaves compatibility uncertain, so reuse is preferred.
+fn directory_compatible(session: &StoredSession, directory: Option<&str>) -> bool {
+    match (session.directory.as_deref(), directory) {
+        (Some(stored), Some(current)) => stored == current,
+        _ => true,
+    }
+}
+
+/// Outcome of switching a reused ticket session to a new role/model.
+enum ReuseSwitchFailure {
+    /// The remote session is gone (typed 404): the ledger row was closed and
+    /// the caller opens a fresh session once.
+    Gone { summary: String, session_id: String },
+    /// A switch or ledger update failed for another reason: fail the step.
+    Failed {
+        stage: &'static str,
+        summary: String,
+        session_id: String,
+    },
 }
 
 /// Typed gateway signals that the remote session no longer exists or is
@@ -2562,6 +2593,29 @@ pub trait TranscriptFinalizer: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Persist an opened session together with the project directory it runs
+    /// in. Defaults to [`Self::record_opened`] for test stacks that do not
+    /// track directories.
+    fn record_opened_in<'a>(
+        &'a self,
+        handle: &'a SessionHandle,
+        _directory: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.record_opened(handle)
+    }
+
+    /// Update a ticket-scoped session's current role/model and append the
+    /// switch to its role history after successful agent/model switches.
+    /// Defaults to a no-op for test stacks without durable session storage.
+    fn record_session_switch<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _role: ActorRole,
+        _model: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Post-Done project lifecycle port (harden-factory-run-quality D3): once a
@@ -2700,6 +2754,10 @@ pub struct RunnerOptions {
     /// concurrently. Different tickets still run concurrently subject to the
     /// project lock; the lock order is always ticket first, then project.
     pub step_locks: Arc<ProjectStepLocks>,
+    /// Session reuse scope: `Ticket` (default) reuses one shared session per
+    /// ticket and switches agent/model as roles change; `Role` keeps the
+    /// legacy `(ticket, role)` reuse behavior.
+    pub session_scope: SessionScope,
 }
 
 impl std::fmt::Debug for RunnerOptions {
@@ -2736,6 +2794,7 @@ impl std::fmt::Debug for RunnerOptions {
             )
             .field("done_wake", &self.done_wake.as_ref().map(|_| "DoneWake"))
             .field("step_locks", &self.step_locks)
+            .field("session_scope", &self.session_scope)
             .finish()
     }
 }
@@ -2759,6 +2818,7 @@ impl Default for RunnerOptions {
             host_tools: None,
             done_wake: None,
             step_locks: Arc::new(ProjectStepLocks::new()),
+            session_scope: SessionScope::Ticket,
         }
     }
 }
@@ -2792,6 +2852,7 @@ pub struct RoleRunner<Q, G, R, F> {
     host_tools: Option<Arc<dyn HostToolProvisioner>>,
     done_wake: Option<Arc<dyn DoneWake>>,
     step_locks: Arc<ProjectStepLocks>,
+    session_scope: SessionScope,
 }
 
 impl<Q, G, R, F> RoleRunner<Q, G, R, F>
@@ -2832,6 +2893,7 @@ where
             host_tools: options.host_tools,
             done_wake: options.done_wake,
             step_locks: options.step_locks,
+            session_scope: options.session_scope,
         }
     }
 
@@ -4100,10 +4162,13 @@ where
     ) -> Result<SessionHandle, SessionOpenFailure> {
         let ticket_id = request.ticket_id;
         let role = request.role;
+        let directory = request.directory.clone();
         let open_result = self.gateway.open(request).await;
         if let Ok(handle) = &open_result
             && let Some(finalizer) = self.finalizer.as_ref()
-            && let Err(error) = finalizer.record_opened(handle).await
+            && let Err(error) = finalizer
+                .record_opened_in(handle, directory.as_deref())
+                .await
         {
             let summary =
                 format!("failed to record the opened session before releasing admission: {error}");
@@ -4168,16 +4233,118 @@ where
         }
     }
 
+    /// Switches a reused ticket-scoped session to the requested role/model
+    /// before its prompts: switch the agent when the current role differs,
+    /// then the model when the current model differs, and record the switch
+    /// in the ledger. A typed remote-gone error closes the ledger row and is
+    /// surfaced as [`ReuseSwitchFailure::Gone`] so the caller opens one fresh
+    /// session; other failures fail the step with the named switch stage.
+    async fn switch_reused_session(
+        &self,
+        session: StoredSession,
+        role: ActorRole,
+        model: &str,
+    ) -> Result<SessionHandle, ReuseSwitchFailure> {
+        let session_id = session.handle.session_id.clone();
+        let mut handle = session.handle.clone();
+        let current_role = session.current_role();
+        let mut switched = false;
+        if current_role != role {
+            match self
+                .gateway
+                .switch_agent(&session_id, &role.to_string())
+                .await
+            {
+                Ok(()) => {
+                    handle.role = role;
+                    switched = true;
+                }
+                Err(error) if session_gone_error(&error) => {
+                    self.close_gone_reused_session(&session_id).await;
+                    return Err(ReuseSwitchFailure::Gone {
+                        summary: format!(
+                            "reused session {session_id} is gone on the agent switch; opening a fresh session: {error}"
+                        ),
+                        session_id,
+                    });
+                }
+                Err(error) => {
+                    return Err(ReuseSwitchFailure::Failed {
+                        stage: "agent_switch",
+                        summary: format!(
+                            "failed to switch the {role} agent on session {session_id}: {error}"
+                        ),
+                        session_id,
+                    });
+                }
+            }
+        }
+        if handle.model.as_deref() != Some(model) {
+            match self.gateway.switch_model(&session_id, model).await {
+                Ok(()) => {
+                    handle.model = Some(model.to_string());
+                    switched = true;
+                }
+                Err(error) if session_gone_error(&error) => {
+                    self.close_gone_reused_session(&session_id).await;
+                    return Err(ReuseSwitchFailure::Gone {
+                        summary: format!(
+                            "reused session {session_id} is gone on the model switch; opening a fresh session: {error}"
+                        ),
+                        session_id,
+                    });
+                }
+                Err(error) => {
+                    return Err(ReuseSwitchFailure::Failed {
+                        stage: "model_switch",
+                        summary: format!(
+                            "failed to switch session {session_id} to model {model}: {error}"
+                        ),
+                        session_id,
+                    });
+                }
+            }
+        }
+        if switched
+            && let Some(finalizer) = self.finalizer.as_ref()
+            && let Err(error) = finalizer
+                .record_session_switch(&session_id, role, Some(model))
+                .await
+        {
+            return Err(ReuseSwitchFailure::Failed {
+                stage: "session_switch_ledger",
+                summary: format!(
+                    "failed to record the session switch for session {session_id}: {error}"
+                ),
+                session_id,
+            });
+        }
+        Ok(handle)
+    }
+
+    /// Closes the ledger row of a reused session discovered gone remotely.
+    async fn close_gone_reused_session(&self, session_id: &str) {
+        if let Some(finalizer) = self.finalizer.as_ref()
+            && let Err(close_error) = finalizer.mark_session_closed(session_id).await
+        {
+            warn!(
+                session = %session_id,
+                "closing the gone reused session ledger row failed: {close_error}"
+            );
+        }
+    }
+
     /// Runs one role step with an optional work-gate admission token: reuse
-    /// the admission's latest open session for `(ticket, role)` when it still
-    /// matches the role's model and is not closed/closing, otherwise open a
-    /// fresh session (role agent definition + the role's effective model, in
-    /// the ticket's project directory — the stamp, else the boot-time root) —
-    /// deliver the prompt, read the transcript, parse the verdict. Gateway
-    /// failures become failed outcomes — they are escalation input, not
-    /// orchestrator errors. The admission token is dropped immediately after
-    /// the session is reused/opened, so a provider's binding lock is held
-    /// through session start but not for the whole step.
+    /// the admission's latest open ticket session (ticket-scoped mode, the
+    /// default) or latest open session for `(ticket, role)` (role-scoped
+    /// fallback), switching agent/model before the prompts in ticket-scoped
+    /// mode, otherwise open a fresh session (role agent definition + the
+    /// role's effective model, in the ticket's project directory — the stamp,
+    /// else the boot-time root) — deliver the prompt, read the transcript,
+    /// parse the verdict. Gateway failures become failed outcomes — they are
+    /// escalation input, not orchestrator errors. The admission token is
+    /// dropped immediately after the session is reused/opened, so a provider's
+    /// binding lock is held through session start but not for the whole step.
     async fn run_step_admitted(
         &self,
         ticket: &Ticket,
@@ -4224,16 +4391,25 @@ where
                 .root_for(ticket)
                 .map(|root| root.to_string_lossy().into_owned()),
         };
-        // Session reuse (design D4): consume the reusable session selected
-        // and step-claimed by work admission when its model still matches the
-        // resolved role model and it is open/not-closing. The ledger does not
-        // record a directory, so directory compatibility is uncertain and
-        // reuse is preferred; a remotely gone session is detected on the
+        // Session reuse: ticket-scoped mode (default) reuses the latest open
+        // session for the ticket across roles, switching agent/model below;
+        // role-scoped fallback requires the role and model to match. Closed,
+        // closing, or known-directory-mismatched sessions fall through to a
+        // fresh open; a remotely gone session is detected on a switch or the
         // first prompt/transcript and replaced by a fresh session once.
         let reusable = admission
             .as_deref()
             .and_then(WorkAdmission::reusable_session)
-            .filter(|session| reusable_session_matches(session, ticket.id, role, &model));
+            .filter(|session| {
+                reusable_session_matches(
+                    session,
+                    ticket.id,
+                    role,
+                    &model,
+                    request.directory.as_deref(),
+                    self.session_scope,
+                )
+            });
         let mut reused_session = reusable.is_some();
         let mut handle = if let Some(session) = reusable {
             // Admission claimed the step marker while holding the binding
@@ -4266,7 +4442,70 @@ where
                 );
             }
             drop(admission);
-            session.handle
+            if self.session_scope == SessionScope::Ticket {
+                match self.switch_reused_session(session, role, &model).await {
+                    Ok(switched) => switched,
+                    Err(ReuseSwitchFailure::Gone {
+                        summary,
+                        session_id,
+                    }) => {
+                        warn!(
+                            ticket = %ticket.id,
+                            role = %role,
+                            session = %session_id,
+                            "reused ticket session is gone on a switch; opening a fresh session: {summary}"
+                        );
+                        match self.open_fresh_session(request.clone(), None).await {
+                            Ok(fresh) => {
+                                reused_session = false;
+                                fresh
+                            }
+                            Err(failure) => {
+                                let combined = format!(
+                                    "{summary}; opening a fresh session failed: {}",
+                                    failure.summary
+                                );
+                                let outcome = RoleOutcome::failed(
+                                    failure.session_id.clone(),
+                                    combined.clone(),
+                                    Vec::new(),
+                                );
+                                return failed_step(
+                                    audit,
+                                    role,
+                                    ticket.status,
+                                    failure.stage,
+                                    failure.session_id,
+                                    combined,
+                                    outcome,
+                                );
+                            }
+                        }
+                    }
+                    Err(ReuseSwitchFailure::Failed {
+                        stage,
+                        summary,
+                        session_id,
+                    }) => {
+                        let outcome = RoleOutcome::failed(
+                            Some(session_id.clone()),
+                            summary.clone(),
+                            Vec::new(),
+                        );
+                        return failed_step(
+                            audit,
+                            role,
+                            ticket.status,
+                            stage,
+                            Some(session_id),
+                            summary,
+                            outcome,
+                        );
+                    }
+                }
+            } else {
+                session.handle
+            }
         } else {
             match self.open_fresh_session(request.clone(), admission).await {
                 Ok(handle) => handle,
@@ -6641,7 +6880,49 @@ mod tests {
                     closing: false,
                     closing_phase: None,
                     last_step_at: Some(unicron_core::time::now()),
+                    directory: None,
+                    current_role: Some(handle.role),
+                    role_history: vec![unicron_core::ports::SessionRoleStep {
+                        role: handle.role,
+                        model: handle.model.clone(),
+                        switched_at: handle.opened_at,
+                    }],
                 });
+                Ok(())
+            })
+        }
+
+        fn record_session_switch<'a>(
+            &'a self,
+            session_id: &'a str,
+            role: ActorRole,
+            model: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                let mut reusable = self.0.reusable.lock().unwrap();
+                if let Some(session) = reusable.as_mut()
+                    && session.handle.session_id == session_id
+                {
+                    if session.role_history.is_empty() {
+                        session
+                            .role_history
+                            .push(unicron_core::ports::SessionRoleStep {
+                                role: session.current_role(),
+                                model: session.handle.model.clone(),
+                                switched_at: session.handle.opened_at,
+                            });
+                    }
+                    session.current_role = Some(role);
+                    session.handle.model = model.map(str::to_string);
+                    session
+                        .role_history
+                        .push(unicron_core::ports::SessionRoleStep {
+                            role,
+                            model: model.map(str::to_string),
+                            switched_at: unicron_core::time::now(),
+                        });
+                    session.last_step_at = Some(unicron_core::time::now());
+                }
                 Ok(())
             })
         }
@@ -6708,6 +6989,14 @@ mod tests {
     }
 
     fn reuse_test_runner(state: Arc<ReuseTestState>, factory_root: Option<PathBuf>) -> TestRunner {
+        reuse_test_runner_with_scope(state, factory_root, SessionScope::Ticket)
+    }
+
+    fn reuse_test_runner_with_scope(
+        state: Arc<ReuseTestState>,
+        factory_root: Option<PathBuf>,
+        session_scope: SessionScope,
+    ) -> TestRunner {
         RoleRunner::new(
             InMemoryWorkQueue::new(),
             InMemoryTicketRepository::new(),
@@ -6722,6 +7011,7 @@ mod tests {
                 finalizer: Some(Arc::new(ReuseTestFinalizer(state))),
                 proof_verifier: Some(fake_verified_proof),
                 lifecycle: passing_lifecycle_option(),
+                session_scope,
                 ..RunnerOptions::default()
             },
         )
@@ -6737,6 +7027,9 @@ mod tests {
             closing: false,
             closing_phase: None,
             last_step_at: Some(unicron_core::time::now()),
+            directory: None,
+            current_role: None,
+            role_history: Vec::new(),
         }
     }
 
@@ -7009,7 +7302,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_change_opens_a_fresh_session_instead_of_reusing() {
+    async fn model_change_switches_the_reused_ticket_session() {
         let state = Arc::new(ReuseTestState::default());
         let ticket = ticket_in(Status::Verifying);
         let ticket_id = ticket.id;
@@ -7025,6 +7318,66 @@ mod tests {
         );
         *state.reusable.lock().unwrap() = Some(stale);
         let runner = reuse_test_runner(state.clone(), None);
+        runner.gateway().track_session(
+            "old-model-session",
+            ActorRole::Verifier,
+            Some("old/model#low"),
+        );
+        let mut stored = ticket.clone();
+        runner.repo().save(&mut stored).await.unwrap();
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::DevopsReleaseEngineer);
+        assert!(
+            runner.gateway().requests().is_empty(),
+            "ticket-scoped reuse switches the existing session instead of opening fresh"
+        );
+        assert_eq!(
+            runner.gateway().model_switches(),
+            vec![(
+                "old-model-session".to_string(),
+                "other/verifier-model".to_string()
+            )],
+            "the reused session switches to the current role model"
+        );
+        assert!(runner.gateway().agent_switches().is_empty());
+        assert!(state.opened.lock().unwrap().is_empty());
+        assert!(state.closed.lock().unwrap().is_empty());
+        let reusable = state.reusable.lock().unwrap();
+        let reusable = reusable.as_ref().expect("shared session remains reusable");
+        assert_eq!(
+            reusable.handle.model.as_deref(),
+            Some("other/verifier-model")
+        );
+        assert_eq!(reusable.current_role(), ActorRole::Verifier);
+    }
+
+    #[tokio::test]
+    async fn role_scope_model_change_opens_a_fresh_session_instead_of_reusing() {
+        let state = Arc::new(ReuseTestState::default());
+        let ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        let stale = stored_session(
+            SessionHandle {
+                session_id: "old-model-session".to_string(),
+                ticket_id,
+                role: ActorRole::Verifier,
+                model: Some("old/model#low".to_string()),
+                opened_at: unicron_core::time::now(),
+            },
+            "old/model#low",
+        );
+        *state.reusable.lock().unwrap() = Some(stale);
+        let runner = reuse_test_runner_with_scope(state.clone(), None, SessionScope::Role);
         let mut stored = ticket.clone();
         runner.repo().save(&mut stored).await.unwrap();
         runner
@@ -7043,7 +7396,7 @@ mod tests {
         assert_eq!(
             requests.len(),
             1,
-            "a changed role model opens a fresh session (no switch_model call)"
+            "role-scoped fallback opens a fresh session on a model mismatch"
         );
         assert_eq!(
             requests[0].model.as_deref(),
@@ -7055,6 +7408,254 @@ mod tests {
         assert_eq!(fresh.len(), 1);
         assert_ne!(fresh[0].session_id, "old-model-session");
         assert!(state.closed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ticket_scope_switches_agent_and_model_across_roles() {
+        let state = Arc::new(ReuseTestState::default());
+        let ticket = ticket_in(Status::DevopsReleaseEngineer);
+        let ticket_id = ticket.id;
+        let models = RoleModels::from_config(&config()).expect("models resolve");
+        let devops_model = models
+            .for_actor(ActorRole::DevopsReleaseEngineer)
+            .expect("devops model")
+            .to_string();
+        let shared = stored_session(
+            SessionHandle {
+                session_id: "shared-session".to_string(),
+                ticket_id,
+                role: ActorRole::SiteReliabilityEngineer,
+                model: Some("old/model#low".to_string()),
+                opened_at: unicron_core::time::now(),
+            },
+            "old/model#low",
+        );
+        *state.reusable.lock().unwrap() = Some(shared);
+        let runner = reuse_test_runner(state.clone(), None);
+        runner.gateway().track_session(
+            "shared-session",
+            ActorRole::SiteReliabilityEngineer,
+            Some("old/model#low"),
+        );
+        let mut stored = ticket.clone();
+        runner.repo().save(&mut stored).await.unwrap();
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("unicron-verdict: ok")]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::DevopsReleaseEngineer,
+            ))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        assert!(runner.gateway().requests().is_empty());
+        assert_eq!(
+            runner.gateway().agent_switches(),
+            vec![(
+                "shared-session".to_string(),
+                "devops_release_engineer".to_string()
+            )]
+        );
+        let model_switches = runner.gateway().model_switches();
+        assert_eq!(model_switches.len(), 1, "{model_switches:?}");
+        assert_eq!(model_switches[0].0, "shared-session");
+        assert_eq!(model_switches[0].1, devops_model);
+        assert!(state.closed.lock().unwrap().is_empty());
+        let reusable = state.reusable.lock().unwrap();
+        let reusable = reusable.as_ref().expect("shared session remains reusable");
+        assert_eq!(reusable.current_role(), ActorRole::DevopsReleaseEngineer);
+        let roles: Vec<ActorRole> = reusable.role_history.iter().map(|s| s.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                ActorRole::SiteReliabilityEngineer,
+                ActorRole::DevopsReleaseEngineer
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ticket_scope_switch_failures_fail_the_step_before_prompts() {
+        for failure in ["agent", "model"] {
+            let state = Arc::new(ReuseTestState::default());
+            let ticket = ticket_in(Status::DevopsReleaseEngineer);
+            let ticket_id = ticket.id;
+            let models = RoleModels::from_config(&config()).expect("models resolve");
+            let devops_model = models
+                .for_actor(ActorRole::DevopsReleaseEngineer)
+                .expect("devops model")
+                .to_string();
+            let shared = stored_session(
+                SessionHandle {
+                    session_id: "shared-session".to_string(),
+                    ticket_id,
+                    role: ActorRole::SiteReliabilityEngineer,
+                    model: Some(devops_model.clone()),
+                    opened_at: unicron_core::time::now(),
+                },
+                &devops_model,
+            );
+            *state.reusable.lock().unwrap() = Some(shared);
+            let runner = reuse_test_runner(state.clone(), None);
+            runner.gateway().track_session(
+                "shared-session",
+                ActorRole::SiteReliabilityEngineer,
+                Some(&devops_model),
+            );
+            if failure == "agent" {
+                runner
+                    .gateway()
+                    .fail_switch_agent(GatewayError::Backend("agent switch refused".to_string()));
+            } else {
+                // Same role (devops) with a different current model forces a
+                // model switch failure.
+                let mut shared = stored_session(
+                    SessionHandle {
+                        session_id: "shared-session".to_string(),
+                        ticket_id,
+                        role: ActorRole::DevopsReleaseEngineer,
+                        model: Some("old/model#low".to_string()),
+                        opened_at: unicron_core::time::now(),
+                    },
+                    "old/model#low",
+                );
+                shared.current_role = Some(ActorRole::DevopsReleaseEngineer);
+                *state.reusable.lock().unwrap() = Some(shared);
+                runner
+                    .gateway()
+                    .fail_switch_model(GatewayError::Backend("model switch refused".to_string()));
+            }
+            let mut stored = ticket.clone();
+            runner.repo().save(&mut stored).await.unwrap();
+            runner
+                .queue()
+                .publish(WorkTrigger::for_status(
+                    ticket_id,
+                    Status::DevopsReleaseEngineer,
+                ))
+                .await
+                .unwrap();
+
+            assert!(runner.run_once().await.unwrap());
+            let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+            assert_eq!(saved.status, Status::DevopsReleaseEngineer, "{failure}");
+            assert_eq!(saved.consecutive_failures, 1, "{failure}");
+            assert!(
+                runner.gateway().prompts().is_empty(),
+                "{failure}: no prompt is delivered after a switch failure"
+            );
+            assert!(
+                runner.gateway().requests().is_empty(),
+                "{failure}: no fresh session opens on a non-gone switch failure"
+            );
+            assert!(state.closed.lock().unwrap().is_empty(), "{failure}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ticket_scope_gone_on_switch_closes_ledger_and_opens_one_fresh_session() {
+        let state = Arc::new(ReuseTestState::default());
+        let ticket = ticket_in(Status::DevopsReleaseEngineer);
+        let ticket_id = ticket.id;
+        let models = RoleModels::from_config(&config()).expect("models resolve");
+        let devops_model = models
+            .for_actor(ActorRole::DevopsReleaseEngineer)
+            .expect("devops model")
+            .to_string();
+        let shared = stored_session(
+            SessionHandle {
+                session_id: "shared-gone".to_string(),
+                ticket_id,
+                role: ActorRole::SiteReliabilityEngineer,
+                model: Some(devops_model.clone()),
+                opened_at: unicron_core::time::now(),
+            },
+            &devops_model,
+        );
+        *state.reusable.lock().unwrap() = Some(shared);
+        let runner = reuse_test_runner(state.clone(), None);
+        runner
+            .gateway()
+            .fail_switch_agent(GatewayError::SessionNotFound("shared-gone".to_string()));
+        let mut stored = ticket.clone();
+        runner.repo().save(&mut stored).await.unwrap();
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("unicron-verdict: ok")]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(
+                ticket_id,
+                Status::DevopsReleaseEngineer,
+            ))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        let saved = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::SiteReliabilityEngineer);
+        assert_eq!(state.closed.lock().unwrap().as_slice(), ["shared-gone"]);
+        let requests = runner.gateway().requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].role, ActorRole::DevopsReleaseEngineer);
+        let fresh = state.opened.lock().unwrap();
+        assert_eq!(fresh.len(), 1);
+        let prompts = runner.gateway().prompts();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts.iter().all(|(id, _)| id == &fresh[0].session_id));
+    }
+
+    #[tokio::test]
+    async fn ticket_scope_directory_mismatch_opens_a_fresh_session() {
+        let state = Arc::new(ReuseTestState::default());
+        let ticket = ticket_in(Status::Verifying);
+        let ticket_id = ticket.id;
+        let models = RoleModels::from_config(&config()).expect("models resolve");
+        let verifier_model = models
+            .for_actor(ActorRole::Verifier)
+            .expect("verifier model")
+            .to_string();
+        let mut shared = stored_session(
+            SessionHandle {
+                session_id: "other-directory-session".to_string(),
+                ticket_id,
+                role: ActorRole::Verifier,
+                model: Some(verifier_model.clone()),
+                opened_at: unicron_core::time::now(),
+            },
+            &verifier_model,
+        );
+        shared.directory = Some("/projects/other".to_string());
+        *state.reusable.lock().unwrap() = Some(shared);
+        let runner = reuse_test_runner(state.clone(), Some(PathBuf::from("/projects/current")));
+        let mut stored = ticket.clone();
+        runner.repo().save(&mut stored).await.unwrap();
+        runner
+            .gateway()
+            .set_transcript(vec![assistant_entry("suites ran\nunicron-verdict: ok")]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Verifying))
+            .await
+            .unwrap();
+
+        assert!(runner.run_once().await.unwrap());
+        let requests = runner.gateway().requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "directory mismatch opens a fresh session"
+        );
+        assert_eq!(requests[0].directory.as_deref(), Some("/projects/current"));
+        let fresh = state.opened.lock().unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_ne!(fresh[0].session_id, "other-directory-session");
+        assert!(runner.gateway().agent_switches().is_empty());
+        assert!(runner.gateway().model_switches().is_empty());
     }
 
     #[tokio::test]

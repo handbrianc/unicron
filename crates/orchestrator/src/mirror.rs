@@ -76,7 +76,7 @@ pub trait SessionObserver: Send + Sync {
 }
 
 enum Binding {
-    Pending(SessionHandle, watch::Receiver<()>),
+    Pending(SessionHandle, Option<String>, watch::Receiver<()>),
     Committed(SessionHandle),
 }
 
@@ -90,7 +90,7 @@ struct BindClaim<'a> {
 impl Drop for BindClaim<'_> {
     fn drop(&mut self) {
         let mut watched = lock(self.watched);
-        if matches!(watched.get(self.session_id), Some(Binding::Pending(_, _))) {
+        if matches!(watched.get(self.session_id), Some(Binding::Pending(..))) {
             watched.remove(self.session_id);
         }
     }
@@ -144,7 +144,7 @@ impl<S, T> TranscriptMirror<S, T> {
             .values()
             .filter_map(|binding| match binding {
                 Binding::Committed(handle) => Some(handle.clone()),
-                Binding::Pending(_, _) => None,
+                Binding::Pending(..) => None,
             })
             .collect();
         handles.sort_by_key(|handle| handle.opened_at);
@@ -178,7 +178,17 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
     /// alone. Concurrent binds wait for persistence and retry a rolled-back
     /// claim; pending sessions are not exposed as watched.
     pub async fn watch(&self, handle: &SessionHandle) -> Result<(), StorageError> {
-        self.bind(handle).await?;
+        self.watch_in(handle, None).await
+    }
+
+    /// Like [`Self::watch`], recording the project directory the session
+    /// runs in.
+    pub async fn watch_in(
+        &self,
+        handle: &SessionHandle,
+        directory: Option<&str>,
+    ) -> Result<(), StorageError> {
+        self.bind(handle, directory.map(str::to_string)).await?;
         info!(
             session = %handle.session_id,
             ticket = %handle.ticket_id,
@@ -188,13 +198,18 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
         Ok(())
     }
 
-    async fn bind(&self, handle: &SessionHandle) -> Result<(), StorageError> {
-        self.bind_with_shutdown(handle, &mut None).await
+    async fn bind(
+        &self,
+        handle: &SessionHandle,
+        directory: Option<String>,
+    ) -> Result<(), StorageError> {
+        self.bind_with_shutdown(handle, directory, &mut None).await
     }
 
     async fn bind_with_shutdown(
         &self,
         handle: &SessionHandle,
+        directory: Option<String>,
         shutdown: &mut Option<&mut watch::Receiver<bool>>,
     ) -> Result<(), StorageError> {
         loop {
@@ -215,11 +230,11 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
                             handle.role
                         )));
                     }
-                    Some(Binding::Pending(_, receiver)) => Some(receiver.clone()),
+                    Some(Binding::Pending(_, _, receiver)) => Some(receiver.clone()),
                     None => {
                         watched.insert(
                             handle.session_id.clone(),
-                            Binding::Pending(handle.clone(), receiver),
+                            Binding::Pending(handle.clone(), directory.clone(), receiver),
                         );
                         None
                     }
@@ -237,7 +252,9 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
                 session_id: &handle.session_id,
                 _sender: sender,
             };
-            self.sessions.record_opened(handle).await?;
+            self.sessions
+                .record_opened_in(handle, directory.as_deref())
+                .await?;
             lock(&self.watched).insert(
                 handle.session_id.clone(),
                 Binding::Committed(handle.clone()),
@@ -268,8 +285,8 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
                 let watched = lock(&self.watched);
                 match watched.get(session_id) {
                     Some(Binding::Committed(_)) => return true,
-                    Some(Binding::Pending(handle, receiver)) => {
-                        pending_handle = Some(handle.clone());
+                    Some(Binding::Pending(handle, directory, receiver)) => {
+                        pending_handle = Some((handle.clone(), directory.clone()));
                         Some(receiver.clone())
                     }
                     None => None,
@@ -278,7 +295,10 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
             let Some(mut receiver) = receiver else {
                 return match pending_handle {
                     // Retry only an observed claim, never an unrelated session.
-                    Some(handle) => self.bind_with_shutdown(&handle, shutdown).await.is_ok(),
+                    Some((handle, directory)) => self
+                        .bind_with_shutdown(&handle, directory, shutdown)
+                        .await
+                        .is_ok(),
                     None => false,
                 };
             };
@@ -458,7 +478,8 @@ impl<S: SessionStore, T: TranscriptStore> TranscriptMirror<S, T> {
             debug!(session = %created.data.session_id, "session.created for a non-ticket session; not tracked");
             return;
         };
-        if let Err(error) = self.bind_with_shutdown(&handle, shutdown).await {
+        let directory = Some(created.data.location.directory.clone());
+        if let Err(error) = self.bind_with_shutdown(&handle, directory, shutdown).await {
             warn!(session = %handle.session_id, "could not record the session binding: {error}");
             return;
         }
