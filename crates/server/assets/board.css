@@ -1055,6 +1055,18 @@ summary:focus-visible {
   overflow-wrap: anywhere;
 }
 
+.prd-discovery-candidate-delete {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 2px 8px;
+  font-size: 0.75rem;
+  color: var(--blocked);
+}
+
+.prd-discovery-candidate-delete:hover:not(:disabled) {
+  border-color: var(--blocked);
+}
+
 .prd-discovery-candidate-badge {
   padding: 2px 8px;
   border: 1px solid var(--ok);

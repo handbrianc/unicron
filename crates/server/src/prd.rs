@@ -121,7 +121,7 @@ impl PrdProofVerifier for SocketPrdProofVerifier {
 
 use std::collections::HashMap;
 
-use unicron_core::prd_discovery::group_atomic_ideas;
+use unicron_core::prd_discovery::{active_manifest, group_active_ideas};
 use unicron_core::{IdeaWorkOrder, PrdDiscoveryManifest, evaluate_work_order};
 
 use crate::dto::{
@@ -135,12 +135,13 @@ use crate::dto::{
 /// the stored manifest, including older verified manifests), carrying their
 /// work-order rank, stage, and rationale.
 pub fn record_dto(manifest: &PrdDiscoveryManifest) -> PrdDiscoveryRecordDto {
-    let evaluated = evaluate_work_order(manifest);
+    let active = active_manifest(manifest);
+    let evaluated = evaluate_work_order(&active);
     let by_idea: HashMap<&str, &IdeaWorkOrder> = evaluated
         .iter()
         .map(|entry| (entry.idea_id.as_str(), entry))
         .collect();
-    let groups = group_atomic_ideas(manifest);
+    let groups = group_active_ideas(manifest);
     let group_by_idea: HashMap<&str, &str> = groups
         .iter()
         .flat_map(|group| {
@@ -150,7 +151,7 @@ pub fn record_dto(manifest: &PrdDiscoveryManifest) -> PrdDiscoveryRecordDto {
                 .map(move |idea_id| (idea_id.as_str(), group.id.as_str()))
         })
         .collect();
-    let mut ordered_ideas: Vec<&unicron_core::IdeaCandidate> = manifest.ideas.iter().collect();
+    let mut ordered_ideas: Vec<&unicron_core::IdeaCandidate> = active.ideas.iter().collect();
     ordered_ideas.sort_by_key(|idea| {
         by_idea
             .get(idea.id.as_str())
@@ -158,8 +159,8 @@ pub fn record_dto(manifest: &PrdDiscoveryManifest) -> PrdDiscoveryRecordDto {
             .unwrap_or(u32::MAX)
     });
     PrdDiscoveryRecordDto {
-        discovery_id: manifest.discovery_id.clone(),
-        sources: manifest
+        discovery_id: active.discovery_id.clone(),
+        sources: active
             .sources
             .iter()
             .map(|source| PrdDiscoverySourceDto {
@@ -171,8 +172,8 @@ pub fn record_dto(manifest: &PrdDiscoveryManifest) -> PrdDiscoveryRecordDto {
                 byte_len: source.byte_len as u64,
             })
             .collect(),
-        guideline_documents: manifest.guideline_documents.clone(),
-        document_intents: manifest
+        guideline_documents: active.guideline_documents.clone(),
+        document_intents: active
             .document_intents
             .iter()
             .map(|intent| PrdDiscoveryIntentDto {
@@ -348,6 +349,7 @@ mod tests {
                     group_id: Some("group-1".to_string()),
                 },
             ],
+            deleted_idea_ids: Vec::new(),
         };
         let record = record_dto(&manifest);
         assert_eq!(record.ideas.len(), 3);
