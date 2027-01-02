@@ -918,20 +918,20 @@ pub async fn reconcile_once(
             )
             .await?;
         active_window_ids.extend(window_ids.iter().copied());
-        let window_empty = window_ids.is_empty();
         candidate_ids.extend(window_ids);
         // Blocked proposal-approval tickets are handled by the auto-approval
-        // safety net only once no active-window work is waiting, so a blocked
-        // ticket never pre-empts or stalls later active work.
-        if window_empty {
-            let blocked_ids = services
-                .tickets
-                .blocked_proposal_approval_ticket_ids_in_project(&project_key, include_unstamped)
-                .await?;
-            for id in blocked_ids {
-                if !active_window_ids.contains(&id) {
-                    candidate_ids.push(id);
-                }
+        // safety net independently of window occupancy: a blocked ticket
+        // never occupies an active-window slot, but it should resume as soon
+        // as there is spare capacity rather than waiting for the whole window
+        // to empty. Dispatching a resumed ticket still enforces the active
+        // limit below.
+        let blocked_ids = services
+            .tickets
+            .blocked_proposal_approval_ticket_ids_in_project(&project_key, include_unstamped)
+            .await?;
+        for id in blocked_ids {
+            if !active_window_ids.contains(&id) {
+                candidate_ids.push(id);
             }
         }
     }
@@ -1004,25 +1004,42 @@ pub async fn reconcile_once(
                     changed = true;
                 }
                 if blocked_proposal_approval {
-                    if let Err(error) = resume(&mut ticket, Actor::system()) {
+                    // Resume a blocked proposal-approval ticket whenever the
+                    // active-ticket window has spare capacity (active_window_ids
+                    // holds every unfinished non-blocked ticket when its length
+                    // is below the limit). Approval itself is still persisted
+                    // while capacity is full; the resume happens on a later
+                    // pass once a slot frees.
+                    if active_window_ids.len() < services.active_ticket_limit {
+                        if let Err(error) = resume(&mut ticket, Actor::system()) {
+                            warn!(
+                                ticket = %ticket.id,
+                                "resuming an auto-approved blocked ticket failed: {error}"
+                            );
+                            continue;
+                        }
+                        changed = true;
+                        active_window_ids.insert(ticket.id);
+                    }
+                    if changed
+                        && let Err(error) = services.save_and_publish_locked(&mut ticket).await
+                    {
                         warn!(
                             ticket = %ticket.id,
-                            "resuming an auto-approved blocked ticket failed: {error}"
+                            "auto-approving the proposal during reconcile failed: {error}"
                         );
-                        continue;
                     }
-                    changed = true;
+                    // The resumed status's trigger was published by the save;
+                    // skip the rest of this pass so it is not published twice.
+                    // A ticket still blocked for lack of capacity stays out of
+                    // the rest of the pass too.
+                    continue;
                 }
                 if changed && let Err(error) = services.save_and_publish_locked(&mut ticket).await {
                     warn!(
                         ticket = %ticket.id,
                         "auto-approving the proposal during reconcile failed: {error}"
                     );
-                }
-                if blocked_proposal_approval {
-                    // The resumed status's trigger was published by the save;
-                    // skip the rest of this pass so it is not published twice.
-                    continue;
                 }
             }
         }

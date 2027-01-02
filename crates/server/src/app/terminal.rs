@@ -7,17 +7,8 @@
 
 use leptos::prelude::*;
 
-/// The host terminal toggle and panel, rendered only when the capability is
-/// enabled on the server. Both nodes are inert until `terminal.js` wires the
-/// toggle, dialog, status live region, and terminal mount.
-#[component]
-pub fn HostTerminal(enabled: bool) -> impl IntoView {
-    if !enabled {
-        return None;
-    }
-
-    Some(
-        view! {
+fn host_terminal_markup() -> impl IntoView {
+    view! {
         <div
             class="host-terminal"
             data-testid="host-terminal"
@@ -86,9 +77,32 @@ pub fn HostTerminal(enabled: bool) -> impl IntoView {
                 </div>
             </div>
         </div>
-        }
-        .into_any(),
-    )
+    }
+}
+
+/// The host terminal toggle and panel, rendered only when the capability is
+/// enabled on the server. Both nodes are inert until `terminal.js` wires the
+/// toggle, dialog, status live region, and terminal mount.
+#[component]
+pub fn HostTerminal(enabled: bool) -> impl IntoView {
+    if !enabled {
+        return None;
+    }
+
+    Some(host_terminal_markup().into_any())
+}
+
+/// Inert template of the host terminal markup used by the hydrated board to
+/// insert the launcher when a persisted opt-out is reverted without a reload.
+/// Browsers keep `<template>` content outside the live DOM until cloned, so
+/// the disabled dashboard still renders no terminal control.
+#[component]
+pub fn HostTerminalTemplate() -> impl IntoView {
+    view! {
+        <template id="host-terminal-template">
+            {host_terminal_markup()}
+        </template>
+    }
 }
 
 #[cfg(all(test, feature = "ssr"))]
@@ -152,5 +166,17 @@ mod tests {
                 "disabled terminal markup must not contain {forbidden:?}: {html}"
             );
         }
+    }
+
+    #[test]
+    fn template_holds_the_launcher_markup_for_immediate_re_enable() {
+        let html = Owner::new().with(|| view! { <HostTerminalTemplate /> }.to_html());
+
+        assert!(html.contains("id=\"host-terminal-template\""), "{html}");
+        assert!(html.contains("<template"), "{html}");
+        assert!(html.contains("data-testid=\"host-terminal\""), "{html}");
+        assert!(html.contains("data-testid=\"terminal-toggle\""), "{html}");
+        assert!(html.contains("data-testid=\"terminal-panel\""), "{html}");
+        assert!(html.contains("hidden"), "{html}");
     }
 }

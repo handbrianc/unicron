@@ -406,14 +406,8 @@ test.describe("host shell terminal UI", () => {
     await expect(page.getByTestId("terminal-opt-out-hint")).toContainText(
       "Effective: disabled",
     );
-
-    // Reloading shows the server-resolved board: topbar control gone and the
-    // endpoint refuses with the persisted-settings/environment message.
-    const rehydrated = page.waitForResponse((response) =>
-      response.url().includes("/fn/board"),
-    );
-    await page.reload();
-    await rehydrated;
+    // The launcher disappears immediately without a reload, and the endpoint
+    // refuses with the persisted-settings/environment message.
     await expect(page.getByTestId("terminal-toggle")).toHaveCount(0);
     await expect(page.getByTestId("host-terminal")).toHaveCount(0);
     const disabled = await fetch(`${enabledUrl()}/api/terminal`);
@@ -422,11 +416,24 @@ test.describe("host shell terminal UI", () => {
     expect(disabledBody.toLowerCase()).toContain("disabled");
     expect(disabledBody).toContain("UNICRON_TERMINAL");
 
-    // The settings toggle remains available so the operator can re-enable.
+    // Reloading shows the server-resolved disabled board.
+    const rehydrated = page.waitForResponse((response) =>
+      response.url().includes("/fn/board"),
+    );
+    await page.reload();
+    await rehydrated;
+    await expect(page.getByTestId("terminal-toggle")).toHaveCount(0);
+    await expect(page.getByTestId("host-terminal")).toHaveCount(0);
+
+    // The settings toggle remains available so the operator can re-enable;
+    // the launcher reappears immediately without a reload.
     const revert = page.getByTestId("terminal-opt-out-toggle");
     await expect(revert).toHaveAttribute("aria-pressed", "true");
     await revert.click();
     await expect(revert).toHaveAttribute("aria-pressed", "false");
+    await expect(page.getByTestId("terminal-toggle")).toBeVisible();
+
+    // Reloading persists the re-enabled state.
     const rehydratedAgain = page.waitForResponse((response) =>
       response.url().includes("/fn/board"),
     );

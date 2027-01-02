@@ -2215,6 +2215,19 @@ pub trait WorkAdmission: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Called by the runner when it reuses the admission-selected session for
+    /// a step whose entry save (for example Ready → Implementing) advanced the
+    /// ticket after admission initially claimed the marker. Gates that persist
+    /// a reusable session's step marker refresh it to a time after that save
+    /// while admission is still held, so reconcile and wake-up checks keep
+    /// seeing the running step as in flight.
+    fn refresh_reused_session<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 impl WorkAdmission for () {}
@@ -4195,8 +4208,35 @@ where
             .filter(|session| reusable_session_matches(session, ticket.id, role, &model));
         let mut reused_session = reusable.is_some();
         let mut handle = if let Some(session) = reusable {
-            // Admission already persisted the new step marker while holding
-            // the binding lock; the session is open remotely.
+            // Admission claimed the step marker while holding the binding
+            // lock, but a Ready → Implementing entry save may have advanced
+            // ticket.updated_at afterwards. Refresh the marker while that
+            // admission lock is still held so reconcile and wake-up checks
+            // keep treating the reused step as in flight.
+            if let Some(token) = admission.as_deref()
+                && let Err(error) = token
+                    .refresh_reused_session(&session.handle.session_id)
+                    .await
+            {
+                drop(admission);
+                let summary = format!(
+                    "failed to refresh the reused session step marker for work admission: {error}"
+                );
+                let outcome = RoleOutcome::failed(
+                    Some(session.handle.session_id.clone()),
+                    summary.clone(),
+                    Vec::new(),
+                );
+                return failed_step(
+                    audit,
+                    role,
+                    ticket.status,
+                    "session_admission",
+                    Some(session.handle.session_id),
+                    summary,
+                    outcome,
+                );
+            }
             drop(admission);
             session.handle
         } else {
@@ -6543,6 +6583,7 @@ mod tests {
         reusable: Mutex<Option<StoredSession>>,
         opened: Mutex<Vec<SessionHandle>>,
         closed: Mutex<Vec<String>>,
+        refreshed: Mutex<Vec<String>>,
     }
 
     struct ReuseTestFinalizer(Arc<ReuseTestState>);
@@ -6596,12 +6637,27 @@ mod tests {
     }
 
     struct ReuseAdmission {
+        state: Arc<ReuseTestState>,
         reusable: Option<StoredSession>,
     }
 
     impl WorkAdmission for ReuseAdmission {
         fn reusable_session(&self) -> Option<StoredSession> {
             self.reusable.clone()
+        }
+
+        fn refresh_reused_session<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                self.state
+                    .refreshed
+                    .lock()
+                    .unwrap()
+                    .push(session_id.to_string());
+                Ok(())
+            })
         }
     }
 
@@ -6616,6 +6672,7 @@ mod tests {
         ) -> BoxFuture<'a, Result<Box<dyn WorkAdmission>, String>> {
             Box::pin(async move {
                 Ok(Box::new(ReuseAdmission {
+                    state: self.state.clone(),
                     reusable: self.state.reusable.lock().unwrap().clone(),
                 }) as Box<dyn WorkAdmission>)
             })
@@ -6803,6 +6860,66 @@ mod tests {
             "all prompts remain on the reused implementer session"
         );
         assert_eq!(state.opened.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reused_ready_session_refreshes_marker_after_entry_save() {
+        let state = Arc::new(ReuseTestState::default());
+        let runner = reuse_test_runner(state.clone(), None);
+        let mut ticket = ticket_in(Status::Ready);
+        let ticket_id = ticket.id;
+        let implementer_model = RoleModels::from_config(&config())
+            .expect("models resolve")
+            .for_actor(ActorRole::Implementer)
+            .expect("implementer model")
+            .to_string();
+        let existing_handle = runner
+            .gateway()
+            .open(SessionRequest {
+                ticket_id,
+                role: ActorRole::Implementer,
+                model: Some(implementer_model.clone()),
+                directory: None,
+            })
+            .await
+            .expect("register the pre-existing remote session");
+        let existing = stored_session(existing_handle.clone(), &implementer_model);
+        *state.reusable.lock().unwrap() = Some(existing);
+        runner.repo().save(&mut ticket).await.unwrap();
+        runner.gateway().set_transcript(vec![assistant_entry(
+            "unicron-verdict: failed: implementer retry",
+        )]);
+        runner
+            .queue()
+            .publish(WorkTrigger::for_status(ticket_id, Status::Ready))
+            .await
+            .unwrap();
+        assert!(runner.run_once().await.unwrap());
+
+        let after = runner.repo().get(ticket_id).await.unwrap().unwrap();
+        assert_eq!(after.status, Status::Implementing);
+        assert_eq!(
+            runner.gateway().requests().len(),
+            1,
+            "the reusable implementer session is reused without opening a new one"
+        );
+        let prompts = runner.gateway().prompts();
+        assert!(!prompts.is_empty());
+        assert!(
+            prompts
+                .iter()
+                .all(|(id, _)| id == &existing_handle.session_id),
+            "reused-session prompts stay on the pre-existing session: {prompts:?}"
+        );
+        assert_eq!(
+            state.refreshed.lock().unwrap().as_slice(),
+            std::slice::from_ref(&existing_handle.session_id),
+            "the runner refreshes the reused session step marker after the Ready entry save"
+        );
+        assert!(
+            state.opened.lock().unwrap().is_empty(),
+            "reuse does not record a new session row"
+        );
     }
 
     #[tokio::test]

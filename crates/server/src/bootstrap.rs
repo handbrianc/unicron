@@ -1081,6 +1081,22 @@ impl unicron_orchestrator::WorkAdmission for ProjectWorkAdmission {
                 .map_err(|error| error.to_string())
         })
     }
+
+    fn refresh_reused_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            // Keep holding the binding lock through the marker refresh so no
+            // reconcile/wake pass can observe the entry-save advance as a
+            // finished step while the reused session is about to run.
+            let _binding_guard = &self._binding_guard;
+            self.session_store
+                .mark_step_started(session_id, chrono::Utc::now())
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
 }
 
 /// Adapter making the server's project bootstrapper the orchestrator's

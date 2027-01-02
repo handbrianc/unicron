@@ -7947,6 +7947,75 @@ async fn admission_claims_reused_session_marker_and_in_flight_uses_marker_not_op
 }
 
 #[tokio::test]
+async fn admission_refresh_reused_session_marker_after_entry_save() {
+    let (_dir, project) = tmp_project();
+    let app = test_app(&project);
+    let (_, created) = post(&app, "/api/tickets", json!({"title": "ready refresh"})).await;
+    let ticket_id: unicron_core::TicketId = created["id"].as_str().unwrap().parse().unwrap();
+    let mut ticket = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    ticket.status = unicron_core::Status::Ready;
+    ticket.updated_at = chrono::Utc::now() - chrono::Duration::seconds(60);
+    app.services.tickets.save(&mut ticket).await.unwrap();
+    let stored = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+
+    let existing = SessionHandle {
+        session_id: "ready-reused-implementer".to_string(),
+        ticket_id,
+        role: ActorRole::Implementer,
+        model: Some("test/model".to_string()),
+        opened_at: stored.updated_at - chrono::Duration::seconds(5),
+    };
+    app.services
+        .session_store
+        .record_opened(&existing)
+        .await
+        .unwrap();
+    let admission = WorkGate::ensure_ready_for_role(&app.services, &stored, ActorRole::Implementer)
+        .await
+        .expect("Ready implementer ticket admits the reusable session");
+    let claimed = admission
+        .reusable_session()
+        .expect("reusable session returned")
+        .last_step_at
+        .expect("admission claimed a step marker");
+
+    // Simulate the Ready → Implementing entry save advancing ticket.updated_at
+    // while admission is still held, then the runner refreshing the marker.
+    let mut implementing = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    implementing.status = unicron_core::Status::Implementing;
+    implementing.updated_at = claimed + chrono::Duration::milliseconds(1);
+    app.services.tickets.save(&mut implementing).await.unwrap();
+    let entry_saved = app.services.tickets.get(ticket_id).await.unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    admission
+        .refresh_reused_session(&existing.session_id)
+        .await
+        .expect("refreshing the reused session marker succeeds");
+    drop(admission);
+
+    let records = app
+        .services
+        .session_store
+        .list_session_records_for_ticket(ticket_id)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(
+        records[0]
+            .last_step_at
+            .is_some_and(|at| at > entry_saved.updated_at),
+        "the refreshed marker is after the entry save: {} <= {}",
+        records[0].last_step_at.unwrap(),
+        entry_saved.updated_at
+    );
+    let refusal =
+        WorkGate::ensure_ready_for_role(&app.services, &entry_saved, ActorRole::Implementer)
+            .await
+            .expect_err("duplicate admission must see the refreshed in-flight marker");
+    assert!(refusal.contains("step_in_flight"), "{refusal}");
+}
+
+#[tokio::test]
 async fn concurrent_ticket_creates_allocate_distinct_sequential_work_orders() {
     let (_dir, project) = tmp_project();
     let app = test_app(&project);

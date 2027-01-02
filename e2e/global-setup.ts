@@ -192,9 +192,11 @@ export async function globalSetup() {
         UNICRON_PROJECTS_ROOT: projectsRoot,
         OPENCODE_BASE_URL: `http://127.0.0.1:${stub.port}`,
         RUST_LOG: "warn",
-        // The host terminal is enabled by default (UNICRON_TERMINAL unset) so
-        // this profile exercises the default-enabled path for the terminal
-        // spec while the disabled profile below explicitly disables it.
+        // The host terminal is enabled by default (unset/blank). Pass an
+        // explicit blank so a parent UNICRON_TERMINAL=0/1 cannot disable this
+        // profile or lock the persisted opt-out toggle; the disabled profile
+        // below explicitly sets "0".
+        UNICRON_TERMINAL: "",
       },
       /unicron dashboard listening on http:\/\/127\.0\.0\.1:(\d+)/,
       "unicron server",

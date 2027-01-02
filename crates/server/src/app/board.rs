@@ -57,6 +57,26 @@ fn root_element() -> Option<web_sys::Element> {
     web_sys::window()?.document()?.document_element()
 }
 
+/// Tell the deferred terminal glue script to show or remove the topbar host
+/// shell launcher immediately after the persisted opt-out setting changes.
+#[cfg(feature = "hydrate")]
+fn sync_terminal_launcher(enabled: bool) {
+    use wasm_bindgen::JsCast;
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(value) = web_sys::js_sys::Reflect::get(
+        &window,
+        &wasm_bindgen::JsValue::from_str("unicronHostTerminalSetEnabled"),
+    ) else {
+        return;
+    };
+    let Some(function) = value.dyn_ref::<web_sys::js_sys::Function>() else {
+        return;
+    };
+    let _ = function.call1(&window, &wasm_bindgen::JsValue::from_bool(enabled));
+}
+
 #[cfg(feature = "hydrate")]
 fn explicit_theme() -> Option<String> {
     let value = root_element()?.get_attribute("data-theme")?;
@@ -140,6 +160,13 @@ fn toggle_theme_action(_dark: RwSignal<bool>) {}
 #[island]
 pub fn BoardIsland(initial: BoardData) -> impl IntoView {
     let board = RwSignal::new(initial);
+    // Keep the topbar host-shell launcher synchronized with the effective
+    // terminal setting whenever the board state updates (settings toggle,
+    // another tab's change, or a refetch).
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        sync_terminal_launcher(board.get().terminal_enabled);
+    });
     let detail = RwSignal::new(None::<TicketDetail>);
     let transcript_session = RwSignal::new(None::<String>);
     let transcript_ticket = RwSignal::new(None::<String>);
